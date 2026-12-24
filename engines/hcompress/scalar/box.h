@@ -151,7 +151,7 @@ static uint32_t NAME(coefficients)(const rl_box *b, num *a, uint8_t *code, num *
 
 static uint32_t NAME(box)(const rl_box *b, int smooth) {
     const int64_t pixels = (int64_t)b->rows * b->cols;
-    if (b->rows < 2 || b->cols < 2 || pixels > MAX_PIXELS || b->len > UINT32_MAX / 8)
+    if (b->rows < 2 || b->cols < 2 || b->rows > RL_TILE_ROWS || pixels > RL_TILE_PIXELS || b->len > UINT32_MAX / 8)
         return 0;
     num *a = calloc((size_t)pixels, sizeof(num)), *out = malloc((size_t)b->height * (size_t)b->width * sizeof(num));
     uint8_t *code = malloc((size_t)shrink(b->rows, 1) * (size_t)shrink(b->cols, 1));

@@ -15,6 +15,10 @@ extern "C" {
 #define RL_SMOOTH 1 /* the file asks for smoothing: its keyword ZVAL2 is not 0 */
 #define RL_WIDE 2   /* coefficients have 64 bits. CFITSIO does this for every ZBITPIX except 8 and 16 */
 
+/* Larger tiles count as damaged, so that a wrong header cannot ask for all memory. */
+#define RL_TILE_PIXELS (1 << 28)
+#define RL_TILE_ROWS (1 << 22)
+
 /* A rectangle of one compressed tile. */
 typedef struct {
     const uint8_t *src;    /* the tile's stream, from its first byte, followed by RL_PADDING readable bytes */

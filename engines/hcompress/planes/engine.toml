@@ -1,0 +1,10 @@
+name = "planes"
+operation = "hcompress_boxes"
+about = "Works on whole bit planes and turns them into pixels only where the box is. Has versions for AVX-512, AVX2 and any processor."
+language = "c"
+needs = []
+
+symbol = "hcompress_boxes"
+build = "gcc -std=c17 -O3 -fwrapv -shared -fPIC -I{include} -o {out} kernel.c avx2.c avx512.c"
+# gcc 13 puts variables of 64 bytes at wrong addresses when it also looks for the use of a returned function's stack
+checked = "gcc -std=c17 -g -O1 -fwrapv -fsanitize=address,undefined -fno-sanitize-recover=all --param asan-use-after-return=0 -shared -fPIC -I{include} -o {out} kernel.c avx2.c avx512.c"

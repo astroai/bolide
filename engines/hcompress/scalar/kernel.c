@@ -14,8 +14,7 @@
 #include "../hcompress.h"
 #include <stdlib.h>
 
-#define HEADER 25            // bytes: magic 2, rows 4, cols 4, scale 4, sum of all pixels 8, bit planes per quarter 3
-#define MAX_PIXELS (1 << 28) // in one tile
+#define HEADER 25 // bytes: magic 2, rows 4, cols 4, scale 4, sum of all pixels 8, bit planes per quarter 3
 
 typedef struct {
     const uint8_t *src;
@@ -73,7 +72,8 @@ static uint8_t node(stream *s) {
     return v;
 }
 
-// One bit plane of h x w coefficients. code[] receives four bits for every 2 x 2 of them, in the order above.
+// One bit plane of h x w coefficients. code[] receives four bits for every 2 x 2 of them, in the order above. A one
+// outside the quarter is damage.
 static int plane(stream *s, int h, int w, uint8_t *code) {
     const int rows = shrink(h, 1), cols = shrink(w, 1);
     const uint32_t kind = take(s, 4);
@@ -85,16 +85,25 @@ static int plane(stream *s, int h, int w, uint8_t *code) {
         // hold a one are in the stream. So a level can overwrite the one above it.
         code[0] = node(s);
         for (int k = max(halvings(rows), halvings(cols)) - 1; k >= 0; k--) {
-            const int nodes = shrink(cols, k), parents = shrink(cols, k + 1);
-            for (int y = shrink(rows, k) - 1; y >= 0; y--)
-                for (int x = nodes - 1; x >= 0; x--) {
-                    const int parent = code[y / 2 * parents + x / 2];
-                    code[y * nodes + x] = parent >> (3 - y % 2 * 2 - x % 2) & 1 ? node(s) : 0;
+            const int below = shrink(rows, k), nodes = shrink(cols, k), parents = shrink(cols, k + 1);
+            for (int y = (below + 1) / 2 * 2 - 1; y >= 0; y--)
+                for (int x = 2 * parents - 1; x >= 0; x--) {
+                    const int one = code[y / 2 * parents + x / 2] >> (3 - y % 2 * 2 - x % 2) & 1;
+                    if (y < below && x < nodes)
+                        code[y * nodes + x] = one ? node(s) : 0;
+                    else if (one)
+                        return -1;
                 }
         }
     } else {
         return -1;
     }
+    for (int y = 0; y < rows && w % 2; y++)
+        if (code[y * cols + cols - 1] & 5)
+            return -1;
+    for (int x = 0; x < cols && h % 2; x++)
+        if (code[(rows - 1) * cols + x] & 3)
+            return -1;
     return s->at <= s->end ? 0 : -1;
 }
 
