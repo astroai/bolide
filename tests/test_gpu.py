@@ -1,0 +1,274 @@
+"""The GPU kernels, run on the CPU by the stand-in for the NVIDIA driver, and the package for the machine with a GPU.
+
+One test runs most of the others again with a memory checker. Tests that need the survey files or NVRTC are skipped where
+these are missing.
+"""
+
+import ctypes
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+GPU = Path(__file__).resolve().parent.parent / "gpu"
+sys.path.insert(0, str(GPU))
+
+import cells  # noqa: E402
+import cuda  # noqa: E402
+import pack  # noqa: E402
+import toolchain  # noqa: E402
+
+FIELD = {1: 3, 2: 4, 4: 5}  # bits in front of every block
+RAW = {1: 6, 2: 14, 4: 25}  # the number of low bits that stands for raw pixels
+
+
+@pytest.fixture(scope="module")
+def gpu():
+    library = os.environ.setdefault("BOLIDE_LIBCUDA", str(toolchain.emulator()))
+    describe = ctypes.CDLL(library).emulated_ptx
+    describe.restype = ctypes.c_char_p
+    gpu = cuda.GPU()
+    gpu.load([describe()], describe())
+    return gpu
+
+
+@pytest.fixture(scope="module")
+def host():
+    toolchain.cpu_library(cells.best_library())
+    return cells.Host(toolchain.BUILD)
+
+
+@pytest.fixture(scope="module", params=pack.SURVEYS)
+def survey(request, host):
+    """A strip of a real image, with the pixels that CFITSIO and astropy find in it."""
+    pytest.importorskip("fitsio")
+    path, hdu, first_row, _ = pack.SURVEYS[request.param]
+    if not (pack.DATA / path).exists():
+        pytest.skip(f"{path} is not in $BOLIDE_DATA")
+    rows = {request.param: (path, hdu, first_row, first_row + 200)}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pack, "SURVEYS", rows)
+        parts = pack.extract(request.param)
+        integers, floats = pack.answers(request.param, parts)
+    return cells.Survey(host, parts), integers, floats
+
+
+def encode(pixels, bytepix, block, rng):
+    """RICE_1 with a random number of low bits in every block, so also with bad choices that make codes long.
+
+    Returns the stream, and the state at the start of every block and at the end.
+    """
+    width = 8 * bytepix
+    bits, states, last, position = [], [], int(pixels[0]), width
+    bits.append(format(last % 2**width, f"0{width}b"))
+    for start in range(0, len(pixels), block):
+        states.append((position, last))
+        folded = []
+        for p in map(int, pixels[start : start + block]):
+            d = (p - last + 2 ** (width - 1)) % 2**width - 2 ** (width - 1)
+            folded.append(2 * d if d >= 0 else -2 * d - 1)
+            last = p
+        fewest = max(max(folded).bit_length() - int(rng.integers(0, 9)), 0)
+        n = int(rng.integers(min(fewest, RAW[bytepix]), RAW[bytepix] + 1))
+        if not any(folded) and rng.random() < 0.8:
+            text = "0" * FIELD[bytepix]
+        elif n == RAW[bytepix]:
+            text = format(n + 1, f"0{FIELD[bytepix]}b") + "".join(format(u, f"0{width}b") for u in folded)
+        else:
+            text = format(n + 1, f"0{FIELD[bytepix]}b")
+            text += "".join("0" * (u >> n) + "1" + (format(u % 2**n, f"0{n}b") if n else "") for u in folded)
+        bits.append(text)
+        position += len(text)
+    states.append((position, last))
+    text = "".join(bits)
+    text += "0" * (-len(text) % 8)
+    return int(text, 2).to_bytes(len(text) // 8, "big"), np.array(states, cells.STATE)
+
+
+def random_pixels(rng, n, bytepix):
+    """Smooth and wild stretches, constant ones, and jumps between the ends of the range."""
+    low, high = (0, 255) if bytepix == 1 else (-(2 ** (8 * bytepix - 1)), 2 ** (8 * bytepix - 1) - 1)
+    sigma = np.repeat(2.0 ** rng.uniform(-3, 8 * bytepix - 2, n // 16 + 1), 16)[:n]
+    p = np.cumsum(rng.normal(0, sigma)) if rng.random() < 0.5 else rng.normal(0, sigma)
+    p[rng.random(n) < 0.02] = low
+    p[rng.random(n) < 0.02] = high
+    for start in rng.integers(0, n, 2):
+        p[start : start + 40] = p[start]
+    return np.clip(np.nan_to_num(p), low, high).astype("i8")
+
+
+@pytest.mark.parametrize("block", [16, 32])
+@pytest.mark.parametrize("bytepix", [1, 2, 4])
+@pytest.mark.parametrize("n_px", [1, 3, 16, 33, 128, 250])
+def test_every_kind_of_block(gpu, bytepix, block, n_px):
+    from astropy.io.fits.hdu.compressed._codecs import Rice1
+
+    rng = np.random.default_rng(bytepix * block * n_px)
+    streams, starts, want, ends = [], [], [], []
+    for i in range(70):
+        n = n_px + block * int(rng.integers(0, 4))  # the cell is the end of a tile
+        pixels = random_pixels(rng, n, bytepix)
+        stream, states = encode(pixels, bytepix, block, rng)
+        if i < 10:  # the encoder of this test has to agree with CFITSIO
+            codec = Rice1(blocksize=block, bytepix=bytepix, tilesize=n)
+            theirs = np.asarray(codec.decode(np.frombuffer(stream, "u1"))).view(f"u{bytepix}")
+            assert np.array_equal(theirs, (pixels % 2 ** (8 * bytepix)).astype(f"u{bytepix}"))
+        streams.append(stream)
+        starts.append(states[(n - n_px) // block])
+        ends.append(states[-1])
+        want.append(pixels[n - n_px :])
+    code, got, to = cells.decode_streams(gpu, streams, np.array(starts, cells.STATE), bytepix, block, n_px)
+    assert code == 0
+    assert np.array_equal(got, want)
+    assert np.array_equal(to, np.array(ends, cells.STATE))
+
+
+@pytest.mark.parametrize("bytepix", [1, 2, 4])
+def test_damaged_streams_are_noticed(gpu, bytepix):
+    """Truncated streams, and states past the end."""
+    rng = np.random.default_rng(bytepix)
+    whole, states = encode(random_pixels(rng, 256, bytepix), bytepix, 32, rng)
+    for keep in [0, 1, 2, 3, 5, len(whole) // 2, len(whole) - 1]:
+        code, *_ = cells.decode_streams(gpu, [whole[:keep]], states[:1], bytepix, 32, 256)
+        assert code == -1, keep
+    for bit in [8 * len(whole), 8 * len(whole) + 1, 2**31, 2**32 - 1]:
+        code, *_ = cells.decode_streams(gpu, [whole], np.array([(bit, 0)], cells.STATE), bytepix, 32, 256)
+        assert code == -1, bit
+
+
+@pytest.mark.parametrize("bytepix", [1, 2, 4])
+def test_garbage_is_harmless(gpu, bytepix):
+    rng = np.random.default_rng(bytepix)
+    good, _ = encode(random_pixels(rng, 300, bytepix), bytepix, 32, rng)
+    flipped = []
+    for _ in range(200):
+        s = bytearray(good)
+        for at in rng.integers(0, 8 * len(s), 3):
+            s[at // 8] ^= 1 << at % 8
+        flipped.append(bytes(s))
+    streams = [rng.bytes(int(n)) for n in rng.integers(1, 600, 200)] + [bytes(500), b"\xff" * 500, b"\0\0\0\1" * 99]
+    streams += [bytes(rng.integers(0, 2, 200) * rng.integers(0, 256, 200)) for _ in range(200)] + flipped
+    starts = np.zeros(len(streams), cells.STATE)
+    starts["bit"] = rng.integers(0, 40, len(streams))
+    for n_px in (128, 129):
+        for block in (16, 32):
+            assert cells.decode_streams(gpu, streams, starts, bytepix, block, n_px)[0] == -1
+
+
+def test_cells_that_need_more_bits_than_they_have(gpu):
+    """Such a cell reads on into the bytes after it. The guard must be long enough, whatever is in there."""
+    rng = np.random.default_rng(3)
+    table = np.zeros(1, cells.CELL)
+    for _ in range(3000):
+        bit, n_bits = int(rng.integers(0, 32)), int(rng.integers(0, 1280))
+        table["bit"], table["n_bits"], table["n_px"] = bit, n_bits, 4096
+        data = rng.integers(0, 256, (bit + n_bits + 31) // 32 * 4 + cells.GUARD, "u1")
+        on_gpu = [
+            gpu.upload(data),
+            gpu.upload(table),
+            gpu.allocate(4 * 4096),
+            gpu.allocate(8),
+            gpu.upload(np.zeros(1, "u4")),
+        ]
+        cells.rice_cells(gpu, 4, *on_gpu[:2], 1, *on_gpu[2:])
+        assert gpu.download(on_gpu[4], 1, "u4")[0] == 1
+        gpu.free(*on_gpu)
+
+
+def test_to_float32(gpu):
+    """Against NumPy, where every operation is also rounded by itself."""
+    rng = np.random.default_rng(5)
+    n = np.array([0, 1, 63, 64, 65, 160, 999] * 30)
+    stored = rng.integers(-(2**31), 2**31, sum(n)).astype("i4") >> rng.integers(0, 31, sum(n)).astype("i4")
+    stored[rng.random(len(stored)) < 0.1] = -2147483647
+    stored[rng.random(len(stored)) < 0.1] = -2147483646
+    dither = rng.random(1000, "f4")
+    runs, order = np.zeros(len(n), cells.RUN), rng.permutation(len(n))
+    runs["n"], runs["in"] = n, np.cumsum(n) - n
+    runs["out"][order] = np.cumsum(n[order]) - n[order]
+    runs["scale"], runs["zero"] = rng.normal(0, 1e-3, len(n)), rng.normal(0, 10, len(n))
+    runs["blank"], runs["flags"] = -2147483647, np.arange(len(n)) % 8
+    want = np.full(sum(n), -1, "f4")
+    for r in runs:
+        x = stored[r["in"] : r["in"] + r["n"]]
+        value = x.astype("f8")
+        if r["flags"] & cells.DITHER:
+            value = value - dither[: r["n"]] + 0.5
+        value = (value * r["scale"] + r["zero"]).astype("f4")
+        value[(x == -2147483646) & bool(r["flags"] & cells.EXACT_ZERO)] = 0
+        value[(x == r["blank"]) & bool(r["flags"] & cells.HAS_BLANK)] = np.nan
+        want[r["out"] : r["out"] + r["n"]] = value
+    on_gpu = [gpu.upload(a) for a in (stored, runs, dither, np.full(sum(n), -1, "f4"))]
+    gpu.launch("to_float32", -(-len(runs) // 6), (40, 6), *on_gpu[:2], len(runs), *on_gpu[2:])
+    assert np.array_equal(gpu.download(on_gpu[3], sum(n), "f4"), want, equal_nan=True)
+    gpu.free(*on_gpu)
+
+
+@pytest.mark.parametrize("cell_px", [64, 128, 256])
+def test_real_cells(gpu, survey, cell_px):
+    s, integers, _ = survey
+    s.cell_px = cell_px
+    table = s.whole_tiles(10**9)
+    data, on_gpu, ends = gpu.upload(s.data), gpu.upload(table), gpu.allocate(8 * len(table))
+    out, n_bad = gpu.allocate(4 * cell_px * len(table)), gpu.upload(np.zeros(1, "u4"))
+    cells.rice_cells(gpu, s.bytepix, data, on_gpu, len(table), out, ends, n_bad)
+    got = gpu.download(out, len(table) * cell_px, "i4").reshape(s.n_tiles, -1)
+    assert np.array_equal(got[:, : s.tile_px], integers)
+    assert gpu.download(n_bad, 1, "u4")[0] == 0
+    ends_at = gpu.download(ends, len(table), cells.STATE)
+    assert np.array_equal(ends_at["bit"], table["n_bits"]) and np.array_equal(ends_at["last"], table["end"])
+    gpu.free(data, on_gpu, ends, out, n_bad)
+
+
+@pytest.mark.parametrize("cell_px", [64, 128, 256])
+def test_cutouts_equal_cfitsio(gpu, survey, cell_px):
+    """Both routes, with the GPU reading the bytes of the batch and with the GPU reading the whole image."""
+    s, _, floats = survey
+    s.cell_px = cell_px
+    rng, dither, data = np.random.default_rng(cell_px), gpu.upload(s.host.dither), gpu.upload(s.data)
+    for size, n in ((64, 20), (160, 6)):
+        corners = s.corners(rng, n, size)
+        want = np.stack([floats[y : y + size, x : x + size] for y, x in corners])
+        got = np.empty_like(want)
+        s.cutouts(corners, got)
+        assert np.array_equal(got, want, equal_nan=True)
+        for source in ("gather", data):
+            batch = cells.Batch(gpu, s, n, size, source)
+            batch.plan(corners)
+            batch.send(None, dither)
+            gpu.wait(batch.done)
+            assert np.array_equal(gpu.download(batch.out, want.shape, "f4"), want, equal_nan=True)
+            assert gpu.download(batch.n_bad, 1, "u4")[0] == 0
+            batch.close()
+    gpu.free(dither, data)
+
+
+@pytest.mark.parametrize("architecture", ["sm_90", "compute_70"])
+def test_compiles_for_the_gpu(gpu, architecture):
+    """The real compiler sees the same kernels with the same parameters, and does not fuse float64 operations."""
+    try:
+        ptx, machine_code = toolchain.compile_kernels(architecture)
+    except toolchain.NoCompiler as problem:
+        pytest.skip(str(problem))
+    assert (machine_code is None) == (architecture == "compute_70")
+    assert cuda.declared_types(ptx) == gpu.types
+    assert b"mul.rn.f64" in ptx and not re.search(rb"(fma|mad)\S*f64", ptx)
+
+
+def test_no_access_out_of_bounds():
+    """The tests above once more, with a build of the kernels that stops at the first wrong access."""
+    library = toolchain.emulator(checked=True)
+    checker = subprocess.run(["g++", "-print-file-name=libasan.so"], capture_output=True, text=True, check=True).stdout
+    env = os.environ | {
+        "BOLIDE_LIBCUDA": str(library),
+        "LD_PRELOAD": checker.strip(),
+        "ASAN_OPTIONS": "detect_leaks=0",
+    }
+    names = "every_kind or damaged or garbage or more_bits or to_float32 or real_cells or cutouts"
+    command = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", __file__, "-k", names]
+    done = subprocess.run(command, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
