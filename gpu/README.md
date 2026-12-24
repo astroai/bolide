@@ -3,8 +3,8 @@
 A CPU core decodes about a gigapixel per second and then copies float32 pixels over the bus. A GPU could take the
 compressed bytes and decode them itself. But then decoding and training share its compute. Does it pay?
 
-**No GPU has run this yet.** Everything here was tested in emulation, on real and damaged cells. The table below says
-what we expect, so that the measurement can prove it wrong.
+**No GPU has run this yet.** The kernels were tested on a CPU, from their source and from the PTX that the compiler
+makes of it, on real and damaged cells. The table below says what we expect, so that the measurement can prove it wrong.
 
 | File | What it does |
 | --- | --- |
@@ -15,6 +15,7 @@ what we expect, so that the measurement can prove it wrong.
 | `run.py` | The experiment |
 | `pack.py`, `toolchain.py` | Compile everything, and put it into one folder with test data |
 | `emulate.cpp` | A stand-in for the driver that runs the same kernels on the CPU, with a memory checker if you like |
+| `translate.py` | Turns the compiled kernels, as PTX, into C++. So the stand-in can run them too |
 
 ```
 pytest tests/test_gpu.py                               # everything but the speed, without a GPU

@@ -197,7 +197,7 @@ def host(x):
 
 def machine(x):
     """What the GPU is, and how fast it is at things that are easy to count."""
-    gpu, out = x.gpu, {}
+    gpu = x.gpu
     x.note(driver=gpu.driver_version(), python=platform.python_version(), numpy=np.__version__)
     fields = "name driver_version clocks.sm clocks.max.sm clocks.mem power.limit mig.mode.current pcie.link.gen.current"
     for options in (["-L"], ["--query-gpu=" + fields.replace(" ", ","), "--format=csv"]):
@@ -213,8 +213,8 @@ def machine(x):
     for kernel, seed in (("peak_float", 0.5), ("peak_int", 3)):
         seconds, _ = x.seconds_per_call(lambda: gpu.launch(kernel, blocks, threads, rounds, seed, elapsed, sink))
         cycles, nanoseconds = gpu.download(elapsed, (blocks, 2), "u8").T
-        out[kernel] = blocks * threads * rounds * 64 / seconds / 1e9
-        x.note(kernel=kernel, clock_ghz=float(np.median(cycles / nanoseconds)), gops_per_s=out[kernel])
+        clock, gops = float(np.median(cycles / nanoseconds)), blocks * threads * rounds * 64 / seconds / 1e9
+        x.note(kernel=kernel, clock_ghz=clock, gops_per_s=gops)
     n = x.settings.triad
     a, b = gpu.upload(np.zeros(n, "f4")), gpu.upload(np.zeros(n, "f4"))
     seconds, _ = x.seconds_per_call(lambda: gpu.launch("update", -(-n // 256), 256, a, b, n, 0.5))
@@ -746,10 +746,10 @@ def main():
     x.run("host", host, 40)
     try:
         x.connect()
-    except cuda.NoGPU as problem:
+    except cuda.DriverError as problem:
         x.results["gpu"] = str(problem)
         x.save()
-        print(f"\nThere is no GPU to measure: {problem}\nThe CPU's side is in {x.out}.", file=sys.stderr)
+        print(f"\nNothing to measure on a GPU: {problem}\nThe CPU's side is in {x.out}.", file=sys.stderr)
         return 3
     for name, function, budget in STEPS:
         x.run(name, function, budget)

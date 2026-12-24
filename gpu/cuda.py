@@ -51,12 +51,8 @@ def declared_types(ptx):
     return {name: [TYPES[t] for t in re.findall(r"\.param (\.\w+)", text)] for name, text in found}
 
 
-class NoGPU(RuntimeError):
-    """There is no NVIDIA driver or no GPU here."""
-
-
 class DriverError(RuntimeError):
-    pass
+    """What the NVIDIA driver complains about, or that there is none."""
 
 
 class GPU:
@@ -67,13 +63,13 @@ class GPU:
         try:
             self._lib = ctypes.CDLL(path)
         except OSError as problem:
-            raise NoGPU(f"cannot load the NVIDIA driver, {path}: {problem}") from None
+            raise DriverError(f"cannot load the NVIDIA driver, {path}: {problem}") from None
         for name, types in SIGNATURES.items():
             getattr(self._lib, name).argtypes = types
         n = c_int()
         code = self._lib.cuInit(0) or self._lib.cuDeviceGetCount(byref(n))
         if code or not n.value:
-            raise NoGPU(f"the NVIDIA driver finds no GPU ({self._name(code) if code else 'it counts none'})")
+            raise DriverError(f"the NVIDIA driver finds no GPU ({self._name(code) if code else 'it counts none'})")
         self.device, self.context = c_int(), c_void_p()
         self.call("cuDeviceGet", byref(self.device), 0)
         self.call("cuDevicePrimaryCtxSetFlags_v2", self.device, BLOCKING_WAITS)

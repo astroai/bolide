@@ -31,8 +31,8 @@ README = """# bolide on a GPU
 Does it pay to decode survey images on the GPU? This measures it, on one GPU or a slice of one. It needs Python 3.10 or
 later, NumPy and the NVIDIA driver, nothing else. If torch can be imported, it also trains a network of torch.
 
-    python run.py                    # takes less than 15 minutes, and writes results.json after every measurement
-    python run.py --out elsewhere.json --minutes 10
+    python run.py --quick --out quick.json    # tries everything once, in half a minute. The numbers mean nothing
+    python run.py                             # less than 15 minutes. Writes results.json after every measurement
 
 At the end it prints a table: what was expected, and what was measured. The data are real tiles from Pan-STARRS, CFHT,
 the Legacy Surveys and DES, with digests of the pixels that CFITSIO finds in them. Without a GPU it checks the CPU's

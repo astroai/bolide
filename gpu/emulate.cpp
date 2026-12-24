@@ -45,22 +45,25 @@ static inline uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t pick) {
         r |= (uint32_t)(((uint64_t)y << 32 | x) >> 8 * (pick >> 4 * i & 7) & 0xff) << 8 * i;
     return r;
 }
-static inline void atomicAdd(uint32_t *p, uint32_t x) {
-    __atomic_fetch_add(p, x, __ATOMIC_RELAXED);
-}
-static inline void atomicAdd(float *p, float x) {
+// The threads of a launch run one after the other, and no two launches count into the same place at the same time.
+template <typename T> static inline void atomicAdd(T *p, T x) {
     *p += x;
-} // threads of a launch run one after the other
+}
 static inline uint64_t nanoseconds() {
     return (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
 }
+// As if the clock ran at 1 GHz.
 static inline uint64_t clock64() {
     return nanoseconds();
-} // as if the clock ran at 1 GHz
+}
 
+// The file with the kernels can also be what translate.py makes of the compiled ones.
+#ifndef KERNELS
+#define KERNELS "kernels.cu"
+#endif
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunknown-pragmas" // #pragma unroll
-#include "kernels.cu"
+#include KERNELS
 #pragma GCC diagnostic pop
 
 // ---- launching a kernel by its name ------------------------------------------------------------------------------
@@ -72,7 +75,7 @@ struct Kernel {
 };
 
 template <typename T> static std::string declared() {
-    return std::string(".param ") + (std::is_pointer_v<T> ? ".u64 " : std::is_same_v<T, float> ? ".f32 " : ".u32 ");
+    return std::string(".param ") + (sizeof(T) == 8 ? ".u64 " : std::is_same_v<T, float> ? ".f32 " : ".u32 ");
 }
 template <typename... A> static Kernel kernel(uint32_t most_threads, void (*f)(A...)) {
     return {most_threads, (declared<A>() + ...), [f](void **value) {

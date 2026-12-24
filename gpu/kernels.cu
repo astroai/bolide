@@ -53,6 +53,12 @@ INLINE const uint32_t *opaque(const uint32_t *x) {
     asm("mov.b64 %0, %1;" : "=l"(r) : "l"(x));
     return r;
 }
+// Reads global memory. Behind an opaque pointer the compiler would have to ask at run time what kind of memory it is.
+INLINE uint32_t load(const uint32_t *p) {
+    uint32_t r;
+    asm("ld.global.nc.u32 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
+}
 INLINE uint64_t nanoseconds() {
     uint64_t r;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(r));
@@ -76,6 +82,9 @@ INLINE uint32_t opaque(uint32_t x) {
 }
 INLINE const uint32_t *opaque(const uint32_t *x) {
     return x;
+}
+INLINE uint32_t load(const uint32_t *p) {
+    return *p;
 }
 #endif
 
@@ -103,20 +112,22 @@ struct Reader {
     uint32_t hi, lo;       // the two words before it
     uint32_t used;         // how many of their 64 bits have been read
 
+    INLINE uint32_t word(uint32_t i) const { return big_endian(load(words + i)); }
+
     // Bits from the first word to the next bit.
     INLINE uint32_t position() const { return next * 32 - 64 + used; }
 
     INLINE void go_to(uint32_t position) {
         next = position / 32 + 2;
         used = position % 32;
-        hi = big_endian(words[next - 2]);
-        lo = big_endian(words[next - 1]);
+        hi = word(next - 2);
+        lo = word(next - 1);
     }
     // Afterwards 33 bits or more are left. `used` must be below 64.
     INLINE void refill() {
         if (used >= 32) {
             hi = lo;
-            lo = big_endian(words[next++]);
+            lo = word(next++);
         }
         used %= 32;
     }
@@ -124,7 +135,7 @@ struct Reader {
     INLINE void refill(uint32_t end) {
         if (used >= 32) {
             hi = lo;
-            lo = next < end ? big_endian(words[next]) : 0;
+            lo = next < end ? word(next) : 0;
             next++;
             used -= 32;
         }

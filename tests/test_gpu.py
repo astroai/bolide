@@ -1,7 +1,6 @@
 """The GPU kernels, run on the CPU by the stand-in for the NVIDIA driver, and the package for the machine with a GPU.
 
-One test runs most of the others again with a memory checker. Tests that need the survey files, NVRTC or
-a cross compiler are skipped where these are missing.
+Tests that need the survey files or NVRTC are skipped where these are missing.
 """
 
 import ctypes
@@ -257,16 +256,23 @@ def test_compiles_for_the_gpu(gpu, architecture):
     assert b"mul.rn.f64" in ptx and not re.search(rb"(fma|mad)\S*f64", ptx)
 
 
-def test_no_access_out_of_bounds():
-    """The tests above once more, with a build of the kernels that stops at the first wrong access."""
-    library = toolchain.emulator(checked=True)
+@pytest.mark.parametrize("compiled", [False, True])
+def test_no_access_out_of_bounds(compiled):
+    """The other tests of the kernels once more, with a build that stops at the first wrong access.
+
+    The second time it runs the PTX that the compiler made, which is as close to a GPU as a CPU gets.
+    """
+    try:
+        library = toolchain.emulator(checked=True, compiled=compiled)
+    except toolchain.NoCompiler as problem:
+        pytest.skip(str(problem))
     checker = subprocess.run(["g++", "-print-file-name=libasan.so"], capture_output=True, text=True, check=True).stdout
     env = os.environ | {
         "BOLIDE_LIBCUDA": str(library),
         "LD_PRELOAD": checker.strip(),
         "ASAN_OPTIONS": "detect_leaks=0",
     }
-    names = "every_kind or damaged or garbage or more_bits or to_float32 or real_cells or cutouts"
+    names = "every_kind or damaged or garbage or more_bits or to_float32 or real_cells or cutouts or training_step"
     command = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", __file__, "-k", names]
     done = subprocess.run(command, env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
@@ -325,7 +331,7 @@ def run_package(package, *options, **env):
 def test_without_a_gpu(package):
     done, results = run_package(package, BOLIDE_LIBCUDA="libcuda-that-is-not-here.so.1")
     assert done.returncode == 3
-    assert "no GPU" in done.stderr and "libcuda-that-is-not-here.so.1" in done.stderr
+    assert "cannot load the NVIDIA driver, libcuda-that-is-not-here.so.1" in done.stderr
     assert results["steps"]["host"]["status"] == "ok"
 
 

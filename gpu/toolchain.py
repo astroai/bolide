@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import translate
+
 HERE = Path(__file__).resolve().parent
 INCLUDE = HERE.parent / "include"
 BUILD = HERE / "build"
@@ -98,10 +100,13 @@ def cpu_library(name):
     return out
 
 
-def emulator(checked=False):
-    """emulate.cpp, a stand-in for the NVIDIA driver that runs the kernels on the CPU. A checked one watches memory."""
+def emulator(checked=False, compiled=False):
+    """emulate.cpp, a stand-in for the NVIDIA driver that runs the kernels on the CPU.
+
+    `checked` adds a memory checker. `compiled` runs what NVRTC makes of the kernels, and not their source.
+    """
     BUILD.mkdir(exist_ok=True)
-    out = BUILD / ("libcuda-checked.so" if checked else "libcuda-emulated.so")
+    out = BUILD / f"libcuda-emulated{'-compiled' * compiled}{'-checked' * checked}.so"
     flags = [
         "-std=c++17",
         "-ffp-contract=off",
@@ -113,5 +118,9 @@ def emulator(checked=False):
         "-fvisibility=hidden",
     ]
     flags += ["-g", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if checked else ["-O2"]
+    if compiled:
+        source = out.with_suffix(".inc")
+        source.write_text(translate.translate(compile_kernels("sm_90")[0]))
+        flags += ["-fwrapv", f'-DKERNELS="{source}"']
     _run(["g++", *flags, f"-I{INCLUDE}", "-o", out, HERE / "emulate.cpp"])
     return out
