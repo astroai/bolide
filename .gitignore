@@ -1,0 +1,7 @@
+/target
+__pycache__/
+*.so
+*.o
+.ruff_cache/
+.pytest_cache/
+/build/
