@@ -1,0 +1,237 @@
+//! The plan: the smallest set of cells that covers a request, and what becomes of their pixels.
+//!
+//! All cutouts of a request are planned together. The plan walks down the image one row of tiles at a time, so that
+//! cutouts that share a cell meet there, and so that the file is used in the order in which it is stored.
+
+use std::ops::Range;
+
+use crate::Result;
+use crate::layout::Grid;
+
+/// A cutout, or some rows of one: `rows` rows of the image from `y` on. All places of a request have the same width.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub y: usize,
+    pub x: usize,
+    pub rows: usize,
+}
+
+/// Wanted pixels that are next to each other in a tile.
+#[derive(Clone, Copy, Debug)]
+pub struct Segment {
+    /// The number of the first one, counted from the start of the tile.
+    pub pixel: usize,
+    pub n: usize,
+    /// Which place wants them, and where in its output they go.
+    pub place: usize,
+    pub at: usize,
+}
+
+/// Visit every tile that some places touch, together with all that they want from it. The places are sorted by their
+/// first row, and by their last one too.
+pub fn walk(
+    grid: &Grid,
+    places: &[Place],
+    width: usize,
+    mut visit: impl FnMut(usize, &mut [Segment]) -> Result<()>,
+) -> Result<()> {
+    let (mut touched, mut segments) = (Vec::new(), Vec::new());
+    let mut first = 0; // the places before this one are done
+    let mut top = 0; // the rows above this one are done
+    while first < places.len() {
+        let tile_row = top.max(places[first].y) / grid.tile_height;
+        top = (tile_row + 1) * grid.tile_height;
+        touched.clear();
+        for (i, place) in places
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|(_, place)| place.y < top)
+        {
+            for column in place.x / grid.tile_width..=(place.x + width - 1) / grid.tile_width {
+                touched.push((tile_row * grid.across() + column, i));
+            }
+        }
+        touched.sort_unstable();
+        for group in touched.chunk_by(|a, b| a.0 == b.0) {
+            let tile = group[0].0;
+            let (rows, columns) = grid.tile(tile);
+            segments.clear();
+            for &(_, i) in group {
+                let place = &places[i];
+                let (left, right) = (place.x.max(columns.start), columns.end.min(place.x + width));
+                for y in place.y.max(rows.start)..rows.end.min(place.y + place.rows) {
+                    segments.push(Segment {
+                        pixel: (y - rows.start) * columns.len() + left - columns.start,
+                        n: right - left,
+                        place: i,
+                        at: (y - place.y) * width + left - place.x,
+                    });
+                }
+            }
+            visit(tile, &mut segments)?;
+        }
+        first += places[first..]
+            .iter()
+            .take_while(|place| place.y + place.rows <= top)
+            .count();
+    }
+    Ok(())
+}
+
+/// Cells that are decoded together, and what becomes of their pixels.
+pub struct Chunk {
+    pub cells: Vec<TileCell>,
+    /// The number of pixels in all these cells.
+    pub n_px: usize,
+    pub runs: Vec<Run>,
+    /// Room for the decoded pixels, which is kept when the chunk is used again.
+    pub pixels: Vec<i32>,
+    cell_px: usize,
+    most_px: usize,
+    /// For each cell of the tile that is being added, its place in `cells`, or `NONE`.
+    listed: Vec<usize>,
+}
+
+const NONE: usize = usize::MAX;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TileCell {
+    pub tile: usize,
+    pub cell: usize,
+    pub n_px: usize,
+}
+
+/// Pixels that are next to each other both after decoding and in an output.
+#[derive(Clone, Copy, Debug)]
+pub struct Run {
+    /// Where the first pixel is: a place in `Chunk::cells`, and the number of pixels before it in that cell. A run can
+    /// go on into the cells that are listed next.
+    pub cell: usize,
+    pub skip: usize,
+    pub n: usize,
+    /// Which place wants them, and where in its output they go.
+    pub place: usize,
+    pub at: usize,
+}
+
+impl Chunk {
+    /// The largest tile has `tile_px` pixels. The chunk is full when its cells have at least `most_px` pixels.
+    pub fn new(cell_px: usize, tile_px: usize, most_px: usize) -> Chunk {
+        let listed = vec![NONE; tile_px.div_ceil(cell_px)];
+        Chunk {
+            cells: Vec::new(),
+            n_px: 0,
+            runs: Vec::new(),
+            pixels: Vec::new(),
+            cell_px,
+            most_px,
+            listed,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.cells.clear();
+        self.n_px = 0;
+        self.runs.clear();
+    }
+
+    /// Add what is wanted from a tile of `tile_px` pixels, and return the segments for which there was no room. Each
+    /// cell is listed once, however many of these segments need it.
+    pub fn add<'s>(&mut self, tile: usize, tile_px: usize, mut segments: &'s [Segment]) -> &'s [Segment] {
+        let first = self.cells.len();
+        while let [segment, rest @ ..] = segments {
+            // A full chunk still takes what needs no other cells. Otherwise the next one would decode these again.
+            if self.n_px >= self.most_px && self.cells_of(segment).any(|cell| self.listed[cell] == NONE) {
+                break;
+            }
+            self.add_segment(tile, tile_px, segment);
+            segments = rest;
+        }
+        for cell in &self.cells[first..] {
+            self.listed[cell.cell] = NONE;
+        }
+        segments
+    }
+
+    fn cells_of(&self, segment: &Segment) -> Range<usize> {
+        segment.pixel / self.cell_px..(segment.pixel + segment.n).div_ceil(self.cell_px)
+    }
+
+    fn add_segment(&mut self, tile: usize, tile_px: usize, segment: &Segment) {
+        let cell_px = self.cell_px;
+        let (mut pixel, end, mut at) = (segment.pixel, segment.pixel + segment.n, segment.at);
+        let mut follows = NONE;
+        for cell in self.cells_of(segment) {
+            let n = end.min((cell + 1) * cell_px) - pixel;
+            let is_whole = (cell + 1) * cell_px <= tile_px;
+            if self.listed[cell] == NONE {
+                self.listed[cell] = self.cells.len();
+                let n_px = if is_whole { cell_px } else { tile_px % cell_px };
+                self.cells.push(TileCell { tile, cell, n_px });
+                self.n_px += n_px;
+            }
+            // Whole cells that are listed one after the other are also decoded side by side.
+            match self.runs.last_mut() {
+                Some(run) if self.listed[cell] == follows && is_whole => run.n += n,
+                _ => {
+                    let (cell, skip) = (self.listed[cell], pixel - cell * cell_px);
+                    self.runs.push(Run {
+                        cell,
+                        skip,
+                        n,
+                        place: segment.place,
+                        at,
+                    });
+                }
+            }
+            follows = self.listed[cell] + 1;
+            pixel += n;
+            at += n;
+        }
+    }
+}
+
+/// Cut a request into up to `count` parts of about the same size, for threads or because it is large. The cuts are
+/// between rows of tiles, so no two parts share a cell.
+pub fn split<'a>(
+    grid: &Grid,
+    jobs: Vec<(Place, &'a mut [f32])>,
+    width: usize,
+    count: usize,
+) -> Vec<Vec<(Place, &'a mut [f32])>> {
+    let Some(height) = jobs.first().map(|(place, _)| place.rows) else {
+        return Vec::new();
+    };
+    // Every part starts after the same number of wanted rows, counted through all jobs from the first one on.
+    let rows = jobs.len() * height;
+    let count = count.min(grid.height.div_ceil(grid.tile_height));
+    let mut cuts: Vec<usize> = (1..count)
+        .map(|part| part * rows / count)
+        .map(|row| (jobs[row / height].0.y + row % height) / grid.tile_height * grid.tile_height)
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut parts: Vec<Vec<_>> = Vec::new();
+    parts.resize_with(cuts.len() + 1, Vec::new);
+    for (mut place, mut out) in jobs {
+        let mut part = cuts.partition_point(|&cut| cut <= place.y);
+        while let Some(&cut) = cuts.get(part).filter(|&&cut| cut < place.y + place.rows) {
+            let rows = cut - place.y;
+            let (above, below) = out.split_at_mut(rows * width);
+            parts[part].push((Place { rows, ..place }, above));
+            (place, out) = (
+                Place {
+                    y: cut,
+                    x: place.x,
+                    rows: place.rows - rows,
+                },
+                below,
+            );
+            part += 1;
+        }
+        parts[part].push((place, out));
+    }
+    parts.retain(|part| !part.is_empty());
+    parts
+}
