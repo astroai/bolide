@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77", "setuptools-rust>=1.10"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bolide"
+version = "0.1.0"
+description = "Reads pixels of tile-compressed FITS images without decoding the rest"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+gate = ["astropy", "fitsio"]
+
+[project.scripts]
+bolide = "bolide.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+packages = ["bolide"]
+package-data = { bolide = ["*"] }
+
+# A plain C library next to core.py, so one wheel serves every Python from 3.11 on.
+[[tool.setuptools-rust.ext-modules]]
+target = "bolide._core"
+binding = "NoBinding"
+
+[tool.distutils.bdist_wheel]
+py-limited-api = "cp311"
+
+[tool.ruff]
+line-length = 120
+src = ["python", "tests"]
+extend-exclude = ["*.md"] # the examples in docs/ are aligned by hand
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests"]
