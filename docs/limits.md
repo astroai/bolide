@@ -11,10 +11,10 @@ bolide does not promise a speedup. It promises a share of what the machine can d
 
 | Limit | Kind | How it is computed |
 | --- | --- | --- |
-| Kernel, floor | law | the slower of: every compressed byte loaded once, every pixel stored once, at the speed of the first cache |
+| Kernel, floor | law | the slower of: load every compressed byte, store every pixel, at first-cache speed |
 | Kernel, proven | estimate | the pixels divided by the best rate in the ledger |
 | Cutouts in memory | estimate | the slower of: decoding plus conversion, all traffic with the main memory |
-| Cutouts from storage | estimate | the slower of: first range + all computing, all ranges + the computing for the last one |
+| Cutouts from storage | estimate | the slower of: first range + all computing, all ranges + computing the last |
 
 What a machine can overlap is overlapped: loads with stores, computing with memory, computing with reads that are still
 under way. What it cannot is added: a core decodes and converts one after the other, and nothing can be decoded before
@@ -44,10 +44,10 @@ So one request costs as much as reading 135 KB when it is alone, and 18 KB when 
 below which the planner reads through.
 
 **Checked against other programs.** fio and `machine.c` read the same file in turns, three times for one second. The
-middle results agree within 18% for the median latency and 12% for the rate. STREAM copies 11.7 to 12.6 GB/s on one core
-and 14 GB/s on four. The profile says 13 and 30, because it asks for huge pages and writes around the caches. With small
-pages and ordinary stores it also finds 14 on four cores. The first cache reaches 91% (loads) and 99% (stores) of what
-its ports can do at 3.9 GHz, so a law is right to within 10%.
+middle results agree within 17% for the median latency and 13% for the rate. STREAM copies 12 to 13 GB/s on one core and
+12 to 15 GB/s on four. The profile says 13 and 30, because it asks for huge pages and writes around the caches. With
+small pages and ordinary stores it also finds 14 on four cores. The first cache reaches 91% (loads) and 99% (stores) of
+what its ports can do at 3.9 GHz, so a law is right to within 10%.
 
 ## Worked example: one cutout of 64 x 64 pixels
 
@@ -64,8 +64,8 @@ cache.
 
 The law is 0.07 µs for each of them. It is far away, so it finds hidden work but does not say how good an engine is.
 
-Files on a cold disk, cells of 256 pixels, one cutout at a time. The spike tried two plans: small ranges at once, and
-one long range.
+Files on a cold disk, cells of 256 pixels, one cutout at a time. The spike was timed earlier on the same day, with two
+plans: small ranges at once, and one long range.
 
 | | Plan | **Limit** | Spike | Share |
 | --- | --- | --- | --- | --- |
@@ -77,7 +77,7 @@ one long range.
 | DES | 64 ranges, 280 KB | **263 µs** | 343 µs | 77% |
 | | 1 range, 531 KB | **198 µs** | 461 µs | 43% |
 
-The spike chose well for the way it reads. It goes through the page cache, where a long read takes twice as long: 0.53 ms
+The spike chose well for the way it reads. It goes through the page cache, where a long read takes twice as long: 0.53
 instead of 0.23 ms for 768 KB in the profile. With `O_DIRECT` the long read would win for Pan-STARRS and DES.
 
 ## What can make a limit wrong

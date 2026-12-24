@@ -933,8 +933,11 @@ class Grid:
         self.times, self.speeds, self.left_out, self.best = {}, {}, {}, 0.0
         self.first = {}  # what was read first with 16 in flight, to read it once more later
 
+    def todo(self, turn):
+        return [(size, q) for size in SIZES if turn < len(self.pool[size]) for q in IN_FLIGHT]
+
     def go(self, turn, clock):
-        todo = [(size, q) for size in SIZES if turn < len(self.pool[size]) for q in IN_FLIGHT]
+        todo = self.todo(turn)
         for k, (size, in_flight) in enumerate(todo):
             pool = self.pool[size][turn]
             before = int(sum(SHARE[q] for q in IN_FLIGHT if q < in_flight) * len(pool))
@@ -946,7 +949,7 @@ class Grid:
             elif size * in_flight > self.room:
                 reason = "not enough memory"
             elif need > max(4 * seconds, clock.left() / 4):
-                reason = f"it would take {need:.1f} s"
+                reason = f"it would take {need:.1f} s, and {clock.left():.1f} s are left for the rest of this turn"
             else:
                 try:
                     results = self.reader.read(requests, "d", in_flight, seconds)
@@ -1059,12 +1062,12 @@ def storage_steps(helper, place, existing, seconds, size, thorough):
     yield "load", load()
     yield "lookup_of_a_missing_name", attempt(lookups, place)
     if existing:
-        files, listing = list_files(place, clock.share(0.08))
+        files, listing = list_files(place, clock.share(0.06))
         yield "list_folders", listing
         some = [files[i] for i in np.random.default_rng().permutation(len(files))]
         note = "existing ones. Listing their folders may have told this machine about them already"
-        yield "names", {"files": note} | names(some[:200], clock.share(0.08))
-        paths, sizes, source = quiet_files(some, size, clock.share(0.08))
+        yield "names", {"files": note} | names(some[:200], clock.share(0.04))
+        paths, sizes, source = quiet_files(some, size, clock.share(0.06))
         yield "files_read", source | attributes(paths[0], ("ceph.file.layout",))
         changed, read = (source[f"days_since_{what}"]["median"] for what in ("change", "last_read"))
         source = (
@@ -1077,9 +1080,9 @@ def storage_steps(helper, place, existing, seconds, size, thorough):
     with test_folder(place) as folder:
         room = about["bytes_free"] // 2
         path = os.path.join(folder, "data")
-        written, report = write_data(path, min(size, room) // BLOCK * BLOCK, clock.share(0.3))
+        written, report = write_data(path, min(size, room) // BLOCK * BLOCK, clock.share(0.25))
         yield "write", report | attributes(path, ("ceph.file.layout",))
-        yield "names", attempt(small_files, folder, clock.share(0.08))
+        yield "names", attempt(small_files, folder, clock.share(0.04))
         if written < 8 * BLOCK:
             raise Failed(f"only {written // MB} MB of test data could be written, too little to read")
         source = "random bytes that this run wrote moments before"
@@ -1089,16 +1092,17 @@ def storage_steps(helper, place, existing, seconds, size, thorough):
 def read_steps(helper, paths, sizes, limit, kind, source, clock, thorough):
     rng = np.random.default_rng()
     fresh, reader = Fresh(sizes, limit, rng), Reader(helper, paths)
-    yield "sequential_read", attempt(sequential, reader, fresh.sequential, clock.share(0.08))
+    yield "sequential_read", attempt(sequential, reader, fresh.sequential, clock.share(0.06))
     yield "cutout_of_64_rows", attempt(cutouts, reader, fresh, clock.share(0.08))
     ranges = {s: fresh.take(s, min(n, len(fresh.pool[s]) // 8)) for s, n in ((4 * KB, 128), (64 * KB, 128), (MB, 16))}
     turns, again = 5 if thorough else 3, {}
     grid = Grid(reader, fresh, turns, min(memory_sizes()["usable_now"] // 4, GB))
+    work = sum(len(grid.todo(turn)) for turn in range(turns))
     for turn in range(turns):
-        grid.go(turn, clock.share(0.4 / turns))
+        grid.go(turn, clock.share(0.4 * len(grid.todo(turn)) / work))
         if turn == 0:
-            again = attempt(grid.again, clock.share(0.04))
-            yield "mmap_and_pread", attempt(ways_to_read, reader, ranges, clock.share(0.08))
+            again = attempt(grid.again, clock.share(0.03))
+            yield "mmap_and_pread", attempt(ways_to_read, reader, ranges, clock.share(0.06))
         yield "cold", how_cold(reader, kind, source, again)
         yield "random_read", grid.table()
         yield "random_read_left_out", grid.missing()

@@ -210,6 +210,18 @@ def test_cleanup_spares_runs_that_live_and_files_of_others(place):
     assert sorted(os.listdir(strange)) == ["data", "lock"]
 
 
+@pytest.mark.parametrize(("kind", "hours", "goes"), [("ceph", 0, True), ("fuse.x", 0, False), ("fuse.x", 2, True)])
+def test_a_run_on_another_machine_may_still_live(monkeypatch, place, kind, hours, goes):
+    """Its lock is seen from here on CephFS, but not on every FUSE file system."""
+    monkeypatch.setattr(machine, "file_system", lambda place: {"type": kind})
+    folder = place / "bolide-machine-00000000"
+    folder.mkdir()
+    (folder / "lock").write_text(f"{machine.MAGIC}another-machine {os.getpid()}\n")
+    os.utime(folder / "lock", (time.time() - 3600 * hours,) * 2)
+    machine.remove_leftovers(place)
+    assert folder.exists() != goes
+
+
 def test_a_helper_that_hangs_is_given_up():
     sleeper = machine.Helper(os.open(shutil.which("sleep"), os.O_RDONLY))
     with pytest.raises(machine.Failed, match="no answer"):
