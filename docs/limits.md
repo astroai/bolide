@@ -1,0 +1,89 @@
+# What the machine can do
+
+bolide does not promise a speedup. It promises a share of what the machine can do, so it has to know that number.
+`machine.py` measures the machine, and `limits.py` turns the profile into the time that a perfect engine would need.
+
+## Two kinds of limits
+
+- **A law** cannot be beaten. An engine that is faster did not do the work.
+- **An estimate** rests on the best kernel so far, or on the good moments of a disk. An engine that is faster has to be
+  looked at, and then either it or the estimate is wrong.
+
+| Limit | Kind | How it is computed |
+| --- | --- | --- |
+| Kernel, floor | law | the slower of: every compressed byte loaded once, every pixel stored once, at the speed of the first cache |
+| Kernel, proven | estimate | the pixels divided by the best rate in the ledger |
+| Cutouts in memory | estimate | the slower of: decoding plus conversion, all traffic with the main memory |
+| Cutouts from storage | estimate | the slower of: first range + all computing, all ranges + the computing for the last one |
+
+What a machine can overlap is overlapped: loads with stores, computing with memory, computing with reads that are still
+under way. What it cannot is added: a core decodes and converts one after the other, and nothing can be decoded before
+the first range has arrived. `n` reads take `n` / (the best rate for that size, with any number in flight), but never
+less than one round trip.
+
+**Decode rates must be measured with the output in the cache.** The spike once included a copy to main memory in this
+rate. Its limit came out too slow, and an engine reached 1.2 times the limit.
+
+## This machine
+
+A virtual machine with 4 CPUs of an Intel Xeon with AVX-512 and an ext4 disk, shared with other work:
+
+| | First cache | Second cache | Memory, one core | Memory, all cores |
+| --- | --- | --- | --- | --- |
+| Read, GB/s | 453 | 193 | 16 | 40 |
+| Write, GB/s | 247 | 62 | 25 | 66 |
+| Latency, ns | 1.3 | 5.9 | 205, or 152 with huge pages | |
+
+| Random reads past the page cache | 1 in flight | 16 in flight | 128 in flight |
+| --- | --- | --- | --- |
+| 4 KB | 31 µs, 103 MB/s | 111 µs, 522 MB/s | 502 µs, 891 MB/s |
+| 64 KB | 46 µs, 1.2 GB/s | 367 µs, 2.5 GB/s | 2.7 ms, 2.9 GB/s |
+| 4 MB | 1.0 ms, 4.4 GB/s | 16 ms, 4.2 GB/s | 74 ms, 4.2 GB/s |
+
+So one request costs as much as reading 135 KB when it is alone, and 18 KB when 64 are in flight. These are the gaps
+below which the planner reads through.
+
+**Checked against other programs.** fio and `machine.c` read the same file in turns, three times for one second. The
+middle results agree within 18% for the median latency and 12% for the rate. STREAM copies 11.7 to 12.6 GB/s on one core
+and 14 GB/s on four. The profile says 13 and 30, because it asks for huge pages and writes around the caches. With small
+pages and ordinary stores it also finds 14 on four cores. The first cache reaches 91% (loads) and 99% (stores) of what
+its ports can do at 3.9 GHz, so a law is right to within 10%.
+
+## Worked example: one cutout of 64 x 64 pixels
+
+Files in memory, cells of 128 pixels, one thread. Decode rates are those of the spike's lockstep kernel, 1.1 to 1.2
+billion pixels per second. Its conversion code reaches 3 billion with dithering and 6.5 to 9.5 billion without, in the
+cache.
+
+| | Decoded pixels | Decoding + conversion | Memory | **Limit** | Spike, batch from C | Share |
+| --- | --- | --- | --- | --- | --- | --- |
+| Pan-STARRS | 12,015 | 10.4 + 0.6 µs | 1.9 µs | **11.1 µs** | 17.7 µs | 63% |
+| MegaCam | 12,042 | 11.2 + 0.4 µs | 1.1 µs | **11.6 µs** | 13.1 µs | 89% |
+| Legacy Survey | 10,818 | 9.0 + 1.4 µs | 1.3 µs | **10.4 µs** | 13.5 µs | 77% |
+| DES | 12,070 | 10.2 + 1.4 µs | 1.3 µs | **11.6 µs** | 19.4 µs | 60% |
+
+The law is 0.07 µs for each of them. It is far away, so it finds hidden work but does not say how good an engine is.
+
+Files on a cold disk, cells of 256 pixels, one cutout at a time. The spike tried two plans: small ranges at once, and
+one long range.
+
+| | Plan | **Limit** | Spike | Share |
+| --- | --- | --- | --- | --- |
+| Pan-STARRS | 64 ranges, 297 KB | **270 µs** | 350 µs | 77% |
+| | 1 range, 666 KB | **246 µs** | 402 µs | 61% |
+| MegaCam | 1 range, 77 KB | **67 µs** | 111 µs | 60% |
+| Legacy Survey | 2 ranges, 20 KB | **43 µs** | 87 µs | 49% |
+| | 1 range, 208 KB | **88 µs** | 252 µs | 35% |
+| DES | 64 ranges, 280 KB | **263 µs** | 343 µs | 77% |
+| | 1 range, 531 KB | **198 µs** | 461 µs | 43% |
+
+The spike chose well for the way it reads. It goes through the page cache, where a long read takes twice as long: 0.53 ms
+instead of 0.23 ms for 768 KB in the profile. With `O_DIRECT` the long read would win for Pan-STARRS and DES.
+
+## What can make a limit wrong
+
+- **A noisy neighbour.** On this machine the same measurement differs by up to a factor of 2 between runs. Rates are
+  medians of several turns in the profile, and a limit uses the best turn.
+- **Data that are not cold.** Every profile says how cold its data were and how it knows. It cannot see into the memory
+  of a storage server. A second read of the same ranges shows whether such a memory exists.
+- **A better plan.** A limit belongs to a plan. Reading or decoding less is always allowed, and gives a new limit.
