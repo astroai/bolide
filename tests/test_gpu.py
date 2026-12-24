@@ -1,10 +1,11 @@
 """The GPU kernels, run on the CPU by the stand-in for the NVIDIA driver, and the package for the machine with a GPU.
 
-One test runs most of the others again with a memory checker. Tests that need the survey files or NVRTC are skipped where
-these are missing.
+One test runs most of the others again with a memory checker. Tests that need the survey files, NVRTC or
+a cross compiler are skipped where these are missing.
 """
 
 import ctypes
+import json
 import os
 import re
 import subprocess
@@ -20,6 +21,7 @@ sys.path.insert(0, str(GPU))
 import cells  # noqa: E402
 import cuda  # noqa: E402
 import pack  # noqa: E402
+import run as experiment  # noqa: E402
 import toolchain  # noqa: E402
 
 FIELD = {1: 3, 2: 4, 4: 5}  # bits in front of every block
@@ -38,8 +40,9 @@ def gpu():
 
 @pytest.fixture(scope="module")
 def host():
-    toolchain.cpu_library(cells.best_library())
-    return cells.Host(toolchain.BUILD)
+    name = cells.usable_libraries()[0]
+    toolchain.cpu_library(name)
+    return cells.Host(toolchain.BUILD, name)
 
 
 @pytest.fixture(scope="module", params=pack.SURVEYS)
@@ -211,22 +214,15 @@ def test_to_float32(gpu):
 @pytest.mark.parametrize("cell_px", [64, 128, 256])
 def test_real_cells(gpu, survey, cell_px):
     s, integers, _ = survey
-    s.cell_px = cell_px
-    table = s.whole_tiles(10**9)
-    data, on_gpu, ends = gpu.upload(s.data), gpu.upload(table), gpu.allocate(8 * len(table))
-    out, n_bad = gpu.allocate(4 * cell_px * len(table)), gpu.upload(np.zeros(1, "u4"))
-    cells.rice_cells(gpu, s.bytepix, data, on_gpu, len(table), out, ends, n_bad)
-    got = gpu.download(out, len(table) * cell_px, "i4").reshape(s.n_tiles, -1)
-    assert np.array_equal(got[:, : s.tile_px], integers)
-    assert gpu.download(n_bad, 1, "u4")[0] == 0
-    ends_at = gpu.download(ends, len(table), cells.STATE)
-    assert np.array_equal(ends_at["bit"], table["n_bits"]) and np.array_equal(ends_at["last"], table["end"])
-    gpu.free(data, on_gpu, ends, out, n_bad)
+    assert np.array_equal(s.pixels, integers)
+    s.cell_px, data = cell_px, gpu.upload(s.data)
+    assert [cells.wrong_cells(gpu, s, data, layout) for layout in ("cells", "warps", "nowhere")] == [0, 0, 0]
+    gpu.free(data)
 
 
 @pytest.mark.parametrize("cell_px", [64, 128, 256])
 def test_cutouts_equal_cfitsio(gpu, survey, cell_px):
-    """Both routes, with the GPU reading the bytes of the batch and with the GPU reading the whole image."""
+    """The CPU route, and the GPU route with the bytes of the batch and with those of the whole image."""
     s, _, floats = survey
     s.cell_px = cell_px
     rng, dither, data = np.random.default_rng(cell_px), gpu.upload(s.host.dither), gpu.upload(s.data)
@@ -236,13 +232,15 @@ def test_cutouts_equal_cfitsio(gpu, survey, cell_px):
         got = np.empty_like(want)
         s.cutouts(corners, got)
         assert np.array_equal(got, want, equal_nan=True)
-        for source in ("gather", data):
-            batch = cells.Batch(gpu, s, n, size, source)
-            batch.plan(corners)
+        for batch in (
+            cells.CpuBatch(gpu, s, n, size),
+            cells.GpuBatch(gpu, s, n, size),
+            cells.GpuBatch(gpu, s, n, size, data),
+        ):
+            batch.prepare(corners)
             batch.send(None, dither)
             gpu.wait(batch.done)
-            assert np.array_equal(gpu.download(batch.out, want.shape, "f4"), want, equal_nan=True)
-            assert gpu.download(batch.n_bad, 1, "u4")[0] == 0
+            assert batch.wrong_cutouts() == 0
             batch.close()
     gpu.free(dither, data)
 
@@ -272,3 +270,82 @@ def test_no_access_out_of_bounds():
     command = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", __file__, "-k", names]
     done = subprocess.run(command, env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+
+
+def test_a_training_step_equals_numpy(gpu):
+    """The network that shares the GPU with the decoder really trains."""
+    rng = np.random.default_rng(7)
+    images = rng.normal(0, 30, (2, 16, 16)).astype("f4")
+    images[0, 3, 5] = np.nan
+    network = experiment.Network(gpu, [64, 12, 8, 64], 8)
+    shapes = [(64, 12), (12, 8), (8, 64)]
+    before = [gpu.download(p, s, "f4") for p, s in zip(network.weights, shapes)]
+    on_gpu = gpu.upload(images)
+    network.step(on_gpu, 16, None)
+
+    x = images.reshape(2, 2, 8, 2, 8).swapaxes(2, 3).reshape(8, 64)
+    values = [np.nan_to_num(0.1 * np.arcsinh(x))]
+    for i, w in enumerate(before):
+        y = values[-1] @ w
+        values.append(np.maximum(y, 0) if i < 2 else y)
+    error = values[-1] - values[0]
+    assert np.isclose(gpu.download(network.loss, 1, "f4")[0], (error**2).sum(), rtol=1e-4)
+    error = error * 2 / error.size
+    for i in (2, 1, 0):
+        gradient = values[i].T @ error
+        error = error @ before[i].T * (values[i] > 0)
+        after = gpu.download(network.weights[i], shapes[i], "f4")
+        assert np.allclose(after, before[i] - network.RATE * gradient, rtol=1e-3, atol=1e-6)
+        assert not np.array_equal(after, before[i])
+    network.close()
+    gpu.free(on_gpu)
+
+
+@pytest.fixture(scope="module")
+def package(tmp_path_factory):
+    """What goes to the machine with the GPU."""
+    pytest.importorskip("fitsio")
+    folder = tmp_path_factory.mktemp("package") / "bolide-gpu"
+    try:
+        pack.main(folder)
+    except (toolchain.NoCompiler, FileNotFoundError) as problem:
+        pytest.skip(str(problem))
+    return folder
+
+
+def run_package(package, *options, **env):
+    """The experiment in a process of its own, and in an empty folder."""
+    folder = package.parent / f"run{len(list(package.parent.iterdir()))}"
+    folder.mkdir()
+    command = [sys.executable, str(package / "run.py"), *options]
+    done = subprocess.run(command, cwd=folder, env=os.environ | env, capture_output=True, text=True)
+    return done, json.loads((folder / "results.json").read_text())
+
+
+def test_without_a_gpu(package):
+    done, results = run_package(package, BOLIDE_LIBCUDA="libcuda-that-is-not-here.so.1")
+    assert done.returncode == 3
+    assert "no GPU" in done.stderr and "libcuda-that-is-not-here.so.1" in done.stderr
+    assert results["steps"]["host"]["status"] == "ok"
+
+
+def test_the_whole_experiment(package):
+    done, results = run_package(package, "--quick", BOLIDE_LIBCUDA=str(toolchain.emulator()))
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+    assert {v["status"] for v in results["steps"].values()} == {"ok"}
+    assert results["gpu"]["kernels"] == "kernels-sm_90.cubin"
+    measured = {row["step"] for row in results["rows"]}
+    assert measured == set(results["steps"]) - {"summary"}
+    expectations = (GPU / "README.md").read_text()
+    for line in results["summary"]:
+        assert line["measured"] is not None, line["what"]
+        assert f"| {line['what']} | {line['expected']} |" in expectations
+
+
+def test_another_gpu_takes_the_ptx(package):
+    """And when there is no time, nothing runs, but the results are still written."""
+    here = {"BOLIDE_LIBCUDA": str(toolchain.emulator()), "EMULATE_OTHER_GPU": "1"}
+    done, results = run_package(package, "--quick", "--minutes=0", **here)
+    assert done.returncode == 0, done.stderr
+    assert results["gpu"]["kernels"] == "kernels-sm_90.ptx"
+    assert {v["status"] for k, v in results["steps"].items() if k != "summary"} == {"no time left"}

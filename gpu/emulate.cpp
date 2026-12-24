@@ -4,7 +4,6 @@
 // It offers the functions that cuda.py calls, and is strict where the real driver is strict: a thread needs a context,
 // a block has a largest size, and copies must stay inside one allocation. All work is done when a call returns. Built
 // with a memory checker, it also finds every access of a kernel outside its buffers.
-#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -173,9 +172,6 @@ API cuDeviceGet(int *device, int) {
 API cuDeviceGetName(char *name, int n, int) {
     return strncpy(name, "emulated on the CPU", (size_t)n), OK;
 }
-API cuDeviceTotalMem_v2(size_t *n, int) {
-    return *n = (size_t)1 << 30, OK;
-}
 API cuDeviceGetAttribute(int *value, int, int) {
     return *value = 1, OK;
 }
@@ -256,21 +252,10 @@ API cuMemcpyDtoHAsync_v2(void *to, Pointer from, size_t n, void *) {
     NEEDS_CONTEXT;
     return inside(from, n) ? memcpy(to, (void *)from, n), OK : INVALID_VALUE;
 }
-API cuMemsetD32Async(Pointer to, unsigned value, size_t n, void *) {
-    NEEDS_CONTEXT;
-    return inside(to, 4 * n) ? std::fill_n((uint32_t *)to, n, value), OK : INVALID_VALUE;
-}
 
 API cuStreamCreate(void **stream, unsigned) {
     NEEDS_CONTEXT;
     return *stream = &something, OK;
-}
-API cuStreamDestroy_v2(void *) {
-    return OK;
-}
-API cuStreamSynchronize(void *) {
-    NEEDS_CONTEXT;
-    return OK;
 }
 API cuStreamWaitEvent(void *, void *, unsigned) {
     NEEDS_CONTEXT;

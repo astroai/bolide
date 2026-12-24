@@ -99,7 +99,7 @@ def cpu_library(name):
 
 
 def emulator(checked=False):
-    """emulate.cpp, a stand-in for the NVIDIA driver that runs the kernels on the CPU. `checked` adds a memory checker."""
+    """emulate.cpp, a stand-in for the NVIDIA driver that runs the kernels on the CPU. A checked one watches memory."""
     BUILD.mkdir(exist_ok=True)
     out = BUILD / ("libcuda-checked.so" if checked else "libcuda-emulated.so")
     flags = [

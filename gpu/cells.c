@@ -34,6 +34,7 @@ typedef struct {
     uint32_t *words;
     int64_t cells_room, runs_room, words_room;
     int64_t n_cells, n_runs, n_words;
+    int64_t cpu_reads; /* the CPU is going to read the bytes of the cells */
 } tables;
 
 static float dither[N_DITHER];
@@ -350,7 +351,7 @@ static void add_cell(const image *g, int64_t tile, int64_t cell, tables *t) {
         .out = (uint32_t)(t->n_cells * g->cell_px),
     };
     /* The bytes are far apart, and the index knows where they are. So ask for all of them before anybody needs one. */
-    for (uint64_t p = bit / 8, end = p + (to.bit - from.bit) / 8 + 1; p < end + 64; p += 64)
+    for (uint64_t p = bit / 8, end = p + (to.bit - from.bit) / 8 + 1; t->cpu_reads && p < end + 64; p += 64)
         __builtin_prefetch(g->data + p);
     t->n_cells++;
 }
@@ -505,7 +506,7 @@ static void convert(const int32_t *restrict in, const gpu_run *run, const float 
 
 /* Fills out with n cutouts. Returns the number of cells that did not end as the index says, or -1 without memory. */
 int64_t cutouts(const image *g, const int64_t *yx, int64_t n, int64_t h, int64_t w, float *out) {
-    static _Thread_local tables t;
+    static _Thread_local tables t = {.cpu_reads = 1};
     static _Thread_local int32_t *pixels;
     static _Thread_local int64_t room;
     const int64_t most = h * (w / g->cell_px + 2 * (w / g->tile_w + 2));

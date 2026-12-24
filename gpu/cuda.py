@@ -16,7 +16,6 @@ SIGNATURES = {
     "cuDeviceGetCount": [POINTER(c_int)],
     "cuDeviceGet": [POINTER(c_int), c_int],
     "cuDeviceGetName": [c_char_p, c_int, c_int],
-    "cuDeviceTotalMem_v2": [POINTER(c_size_t), c_int],
     "cuDeviceGetAttribute": [POINTER(c_int), c_int, c_int],
     "cuDevicePrimaryCtxSetFlags_v2": [c_int, c_uint],
     "cuDevicePrimaryCtxRetain": [POINTER(c_void_p), c_int],
@@ -32,10 +31,7 @@ SIGNATURES = {
     "cuMemHostGetDevicePointer_v2": [POINTER(c_uint64), c_void_p, c_uint],
     "cuMemcpyHtoDAsync_v2": [c_uint64, c_void_p, c_size_t, c_void_p],
     "cuMemcpyDtoHAsync_v2": [c_void_p, c_uint64, c_size_t, c_void_p],
-    "cuMemsetD32Async": [c_uint64, c_uint, c_size_t, c_void_p],
     "cuStreamCreate": [POINTER(c_void_p), c_uint],
-    "cuStreamDestroy_v2": [c_void_p],
-    "cuStreamSynchronize": [c_void_p],
     "cuStreamWaitEvent": [c_void_p, c_void_p, c_uint],
     "cuEventCreate": [POINTER(c_void_p), c_uint],
     "cuEventDestroy_v2": [c_void_p],
@@ -203,10 +199,6 @@ class GPU:
         self.wait()
         return out
 
-    def fill(self, address, value, n, stream=None):
-        """Write a 32-bit number n times."""
-        self.call("cuMemsetD32Async", address, value, n, stream)
-
     # ---- order --------------------------------------------------------------------------------------------------
 
     def stream(self):
@@ -220,11 +212,15 @@ class GPU:
         self.call("cuEventCreate", byref(e), 1)  # 1: sleep while waiting
         return e
 
+    def drop(self, *events):
+        for e in events:
+            self.call("cuEventDestroy_v2", e)
+
     def record(self, event, stream=None):
         self.call("cuEventRecord", event, stream)
 
     def wait(self, event=None):
-        """Until the GPU has reached an event, or done everything."""
+        """Until the GPU has reached an event, or done everything. An event that was never recorded has passed."""
         self.call("cuEventSynchronize", event) if event else self.call("cuCtxSynchronize")
 
     def follow(self, stream, event):

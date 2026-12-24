@@ -5,6 +5,7 @@ the GPU. cells.c does the work on the host, and kernels.cu on the GPU.
 """
 
 import ctypes
+import hashlib
 import platform
 from ctypes import c_float, c_int32, c_int64, c_void_p
 from pathlib import Path
@@ -30,23 +31,25 @@ class _Image(ctypes.Structure):
 
 class _Tables(ctypes.Structure):
     _fields_ = [(k, c_void_p) for k in ("cells", "runs", "words")]
-    _fields_ += [(k, c_int64) for k in ("cells_room", "runs_room", "words_room", "n_cells", "n_runs", "n_words")]
+    _fields_ += [(k, c_int64) for k in ("cells_room", "runs_room", "words_room")]
+    _fields_ += [(k, c_int64) for k in ("n_cells", "n_runs", "n_words", "cpu_reads")]
 
 
-def best_library():
-    """Which build of cells.c suits this processor."""
+def usable_libraries():
+    """The builds of cells.c that this processor can run, the most promising one first."""
     if platform.machine() == "aarch64":
-        return "aarch64"
+        return ["aarch64"]
     flags = next(line for line in open("/proc/cpuinfo") if line.startswith("flags")).split()
-    return "avx512" if {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"} <= set(flags) else "avx2"
+    has_avx512 = {"avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl"} <= set(flags)
+    return ["avx512", "avx2"] if has_avx512 else ["avx2"]
 
 
 class Host:
     """cells.c, compiled for one kind of processor."""
 
-    def __init__(self, folder, name=None):
-        self.name = name or best_library()
-        lib = ctypes.CDLL(str(Path(folder) / f"cells-{self.name}.so"))
+    def __init__(self, folder, name):
+        self.name = name
+        lib = ctypes.CDLL(str(Path(folder) / f"cells-{name}.so"))
         self.index_image, self.plan, self.decode, self.cutouts = lib.index_image, lib.plan, lib.decode, lib.cutouts
         lib.index_image.argtypes = [c_void_p, c_void_p, c_void_p]
         lib.plan.argtypes = [c_void_p, c_void_p, c_int64, c_int64, c_int64, c_void_p]
@@ -103,7 +106,7 @@ class Survey:
         assert n % INDEX_PX == 0
         self.image.cell_px = n
 
-    def whole_tiles(self, n_cells, layout="rows"):
+    def whole_tiles(self, n_cells, layout="cells"):
         """A table of the first cells of the image, for up to n_cells cells. All tiles have the same number of cells."""
         px, step = self.cell_px, self.cell_px // INDEX_PX
         per_tile = -(-self.tile_px // px)
@@ -117,8 +120,12 @@ class Survey:
         t["word"], t["bit"], t["n_bits"] = bit // 32, bit % 32, after["bit"] - here["bit"]
         t["n_px"], t["last"], t["end"] = np.minimum(px, self.tile_px - cell * px), here["last"], after["last"]
         i = np.arange(len(t))
-        t["out"] = i * px if layout == "rows" else i // 32 * 32 * px + i % 32
+        t["out"] = i // 32 * 32 * px + i % 32 if layout == "warps" else i * px
         return t
+
+    def decode(self, table, pixels):
+        """Fills in the pixels of a table on the calling thread. Returns the number of cells that end elsewhere."""
+        return self.host.decode(ctypes.byref(self.image), table.ctypes.data, len(table), pixels.ctypes.data)
 
     def strips(self):
         """The whole first copy as float32, 100 rows at a time."""
@@ -138,76 +145,150 @@ class Survey:
             raise RuntimeError(f"{n_bad} cells did not end where the index says")
 
 
-class Batch:
-    """Everything that one batch of cutouts needs on its way through the GPU: pinned memory, GPU memory, an event.
+def digest(pixels):
+    """All NaNs count as equal."""
+    if pixels.dtype.kind == "f":
+        pixels = np.where(np.isnan(pixels), np.float32("nan"), pixels)
+    return np.frombuffer(hashlib.sha256(np.ascontiguousarray(pixels).tobytes()).digest(), "u1")
 
-    `source` says where the GPU reads the compressed bytes: "gather" copies those of the batch with the tables, and a
-    number is the address of the whole image, in GPU memory or in pinned host memory.
+
+class Batch:
+    """A batch of n square cutouts on its way into GPU memory. The subclasses are the two routes.
+
+    prepare() is the work of the CPU, and send() queues the work of the GPU. The cutouts are at `out` when the event
+    `done` has passed. Whoever reads them records `used`, after which the batch can be filled again.
     """
 
-    def __init__(self, gpu, survey, n, size, source="gather"):
-        self.gpu, self.survey, self.size, self.source = gpu, survey, size, source
-        tile_w, px = survey.image.tile_w, survey.cell_px
-        most = n * size * (size // px + 2 * (size // tile_w + 2))  # cells or runs, if every cutout lies badly
-        most_words = 2 * n * size * size + 16 * most if source == "gather" else 0
-        self.cells, self.runs = gpu.pinned(most, CELL), gpu.pinned(most, RUN)
-        self.words = gpu.pinned(most_words, "u4")
-        self.tables = _Tables(self.cells.ctypes.data, self.runs.ctypes.data)
-        self.tables.words = self.words.ctypes.data if source == "gather" else None
-        self.tables.cells_room = self.tables.runs_room = most
-        self.tables.words_room = most_words
-        self.on_gpu = [gpu.allocate(a.nbytes + GUARD) for a in (self.cells, self.runs, self.words)]
-        self.pixels, self.ends, self.n_bad = gpu.allocate(4 * most * px), gpu.allocate(8 * most), gpu.allocate(4)
+    def __init__(self, gpu, survey, n, size):
+        self.gpu, self.survey, self.n, self.size = gpu, survey, n, size
         self.out = gpu.allocate(4 * n * size * size)
-        gpu.fill(self.n_bad, 0, 1)
-        self.done = gpu.event()
+        self.done, self.used = gpu.event(), gpu.event()
 
-    def plan(self, corners):
-        """On the CPU: which cells are needed, and which pixels go where. Copies compressed bytes if it has to."""
-        s = self.survey
-        if s.host.plan(
-            ctypes.byref(s.image), corners.ctypes.data, len(corners), self.size, self.size, ctypes.byref(self.tables)
-        ):
+    def send(self, stream, dither):
+        for act in self.stages(dither).values():
+            act(stream)
+        self.gpu.record(self.done, stream)
+
+    def wrong_cutouts(self):
+        """How many cutouts in GPU memory differ from what the CPU finds at the same positions."""
+        want = np.empty((self.n, self.size, self.size), "f4")
+        self.survey.cutouts(self.corners, want)
+        got = self.gpu.download(self.out, want.shape, "f4")
+        same = (got.view("u4") == want.view("u4")) | (np.isnan(got) & np.isnan(want))
+        return int((~same.all((1, 2))).sum())
+
+    def close(self):
+        self.gpu.free(self.out)
+        self.gpu.drop(self.done, self.used)
+
+
+class CpuBatch(Batch):
+    """The CPU decodes, and float32 pixels cross the bus."""
+
+    def __init__(self, gpu, survey, n, size):
+        super().__init__(gpu, survey, n, size)
+        self.pixels = gpu.pinned(n * size * size, "f4")
+
+    def prepare(self, corners):
+        self.corners = corners
+        self.survey.cutouts(corners, self.pixels.reshape(self.n, self.size, self.size))
+
+    def stages(self, dither):
+        return {"copy": lambda stream: self.gpu.copy_in(self.out, self.pixels, stream)}
+
+    def weight(self):
+        return {"bytes": self.pixels.nbytes}
+
+    def close(self):
+        super().close()
+        self.gpu.free_pinned(self.pixels)
+
+
+class GpuBatch(Batch):
+    """The CPU makes two tables, and the GPU decodes.
+
+    `source` is the address of the whole compressed image, in GPU memory or in pinned host memory. Without it, the CPU
+    also collects the compressed bytes of the batch, and they cross the bus together with the tables.
+    """
+
+    def __init__(self, gpu, survey, n, size, source=None):
+        super().__init__(gpu, survey, n, size)
+        self.source, px = source, survey.cell_px
+        most = n * size * (size // px + 2 * (size // survey.image.tile_w + 2))  # cells or runs, in the worst position
+        words = 0 if source else 2 * n * size * size + 16 * most
+        self.on_host = gpu.pinned(most, CELL), gpu.pinned(most, RUN), gpu.pinned(words, "u4")
+        self.on_gpu = [gpu.allocate(a.nbytes + GUARD) for a in self.on_host]
+        self.tables = _Tables(*(a.ctypes.data for a in self.on_host), most, most, words)
+        self.tables.cpu_reads = source is None
+        if source:
+            self.tables.words = None
+        self.integers, self.ends = gpu.allocate(4 * most * px), gpu.allocate(8 * most)
+        self.n_bad = gpu.upload(np.zeros(1, "u4"))
+
+    def prepare(self, corners):
+        self.corners, s = corners, self.survey
+        size = len(corners), self.size, self.size
+        if s.host.plan(ctypes.byref(s.image), corners.ctypes.data, *size, ctypes.byref(self.tables)):
             raise RuntimeError("the tables are too small for this batch")
 
     def copy(self, stream):
         t = self.tables
-        for address, array, n in zip(
-            self.on_gpu, (self.cells, self.runs, self.words), (t.n_cells, t.n_runs, t.n_words)
-        ):
-            self.gpu.copy_in(address, array[:n], stream)
+        for to, array, n in zip(self.on_gpu, self.on_host, (t.n_cells, t.n_runs, t.n_words)):
+            self.gpu.copy_in(to, array[:n], stream)
 
     def decode(self, stream):
         cells, _, words = self.on_gpu
-        data = words if self.source == "gather" else self.source
-        rice_cells(
-            self.gpu, self.survey.bytepix, data, cells, self.tables.n_cells, self.pixels, self.ends, self.n_bad, stream
-        )
+        where = self.source or words, cells, self.tables.n_cells, self.integers, self.ends, self.n_bad
+        rice_cells(self.gpu, self.survey.bytepix, *where, stream=stream)
 
     def convert(self, stream, dither):
         across = -(-self.size // 4)
-        block = (across, max(256 // across, 1))
-        n = self.tables.n_runs
-        self.gpu.launch(
-            "to_float32", -(-n // block[1]), block, self.pixels, self.on_gpu[1], n, dither, self.out, stream=stream
-        )
+        block = across, max(256 // across, 1)
+        where = self.integers, self.on_gpu[1], self.tables.n_runs, dither, self.out
+        self.gpu.launch("to_float32", -(-self.tables.n_runs // block[1]), block, *where, stream=stream)
 
-    def send(self, stream, dither):
-        """All that happens after planning. It returns at once, and `done` tells when the cutouts are there."""
-        self.copy(stream)
-        self.decode(stream)
-        self.convert(stream, dither)
-        self.gpu.record(self.done, stream)
+    def stages(self, dither):
+        return {"copy": self.copy, "decode": self.decode, "convert": lambda stream: self.convert(stream, dither)}
+
+    def wrong_cutouts(self):
+        return super().wrong_cutouts() + int(self.gpu.download(self.n_bad, 1, "u4")[0])
+
+    def weight(self):
+        t, wanted = self.tables, self.n * self.size**2
+        n_bytes = CELL.itemsize * t.n_cells + RUN.itemsize * t.n_runs + 4 * t.n_words
+        decoded = t.n_cells * self.survey.cell_px / wanted
+        return {"bytes": n_bytes, "cells": t.n_cells, "runs": t.n_runs, "decoded_per_wanted": decoded}
 
     def close(self):
-        self.gpu.free(*self.on_gpu, self.pixels, self.ends, self.n_bad, self.out)
-        self.gpu.free_pinned(self.cells, self.runs, self.words)
+        super().close()
+        self.gpu.free(*self.on_gpu, self.integers, self.ends, self.n_bad)
+        self.gpu.free_pinned(*self.on_host)
 
 
 def rice_cells(gpu, bytepix, data, cells, n_cells, out, ends, n_bad, stream=None, layout="cells", block=BLOCK):
     """Decode a table of cells on the GPU."""
     kernel = f"rice_{layout}_{bytepix}_{block}"
     gpu.launch(kernel, -(-n_cells // THREADS), THREADS, data, cells, n_cells, out, ends, n_bad, stream=stream)
+
+
+def wrong_cells(gpu, survey, data, layout):
+    """Decodes all tiles of an image without copies on the GPU. Returns how many cells differ from the CPU's answer."""
+    table, px = survey.whole_tiles(10**9, layout), survey.cell_px
+    n = len(table)
+    on_gpu = gpu.upload(table), gpu.allocate(4 * px * (n + 32)), gpu.allocate(8 * n), gpu.upload(np.zeros(1, "u4"))
+    rice_cells(gpu, survey.bytepix, data, on_gpu[0], n, *on_gpu[1:], layout=layout)
+    wrong = gpu.download(on_gpu[2], n, STATE) != np.rec.fromarrays([table["n_bits"], table["end"]], STATE)
+    if layout != "nowhere":
+        got = gpu.download(on_gpu[1], (-(-n // 32), 32, px), "i4")
+        if layout == "warps":
+            got = got.reshape(-1, px, 32).swapaxes(1, 2)
+        got = got.reshape(-1, px)[:n]
+        want = np.zeros((survey.n_tiles, -(-survey.tile_px // px) * px), "i4")
+        want[:, : survey.tile_px] = survey.pixels
+        wrong |= ((got != want.reshape(-1, px)) & (np.arange(px) < table["n_px"][:, None])).any(1)
+    assert wrong.any() == (gpu.download(on_gpu[3], 1, "u4")[0] > 0) or layout != "nowhere"
+    gpu.free(*on_gpu)
+    return int(wrong.sum())
 
 
 def decode_streams(gpu, streams, starts, bytepix, block, n_px):

@@ -5,7 +5,6 @@
 This needs NVRTC (see toolchain.py), gcc for x86 and aarch64, astropy, fitsio, and the survey files in $BOLIDE_DATA.
 """
 
-import hashlib
 import os
 import shutil
 import sys
@@ -32,12 +31,13 @@ README = """# bolide on a GPU
 Does it pay to decode survey images on the GPU? This measures it, on one GPU or a slice of one. It needs Python 3.10 or
 later, NumPy and the NVIDIA driver, nothing else. If torch can be imported, it also trains a network of torch.
 
-    python run.py                  # writes results.json after every step, takes less than 15 minutes
+    python run.py                    # takes less than 15 minutes, and writes results.json after every measurement
     python run.py --out elsewhere.json --minutes 10
 
-At the end it prints a table: what was expected, and what was measured. `results.json` has all numbers. The data are real
-tiles from Pan-STARRS, CFHT, the Legacy Surveys and DES, with digests of the pixels that CFITSIO finds in them.
-Without a GPU it checks the CPU's side, then stops with a message and exit code 3.
+At the end it prints a table: what was expected, and what was measured. The data are real tiles from Pan-STARRS, CFHT,
+the Legacy Surveys and DES, with digests of the pixels that CFITSIO finds in them. Without a GPU it checks the CPU's
+side, and stops with a message and exit code 3. If the driver is not on the library path, set BOLIDE_LIBCUDA to the
+path of its libcuda.so.1.
 """
 
 
@@ -75,13 +75,6 @@ def extract(name):
     }
 
 
-def digest(pixels):
-    """All NaNs count as equal."""
-    if pixels.dtype.kind == "f":
-        pixels = np.where(np.isnan(pixels), np.float32("nan"), pixels)
-    return np.frombuffer(hashlib.sha256(np.ascontiguousarray(pixels).tobytes()).digest(), "u1")
-
-
 def answers(name, parts):
     """The pixels according to others: integers in the order of the tiles from astropy, floats from CFITSIO."""
     import fitsio
@@ -108,14 +101,14 @@ def main(folder):
     (folder / "kernels-any.ptx").write_bytes(toolchain.compile_kernels("compute_70")[0])
     for name in toolchain.CPU_BUILDS:
         shutil.copy(toolchain.cpu_library(name), folder)
-    host = cells.Host(folder)
+    host = cells.Host(folder, cells.usable_libraries()[0])
     for name in SURVEYS:
         parts = extract(name)
         integers, floats = answers(name, parts)
         survey = cells.Survey(host, parts)
         assert not survey.n_damaged and np.array_equal(survey.pixels, integers), name
         assert np.array_equal(survey.strips(), floats, equal_nan=True), name
-        np.savez(folder / f"{name}.npz", **parts, integers=digest(integers), floats=digest(floats))
+        np.savez(folder / f"{name}.npz", **parts, integers=cells.digest(integers), floats=cells.digest(floats))
         n = survey.n_tiles * -(-survey.tile_px // 128)
         print(f"{name}: {floats.shape} pixels, {n} cells of 128 pixels, {np.isnan(floats).sum()} missing pixels")
     size = sum(f.stat().st_size for f in folder.iterdir())
