@@ -43,8 +43,8 @@ The slice is a `1g.12gb` of an H100: 16 of its multiprocessors and an eighth of 
 
 **Decoding needs about 22 instructions per pixel.** One thread decodes one cell. The machine code of the main loop has
 79 instructions for four pixels, and block headers and the start of a cell add two per pixel. A multiprocessor issues
-128 per clock, which makes 160 Gpix/s for the slice. The 32 threads of a warp stay together: in the four surveys, at
-most one step of four pixels in a hundred has a thread whose codes are too long for the short way.
+128 per clock, which makes 160 Gpix/s for the slice. The 32 threads of a warp stay together: counted on real cells, the
+slowest has 1 to 4% more to do than the average.
 
 **Waiting costs as much as computing.** The 32 threads of a warp read 32 places, so nearly every load waits for at least
 one of them to come from the L2 cache or from memory. With 48 warps per multiprocessor this alone would allow about as
@@ -110,10 +110,13 @@ How to read the measurement:
   wants it.
 - If decoding is much faster when it writes no pixels, one kernel should write float32 at once. The model gives such a
   kernel 0.03 s per gigapixel, but no gain where instructions are the limit.
+- If it is much faster with cells side by side, the limit is that a warp writes to 32 places at once. Then the
+  conversion should read its pixels in that order.
 
 **The bet:** each thread writes its pixels in a row, four at a time, and a cell has 64 pixels. Such cells cost 10% in
 the pure rate and save a third of the pixels, on every route. But with 8 bytes per state their index has 7 to 23% of the
-bytes of the file, and the contract allows 10%. So the index has to become denser first. Until then, 128.
+bytes of the file, and the contract allows 10%. So the index has to become denser first. Until then, 128, which is
+already 11% for CFHT.
 
 ## What did not help
 

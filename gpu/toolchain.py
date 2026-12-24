@@ -85,17 +85,7 @@ def cpu_library(name):
     """cells.c, the planner and the CPU route, for one kind of processor."""
     BUILD.mkdir(exist_ok=True)
     out = BUILD / f"cells-{name}.so"
-    flags = [
-        "-std=c17",
-        "-O3",
-        "-ffp-contract=off",
-        "-fno-math-errno",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fPIC",
-        "-shared",
-    ]
+    flags = "-std=c17 -O3 -ffp-contract=off -fno-math-errno -Wall -Wextra -Werror -fPIC -shared".split()
     _run([*CPU_BUILDS[name], *flags, f"-I{INCLUDE}", "-o", out, HERE / "cells.c"])
     return out
 
@@ -107,17 +97,8 @@ def emulator(checked=False, compiled=False):
     """
     BUILD.mkdir(exist_ok=True)
     out = BUILD / f"libcuda-emulated{'-compiled' * compiled}{'-checked' * checked}.so"
-    flags = [
-        "-std=c++17",
-        "-ffp-contract=off",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fPIC",
-        "-shared",
-        "-fvisibility=hidden",
-    ]
-    flags += ["-g", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if checked else ["-O2"]
+    flags = "-std=c++17 -ffp-contract=off -Wall -Wextra -Werror -fPIC -shared -fvisibility=hidden".split()
+    flags += "-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all".split() if checked else ["-O2"]
     if compiled:
         source = out.with_suffix(".inc")
         source.write_text(translate.translate(compile_kernels("sm_90")[0]))

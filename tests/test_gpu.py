@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -276,6 +277,23 @@ def test_no_access_out_of_bounds(compiled):
     command = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", __file__, "-k", names]
     done = subprocess.run(command, env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+
+
+def test_what_the_driver_refuses_becomes_an_exception(gpu):
+    with pytest.raises(cuda.DriverError, match="cuLaunchKernel: CUDA_ERROR_INVALID_VALUE"):
+        gpu.launch("gate", 1, 5000, 0, 0, 0)
+    problems = []
+
+    def without_a_context():
+        try:
+            gpu.allocate(1)
+        except cuda.DriverError as problem:
+            problems.append(str(problem))
+
+    thread = threading.Thread(target=without_a_context)
+    thread.start()
+    thread.join()
+    assert problems == ["cuMemAlloc_v2: CUDA_ERROR_INVALID_CONTEXT"]
 
 
 def test_a_training_step_equals_numpy(gpu):
