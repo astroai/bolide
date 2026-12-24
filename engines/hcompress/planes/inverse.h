@@ -129,10 +129,10 @@ static NOINLINE void NAME(split)(const layout *t, const strip *s) {
             else
                 from[i] = none;
         }
-        if (limit)
-            NAME(smooth)
-            (h, s->up, s->y + row > 0 && s->y + row < s->ys - 1, s->x == 0, min(s->n, s->xs - 1 - s->x), s->n, limit,
-             v[0], v[1], v[2]);
+        if (limit) {
+            const int inner = s->y + row > 0 && s->y + row < s->ys - 1, end = min(s->n, s->xs - 1 - s->x);
+            NAME(smooth)(h, s->up, inner, s->x == 0, end, s->n, limit, v[0], v[1], v[2]);
+        }
         const num *const x = from[0], *const y = from[1], *const c = from[2];
         for (int i = 0; i < n && !any; i++) // the sums are all there is
             line[0][2 * i] = line[0][2 * i + 1] = line[1][2 * i] = line[1][2 * i + 1] = h[i] >> shift;
