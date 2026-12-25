@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use flate2::bufread::GzDecoder;
 
 use crate::disk::{Bytes, Disk, Store, in_parallel, merge};
-use crate::index::{Index, Saved};
+use crate::index::{Index, Saved, Visit};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout, Tile};
 use crate::plan::{Chunk, Place, Segment, TileCell, split, walk};
@@ -16,13 +16,15 @@ use crate::rice::State;
 use crate::{Error, Result, dither, file_error};
 
 /// About this many pixels are decoded before they are converted, so that they are still in the cache.
-pub const PIXELS_AT_ONCE: usize = 1 << 15;
+const PIXELS_AT_ONCE: usize = 1 << 15;
 /// There are more of them only when a single tile is large, and never many more than this.
 const MOST_PIXELS: usize = 1 << 20;
 /// When the file is not in memory, a large request is carried out in parts with this many bytes of output.
 const LARGEST_PART: usize = 1 << 26;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
+/// So many tiles without states are decoded side by side.
+const VISITS_AT_ONCE: usize = 64;
 /// Whole tiles are decoded in groups of about this many bytes.
 const LARGEST_GROUP: u64 = 1 << 20;
 /// A longer buffer for compressed bytes is not kept for the next request.
@@ -142,6 +144,7 @@ impl Image {
         let all = ranges(&tiles);
         let bytes: u64 = all.iter().map(|range| range.end - range.start).sum();
         let held = self.store.pay(all.iter());
+        let kernels = *self.kernels.lock().unwrap();
         let groups = (bytes / LARGEST_GROUP) as usize + 1;
         in_parallel(threads, tiles.chunks(tiles.len().div_ceil(groups)).collect(), |tiles| {
             self.with_scratch(|chunk, bytes| {
@@ -152,11 +155,15 @@ impl Image {
                         bytes
                     }
                 };
-                tiles.iter().try_for_each(|&tile| {
-                    let stream = bytes.get(self.layout.tiles[tile].range());
-                    let n_px = self.layout.grid.pixels(tile);
+                tiles.chunks(VISITS_AT_ONCE).try_for_each(|tiles| {
+                    let visit = |&tile: &usize| {
+                        let (range, n_px) = (self.layout.tiles[tile].range(), self.layout.grid.pixels(tile));
+                        let stream = bytes.padded(range.start, range.end);
+                        Visit { tile, stream, n_px }
+                    };
+                    let visits: Vec<Visit> = tiles.iter().map(visit).collect();
                     self.index
-                        .visit(&self.layout, tile, stream, n_px, &mut chunk.pixels, |_, _| {})
+                        .visit(&self.layout, &kernels, &visits, &mut chunk.pixels, |_, _, _| {})
                 })
             })
         })
@@ -238,10 +245,13 @@ impl Image {
                         bytes,
                         outputs,
                         chunk,
+                        visits: Vec::new(),
+                        wanted: Vec::new(),
                     };
                     walk(&self.layout.grid, &places, width, |tile, segments| {
                         worker.add(tile, segments)
                     })?;
+                    worker.visit()?;
                     worker.decode()
                 })
             },
@@ -396,6 +406,9 @@ struct Worker<'a> {
     bytes: &'a Bytes,
     outputs: Vec<&'a mut [f32]>,
     chunk: &'a mut Chunk,
+    /// Tiles without states, and what is wanted from each of them, in the order of the pixels.
+    visits: Vec<Visit<'a>>,
+    wanted: Vec<Vec<Segment>>,
 }
 
 impl Worker<'_> {
@@ -409,7 +422,17 @@ impl Worker<'_> {
             return Ok(());
         }
         let Some(states) = self.image.index.states(tile) else {
-            return self.decode_from_start(tile, segments);
+            segments.sort_unstable_by_key(|segment| segment.pixel);
+            let ends = segments.iter().map(|segment| segment.pixel + segment.n);
+            let (range, n_px) = (layout.tiles[tile].range(), ends.max().unwrap_or(0));
+            let stream = self.bytes.padded(range.start, range.end);
+            self.visits.push(Visit { tile, stream, n_px });
+            self.wanted.push(segments.to_vec());
+            return if self.visits.len() < VISITS_AT_ONCE {
+                Ok(())
+            } else {
+                self.visit()
+            };
         };
         for segment in &*segments {
             prefetch(&states[segment.pixel / self.image.index.cell_px..][..1]);
@@ -429,36 +452,25 @@ impl Worker<'_> {
         Ok(())
     }
 
-    /// Decode a tile without states from its start, and put the values of these segments where they are wanted.
-    fn decode_from_start(&mut self, tile: usize, segments: &mut [Segment]) -> Result<()> {
-        let (layout, index) = (&self.image.layout, &self.image.index);
-        let stream = self.bytes.get(layout.tiles[tile].range());
-        segments.sort_unstable_by_key(|segment| segment.pixel);
-        let n_px = segments
-            .iter()
-            .map(|segment| segment.pixel + segment.n)
-            .max()
-            .unwrap_or(0);
-        let mut done = 0; // the segments before this one are done
+    /// Decode the tiles without states from their starts, and put their values where they are wanted.
+    fn visit(&mut self) -> Result<()> {
+        let (layout, visits) = (&self.image.layout, std::mem::take(&mut self.visits));
+        let wanted = std::mem::take(&mut self.wanted);
+        let mut done = vec![0; visits.len()]; // so many of the wanted segments are complete
         // Between two calls of the kernel, nobody uses the pixels of the chunk.
-        index.visit(layout, tile, stream, n_px, &mut self.chunk.pixels, |first, stored| {
-            let end = first + stored.len();
-            for segment in segments[done..].iter().take_while(|segment| segment.pixel < end) {
+        let (index, buffer) = (&self.image.index, &mut self.chunk.pixels);
+        index.visit(layout, &self.kernels, &visits, buffer, |i, first, stored| {
+            let (end, segments) = (first + stored.len(), &wanted[i][done[i]..]);
+            for segment in segments.iter().take_while(|segment| segment.pixel < end) {
                 let (from, to) = (segment.pixel.max(first), end.min(segment.pixel + segment.n));
                 if from < to {
                     let out = &mut self.outputs[segment.place][segment.at + from - segment.pixel..][..to - from];
-                    convert(
-                        &self.kernels,
-                        layout,
-                        tile,
-                        from,
-                        &stored[from - first..to - first],
-                        out,
-                    );
+                    let stored = &stored[from - first..to - first];
+                    convert(&self.kernels, layout, visits[i].tile, from, stored, out);
                 }
             }
             let is_done = |segment: &&Segment| segment.pixel + segment.n <= end;
-            done += segments[done..].iter().take_while(is_done).count();
+            done[i] += segments.iter().take_while(is_done).count();
         })
     }
 

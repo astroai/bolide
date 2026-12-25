@@ -11,9 +11,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::disk::{Bytes, Disk, Store, merge};
-use crate::image::PIXELS_AT_ONCE;
+use crate::kernels::{Cell, Kernels, PADDING, aligned, prefetch};
 use crate::layout::{Coding, Layout};
-use crate::rice::{self, State, unzigzag, wrap, zigzag};
+use crate::rice::{State, unzigzag, wrap, zigzag};
 use crate::{Error, Result, file_error, hash};
 
 /// The name of the format and its version.
@@ -32,6 +32,21 @@ const LARGEST_CELL: usize = 1 << 20;
 const MOST_MEMORY: usize = 48 << 20;
 /// Unless the caller chooses the size of the cells, a file takes at most this part of the bytes of its image.
 const LARGEST_FILE: u64 = 10;
+
+/// Fewer cells than this are left to the built-in kernel.
+const FEW_CELLS: usize = 6;
+
+/// Bytes that are fetched ahead in every tile, for the next cell or two.
+const NEXT_BYTES: usize = 192;
+
+/// A tile that is decoded from its start, because it has no states.
+pub struct Visit<'a> {
+    pub tile: usize,
+    /// Its bytes, followed by the padding.
+    pub stream: &'a [u8],
+    /// Of its pixels, only so many from the start are wanted.
+    pub n_px: usize,
+}
 
 pub struct Index {
     pub cell_px: usize,
@@ -101,45 +116,77 @@ impl Index {
         }
     }
 
-    /// Decode a tile from its start, and give its pixels to `see`, piece by piece, each with the number of its first
-    /// pixel.
+    /// Decode tiles from their starts, and give their pixels to `see`, cell by cell: the place of the tile in `visits`,
+    /// the number of the first pixel, and the pixels.
     ///
-    /// Only the first `n_px` pixels are wanted. The first visit ends there, because there may never be another one. The
+    /// The first visit of a tile ends after the last pixel that is wanted, because there may never be another one. The
     /// second visit goes on to the end of the tile and notes its states, and then there is no third.
     pub fn visit(
         &self,
         layout: &Layout,
-        tile: usize,
-        stream: &[u8],
-        n_px: usize,
-        pixels: &mut Vec<i32>,
-        mut see: impl FnMut(usize, &[i32]),
+        kernels: &Kernels,
+        visits: &[Visit],
+        buffer: &mut Vec<i32>,
+        mut see: impl FnMut(usize, usize, &[i32]),
     ) -> Result<()> {
-        let (tile_px, most_bits) = (layout.grid.pixels(tile), 8 * stream.len() as u64);
-        let is_last = n_px == tile_px || self.visited[tile].swap(true, Relaxed);
-        let n_px = if is_last { tile_px } else { n_px };
-        let piece = n_px.min((PIXELS_AT_ONCE / self.cell_px).max(1) * self.cell_px);
-        if pixels.len() < piece {
-            pixels.resize(piece, 0);
+        let mut paths = Vec::with_capacity(visits.len()); // the end of each visit, and the states up to there
+        for &Visit { tile, stream, n_px } in visits {
+            let tile_px = layout.grid.pixels(tile);
+            let is_last = n_px == tile_px || self.visited[tile].swap(true, Relaxed);
+            let end = if is_last {
+                tile_px
+            } else {
+                tile_px.min(n_px.next_multiple_of(self.cell_px))
+            };
+            let mut states = Vec::with_capacity(self.count(end));
+            states.push(State::first(stream, layout.rice));
+            paths.push((end, states));
         }
-        let mut states = Vec::with_capacity(self.count(n_px));
-        let mut state = State::first(stream, layout.rice);
-        states.push(state);
-        for first in (0..n_px).step_by(piece) {
-            let pixels = &mut pixels[..piece.min(n_px - first)];
-            for cell in pixels.chunks_mut(self.cell_px) {
-                let start = state.bit;
-                state = rice::decode(stream, state, layout.rice, cell);
-                if state.bit <= start || u64::from(state.bit) > most_bits {
-                    let cell = states.len() - 1;
-                    return Err(file_error!("tile {tile}, cell {cell}: the compressed data are damaged"));
-                }
-                states.push(state);
+        // All tiles go forward together, one cell at a time, because the fast kernels decode many cells at once. For a
+        // few cells they are slower than the built-in one.
+        let kernels = if visits.len() < FEW_CELLS {
+            &Kernels::default()
+        } else {
+            kernels
+        };
+        let mut under_way: Vec<usize> = (0..visits.len()).collect();
+        for cell in 0.. {
+            let first = cell * self.cell_px;
+            under_way.retain(|&i| first < paths[i].0);
+            if under_way.is_empty() {
+                break;
             }
-            see(first, pixels);
+            // The last cell of a tile can be shorter than the others.
+            let n_px = |i: usize| self.cell_px.min(paths[i].0 - first);
+            under_way.sort_by_key(|&i| n_px(i));
+            let groups: Vec<Vec<usize>> = under_way.chunk_by(|&i, &j| n_px(i) == n_px(j)).map(Vec::from).collect();
+            for group in groups {
+                let n_px = self.cell_px.min(paths[group[0]].0 - first);
+                let cells: Vec<Cell> = group
+                    .iter()
+                    .map(|&i| Cell::new(visits[i].stream, paths[i].1[cell]))
+                    .collect();
+                let mut ends = vec![State::default(); cells.len()];
+                let pixels = aligned(buffer, cells.len() * n_px);
+                let is_damaged = kernels.rice_cells(&cells, layout.rice, n_px, pixels, &mut ends);
+                for ((&i, end), pixels) in group.iter().zip(ends).zip(pixels.chunks_exact(n_px)) {
+                    let (Visit { tile, stream, .. }, states) = (&visits[i], &mut paths[i].1);
+                    let bits = 8 * (stream.len() - PADDING) as u64;
+                    if is_damaged || end.bit <= states[cell].bit || u64::from(end.bit) > bits {
+                        return Err(file_error!("tile {tile}, cell {cell}: the compressed data are damaged"));
+                    }
+                    // So many streams at once are more than the processor recognizes and fetches by itself.
+                    let next = &stream[end.bit as usize / 8..];
+                    prefetch(&next[..next.len().min(NEXT_BYTES)]);
+                    states.push(end);
+                    see(i, first, pixels);
+                }
+            }
         }
-        if is_last {
-            self.set(tile, states);
+        for (Visit { tile, .. }, (end, states)) in visits.iter().zip(paths) {
+            if end == layout.grid.pixels(*tile) {
+                self.set(*tile, states);
+            }
         }
         Ok(())
     }

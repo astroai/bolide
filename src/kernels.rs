@@ -133,6 +133,15 @@ impl Kernels {
     }
 }
 
+/// The first `n` pixels of a buffer that are aligned as `rice_cells` wants them. The buffer grows when it is too small.
+pub fn aligned(buffer: &mut Vec<i32>, n: usize) -> &mut [i32] {
+    if buffer.len() < n + ALIGNMENT {
+        buffer.resize(n + ALIGNMENT, 0);
+    }
+    let first = buffer.as_ptr().align_offset(ALIGNMENT * size_of::<i32>());
+    &mut buffer[first..first + n]
+}
+
 /// Ask for these bytes early, so that they are in the cache when a kernel wants them.
 pub fn prefetch<T>(items: &[T]) {
     for line in items.chunks((64 / size_of::<T>()).max(1)) {

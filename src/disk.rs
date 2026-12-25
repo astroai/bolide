@@ -297,3 +297,33 @@ pub fn in_parallel<T: Send>(threads: usize, jobs: Vec<T>, work: impl Fn(T) -> Re
             .fold(run(), |result, helper| result.and(helper.join().unwrap()))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read a byte again and again, and count how often that needs the file.
+    fn reads_until_bought(keep: bool, gap: u64) -> usize {
+        let path = std::env::temp_dir().join(format!("bolide-store-{}-{keep}-{gap}", std::process::id()));
+        std::fs::write(&path, [7; 1000]).unwrap();
+        let store = Store::new(Disk::open(&path).unwrap(), 100..900, keep, 1, gap);
+        std::fs::remove_file(&path).unwrap();
+        let range = 100..101;
+        let count = (0..5000)
+            .take_while(|_| store.pay(std::iter::once(&range)).is_none())
+            .count();
+        assert_eq!(store.all().is_some(), count < 5000);
+        if let Some(all) = store.all() {
+            assert_eq!(all.get(100..900), [7; 800]);
+        }
+        count
+    }
+
+    #[test]
+    fn everything_is_bought_when_renting_would_have_cost_as_much() {
+        assert_eq!(reads_until_bought(true, 0), 799);
+        // Now a read costs as much as 99 more bytes, so all tiles cost 899 and a request costs 100.
+        assert_eq!(reads_until_bought(true, 99), 8);
+        assert_eq!(reads_until_bought(false, 0), 5000);
+    }
+}
