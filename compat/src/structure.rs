@@ -839,7 +839,11 @@ fn compressed_image(hdu: &mut Hdu) -> Done {
         done.map(|()| number)
     };
     let has_no = |name: &str| column(name).is_err_and(|error| error == Fail(status::COL_NOT_FOUND));
-    if !(layout.zbitpix < 0 && has_no("ZZERO") && has_no("ZSCALE"))
+    // That they are missing is no reason for messages.
+    errors::mark();
+    let keeps_all = layout.zbitpix < 0 && has_no("ZZERO") && has_no("ZSCALE");
+    errors::clear_to_mark();
+    if !keeps_all
         && let Ok(how) = header.value(b"ZQUANTIZ").and_then(|value| cards::string(&value))
         && !matches!(
             &how[..],

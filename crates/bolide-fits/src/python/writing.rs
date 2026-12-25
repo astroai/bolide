@@ -4,9 +4,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
 
 use bolide::encode::Codec;
-use bolide_base::python::View;
+use bolide_base::publish::Draft;
+use bolide_base::python::{View, os_error};
 use bolide_base::{DType, Error, Numbers, files, pool};
 use bolide_compat::compressed::Dithering;
 use bolide_compat::file::File;
@@ -22,6 +24,7 @@ use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Payload, Row, Texts};
 use crate::writing::images::{self, Compression};
 use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
+use crate::writing::splice::{self, Piece};
 use crate::writing::tables::{self, Format, New, Null, Schema};
 use crate::writing;
 use crate::writing::images::Stream;
@@ -30,6 +33,8 @@ use crate::Fits;
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_file, module)?)?;
     module.add_function(wrap_pyfunction!(write_table, module)?)?;
+    module.add_function(wrap_pyfunction!(read_places, module)?)?;
+    module.add_function(wrap_pyfunction!(assemble_file, module)?)?;
     module.add_function(wrap_pyfunction!(append_rows, module)?)?;
     module.add_function(wrap_pyfunction!(insert_rows, module)?)?;
     module.add_function(wrap_pyfunction!(update_rows, module)?)?;
@@ -459,19 +464,44 @@ fn compression(codec: Codec, options: Option<&Bound<'_, PyDict>>) -> PyResult<Co
     })
 }
 
-/// Create a file with these HDUs, where none is.
+/// The name of a new file until it is complete. When a program dies meanwhile, whoever finds such a file can tell what it
+/// is by its name.
+const ENDING: &str = ".tmp.fits";
+
+/// A file that begins now: at once under its name if nothing has it, or beside it. In the second case it gets the name
+/// when it is complete, and with `replaces` in place of the file that has it.
+fn begin(py: Python<'_>, path: &str, replaces: Option<bool>) -> PyResult<(File, Option<Draft>)> {
+    let Some(replaces) = replaces else {
+        return Ok((away(py, || writing::create(path))?, None));
+    };
+    let start = Instant::now();
+    let draft = py.detach(|| Draft::new(path.as_ref(), replaces, ENDING));
+    let (draft, file) = draft.map_err(|error| os_error(path.as_ref(), error))?;
+    Ok((away(py, || writing::begin_with(file, path, start))?, Some(draft)))
+}
+
+fn finish(py: Python<'_>, file: File, draft: Option<Draft>, path: &str, lasts: bool, what: &str) -> PyResult<()> {
+    away(py, || writing::finish(file, what))?;
+    let Some(draft) = draft else { return Ok(()) };
+    py.detach(|| draft.publish(lasts)).map_err(|error| os_error(path.as_ref(), error))
+}
+
+/// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the new
+/// one is complete. Without it, nothing may be there. If the file `lasts`, it survives a power failure.
 ///
 /// Each has the pixels of an image in `data`, or what its method `to_tensor()` returns, or the columns of a table in
 /// `_raw_data`, with `_schema` and `_logical_nulls`. `header` has its keywords, and `_cards` more of them with their
 /// comments. With an algorithm, images are compressed as `_compression` says, and an empty HDU comes before all others.
 #[pyfunction]
-#[pyo3(signature = (path, hdus, *, checksum=false, algorithm=None))]
+#[pyo3(signature = (path, hdus, *, checksum=false, algorithm=None, replace=None, lasts=false))]
 fn write_file(
     py: Python<'_>,
     path: &str,
     hdus: &Bound<'_, PyAny>,
     checksum: bool,
     algorithm: Option<&str>,
+    replace: Option<bool>,
+    lasts: bool,
 ) -> PyResult<()> {
     let codec = algorithm.map(images::codec).transpose().map_err(raised)?;
     let mut headers = Vec::new();
@@ -482,13 +512,10 @@ fn write_file(
         let cards = cards(hdu.get("_cards")?.as_ref())?;
         headers.push((hdu, keys, cards));
     }
-    let mut file = away(py, || {
-        let mut file = writing::create(path)?;
-        if codec.is_some() {
-            images::add(&mut file, None, Header::default(), checksum, 1)?;
-        }
-        Ok(file)
-    })?;
+    let (mut file, draft) = begin(py, path, replace)?;
+    if codec.is_some() {
+        away(py, || images::add(&mut file, None, Header::default(), checksum, 1))?;
+    }
     for (hdu, keys, cards) in headers {
         let header = Header { keys: &keys, cards: &cards, was_compressed: codec.is_some() };
         let threads = pool::available();
@@ -514,14 +541,14 @@ fn write_file(
             }
         })?;
     }
-    away(py, || writing::finish(file, "a new FITS file"))
+    finish(py, file, draft, path, lasts, "a new FITS file")
 }
 
-/// Create a file with one table, where none is. `schema` has a mapping for each column, with its `format`, `unit`,
+/// Create a file with one table. `replace` and `lasts` are those of `write_file`. `schema` has a mapping for each column, with its `format`, `unit`,
 /// `null`, `bscale`, `bzero` and `dim`.
 #[pyfunction]
 #[pyo3(signature = (path, columns, header=None, *, schema=None, ascii=false, cards=None, checksum=false,
-                    logical_nulls=None))]
+                    logical_nulls=None, replace=None, lasts=false))]
 #[expect(clippy::too_many_arguments, reason = "all but two have names in Python")]
 fn write_table(
     py: Python<'_>,
@@ -533,16 +560,43 @@ fn write_table(
     cards: Option<&Bound<'_, PyAny>>,
     checksum: bool,
     logical_nulls: Option<&Bound<'_, PyDict>>,
+    replace: Option<bool>,
+    lasts: bool,
 ) -> PyResult<()> {
     let (keys, cards) = (keys(header)?, self::cards(cards)?);
     let table = Table::new(columns, logical_nulls, schema, ascii)?;
+    let (mut file, draft) = begin(py, path, replace)?;
     away(py, || {
-        let mut file = writing::create(path)?;
         images::add(&mut file, None, Header::default(), checksum, 1)?;
         let header = Header { keys: &keys, cards: &cards, was_compressed: false };
-        table.write(&mut file, header, ascii, checksum)?;
-        writing::finish(file, "a new FITS table")
-    })
+        table.write(&mut file, header, ascii, checksum)
+    })?;
+    finish(py, file, draft, path, lasts, "a new FITS table")
+}
+
+/// Where each HDU of a file begins, where its data begin, where the next HDU does, and its header as the file has it.
+/// If the file is packed as a whole, all of that is about the file inside.
+#[pyfunction]
+fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<(u64, u64, u64, Bound<'py, PyBytes>)>> {
+    let places = away(py, || splice::places(&Fits::open(path)?))?;
+    let place = |place: splice::Place| (place.start, place.data.start, place.data.end, PyBytes::new(py, &place.header));
+    Ok(places.into_iter().map(place).collect())
+}
+
+/// Create a file, where none is, of pieces: bytes, or `(path, start, end)` for a range of a FITS file, which goes to the
+/// end of it with None.
+#[pyfunction]
+fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyResult<()> {
+    let piece = |piece: PyResult<Bound<'_, PyAny>>| {
+        let piece = piece?;
+        if let Ok(bytes) = piece.cast::<PyBytes>() {
+            return Ok(Piece::Bytes(bytes.as_bytes().to_vec()));
+        }
+        let (path, from, to) = piece.extract()?;
+        PyResult::Ok(Piece::Part { path, from, to })
+    };
+    let pieces: Vec<Piece> = pieces.try_iter()?.map(piece).collect::<PyResult<_>>()?;
+    away(py, || splice::assemble(path, &pieces))
 }
 
 // ---- changes ----

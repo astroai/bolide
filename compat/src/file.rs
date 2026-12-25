@@ -4,6 +4,7 @@
 //! file: it always has whole records of 2880 bytes when it was written, and the last one may be cut when it is read.
 
 use std::ffi::c_int;
+use std::fmt::Display;
 
 use crate::cards::{self, Card};
 use crate::compressed::{Encoding, Request};
@@ -573,7 +574,7 @@ impl File {
         let end = self.whole_end(at)?;
         if end > at {
             let size = end.checked_add(bytes).ok_or(Fail(status::NEG_FILE_POS))? as u64;
-            self.storage.reserve(size).map_err(|_| self.unwritable())?;
+            self.storage.reserve(size).map_err(|error| self.unwritable(error))?;
             self.move_bytes(at, end - at, bytes)?;
         }
         let done = self.put_fill(at, bytes, fill);
@@ -603,7 +604,7 @@ impl File {
         }
         self.storage
             .truncate((end.max(from) - bytes).max(0) as u64)
-            .map_err(|_| self.unwritable())?;
+            .map_err(|error| self.unwritable(error))?;
         self.move_starts(-bytes);
         Ok(())
     }
@@ -771,7 +772,7 @@ impl File {
     /// The same without a look at the cards in memory.
     pub(crate) fn put(&mut self, at: u64, bytes: &[u8]) -> Done {
         self.begin_write(at, bytes.len())?;
-        self.storage.write(at, bytes).map_err(|_| self.unwritable())
+        self.storage.write(at, bytes).map_err(|error| self.unwritable(error))
     }
 
     /// Write many bytes, of which `make` makes one piece after the other, as [`Storage::write_pieces`] says.
@@ -784,7 +785,7 @@ impl File {
     ) -> Done {
         self.begin_write(at, length)?;
         let done = self.storage.write_pieces(at, length, pieces, make);
-        done.map_err(|_| self.unwritable())
+        done.map_err(|error| self.unwritable(error))
     }
 
     /// Let `work` write bytes from `at` on without this file, which cannot go to other threads. It tells where they
@@ -801,7 +802,7 @@ impl File {
                         push(text);
                         Fail(status::DATA_COMPRESSION_ERR)
                     }
-                    bolide::Error::File(_) => self.unwritable(),
+                    bolide::Error::File(why) => self.unwritable(why),
                 })
             }
         }
@@ -836,7 +837,7 @@ impl File {
         for (from, to) in [((at - at % record).max(old), at), (end.max(old), last)] {
             if from < to && (fill[0] != 0 || from < size) {
                 let done = self.storage.write(from, &fill[..(to - from) as usize]);
-                done.map_err(|_| self.unwritable())?;
+                done.map_err(|error| self.unwritable(error))?;
             }
         }
         self.storage.grow(last);
@@ -849,9 +850,11 @@ impl File {
         Fail(status::READ_ERROR)
     }
 
-    fn unwritable(&self) -> Fail {
+    fn unwritable(&self, why: impl Display) -> Fail {
         push("Error writing data buffer to file:");
         push(&self.name);
+        // CFITSIO does not say why. That the disk is full is good to know.
+        push(why.to_string());
         Fail(status::WRITE_ERROR)
     }
 
@@ -912,7 +915,7 @@ impl File {
 
     /// Give everything to the system that is still in memory (`ffflsh`).
     pub fn flush(&mut self) -> Done {
-        self.storage.flush().map_err(|_| self.unwritable())
+        self.storage.flush().map_err(|error| self.unwritable(error))
     }
 
     /// Come to an end. What remains is a file that has to be closed, if there is one.

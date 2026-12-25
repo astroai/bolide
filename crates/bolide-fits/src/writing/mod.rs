@@ -9,6 +9,7 @@ pub mod cards;
 pub mod columns;
 pub mod images;
 pub mod rows;
+pub mod splice;
 pub mod tables;
 
 use std::fs::OpenOptions;
@@ -35,12 +36,17 @@ pub(crate) fn failed(what: impl std::fmt::Display, fail: Fail) -> Error {
 
 /// Create a file where none is.
 pub fn create(path: &str) -> Result<File> {
-    names::refuse_programs(path)?;
-    errors::clear();
     let begin = Instant::now();
     let file = OpenOptions::new().read(true).write(true).create_new(true).open(path);
-    let storage = file.and_then(|file| Storage::disk(file, begin));
-    let storage = storage.map_err(|error| Error::Internal(format!("Could not create FITS file {path}: {error}")))?;
+    let file = file.map_err(|error| Error::Internal(format!("Could not create FITS file {path}: {error}")))?;
+    begin_with(file, path, begin)
+}
+
+/// Write to a file that was just created.
+pub fn begin_with(file: std::fs::File, path: &str, begin: Instant) -> Result<File> {
+    names::refuse_programs(path)?;
+    errors::clear();
+    let storage = Storage::disk(file, begin).map_err(|error| Error::io(path.as_ref(), &error))?;
     Ok(File::new(path.as_bytes(), storage, true))
 }
 

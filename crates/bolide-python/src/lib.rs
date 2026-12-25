@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use bolide_base::{file, files, memory, pool};
+use bolide_base::python::os_error;
+use bolide_base::{files, memory, pool, publish};
 use pyo3::prelude::*;
 
 /// Files that are open because somebody has used them not long ago.
@@ -30,10 +31,13 @@ fn keep_files(files: usize, bytes: usize) {
     files::keep(files, bytes);
 }
 
-/// Give each of two files the name of the other one, in one step. It is an `OSError` where that is not possible.
+/// Give a finished file the name `target` in one step, in place of the file that has it, or only if there is none. Both
+/// are in the same folder. If it `lasts`, it is there after a power failure as well, which takes a lot longer.
 #[pyfunction]
-fn exchange_files(a: PathBuf, b: PathBuf) -> PyResult<()> {
-    Ok(file::exchange(&a, &b)?)
+#[pyo3(signature = (path, target, *, replace, lasts=false))]
+fn publish_file(py: Python<'_>, path: PathBuf, target: PathBuf, replace: bool, lasts: bool) -> PyResult<()> {
+    let done = py.detach(|| publish::publish(&path, &target, replace, lasts));
+    done.map_err(|error| os_error(&target, error))
 }
 
 /// The threads that one call can have now.
@@ -69,7 +73,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(forget_file, module)?)?;
     module.add_function(wrap_pyfunction!(forget_all_files, module)?)?;
     module.add_function(wrap_pyfunction!(keep_files, module)?)?;
-    module.add_function(wrap_pyfunction!(exchange_files, module)?)?;
+    module.add_function(wrap_pyfunction!(publish_file, module)?)?;
     module.add_function(wrap_pyfunction!(threads, module)?)?;
     module.add_function(wrap_pyfunction!(processors, module)?)?;
     module.add_function(wrap_pyfunction!(set_threads, module)?)?;

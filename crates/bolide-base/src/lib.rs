@@ -3,9 +3,9 @@
 //! [`array`] has memory for numbers that PyTorch, JAX and NumPy take over without a copy. [`pool`] has the threads that
 //! all readers of a process share. [`file`] reads files at an offset and knows when they have changed, and [`files`]
 //! keeps those open that were used last, with what is known about them. [`memory`] keeps what was freed for the next
-//! array. [`rows`] shares the rows of arrays among threads. [`numbers`] are those of somebody else that go into a file.
-//! [`lock`] is a lock that a child process can open. [`Error`] says what went wrong, and which exception that is in
-//! Python.
+//! array. [`rows`] shares the rows of arrays among threads. [`numbers`] are those of somebody else that go into a file,
+//! and [`publish`] gives a new file its name once it is complete. [`lock`] is a lock that a child process can open.
+//! [`Error`] says what went wrong, and which exception that is in Python.
 //!
 //! With the feature `python` there is `python`, which hands arrays to other libraries and takes theirs. A crate for a
 //! format has a function `register()` that adds its functions to a module, and so can go into any wheel.
@@ -30,6 +30,8 @@ pub mod pool;
 #[cfg(feature = "python")]
 #[allow(unsafe_code)]
 pub mod python;
+#[allow(unsafe_code)]
+pub mod publish;
 #[allow(unsafe_code)]
 pub mod rows;
 

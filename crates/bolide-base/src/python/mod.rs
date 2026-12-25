@@ -6,6 +6,8 @@ mod dlpack;
 mod view;
 
 use std::ffi::{CStr, c_int, c_void};
+use std::io;
+use std::path::Path;
 
 use pyo3::exceptions::{
     PyBufferError, PyFileNotFoundError, PyMemoryError, PyNotImplementedError, PyOSError, PyPermissionError,
@@ -32,6 +34,18 @@ impl From<Error> for PyErr {
             Error::Internal(text) => PyRuntimeError::new_err(text),
         }
     }
+}
+
+/// What the system says about the file `path`, as Python itself raises it: `FileExistsError`, `IsADirectoryError` or
+/// another `OSError`, with its number.
+pub fn os_error(path: &Path, error: io::Error) -> PyErr {
+    let (number, text) = match error.raw_os_error() {
+        // The number follows the text, and Python shows it anyway.
+        Some(number) => (number, error.to_string().replace(&format!(" (os error {number})"), "")),
+        None if error.kind() == io::ErrorKind::InvalidInput => (libc::EINVAL, error.to_string()),
+        None => (libc::EIO, error.to_string()),
+    };
+    PyOSError::new_err((number, text, path.to_path_buf()))
 }
 
 /// Adds the class `Array` to a module.
