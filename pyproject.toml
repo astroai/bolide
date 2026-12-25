@@ -21,7 +21,7 @@ bolide = "bolide.cli:main"
 [tool.setuptools]
 package-dir = { "" = "python" }
 packages = ["bolide"]
-package-data = { bolide = ["*"] }
+package-data = { bolide = ["*.c", "*.toml", "machine.x86_64"] }
 
 # A plain C library next to core.py, so one wheel serves every Python from 3.11 on.
 [[tool.setuptools-rust.ext-modules]]

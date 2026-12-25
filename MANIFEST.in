@@ -1,0 +1,7 @@
+# What a build from the source archive needs. The tests and the gate need the repository.
+include Cargo.toml Cargo.lock build.rs
+graft src
+graft include
+graft engines
+prune tests
+global-exclude *.so
