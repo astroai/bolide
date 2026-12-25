@@ -15,7 +15,7 @@ use crate::file::File;
 use crate::images;
 use crate::status;
 use crate::storage::Storage;
-use crate::structure::{CARD, RECORD, whole_part};
+use crate::structure::{CARD, RECORD};
 
 /// What CFITSIO calls such a file. Callers know it by the beginning.
 const NAME: &[u8] = b"mem://_2";
@@ -221,7 +221,7 @@ fn number(word: &[u8]) -> Done<i64> {
     if word.is_empty() || !after.is_empty() {
         return Err(Fail(status::URL_PARSE_ERROR));
     }
-    Ok(whole_part(word))
+    Ok(cards::whole_part(word))
 }
 
 /// Give a keyword of the copy another value.

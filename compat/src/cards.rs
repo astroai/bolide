@@ -303,6 +303,13 @@ pub(crate) fn leading_integer(text: &[u8]) -> (bool, Option<u64>, &[u8]) {
     (negative, size, &rest[digits..])
 }
 
+/// The integer that a text begins with, or the one closest to it that there is (`strtol`).
+pub fn whole_part(text: &[u8]) -> i64 {
+    let (negative, size, _) = leading_integer(text);
+    let limit = if negative { i64::MIN } else { i64::MAX };
+    size.and_then(|size| signed(negative, size)).unwrap_or(limit)
+}
+
 /// Read a number, and nothing else (`ffc2dd`).
 pub fn real_f64(text: &[u8]) -> Done<f64> {
     let (number, done) = number(text, false);

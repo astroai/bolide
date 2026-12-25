@@ -69,25 +69,6 @@ pub unsafe extern "C" fn bolide_ffgrec(
 }
 
 /// # Safety
-/// See [`with`], `name` is a C string, and `card` points to room for 81 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffgcrd(
-    handle: *mut Handle,
-    name: *const c_char,
-    card: *mut c_char,
-    status: &mut c_int,
-) -> c_int {
-    // SAFETY: the caller says so.
-    unsafe {
-        with(handle, status, |file| {
-            let found = file.header.search(take(name))?;
-            give(cards::text(&file.cards()[found]), card, 81);
-            Ok(())
-        })
-    }
-}
-
-/// # Safety
 /// See [`with`], and `card` is a C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_ffprec(handle: *mut Handle, card: *const c_char, status: &mut c_int) -> c_int {

@@ -273,7 +273,6 @@ writers! {
     bolide_ffpkyu() = add_key(Value::Undefined);
     bolide_ffukyu() = set_key(Value::Undefined);
     bolide_ffmkyj(value: c_longlong) = change_key(Value::Integer(value));
-    bolide_ffikyj(value: c_longlong) = insert_key(Value::Integer(value));
     bolide_ffmkys(value: *const c_char) = change_key(Value::Text(take(value)));
     bolide_ffpkls(value: *const c_char) = add_text(take(value));
     bolide_ffukls(value: *const c_char) = set_text(take(value));

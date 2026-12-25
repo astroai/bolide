@@ -218,7 +218,7 @@ struct Entry {
 
 /// Names of more than 8 characters can have any of them, but they have to be printable.
 fn check_long_name(name: &[u8], index: usize) -> Done {
-    check_text(name).inspect_err(|_| {
+    cards::check_text(name).inspect_err(|_| {
         let number = index + 1;
         let start = format!("Name of keyword no. {number} contains illegal character(s): ");
         push_line([start.as_bytes(), name].concat());
@@ -226,31 +226,6 @@ fn check_long_name(name: &[u8], index: usize) -> Done {
             push("  (This may indicate a missing END keyword).");
         }
     })
-}
-
-/// Check that everything behind the first 8 characters is printable (`fftrec`).
-pub fn check_text(text: &[u8]) -> Done {
-    let Some(at) = text.iter().skip(8).position(|c| !matches!(c, b' '..=b'~')) else {
-        return Ok(());
-    };
-    let at = at + 8;
-    // C takes the bytes as numbers with a sign.
-    let value = text[at] as i8 as i32;
-    let what = match value {
-        9 => " (TAB char.)",
-        10 => " (Line Feed char.)",
-        11 => " (Vertical Tab)",
-        12 => " (Form Feed char.)",
-        13 => " (Carriage Return)",
-        27 => " (Escape char.)",
-        127 => " (Delete char.)",
-        _ => "",
-    };
-    push_line(format!(
-        "Character {} in this keyword is illegal. Hex Value = {value:X}{what}",
-        at + 1
-    ));
-    fail_line(status::BAD_KEYCHAR, text)
 }
 
 /// Read the header of the HDU number `index`, counted from 0, which starts at `start`.
@@ -503,13 +478,6 @@ fn has_groups(cards: &[Card]) -> bool {
     value.is_some_and(|(value, _)| cards::logical(&value).unwrap_or(false))
 }
 
-/// The integer that a text begins with, or the one closest to it that there is (`strtol`).
-pub fn whole_part(text: &[u8]) -> i64 {
-    let (negative, size, _) = cards::leading_integer(text);
-    let limit = if negative { i64::MIN } else { i64::MAX };
-    size.and_then(|size| cards::signed(negative, size)).unwrap_or(limit)
-}
-
 /// Read a number that is not negative from the card number `index`, which has to have this name (`ffgtkn`). With an
 /// error comes the number that was there.
 fn size(cards: &mut Cards, index: usize, name: &str, function: &str) -> Result<i64, (Fail, i64)> {
@@ -526,7 +494,7 @@ fn size(cards: &mut Cards, index: usize, name: &str, function: &str) -> Result<i
         match read(&entry.value) {
             Ok(number @ 0..) => return Ok(number),
             Ok(number) => (status::NOT_POS_INT, number),
-            Err(_) => (status::NOT_POS_INT, whole_part(&entry.value)),
+            Err(_) => (status::NOT_POS_INT, cards::whole_part(&entry.value)),
         }
     };
     unexpected(
@@ -808,7 +776,7 @@ fn column_keyword(entry: &Entry, hdu: &mut Hdu) -> Done {
                 return Ok(());
             }
             if let Some(open) = value.iter().position(|&c| c == b'(') {
-                let width = whole_part(&value[open + 1..]);
+                let width = cards::whole_part(&value[open + 1..]);
                 if column.trepeat == 1 || column.trepeat >= width {
                     column.twidth = width;
                 }

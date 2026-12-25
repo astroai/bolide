@@ -225,10 +225,6 @@ fn illegal<T>(status: i32, what: &str, tform: &[u8], end: &str) -> Done<T> {
 
 /// What C's `%ld` reads: the integer at the start, or the closest one that 8 bytes can hold.
 fn leading_integer(text: &[u8]) -> Option<i64> {
-    let (negative, size, after) = cards::leading_integer(text);
-    if after.len() == text.len() {
-        return None;
-    }
-    let limit = if negative { i64::MIN } else { i64::MAX };
-    Some(size.and_then(|size| cards::signed(negative, size)).unwrap_or(limit))
+    let (.., after) = cards::leading_integer(text);
+    (after.len() < text.len()).then(|| cards::whole_part(text))
 }

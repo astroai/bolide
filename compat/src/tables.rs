@@ -402,11 +402,12 @@ pub fn insert_rows(file: &mut File, after: i64, count: i64) -> Done {
     let new_rows = rows.checked_add(count).ok_or(Fail(status::BAD_ROW_NUM))?;
     check(file)?;
     let (at, bytes) = (row * after, row.checked_mul(count).ok_or(Fail(status::BAD_ROW_NUM))?);
-    make_room(file, bytes)?;
+    let layout = &file.layout;
+    let (start, end) = (layout.datastart, layout.heapstart.saturating_add(layout.heapsize));
+    let missing = bytes.saturating_sub(whole_records(end) - end);
+    file.insert_blocks(whole_records(missing.max(0)) / RECORD, Insert::Data)?;
     if bytes > 0 {
-        let layout = &file.layout;
-        let end = layout.heapstart.saturating_add(layout.heapsize);
-        file.shift(layout.datastart.saturating_add(at), end.saturating_sub(at), bytes)?;
+        file.shift(start.saturating_add(at), end.saturating_sub(at), bytes)?;
     }
     move_heap(file, bytes);
     set_rows(file, new_rows)?;
@@ -469,14 +470,6 @@ pub fn check_heap(file: &File) -> Done {
     Ok(())
 }
 
-/// Make room for so many more bytes in the data.
-fn make_room(file: &mut File, bytes: i64) -> Done {
-    let layout = &file.layout;
-    let end = layout.heapstart.saturating_add(layout.heapsize);
-    let missing = bytes.saturating_sub(whole_records(end) - end);
-    file.insert_blocks(whole_records(missing.max(0)) / RECORD, Insert::Data)
-}
-
 /// The heap starts so many bytes further back now. THEAP says that too, if it is there.
 fn move_heap(file: &mut File, bytes: i64) {
     let start = file.layout.heapstart.saturating_add(bytes);
@@ -487,75 +480,6 @@ fn move_heap(file: &mut File, bytes: i64) {
 fn set_rows(file: &mut File, rows: i64) -> Done {
     file.layout.numrows = rows;
     file.change_key(b"NAXIS2", Value::Integer(rows), None)
-}
-
-// ---- columns that come and go ----
-
-/// Insert a column before the one with the number `number`, or behind the last one if there is none (`fficol`).
-pub fn insert_column(file: &mut File, number: c_int, name: &[u8], format: &[u8]) -> Done {
-    file.define()?;
-    let is_ascii = file.layout.hdutype == ASCII_TBL;
-    if file.layout.hdutype == IMAGE_HDU {
-        let message = "Can only add columns to TABLE or BINTABLE extension (fficls)";
-        return fail(status::NOT_TABLE, message);
-    } else if number < 1 {
-        return Err(Fail(status::BAD_COL_NUM));
-    } else if format.len() > cards::LONGEST_VALUE {
-        return fail(status::BAD_TFORM, "Column format string too long (fficls)");
-    }
-    check(file)?;
-    let count = file.columns.len();
-    if count >= MOST_COLUMNS {
-        return Err(Fail(status::BAD_TFIELDS));
-    }
-    let index = (number as usize - 1).min(count);
-    let format = format.to_ascii_uppercase();
-    let width = if is_ascii {
-        formats::ascii(&format)?.width + 1
-    } else {
-        bytes(&format)?
-    };
-    let layout = &file.layout;
-    let row = layout.rowlength;
-    let at = file.columns.get(index).map_or(row, |column| column.tbcol);
-    if !(0..=row).contains(&at) {
-        return Err(Fail(status::BAD_TBCOL));
-    }
-    let new_row = row.checked_add(width);
-    let end = new_row.and_then(|row| row.checked_mul(layout.numrows)?.checked_add(layout.datastart));
-    let (Some(new_row), Some(_)) = (new_row, end) else {
-        return Err(Fail(status::BAD_ROW_WIDTH));
-    };
-    let bytes = width * layout.numrows;
-
-    make_room(file, bytes)?;
-    let layout = &file.layout;
-    if layout.heapsize > 0 {
-        let heap = layout.datastart.saturating_add(layout.heapstart);
-        file.shift(heap, layout.heapsize, bytes)?;
-    }
-    move_heap(file, bytes);
-    widen_rows(file, at, width)?;
-
-    move_starts(file, at, width)?;
-    file.change_key(b"TFIELDS", Value::Integer(count as i64 + 1), None)?;
-    file.change_key(b"NAXIS1", Value::Integer(new_row), None)?;
-    if index < count {
-        renumber(file, index + 1, count, 1)?;
-    }
-    let number = index + 1;
-    put(file, &format!("TTYPE{number}"), Value::Text(name), "label for field")?;
-    let comment = "format of field";
-    if is_ascii {
-        put(file, &format!("TFORM{number}"), Value::Text(&format), comment)?;
-        // A blank comes between the columns: behind the new one, or before it when it is the last.
-        let start = if index == count { at + 2 } else { at + 1 };
-        let comment = "beginning column of field";
-        put(file, &format!("TBCOL{number}"), Value::Integer(start), comment)?;
-    } else {
-        put_format(file, number, &format, comment)?;
-    }
-    file.redefine()
 }
 
 /// Delete a column (`ffdcol`). What it has in the heap stays there.
@@ -599,52 +523,11 @@ pub fn delete_column(file: &mut File, number: c_int) -> Done {
     }
     file.remove_blocks(blocks)?;
     move_heap(file, -bytes);
-    move_starts(file, at, -width)?;
+    move_starts(file, at, width)?;
     file.change_key(b"TFIELDS", Value::Integer(count as i64 - 1), None)?;
     file.change_key(b"NAXIS1", Value::Integer(row), None)?;
-    renumber(file, index + 1, count, -1)?;
+    renumber(file, index + 1, count)?;
     file.redefine()
-}
-
-/// Insert `width` bytes into every row, `at` bytes behind its start (`ffcins`).
-fn widen_rows(file: &mut File, at: i64, width: i64) -> Done {
-    let (start, row, rows) = (file.layout.datastart, file.layout.rowlength, file.layout.numrows);
-    let new = row + width;
-    let fill = file.fill();
-    if width == 0 {
-        return Ok(());
-    }
-    // The last rows first, so that none is overwritten before it was read.
-    let at_once = CHUNK / new;
-    let mut left = rows;
-    if at_once == 0 {
-        while left > 0 {
-            left -= 1;
-            let (from, to) = (start + left * row, start + left * new);
-            file.move_bytes(from + at, row - at, to - from + width)?;
-            file.move_bytes(from, at, to - from)?;
-            file.put_fill(to + at, width, fill)?;
-        }
-        return Ok(());
-    }
-    let (before, new_size) = (at as usize, new as usize);
-    let mut old_rows = Vec::new();
-    let mut new_rows = Vec::new();
-    while left > 0 {
-        let count = left.min(at_once);
-        left -= count;
-        old_rows.resize((count * row) as usize, 0);
-        new_rows.resize((count * new) as usize, 0);
-        file.read_at((start + left * row) as u64, &mut old_rows)?;
-        for (index, out) in new_rows.chunks_exact_mut(new_size).enumerate() {
-            let (head, tail) = old_rows[index * row as usize..][..row as usize].split_at(before);
-            out[..before].copy_from_slice(head);
-            out[before..new_size - tail.len()].fill(fill);
-            out[new_size - tail.len()..].copy_from_slice(tail);
-        }
-        file.write_at((start + left * new) as u64, &new_rows)?;
-    }
-    Ok(())
 }
 
 /// Remove `width` bytes from every row, `at` bytes behind its start (`ffcdel`).
@@ -682,7 +565,7 @@ fn narrow_rows(file: &mut File, at: i64, width: i64) -> Done {
     Ok(())
 }
 
-/// Columns of an ASCII table that start behind `at` start so many bytes further back now.
+/// Columns of an ASCII table that start behind `at` start so many bytes further to the front now.
 fn move_starts(file: &mut File, at: i64, bytes: i64) -> Done {
     if file.layout.hdutype != ASCII_TBL {
         return Ok(());
@@ -691,7 +574,7 @@ fn move_starts(file: &mut File, at: i64, bytes: i64) -> Done {
         let name = format!("TBCOL{number}").into_bytes();
         let start = file.header.integer(&name)?;
         if start > at {
-            file.change_key(&name, Value::Integer(start.saturating_add(bytes)), None)?;
+            file.change_key(&name, Value::Integer(start.saturating_sub(bytes)), None)?;
         }
     }
     Ok(())
@@ -703,9 +586,9 @@ const NUMBERED: [&[u8]; 19] = [
     b"TDMAX", b"TCTYP", b"TCRPX", b"TCRVL", b"TCDLT", b"TCROT", b"TCUNI", b"TDIM",
 ];
 
-/// Add `by` to the numbers in keywords of columns, from the number `first` to `last` (`ffkshf`). If that is less than
-/// 0, the keywords with the number `first` go away.
-fn renumber(file: &mut File, first: usize, last: usize, by: i64) -> Done {
+/// Remove the keywords of the column `gone`. Those of the columns behind it, of which the last one has the number
+/// `last`, get a number that is one less (`ffkshf`).
+fn renumber(file: &mut File, gone: usize, last: usize) -> Done {
     // The first 8 cards are those that every table begins with.
     let mut at = 8;
     while let Some(card) = file.cards().get(at) {
@@ -716,13 +599,13 @@ fn renumber(file: &mut File, first: usize, last: usize, by: i64) -> Done {
             at += 1;
             continue;
         };
-        if by < 0 && number == first as i64 {
+        if number == gone as i64 {
             file.remove(at)?;
             continue;
         }
-        if (first as i64..=last as i64).contains(&number) {
+        if (gone as i64..=last as i64).contains(&number) {
             let mut card = *card;
-            let name = [root, (number + by).to_string().as_bytes()].concat();
+            let name = [root, (number - 1).to_string().as_bytes()].concat();
             card[..8].fill(b' ');
             card[..name.len()].copy_from_slice(&name);
             file.replace(at, &card)?;

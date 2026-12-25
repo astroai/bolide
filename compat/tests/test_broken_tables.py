@@ -110,7 +110,7 @@ def test_reading(tmp_path, name):
 
 
 @pytest.mark.parametrize("name", ["NAXIS1", "NAXIS2", "PCOUNT", "TFIELDS"])
-@pytest.mark.parametrize("change", [("ffirow", 1, 2), ("ffdrow", 1, 2), ("fficol", 2, "new", "I5"), ("ffdcol", 1)])
+@pytest.mark.parametrize("change", [("ffirow", 1, 2), ("ffdrow", 1, 2), ("ffdcol", 1)])
 def test_numbers_without_a_value(tmp_path, name, change):
     """A table can be read when the header does not say these numbers, but not always changed."""
     content = image(3) + ascii_table()
@@ -118,7 +118,7 @@ def test_numbers_without_a_value(tmp_path, name, change):
     content = content[:at] + f"{name:8}=".ljust(80).encode() + content[at + 80 :]
     with Both(tmp_path, content, messages=False) as both:
         both.ffmahd(2, None)
-        if name == "NAXIS1" and change[0] in {"fficol", "ffdcol"}:
+        if name == "NAXIS1" and change[0] == "ffdcol":
             return  # Both refuse, with different statuses.
         getattr(both, change[0])(*change[1:])
 
@@ -144,17 +144,6 @@ class Changed:
     def close(self):
         assert self.ffclos() == 0
         return self.path.read_bytes()
-
-
-def test_sizes_that_nothing_can_have(tmp_path):
-    """Columns so wide that no number can count their bytes."""
-    for content, format in [
-        (binary(0, b"", 0), "9223372036854775807J"),
-        (image(3) + ascii_table(0), "A9223372036854775807"),
-    ]:
-        table = Changed(tmp_path / "file.fits", content)
-        assert table.fficol(9, b"new", format.encode()) == 241
-        assert table.close() == content
 
 
 def test_a_number_in_a_field_of_a_terabyte(tmp_path):
@@ -235,10 +224,7 @@ def test_anything(tmp_path, seed):
                 call.ffirow(handle, row, width, byref(status))
             case 9:
                 call.ffdrow(handle, row, count, byref(status))
-            case 10:
-                form = dice.choice([b"J", b"PE", b"0A", b"E12.3", b"I5", b"9223372036854775807J"])
-                call.fficol(handle, column, b"new", form, byref(status))
-            case 11:
+            case 10 | 11:
                 call.ffdcol(handle, column, byref(status))
     call.ffclos(handle, byref(c_int(0)))
     call.ffcmsg()

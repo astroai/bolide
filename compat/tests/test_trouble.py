@@ -212,7 +212,7 @@ def test_two_handles_on_a_new_file(tmp_path):
     both.ffprec("KEY     = 1")
     both.call("ffclos")
     both.handles = first[:]
-    both.ffgcrd("KEY", Text(81))
+    both.ffgkey("KEY", Text(71), Text(73))
     both.close()
 
 

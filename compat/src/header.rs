@@ -100,7 +100,7 @@ impl Header {
         (from..self.cards.len()).find(|&index| wanted.is(self, index))
     }
 
-    /// Find the next card with this name, as `ffgcrd` does: from the next card in line to the end, and then from the
+    /// Find the next card with this name, as `ffgkey` does: from the next card in line to the end, and then from the
     /// first one on, unless there are wildcards. The one behind it is then the next in line.
     pub fn search(&mut self, name: &[u8]) -> Done<usize> {
         let wanted = Wanted::new(name);

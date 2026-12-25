@@ -47,11 +47,12 @@ function goes away.
   right after it was created: all at once, or whole rows of tiles, one band behind the other. CFITSIO can also change
   parts of tiles, for which it has to unpack and pack them again.
 - What cannot be compressed fails when the image is created, before anything is written.
-- Tables: a table whose rows are cut off, or whose heap starts within its rows, gets no new rows and columns, and loses
-  none (an error comes before any change). CFITSIO clears bytes of such a heap's rows whenever it closes the table, as if
-  the data ended with the heap. In the heap, a new array takes the place of the old one only when both are
+- Tables: a table whose rows are cut off, or whose heap starts within its rows, gets no new rows, and loses neither rows
+  nor columns (an error comes before any change). CFITSIO clears bytes of such a heap's rows whenever it closes the
+  table, as if the data ended with the heap. In the heap, a new array takes the place of the old one only when both are
   inside of the heap, and arrays that share bytes stay as they are. When a row is appended to a table whose heap is
   empty, THEAP follows.
+- `ffgerr` knows the statuses that this library returns, and no others.
 - Columns with the codes S, U and V (signed bytes, and unsigned numbers of 16 and 32 bits) can be written. CFITSIO knows
   the codes, but not what to do with them.
 - Numbers of a wrong type are refused before the table grows for them, and there is no limit of 28,799 bytes for a text.

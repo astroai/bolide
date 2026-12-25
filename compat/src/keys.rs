@@ -116,7 +116,7 @@ impl File {
         self.append(&cards::make(name, &value, comment.unwrap_or_default())?)
     }
 
-    /// Insert a keyword before the next one, which stays the next one (`ffikyj` and others).
+    /// Insert a keyword before the next one, which stays the next one.
     pub fn insert_key(&mut self, name: &[u8], value: Value, comment: Option<&[u8]>) -> Done {
         let value = value.text("complex key value too long (ffikym)")?;
         self.insert_next(&cards::make(name, &value, comment.unwrap_or_default())?)

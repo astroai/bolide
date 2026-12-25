@@ -193,7 +193,7 @@ def test_changes(tmp_path, seed):
     """Rows, columns and values come and go in a table with others behind it, or behind which there is nothing."""
     dice = random.Random(seed)
     kind = ASCII if seed % 4 == 3 else BINARY
-    forms = [dice.choice(FORMS[kind]) for _ in range(dice.randint(1, 6))]
+    forms = [dice.choice(FORMS[kind]) for _ in range(dice.randint(1, 9))]
     with Both(tmp_path) as both:
         both.create()
         filled(both, forms, dice.choice([1, 5, 400]), kind)
@@ -209,7 +209,7 @@ def test_changes(tmp_path, seed):
             filled(both, ["J", "PE"], 3)
             filled(both, ["I5"], 30, ASCII)
         both.ffmahd(2, None)
-        for step in range(50):
+        for _ in range(50):
             [rows] = both.ffgnrw(Out(c_long))
             [columns] = both.ffgncl(Out(c_int))
             row, column = dice.randint(1, max(rows, 1)), dice.randint(1, max(columns, 1))
@@ -218,8 +218,6 @@ def test_changes(tmp_path, seed):
                 both.ffirow(dice.randint(0, rows), dice.choice([1, 2, 7, 300]))
             elif action <= 3 and rows:
                 both.ffdrow(row, dice.randint(1, max(1, min(rows - row + 1, dice.choice([1, 3, 1000])))))
-            elif action == 4 and columns < 9:
-                both.fficol(dice.randint(1, columns + 2), f"new{step}", dice.choice(FORMS[kind]))
             elif action == 5 and columns > 1:
                 both.ffdcol(column)
             elif action == 6:
@@ -234,7 +232,7 @@ def test_changes(tmp_path, seed):
                 write_any(both, code, column, row, dice)
             if both.status and action <= 5:
                 return  # because CFITSIO has changed half of what it wanted to
-            if action <= 1 or action == 4 or action > 8:
+            if action <= 1 or action > 8:
                 # CFITSIO visits all HDUs when it inserts more than one block, and reads this header again.
                 both.ffthdu(Out(c_int))
             both.members()
@@ -278,8 +276,6 @@ def test_changes_that_cannot_be(tmp_path):
                 both.ffirow(after, count)
             for first, count in [(0, 1), (5, 1), (1, 5), (4, 2), (1, -1), (1, 0)]:
                 both.ffdrow(first, count)
-            for column, form in [(0, "I5"), (1, "J"), (1, ""), (1, "I" * 80)]:
-                both.fficol(column, "name", form)
             for column in 0, 3:
                 both.ffdcol(column)
             both.members()

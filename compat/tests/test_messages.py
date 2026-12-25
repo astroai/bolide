@@ -1,6 +1,8 @@
 """The stack of messages."""
 
-from both import Both, Text
+import re
+
+from both import HERE, Both, Text
 
 
 def test_the_stack_drops_the_oldest_message_and_cuts_long_ones():
@@ -23,7 +25,10 @@ def test_a_mark_protects_older_messages():
 
 
 def test_the_text_of_every_status():
+    """Those that the library returns are in its header. It knows no others."""
+    header = (HERE.parent / "include" / "fitsio.h").read_text().partition("The status codes")[2]
+    codes = re.findall(r"^#define [A-Z_0-9]+ +(-?\d+)", header, re.M)
+    assert len(codes) > 70
     both = Both()
-    for status in range(-200, 1100):
-        if status != 117:  # CFITSIO's text is longer than the room for it
-            both.ffgerr(status, Text(31))
+    for status in [0, 1, 2, -1000, *map(int, codes)]:
+        both.ffgerr(status, Text(31))

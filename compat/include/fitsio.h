@@ -9,15 +9,8 @@
 #include <limits.h>
 #include <stddef.h>
 
-#define CFITSIO_MAJOR 4
-#define CFITSIO_MINOR 7
-#define CFITSIO_MICRO 0
-#define CFITSIO_SONAME 10
-
 typedef long long LONGLONG;
 typedef unsigned long long ULONGLONG;
-#define LONGLONG_MAX LLONG_MAX
-#define LONGLONG_MIN LLONG_MIN
 
 #define FLEN_FILENAME 1025 /* max length of a filename  */
 #define FLEN_KEYWORD   75  /* max length of a keyword (HIERARCH convention) */
@@ -69,10 +62,6 @@ typedef unsigned long long ULONGLONG;
 #define READONLY  0    /* options when opening a file */
 #define READWRITE 1
 
-/* adopt a hopefully obscure number to use as a null value flag */
-#define FLOATNULLVALUE -9.11912E-36F
-#define DOUBLENULLVALUE -9.1191291391491E-36
-
 /* compression algorithm codes */
 #define NO_DITHER -1
 #define SUBTRACTIVE_DITHER_1 1
@@ -85,14 +74,6 @@ typedef unsigned long long ULONGLONG;
 #define HCOMPRESS_1 41
 #define BZIP2_1     51  /* not publicly supported; only for test purposes */
 #define NOCOMPRESS  -1
-
-#ifndef TRUE
-#define TRUE 1
-#endif
-
-#ifndef FALSE
-#define FALSE 0
-#endif
 
 #define CASESEN   1   /* do case-sensitive string match */
 #define CASEINSEN 0   /* do case-insensitive string match */
@@ -153,48 +134,21 @@ typedef struct {
     FITSfile *Fptr;
 } fitsfile;
 
-/* error status codes */
+/* The status codes that the library returns. */
 
-#define CREATE_DISK_FILE -106 /* create disk file, without extended filename syntax */
-#define OPEN_DISK_FILE   -105 /* open disk file, without extended filename syntax */
-#define USE_MEM_BUFF     -101  /* use memory buffer when opening file */
 #define OVERFLOW_ERR      -11  /* overflow during datatype conversion */
-#define PREPEND_PRIMARY    -9  /* used in ffiimg to insert new primary array */
-#define SAME_FILE         101  /* input and output files are the same */
-#define TOO_MANY_FILES    103  /* tried to open too many FITS files */
 #define FILE_NOT_OPENED   104  /* could not open the named file */
 #define FILE_NOT_CREATED  105  /* could not create the named file */
 #define WRITE_ERROR       106  /* error writing to FITS file */
 #define END_OF_FILE       107  /* tried to move past end of file */
 #define READ_ERROR        108  /* error reading from FITS file */
 #define FILE_NOT_CLOSED   110  /* could not close the file */
-#define ARRAY_TOO_BIG     111  /* array dimensions exceed internal limit */
 #define READONLY_FILE     112  /* Cannot write to readonly file */
 #define MEMORY_ALLOCATION 113  /* Could not allocate memory */
-#define BAD_FILEPTR       114  /* invalid fitsfile pointer */
 #define NULL_INPUT_PTR    115  /* NULL input pointer to routine */
-#define SEEK_ERROR        116  /* error seeking position in file */
-#define BAD_NETTIMEOUT    117  /* bad value for file download timeout setting */
+#define NO_MATCHING_DRIVER 124 /* matching driver is not registered */
+#define URL_PARSE_ERROR   125  /* failed to parse input file URL */
 
-#define BAD_URL_PREFIX    121  /* invalid URL prefix on file name */
-#define TOO_MANY_DRIVERS  122  /* tried to register too many IO drivers */
-#define DRIVER_INIT_FAILED 123  /* driver initialization failed */
-#define NO_MATCHING_DRIVER 124  /* matching driver is not registered */
-#define URL_PARSE_ERROR    125  /* failed to parse input file URL */
-#define RANGE_PARSE_ERROR  126  /* failed to parse input file URL */
-
-#define SHARED_ERRBASE  (150)
-#define SHARED_BADARG   (SHARED_ERRBASE + 1)
-#define SHARED_NULPTR   (SHARED_ERRBASE + 2)
-#define SHARED_TABFULL  (SHARED_ERRBASE + 3)
-#define SHARED_NOTINIT  (SHARED_ERRBASE + 4)
-#define SHARED_IPCERR   (SHARED_ERRBASE + 5)
-#define SHARED_NOMEM    (SHARED_ERRBASE + 6)
-#define SHARED_AGAIN    (SHARED_ERRBASE + 7)
-#define SHARED_NOFILE   (SHARED_ERRBASE + 8)
-#define SHARED_NORESIZE (SHARED_ERRBASE + 9)
-
-#define HEADER_NOT_EMPTY  201  /* header already contains keywords */
 #define KEY_NO_EXIST      202  /* keyword not found in header */
 #define KEY_OUT_BOUNDS    203  /* keyword record number is out of bounds */
 #define VALUE_UNDEFINED   204  /* keyword value field is blank */
@@ -210,7 +164,6 @@ typedef struct {
 #define BAD_PCOUNT        214  /* illegal PCOUNT keyword value */
 #define BAD_GCOUNT        215  /* illegal GCOUNT keyword value */
 #define BAD_TFIELDS       216  /* illegal TFIELDS keyword value */
-#define NEG_WIDTH         217  /* negative table row size */
 #define NEG_ROWS          218  /* negative number of rows in table */
 #define COL_NOT_FOUND     219  /* column with this name not found in table */
 #define BAD_SIMPLE        220  /* illegal value of SIMPLE keyword  */
@@ -219,8 +172,6 @@ typedef struct {
 #define NO_NAXIS          223  /* Third keyword not NAXIS */
 #define NO_NAXES          224  /* Couldn't find all the NAXISn keywords */
 #define NO_XTENSION       225  /* HDU doesn't start with XTENSION keyword */
-#define NOT_ATABLE        226  /* the CHDU is not an ASCII table extension */
-#define NOT_BTABLE        227  /* the CHDU is not a binary table extension */
 #define NO_PCOUNT         228  /* couldn't find PCOUNT keyword */
 #define NO_GCOUNT         229  /* couldn't find GCOUNT keyword */
 #define NO_TFIELDS        230  /* couldn't find TFIELDS keyword */
@@ -232,14 +183,9 @@ typedef struct {
 #define COL_TOO_WIDE      236  /* column is too wide to fit in table */
 #define COL_NOT_UNIQUE    237  /* more than 1 column name matches template */
 #define BAD_ROW_WIDTH     241  /* sum of column widths not = NAXIS1 */
-#define UNKNOWN_EXT       251  /* unrecognizable FITS extension type */
 #define UNKNOWN_REC       252  /* unrecognizable FITS record */
-#define END_JUNK          253  /* END keyword is not blank */
-#define BAD_HEADER_FILL   254  /* Header fill area not blank */
-#define BAD_DATA_FILL     255  /* Data fill area not blank or zero */
 #define BAD_TFORM         261  /* illegal TFORM format code */
 #define BAD_TFORM_DTYPE   262  /* unrecognizable TFORM datatype code */
-#define BAD_TDIM          263  /* illegal TDIMn keyword value */
 #define BAD_HEAP_PTR      264  /* invalid BINTABLE heap address */
 
 #define BAD_HDU_NUM       301  /* HDU number < 1 or > MAXHDU */
@@ -257,21 +203,8 @@ typedef struct {
 #define BAD_DIMEN         320  /* illegal number of dimensions in array */
 #define BAD_PIX_NUM       321  /* first pixel number greater than last pixel */
 #define ZERO_SCALE        322  /* illegal BSCALE or TSCALn keyword = 0 */
-#define NEG_AXIS          323  /* illegal axis length < 1 */
+#define BAD_OPTION        347  /* illegal option */
 
-#define NOT_GROUP_TABLE         340
-#define HDU_ALREADY_MEMBER      341
-#define MEMBER_NOT_FOUND        342
-#define GROUP_NOT_FOUND         343
-#define BAD_GROUP_ID            344
-#define TOO_MANY_HDUS_TRACKED   345
-#define HDU_ALREADY_TRACKED     346
-#define BAD_OPTION              347
-#define IDENTICAL_POINTERS      348
-#define BAD_GROUP_ATTACH        349
-#define BAD_GROUP_DETACH        350
-
-#define BAD_I2C           401  /* bad int to formatted string conversion */
 #define BAD_F2C           402  /* bad float to formatted string conversion */
 #define BAD_INTKEY        403  /* can't interprete keyword value as integer */
 #define BAD_LOGICALKEY    404  /* can't interprete keyword value as logical */
@@ -281,31 +214,9 @@ typedef struct {
 #define BAD_C2F           408  /* bad formatted string to float conversion */
 #define BAD_C2D           409  /* bad formatted string to double conversion */
 #define BAD_DATATYPE      410  /* bad keyword datatype code */
-#define BAD_DECIM         411  /* bad number of decimal places specified */
 #define NUM_OVERFLOW      412  /* overflow during datatype conversion */
-
-# define DATA_COMPRESSION_ERR 413  /* error in imcompress routines */
-# define DATA_DECOMPRESSION_ERR 414 /* error in imcompress routines */
-# define NO_COMPRESSED_TILE  415 /* compressed tile doesn't exist */
-
-#define BAD_DATE          420  /* error in date or time conversion */
-
-#define PARSE_SYNTAX_ERR  431  /* syntax error in parser expression */
-#define PARSE_BAD_TYPE    432  /* expression did not evaluate to desired type */
-#define PARSE_LRG_VECTOR  433  /* vector result too large to return in array */
-#define PARSE_NO_OUTPUT   434  /* data parser failed not sent an out column */
-#define PARSE_BAD_COL     435  /* bad data encounter while parsing column */
-#define PARSE_BAD_OUTPUT  436  /* Output file not of proper type          */
-
-#define ANGLE_TOO_BIG     501  /* celestial angle too large for projection */
-#define BAD_WCS_VAL       502  /* bad celestial coordinate or pixel value */
-#define WCS_ERROR         503  /* error in celestial coordinate calculation */
-#define BAD_WCS_PROJ      504  /* unsupported type of celestial projection */
-#define NO_WCS_KEY        505  /* celestial coordinate keywords not found */
-#define APPROX_WCS_KEY    506  /* approximate WCS keywords were calculated */
-
-#define NO_CLOSE_ERROR    999  /* special value used internally to switch off */
-                               /* the error message from ffclos and ffchdu */
+#define DATA_COMPRESSION_ERR 413  /* error in imcompress routines */
+#define DATA_DECOMPRESSION_ERR 414 /* error in imcompress routines */
 
 /* ---- functions, first under their short names ---- */
 
@@ -353,7 +264,6 @@ typedef struct {
 #define ffasfm bolide_ffasfm
 #define ffghsp bolide_ffghsp
 #define ffgrec bolide_ffgrec
-#define ffgcrd bolide_ffgcrd
 #define ffgkey bolide_ffgkey
 #define ffgky bolide_ffgky
 #define ffgkys bolide_ffgkys
@@ -375,7 +285,6 @@ typedef struct {
 #define ffphis bolide_ffphis
 #define ffmkyj bolide_ffmkyj
 #define ffmkys bolide_ffmkys
-#define ffikyj bolide_ffikyj
 #define ffdkey bolide_ffdkey
 #define ffgidt bolide_ffgidt
 #define ffgidm bolide_ffgidm
@@ -407,7 +316,6 @@ typedef struct {
 #define ffpclu bolide_ffpclu
 #define ffirow bolide_ffirow
 #define ffdrow bolide_ffdrow
-#define fficol bolide_fficol
 #define ffdcol bolide_ffdcol
 #define fffstri2 bolide_fffstri2
 #define fffstrint bolide_fffstrint
@@ -476,7 +384,6 @@ int ffasfm(char *tform, int *datacode, long *width, int *decim, int *status);
 /* Reading headers. */
 int ffghsp(fitsfile *fptr, int *nexist, int *nmore, int *status);
 int ffgrec(fitsfile *fptr, int nrec, char *card, int *status);
-int ffgcrd(fitsfile *fptr, const char *keyname, char *card, int *status);
 int ffgkey(fitsfile *fptr, const char *keyname, char *keyval, char *comm, int *status);
 int ffgky(fitsfile *fptr, int datatype, const char *keyname, void *value, char *comm, int *status);
 int ffgkys(fitsfile *fptr, const char *keyname, char *value, char *comm, int *status);
@@ -500,7 +407,6 @@ int ffpcom(fitsfile *fptr, const char *comm, int *status);
 int ffphis(fitsfile *fptr, const char *history, int *status);
 int ffmkyj(fitsfile *fptr, const char *keyname, LONGLONG value, const char *comm, int *status);
 int ffmkys(fitsfile *fptr, const char *keyname, const char *value, const char *comm, int *status);
-int ffikyj(fitsfile *fptr, const char *keyname, LONGLONG value, const char *comm, int *status);
 int ffdkey(fitsfile *fptr, const char *keyname, int *status);
 
 /* Images. */
@@ -548,7 +454,6 @@ int ffpcn(fitsfile *fptr, int datatype, int colnum, LONGLONG firstrow, LONGLONG 
 int ffpclu(fitsfile *fptr, int colnum, LONGLONG firstrow, LONGLONG firstelem, LONGLONG nelem, int *status);
 int ffirow(fitsfile *fptr, LONGLONG firstrow, LONGLONG nrows, int *status);
 int ffdrow(fitsfile *fptr, LONGLONG firstrow, LONGLONG nrows, int *status);
-int fficol(fitsfile *fptr, int numcol, char *ttype, char *tform, int *status);
 int ffdcol(fitsfile *fptr, int numcol, int *status);
 
 /* Numbers. */
@@ -601,7 +506,6 @@ int ffupck(fitsfile *fptr, int *status);
 #define fits_write_key_dblcmp ffpkym
 #define fits_get_hdrspace ffghsp
 #define fits_read_record ffgrec
-#define fits_read_card ffgcrd
 #define fits_read_keyn ffgkyn
 #define fits_read_key ffgky
 #define fits_read_keyword ffgkey
@@ -616,7 +520,6 @@ int ffupck(fitsfile *fptr, int *status);
 #define fits_update_key_dblcmp ffukym
 #define fits_modify_key_str ffmkys
 #define fits_modify_key_lng ffmkyj
-#define fits_insert_key_lng ffikyj
 #define fits_delete_key ffdkey
 #define fits_get_hdu_num ffghdn
 #define fits_get_hdu_type ffghdt
@@ -651,7 +554,6 @@ int ffupck(fitsfile *fptr, int *status);
 #define fits_write_tblbytes ffptbb
 #define fits_insert_rows ffirow
 #define fits_delete_rows ffdrow
-#define fits_insert_col fficol
 #define fits_delete_col ffdcol
 
 #endif

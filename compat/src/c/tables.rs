@@ -404,24 +404,6 @@ pub unsafe extern "C" fn bolide_ffdrow(handle: *mut Handle, first: i64, count: i
 }
 
 /// # Safety
-/// See [`with`], and `name` and `format` are C strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_fficol(
-    handle: *mut Handle,
-    column: c_int,
-    name: *const c_char,
-    format: *const c_char,
-    status: &mut c_int,
-) -> c_int {
-    // SAFETY: the caller says so.
-    unsafe {
-        with(handle, status, |file| {
-            tables::insert_column(file, column, take(name), take(format))
-        })
-    }
-}
-
-/// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_ffdcol(handle: *mut Handle, column: c_int, status: &mut c_int) -> c_int {

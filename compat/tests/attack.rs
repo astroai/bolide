@@ -57,7 +57,7 @@ functions! {
     fftscl(c_int, c_double, c_double); ffgtbb(i64, i64, i64, *mut c_uchar); ffptbb(i64, i64, i64, *const c_uchar);
     ffgdessll(c_int, i64, i64, Long, Long); ffpcl(c_int, c_int, i64, i64, i64, *const c_void);
     ffpcn(c_int, c_int, i64, i64, i64, *const c_void, *const c_void); ffpclu(c_int, i64, i64, i64);
-    ffirow(i64, i64); ffdrow(i64, i64); fficol(c_int, Str, Str); ffdcol(c_int);
+    ffirow(i64, i64); ffdrow(i64, i64); ffdcol(c_int);
     ffcsum(i64, *mut c_ulong); ffpcks(); ffupck();
 }
 unsafe extern "C" {
@@ -357,7 +357,7 @@ fn step(random: &mut Random, file: *mut c_void, room: &mut [u64]) -> c_int {
         eprintln!("  number {number} column {column} code {code} count {count} rows {rows} row {row} first {first}");
         eprintln!("  name {name:?} text {text:?}");
     }
-    match random.below(76) {
+    match random.below(75) {
         0 if random.once_in(3) => {
             let starts = [0, 2880, 2880 * random.below(9) as i64, number];
             call!(file, fits_set_hdu_starts(starts.as_ptr(), random.below(5) as c_int))
@@ -584,13 +584,12 @@ fn step(random: &mut Random, file: *mut c_void, room: &mut [u64]) -> c_int {
                 random.pick(&[1, 2, rows, number])
             )
         ),
-        71 => call!(file, fficol(column, name.as_ptr(), random.format().as_ptr())),
-        72 => call!(file, ffdcol(column)),
-        73 => {
+        71 => call!(file, ffdcol(column)),
+        72 => {
             call!(file, ffflnm(Text::<1025>::new().room()));
             call!(file, ffurlt(Text::<20>::new().room()))
         }
-        74 => {
+        73 => {
             let memory = unsafe { fits_get_memory(file, &mut x) };
             assert_eq!(memory.is_null(), x == 0);
             0

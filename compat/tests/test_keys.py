@@ -112,7 +112,7 @@ def change(both, chance):
         case 10:
             chance.choice([both.ffpcom, both.ffphis])(some_text(chance))
         case 11:
-            chance.choice([both.ffmkyj, both.ffikyj])(name, chance.randrange(-(2**63), 2**63), comment)
+            both.ffmkyj(name, chance.randrange(-(2**63), 2**63), comment)
         case 12:
             both.ffmkys(name, some_text(chance), comment)
         case 13:

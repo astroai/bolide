@@ -178,7 +178,7 @@ def change(both, chance):
         case 5:
             both.ffdkey(chance.choice(NAMES[:7] + ["KEY#"]))
         case 6 | 7:
-            both.ffgcrd(chance.choice(NAMES), Text(81), only_good=True)
+            both.ffgkey(chance.choice(NAMES), Text(71), Text(73), only_good=True)
         case 8:
             # A card that is not there would leave CFITSIO's place behind the header, and the next search says so.
             [count, _] = both.ffghsp(Out(c_int), Out(c_int))
@@ -429,7 +429,7 @@ def visit(both):
         both.ffmahd(number, Out(c_int), only_good=True)
         look(both)
     for name in "BSCALE KEY A LONGNAME NAXIS1 TTYPE1 LONGER.THAN8 HIERARCH".split():
-        both.ffgcrd(name, Text(81), only_good=True)
+        both.ffgkey(name, Text(71), Text(73), only_good=True)
 
 
 def compressed(changes=(), columns=("COMPRESSED_DATA",), rows=5, more=()):
@@ -502,7 +502,7 @@ def test_compressed_images(tmp_path, name):
         visit(both)
         both.ffmahd(2, Out(c_int), only_good=True)
         for name in ["BSCALE", "ZVAL1", "ZBITPIX", "ZNAXIS"]:
-            both.ffgcrd(name, Text(81), only_good=True)
+            both.ffgkey(name, Text(71), Text(73), only_good=True)
 
 
 @pytest.mark.parametrize("path", REAL[::4] + ["many cards"], ids=lambda path: getattr(path, "name", path))
