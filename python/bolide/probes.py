@@ -32,7 +32,8 @@ from bolide import corpus
 from bolide.batches import PADDING, BoxBatch, CellBatch, CutoutBatch, ScaleBatch, boxes_of_cutout
 
 # Batches in a draw that is good for a verdict: every case at least once
-ENOUGH = {"rice_cells": 120, "to_float32": 120, "image_cutouts": 270, "damaged_cells": 90, "damaged_files": 150}
+ENOUGH = {"rice_cells": 120, "to_float32": 120, "hcompress_boxes": 120, "image_cutouts": 270, "damaged_cells": 90,
+          "damaged_boxes": 90, "damaged_files": 150}  # fmt: skip
 
 HAS_BLANK, EXACT_ZERO, ZERO_CODE = 1, 2, -2147483646  # RL_... in include/bolide.h
 SMOOTH, WIDE = 1, 2  # the same for hcompress_boxes
@@ -1065,17 +1066,19 @@ def _encode_tile(rng, numbers, scale, total, rare=False):
 
 
 def _odd_tile(rng, kind, shape, wide, scale):
-    """A stream with one of NUMBERS. The pixels fit into 32 bits, except for numbers that overflow."""
+    """A stream with one of NUMBERS."""
     bits = 63 if wide else 31
-    room = bits - 1 - max(shape).bit_length() * 2 - scale.bit_length()  # for the sum of all pixels, without its sign
+    room = max(bits - 1 - max(shape).bit_length() * 2 - scale.bit_length(), 1)  # for the sum of all pixels
     if kind == "numbers that overflow":
         size = rng.integers(0, 1 << bits, shape) >> rng.integers(0, bits, shape)
         total = int(rng.integers(-(1 << 63), 1 << 63))
     else:
-        low, top = {"a few differences": (0.998, 8), "noise": (0.1, 5)}.get(kind, (0.5, min(room, 24)))
-        size = rng.integers(0, 1 << max(top, 1), shape) >> rng.integers(0, max(top, 1), shape)
-        size[rng.random(shape) < low] = 0
-        total = int(rng.integers(-(1 << max(room, 1)), 1 << max(room, 1)))
+        zeros, top = {"a few differences": (0.998, 8), "noise": (0.1, 5)}.get(
+            kind, (0.5, rng.integers(min(room, 40)) + 1)
+        )
+        size = rng.integers(0, 1 << top, shape) >> rng.integers(0, top, shape)
+        size[rng.random(shape) < zeros] = 0
+        total = int(rng.integers(-1 << room, 1 << room))
     if kind == "nothing but one value":
         size[:] = 0
     numbers = np.where(rng.random(shape) < 0.5, -size, size)

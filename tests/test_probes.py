@@ -8,6 +8,7 @@ Run as a script, this file prints what a normal draw covers:
 import collections
 import importlib.util
 import math
+import struct
 import sys
 import time
 from pathlib import Path
@@ -21,8 +22,7 @@ sys.path.insert(0, str(ROOT / "python"))
 from bolide import probes
 from bolide.batches import PADDING, same_bits
 
-GENERATORS = ("rice_cells", "to_float32", "image_cutouts", "damaged_cells", "damaged_files")
-KERNELS = GENERATORS[:2]
+GENERATORS = tuple(probes.ENOUGH)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -294,8 +294,10 @@ def test_enough_is_enough_for_every_case(name):
     cases = {
         "rice_cells": len(probes._rice_cases()),
         "to_float32": len(probes._scale_cases()),
+        "hcompress_boxes": len(probes._box_cases()),
         "image_cutouts": 4 * len(probes._survey_images()) + 2 * len(probes._file_cases() + probes._plain_cases()),
         "damaged_cells": len(probes.CELL_DAMAGE),
+        "damaged_boxes": len(probes.BOX_DAMAGE),
         "damaged_files": len(probes.FILE_DAMAGE),
     }
     assert probes.ENOUGH[name] >= cases[name]
@@ -373,6 +375,32 @@ def cover_scales(rng):
         seen["marked as missing, flag not set"] += int((b.stored == b.blank).sum()) * (not b.flags & 1)
         seen["marked as zero, flag set"] += int((b.stored == probes.ZERO_CODE).sum()) * bool(b.flags & 2)
         seen["marked as zero, flag not set"] += int((b.stored == probes.ZERO_CODE).sum()) * (not b.flags & 2)
+    return seen
+
+
+def cover_boxes(rng):
+    """{what: how often} for a normal draw of hcompress_boxes."""
+    seen = collections.Counter()
+    for _, b in probes.hcompress_boxes(rng, probes.ENOUGH["hcompress_boxes"]):
+        smooth, bits = "with" if b.flags & probes.SMOOTH else "without", 64 if b.flags & probes.WIDE else 32
+        seen["gaps between the boxes in the array"] += b.room() > len(b.pixels)
+        seen["several boxes of one tile"] += len(np.unique(b.start)) < len(b.start)
+        seen["tiles of several shapes in one call"] += len(np.unique(b.tile, axis=0)) > 1
+        for start, tile, size in zip(b.start, b.tile, b.size, strict=True):
+            header = b.data[start : start + probes.HEADER].tobytes()
+            scale, total, *planes = struct.unpack(">10xiqBBB", header)
+            seen[f"{bits} bits, {'a scale' if scale > 1 else 'no scale'}, {smooth} smoothing"] += 1
+            seen[f"{bits} bits, {(max(planes) + 7) // 8 * 8} bit planes or less"] += 1
+            seen["one value, without any bit plane"] += not any(planes)
+            seen["a sum below zero"] += total < 0
+            seen["a sum of more than 32 bits"] += abs(total) >= 1 << 32
+            if planes[0]:  # they come first
+                seen[f"a plane as a {'tree' if b.data[start + probes.HEADER] >> 4 else 'bitmap'}"] += 1
+            seen["tiles of two rows or columns"] += tile.min() == 2
+            seen["tiles with odd sides"] += (tile % 2 == 1).any()
+            seen["tiles that are more than 1000 pixels long"] += tile.max() > 1000
+            seen["whole tiles"] += (size == tile).all()
+            seen["single pixels"] += (size == 1).all()
     return seen
 
 
@@ -467,7 +495,7 @@ def cover_cutouts(rng, folder):
 
 def cover_damage(rng, folder):
     seen = collections.Counter()
-    for generate, *place in ((probes.damaged_cells,), (probes.damaged_files, folder)):
+    for generate, *place in ((probes.damaged_cells,), (probes.damaged_boxes,), (probes.damaged_files, folder)):
         for label, _ in generate(rng, probes.ENOUGH[generate.__name__], *place):
             seen[f"{generate.__name__}: {label.split(' in RICE')[0].split(' in ')[0]}"] += 1
     return seen
@@ -556,15 +584,42 @@ def expected():
             "inside one tile",
         )
     }
+    boxes = {f"{bits} bits, {scale}, {smooth} smoothing" for bits in (32, 64) for scale in ("a scale", "no scale")
+             for smooth in ("with", "without")}  # fmt: skip
+    boxes |= {f"{bits} bits, {n} bit planes or less" for bits in (32, 64) for n in (0, 8, 16, 24, 32)}
+    boxes |= {f"64 bits, {n} bit planes or less" for n in (40, 64)}
+    boxes |= {
+        "gaps between the boxes in the array",
+        "several boxes of one tile",
+        "tiles of several shapes in one call",
+        "one value, without any bit plane",
+        "a sum below zero",
+        "a sum of more than 32 bits",
+        "a plane as a tree",
+        "a plane as a bitmap",
+        "tiles of two rows or columns",
+        "tiles with odd sides",
+        "tiles that are more than 1000 pixels long",
+        "whole tiles",
+        "single pixels",
+    }
     damage = {f"damaged_cells: {kind}" for kind in probes.CELL_DAMAGE}
+    damage |= {f"damaged_boxes: {kind}" for kind in probes.BOX_DAMAGE}
     damage |= {f"damaged_files: {kind.split(' in ')[0]}" for kind in probes.FILE_DAMAGE}
-    return {"rice_cells": cells, "to_float32": scales, "image_cutouts": cutouts, "damage": damage}
+    return {
+        "rice_cells": cells,
+        "to_float32": scales,
+        "hcompress_boxes": boxes,
+        "image_cutouts": cutouts,
+        "damage": damage,
+    }
 
 
 def coverage(seed, folder):
     return {
         "rice_cells": cover_cells(np.random.default_rng(seed)),
         "to_float32": cover_scales(np.random.default_rng(seed)),
+        "hcompress_boxes": cover_boxes(np.random.default_rng(seed)),
         "image_cutouts": cover_cutouts(np.random.default_rng(seed), folder),
         "damage": cover_damage(np.random.default_rng(seed), folder),
     }

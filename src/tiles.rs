@@ -12,7 +12,7 @@ use crate::kernels::{Kernels, prefetch};
 use crate::layout::{Coding, Layout, Tile};
 use crate::numbers::{self, Kind};
 use crate::plan::Segment;
-use crate::{Result, file_error, hcompress, plio};
+use crate::{Result, file_error, plio};
 
 /// The rows of a cutout that are on their way to the cache while one is read.
 const ROWS_AHEAD: usize = 4;
@@ -103,9 +103,12 @@ pub fn read(
                 (top, bottom) = (top.min(y), bottom.max(y + 1));
                 (left, right) = (left.min(x), right.max(x + segment.n));
             }
-            let stream = bytes.get(place.range());
-            let stored = hcompress::decode(stream, (height, width), (top..bottom, left..right), wide, smooth);
-            let stored = stored.ok_or_else(damaged)?;
+            let stream = bytes.padded(place.range().start, place.range().end);
+            let mut stored = vec![0; (bottom - top) * (right - left)];
+            let wanted_box = (top..bottom, left..right);
+            kernels
+                .hcompress_box(stream, (height, width), wanted_box, wide, smooth, &mut stored)
+                .ok_or_else(damaged)?;
             for (pixel, i, at) in wanted {
                 let first = (pixel / width - top) * (right - left) + pixel % width - left;
                 let stored = &stored[first..][..at.len()];

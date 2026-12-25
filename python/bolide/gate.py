@@ -143,15 +143,14 @@ def read_sources(place, work):
 
     `place` is the folder of the engine, or one of several .toml files in it, which becomes the engine.toml of the copy.
     """
-    folder, about = (place, "engine.toml") if place.is_dir() else (place.parent, place.name)
+    folder, about = (place, place / "engine.toml") if place.is_dir() else (place.parent, place)
     copy, digest, total = work / "source", hashlib.sha256(), 0
     copy.mkdir(parents=True)
-    for path in sorted(folder.rglob("*")):
-        name = path.relative_to(folder)
-        if path.suffix == ".toml" and path.parent == folder:
-            if path.name != about:
-                continue
-            name = Path("engine.toml")
+    files = {path.relative_to(folder): path for path in folder.rglob("*")}
+    files = {name: path for name, path in files.items() if name.suffix != ".toml" or len(name.parts) > 1}
+    if about.exists():
+        files[Path("engine.toml")] = about
+    for name, path in sorted(files.items()):
         if any(part.startswith((".", "__pycache__")) or part.endswith((".so", ".o")) for part in name.parts):
             continue  # what git ignores
         if not re.fullmatch(r"[\w .+/-]+", str(name), re.ASCII):
@@ -1761,7 +1760,7 @@ def judge(folder, seed=None, *, probes=None, limit=None, against=None, home=None
     folder of the engine to beat, by default the best one in the ledger. `home` is the folder of the ledger. Raises
     NotJudged when there can be no verdict.
     """
-    if not Path(folder).is_dir() and Path(folder).suffix != ".toml":
+    if not Path(folder).is_dir() and not (Path(folder).is_file() and Path(folder).suffix == ".toml"):
         raise NotJudged(f"{folder} is neither a folder nor a .toml file")
     sandbox.check()
     if probes is None:

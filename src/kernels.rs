@@ -1,4 +1,4 @@
-//! The two operations of `include/bolide.h`: how a kernel is called, which of the built-in ones is the best for this
+//! The operations of `include/bolide.h`: how a kernel is called, which of the built-in ones is the best for this
 //! processor, and the scalar ones, which run everywhere.
 //!
 //! Raw pointers leave the core only here. A [`Cell`] can only be made from a slice that includes the padding, and the
@@ -6,8 +6,10 @@
 
 use std::ffi::{CStr, c_int};
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::{ptr, slice};
 
+use crate::hcompress;
 use crate::rice::{self, Rice, State};
 
 /// Bytes after every stream that a kernel may read (`RL_PADDING`).
@@ -18,6 +20,12 @@ pub const ALIGNMENT: usize = 64 / size_of::<i32>();
 const HAS_BLANK: i32 = 1;
 const EXACT_ZERO: i32 = 2;
 const ZERO_CODE: i32 = -2147483646;
+
+const SMOOTH: i32 = 1;
+const WIDE: i32 = 2;
+/// Larger tiles are damaged for a kernel (`RL_TILE_ROWS` and `RL_TILE_PIXELS`).
+const TILE_ROWS: usize = 1 << 22;
+const TILE_PIXELS: usize = 1 << 28;
 
 /// `rl_cell`: a run of pixels that can be decoded on its own.
 #[repr(C)]
@@ -53,8 +61,24 @@ pub struct RawScaling {
     flags: i32,
 }
 
+/// `rl_box`: a rectangle of one compressed tile.
+#[repr(C)]
+pub struct RawBox {
+    src: *const u8,
+    len: u32,
+    rows: i32,
+    cols: i32,
+    y: i32,
+    x: i32,
+    height: i32,
+    width: i32,
+    out: *mut i32,
+    pitch: i64,
+}
+
 pub type RiceCells = unsafe extern "C" fn(*const Cell<'_>, i64, c_int, c_int, c_int, *mut i32, *mut State) -> i32;
 pub type ToFloat32 = unsafe extern "C" fn(*const i32, i64, *const RawScaling, *mut f32) -> i32;
+pub type HcompressBoxes = unsafe extern "C" fn(*const RawBox, i64, c_int, *mut u8) -> i32;
 
 /// What turns the stored integers of a tile into physical values.
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +92,7 @@ pub struct Scaling {
 /// Engines that `build.rs` compiles into the library.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! engines {
-    ($($rice_cells:ident)*, $($to_float32:ident)*) => {
+    ($($rice_cells:ident)*, $($to_float32:ident)*, $($hcompress_boxes:ident)*) => {
         unsafe extern "C" {
             $(fn $rice_cells(
                 cells: *const Cell<'_>,
@@ -80,13 +104,18 @@ macro_rules! engines {
                 to: *mut State,
             ) -> i32;)*
             $(fn $to_float32(stored: *const i32, n: i64, how: *const RawScaling, out: *mut f32) -> i32;)*
+            $(fn $hcompress_boxes(boxes: *const RawBox, n_boxes: i64, flags: c_int, is_damaged: *mut u8) -> i32;)*
         }
     };
 }
 #[cfg(target_arch = "x86_64")]
-engines!(rl_rice_cells_avx512 rl_rice_cells_avx2, rl_to_float32_avx512 rl_to_float32_avx2);
+engines!(
+    rl_rice_cells_avx512 rl_rice_cells_avx2,
+    rl_to_float32_avx512 rl_to_float32_avx2,
+    rl_hcompress_boxes_avx512 rl_hcompress_boxes_avx2
+);
 #[cfg(target_arch = "aarch64")]
-engines!(rl_rice_cells_neon, rl_to_float32_neon);
+engines!(rl_rice_cells_neon, rl_to_float32_neon, rl_hcompress_boxes_portable);
 
 /// For fewer cells than this in one call, the scalar kernel is faster than those that decode many cells at once.
 const FEW_CELLS: usize = 3;
@@ -99,35 +128,63 @@ pub struct Kernels {
     rice_cells: RiceCells,
     few_cells: RiceCells,
     to_float32: ToFloat32,
+    hcompress_boxes: HcompressBoxes,
 }
 
 impl Default for Kernels {
     /// The fastest ones in the library that this processor can run.
     fn default() -> Self {
-        let choose = |name, rice_cells, to_float32| Kernels {
+        let choose = |name, rice_cells, to_float32, hcompress_boxes| Kernels {
             name,
             rice_cells,
             few_cells: rl_rice_cells_scalar,
             to_float32,
+            hcompress_boxes,
         };
         #[cfg(target_arch = "x86_64")]
         {
-            // AVX-512 comes with VBMI2 since Ice Lake and Zen 4. Older processors slow down when they use it.
-            if is_x86_feature_detected!("avx512f")
+            // Every processor with AVX2 has these too, or nearly.
+            let has_avx2 = is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("lzcnt")
+                && is_x86_feature_detected!("popcnt");
+            // AVX-512 comes with all of these since Ice Lake and Zen 4. Older processors slow down when they use it.
+            let has_avx512 = is_x86_feature_detected!("avx512f")
                 && is_x86_feature_detected!("avx512bw")
                 && is_x86_feature_detected!("avx512cd")
+                && is_x86_feature_detected!("avx512dq")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512vbmi")
                 && is_x86_feature_detected!("avx512vbmi2")
-            {
-                return choose(c"avx512", rl_rice_cells_avx512, rl_to_float32_avx512);
+                && is_x86_feature_detected!("avx512bitalg")
+                && is_x86_feature_detected!("gfni");
+            if has_avx2 && has_avx512 {
+                return choose(
+                    c"avx512",
+                    rl_rice_cells_avx512,
+                    rl_to_float32_avx512,
+                    rl_hcompress_boxes_avx512,
+                );
             }
-            if is_x86_feature_detected!("avx2") {
-                return choose(c"avx2", rl_rice_cells_avx2, rl_to_float32_avx2);
+            if has_avx2 {
+                return choose(c"avx2", rl_rice_cells_avx2, rl_to_float32_avx2, rl_hcompress_boxes_avx2);
             }
         }
         #[cfg(target_arch = "aarch64")]
-        return choose(c"neon", rl_rice_cells_neon, rl_to_float32_neon);
+        return choose(
+            c"neon",
+            rl_rice_cells_neon,
+            rl_to_float32_neon,
+            rl_hcompress_boxes_portable,
+        );
         #[allow(unreachable_code)]
-        choose(c"scalar", rl_rice_cells_scalar, rl_to_float32_scalar)
+        choose(
+            c"scalar",
+            rl_rice_cells_scalar,
+            rl_to_float32_scalar,
+            rl_hcompress_boxes_scalar,
+        )
     }
 }
 
@@ -190,6 +247,46 @@ impl Kernels {
         };
         // SAFETY: the three arrays are equally long, and `raw` lives until the call is over.
         unsafe { (self.to_float32)(stored.as_ptr(), stored.len() as i64, &raw, out.as_mut_ptr()) };
+    }
+
+    /// Decode a box, which is a range of rows and one of columns, of a tile with `shape` = (rows, columns). `padded` is
+    /// the stream followed by [`PADDING`] more bytes, and `out` gets the pixels row by row. None means that the stream
+    /// is damaged.
+    pub fn hcompress_box(
+        &self,
+        padded: &[u8],
+        shape: (usize, usize),
+        (rows, columns): (Range<usize>, Range<usize>),
+        wide: bool,
+        smooth: bool,
+        out: &mut [i32],
+    ) -> Option<()> {
+        assert!(rows.end <= shape.0 && columns.end <= shape.1 && !out.is_empty());
+        assert!(rows.len().checked_mul(columns.len()) == Some(out.len()));
+        let int = |n: usize| c_int::try_from(n).ok();
+        let raw = RawBox {
+            src: padded.as_ptr(),
+            len: padded.len().checked_sub(PADDING)?.try_into().ok()?,
+            rows: int(shape.0)?,
+            cols: int(shape.1)?,
+            y: int(rows.start)?,
+            x: int(columns.start)?,
+            height: int(rows.len())?,
+            width: int(columns.len())?,
+            out: out.as_mut_ptr(),
+            pitch: columns.len() as i64,
+        };
+        let is_large = shape.0 > TILE_ROWS || shape.0.saturating_mul(shape.1) > TILE_PIXELS;
+        let kernel = if is_large {
+            rl_hcompress_boxes_scalar
+        } else {
+            self.hcompress_boxes
+        };
+        let flags = if wide { WIDE } else { 0 } | if smooth { SMOOTH } else { 0 };
+        let mut is_damaged = 0;
+        // SAFETY: the box lies in its tile, `padded` includes the padding, and `out` has a pixel for each of the box.
+        let status = unsafe { kernel(&raw, 1, flags, &mut is_damaged) };
+        (status == 0).then_some(())
     }
 }
 
@@ -316,4 +413,38 @@ pub unsafe extern "C" fn rl_to_float32_scalar(
         replace(how.blank, f32::NAN);
     }
     0
+}
+
+/// `hcompress_boxes` for every processor. It also takes tiles that are too large for the others.
+///
+/// # Safety
+/// The arguments follow `include/bolide.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rl_hcompress_boxes_scalar(
+    boxes: *const RawBox,
+    n_boxes: i64,
+    flags: c_int,
+    is_damaged: *mut u8,
+) -> i32 {
+    let mut status = 0;
+    for i in 0..n_boxes as usize {
+        // SAFETY: the caller hands over `n_boxes` boxes with their streams, and a byte for each.
+        let (raw, stream) = unsafe {
+            let raw = &*boxes.add(i);
+            (raw, slice::from_raw_parts(raw.src, raw.len as usize))
+        };
+        let range = |start: i32, n: i32| start as usize..start as usize + n as usize;
+        // SAFETY: a box has `width` pixels in each of its rows, and no two rows share any.
+        let rows = (0..raw.height as isize)
+            .map(|y| unsafe { slice::from_raw_parts_mut(raw.out.offset(y * raw.pitch as isize), raw.width as usize) });
+        let (shape, wanted) = (
+            (raw.rows as usize, raw.cols as usize),
+            (range(raw.y, raw.height), range(raw.x, raw.width)),
+        );
+        let decoded = hcompress::decode(stream, shape, wanted, flags & WIDE != 0, flags & SMOOTH != 0, rows);
+        // SAFETY: as above.
+        unsafe { is_damaged.add(i).write(decoded.is_none().into()) };
+        status |= -i32::from(decoded.is_none());
+    }
+    status
 }
