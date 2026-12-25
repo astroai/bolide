@@ -318,7 +318,9 @@ class Kernel:
 
         built, checked, environment = engine.work / f"{library}.so", library == "checked", []
         if checked:
-            environment = ["ASAN_OPTIONS=detect_leaks=0:hard_rss_limit_mb=4000", "UBSAN_OPTIONS=halt_on_error=1"]
+            # GCC 13 gives AVX-512 variables a wrong alignment when it looks for uses after a return (its bug 110027).
+            asan = "detect_leaks=0:hard_rss_limit_mb=4000:detect_stack_use_after_return=0"
+            environment = [f"ASAN_OPTIONS={asan}", "UBSAN_OPTIONS=halt_on_error=1"]
             if b"__asan_init" in built.read_bytes():
                 environment += [f"LD_PRELOAD={_memory_checker()}"]
         descriptors = self.reads.memory.read_only, self.writes.memory.descriptor

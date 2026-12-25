@@ -1,5 +1,6 @@
 """Builds an engine as its engine.toml says, and runs it in a process of its own. See driver.c."""
 
+import os
 import platform
 import shlex
 import shutil
@@ -28,6 +29,8 @@ SCALING = np.dtype(
 )
 CROSS = "aarch64-linux-gnu-"
 EMULATOR = ["qemu-aarch64-static", "-L", "/usr/aarch64-linux-gnu"]
+# GCC 13 gives AVX-512 variables a wrong alignment when it looks for uses after a return (its bug 110027).
+ENVIRONMENT = os.environ | {"ASAN_OPTIONS": "detect_stack_use_after_return=0"}
 
 
 class Crash(Exception):
@@ -99,7 +102,8 @@ class Engine:
             calls.seek(0)
             command = [*self.command, str(layout)]
             try:
-                done = subprocess.run(command, stdin=calls, stdout=output, stderr=subprocess.PIPE, timeout=seconds)
+                files = {"stdin": calls, "stdout": output, "stderr": subprocess.PIPE}
+                done = subprocess.run(command, **files, env=ENVIRONMENT, timeout=seconds)
                 report = f"exit code {done.returncode}\n{done.stderr.decode()[:3000]}"
             except subprocess.TimeoutExpired:
                 report = "no answer in time"
