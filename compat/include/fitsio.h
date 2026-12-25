@@ -475,6 +475,7 @@ int ffupck(fitsfile *fptr, int *status);
 
 /* ---- and the long names, which programs use ---- */
 
+#define CFITSIO_SONAME 10
 #define fits_open_file(A, B, C, D) ffopentest(CFITSIO_SONAME, A, B, C, D)
 #define fits_open_diskfile ffdkopn
 #define fits_create_file ffinit

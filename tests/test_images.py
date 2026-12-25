@@ -2,6 +2,8 @@
 
 import math
 import os
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -240,6 +242,49 @@ def test_headers_that_torchfits_refuses(hdu, name, card, tmp_path):
         torchfits.read_tensor(str(path), hdu)
     with pytest.raises(OSError):
         bolide.open(path, hdu).read()
+
+
+OPEN = """
+import resource, sys
+import bolide
+resource.setrlimit(resource.RLIMIT_AS, (1 << 31, 1 << 31))
+for path in sys.argv[1:]:
+    try:
+        bolide.open(path)
+    except OSError as error:
+        print(error)
+"""
+
+
+def test_files_that_are_larger_than_the_memory(tmp_path):
+    """Most of each is a hole, which takes no room on the disk. What they claim must not end the process."""
+    paths = [tmp_path / name for name in ("end.fits", "bytes.fits", "tiles.fits", "damaged.fits")]
+    paths[0].write_bytes(b"SIMPLE  =                    T".ljust(80) + b"BITPIX  =                   16".ljust(2800))
+    os.truncate(paths[0], 10**11)
+    for path, (width, rows) in zip(paths[1:], [(10**6, 10**5), (8, 4 * 10**7), (8, 15 * 10**6)], strict=True):
+        torchfits.write(str(path), torch.zeros(4, 5, dtype=torch.int16), compress="RICE_1", tile_shape=(1, 5))
+        put_cards(path, *(f"{name:8}= {number:>20}" for name, number in dict(NAXIS1=width, NAXIS2=rows).items()))
+        put_cards(path, f"ZNAXIS2 = {rows:>20}", "PCOUNT  =                    0")
+        size = path.stat().st_size
+        os.truncate(path, 5760)
+        os.truncate(path, size + width * rows)
+    done = subprocess.run([sys.executable, "-c", OPEN, *paths], capture_output=True, text=True)
+    errors = "has no END", "no memory for 100000", "no memory for a table of 40000000 tiles", "tile 0: it has no data"
+    lines = done.stdout.splitlines()
+    assert len(lines) == len(errors), done.stderr
+    assert all(error in line for error, line in zip(errors, lines, strict=True)), lines
+
+
+def test_an_image_behind_random_groups(tmp_path):
+    """They say with a first axis of 0 what they are. It does not count in their size, but their parameters do."""
+    path, pixels = tmp_path / "image.fits", np.arange(12, dtype="i2").reshape(3, 4)
+    groups = fits.GroupData(np.ones((5, 7, 300), "f4"), bitpix=-32, parnames=["A", "B"], pardata=[np.ones(5)] * 2)
+    fits.HDUList([fits.GroupsHDU(groups), fits.ImageHDU(pixels)]).writeto(path)
+    assert equal(pixels, torchfits.read_tensor(str(path), 1))
+    for hdu in 1, None:
+        assert equal(bolide.open(path, hdu).read(), pixels)
+    with pytest.raises(OSError, match="random groups"):
+        bolide.open(path, 0)
 
 
 @pytest.mark.parametrize("how", ["{:8}={}", "{}= {}", "{} = {}", "{:10} = {}"])

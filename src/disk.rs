@@ -255,7 +255,11 @@ impl Disk {
         }
         let least = SHORTEST_READ.max(SOURCES[self.source.load(Relaxed)].gap);
         let end = range.end.max(range.start.saturating_add(least).min(self.size));
-        let mut data = vec![0; (end - range.start) as usize];
+        // A small file can claim to be larger than the memory, when most of it is a hole.
+        let (mut data, size) = (Vec::new(), (end - range.start) as usize);
+        let no_memory = |_| file_error!("there is no memory for {size} bytes of the file");
+        data.try_reserve_exact(size).map_err(no_memory)?;
+        data.resize(size, 0);
         self.read_one(range.start, &mut data)?;
         let all = window.insert(Piece {
             part: 0..data.len(),

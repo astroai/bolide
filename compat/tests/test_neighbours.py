@@ -14,7 +14,7 @@ SOURCE = """
 long long NAME(const char *path) {
     fitsfile *file;
     int status = 0;
-    fits_open_diskfile(&file, path, READONLY, &status);
+    fits_open_file(&file, path, READONLY, &status);
     long long start = file->Fptr->datastart;
     fits_close_file(file, &status);
     return status ? -status : start;

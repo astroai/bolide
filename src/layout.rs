@@ -24,6 +24,8 @@ const LONGEST_RUN: u64 = 4095;
 const PLIO_SHIFT: i32 = 32768;
 /// More pixels than this are never decoded at once. HCOMPRESS_1 can store so many equal ones in a few bytes.
 const LARGEST_TILE: u64 = 1 << 28;
+/// An image with more damaged tiles than this cannot be opened, because an error for each would take a lot of memory.
+const MOST_DAMAGED: usize = 1 << 20;
 /// Pixels in the tiles into which a plain image is cut.
 const PLAIN_TILE: usize = 1 << 18;
 /// The most axes that an image can have, and one that is compressed.
@@ -402,6 +404,9 @@ impl Layout {
         }
         let table_size = row_size.saturating_mul(rows);
         let table = disk.read(start..start.saturating_add(table_size))?;
+        let (mut tiles, mut damaged) = (Vec::new(), Vec::new());
+        let no_memory = |_| file_error!("there is no memory for a table of {rows} tiles");
+        tiles.try_reserve_exact(rows as usize).map_err(no_memory)?;
         let grid = Grid::compressed(shape, tile.iter().map(|&tile| tile as usize).collect());
         let end = start
             .saturating_add(table_size)
@@ -410,16 +415,18 @@ impl Layout {
         let rice = rice(header)?;
         let heap = start.saturating_add(header.size("THEAP", Some(table_size))?);
         let columns = Columns::new(header, rice, heap)?;
-        let (mut tiles, mut damaged) = (Vec::with_capacity(grid.tiles()), Vec::new());
         for (i, row) in table.chunks_exact(row_size as usize).take(grid.tiles()).enumerate() {
             let tile = columns.tile(row, grid.pixels(i) as u64, disk.size);
             tiles.push(tile.unwrap_or_else(|error| {
                 damaged.push((i, file_error!("tile {i}: {error}")));
                 Tile::without_bytes(heap)
             }));
+            if damaged.len() > MOST_DAMAGED {
+                break;
+            }
         }
         // When this is true for all tiles, the header is wrong, and nobody should make room for the pixels it promises.
-        if !damaged.is_empty() && damaged.len() == tiles.len() {
+        if damaged.len() > MOST_DAMAGED || !damaged.is_empty() && damaged.len() == tiles.len() {
             return Err(damaged.swap_remove(0).1);
         }
         // If tiles could share bytes, a small file could claim any number of pixels.

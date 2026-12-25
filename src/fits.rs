@@ -13,6 +13,8 @@ const BLOCK: u64 = 2880;
 const CARD: usize = 80;
 /// The highest number that a keyword such as NAXIS or TFIELDS can have.
 const MOST: u64 = 999;
+/// The search for END gives up after so many cards. A damaged file can have none, and any size.
+const MOST_CARDS: usize = 1 << 20;
 
 pub struct Header {
     /// The cards before END, as they are in the file. Few of them are ever looked at.
@@ -44,6 +46,9 @@ impl Header {
             if end.is_some() {
                 header.check()?;
                 return Ok(header);
+            }
+            if header.cards.len() >= MOST_CARDS {
+                return Err(file_error!("the header at byte {start} has no END"));
             }
         }
     }
@@ -169,7 +174,10 @@ impl Header {
         let mut size = Some(u64::from(axes > 0));
         for axis in 1..=axes {
             let length = self.size(&format!("NAXIS{axis}"), None)?;
-            size = size.and_then(|size| size.checked_mul(length));
+            // Random groups say with a first axis of 0 what they are. It does not count.
+            if axis > 1 || length > 0 || !self.is_true("GROUPS") {
+                size = size.and_then(|size| size.checked_mul(length));
+            }
         }
         let (parameters, groups) = (self.count("PCOUNT", 0)?, self.count("GCOUNT", 1)?);
         let bytes = self.integer("BITPIX")?.unwrap_or(8).unsigned_abs() / 8;
