@@ -1,15 +1,17 @@
 //! Bytes of a file. At first every request reads the ranges that it needs, and when that was done often enough, all
-//! tiles are read once and stay in memory. How many reads there are at the same time, and how large they are, depends on
-//! how fast the storage answers.
+//! tiles are read once and stay in memory. Those that the page cache has are not copied, but mapped. How many reads
+//! there are at the same time, and how large they are, depends on how fast the storage answers.
 
 use std::fs::File;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use memmap2::{Mmap, MmapOptions};
 
 use crate::kernels::PADDING;
 use crate::{Result, file_error};
@@ -18,6 +20,13 @@ use crate::{Result, file_error};
 const LONGEST_READ: usize = 1 << 20;
 /// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter, and so are most tables.
 const SHORTEST_READ: u64 = 1 << 16;
+/// It takes this many times less to use the page cache's own copy of some bytes than to make another one.
+const MAPPING: u64 = 8;
+/// No system has smaller pages.
+const PAGE: u64 = 1 << 12;
+/// One byte of so many tells whether the page cache has them, but there are never more samples than this.
+const SAMPLED: u64 = 1 << 22;
+const MOST_SAMPLES: u64 = 8;
 
 /// Where bytes come from, and how they are read best from there.
 struct Source {
@@ -94,6 +103,8 @@ pub struct Disk {
     window: Mutex<Option<Piece>>,
     /// Where the last reads came from.
     source: AtomicUsize,
+    /// Whether any read was a round trip through a network.
+    was_far: AtomicBool,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -130,13 +141,16 @@ impl Disk {
             }
             let file = File::open(path)?;
             let (reads, bytes, time) = (1, 0, start.elapsed());
-            Ok(Disk {
+            let disk = Disk {
                 size: file.metadata()?.len(),
                 file,
                 reading,
                 window: Mutex::default(),
-                source: AtomicUsize::new(Effort { reads, bytes, time }.source()),
-            })
+                source: AtomicUsize::default(),
+                was_far: AtomicBool::default(),
+            };
+            disk.remember(&Effort { reads, bytes, time });
+            Ok(disk)
         };
         open().map_err(|error| file_error!("{error}"))
     }
@@ -151,10 +165,19 @@ impl Disk {
         self.reading.gap.unwrap_or(SOURCES[source].gap)
     }
 
-    /// Whether the page cache has this byte, if it had all of the last ones.
-    pub fn is_near(&self, at: u64) -> Result<bool> {
-        if self.source.load(Relaxed) == 0 {
-            self.read_one(at, &mut [0])?;
+    fn remember(&self, effort: &Effort) {
+        self.source.store(effort.source(), Relaxed);
+        self.was_far.fetch_or(self.is_far(), Relaxed);
+    }
+
+    /// Whether the page cache seems to have this range. A few bytes of it tell, if it had all of the last ones.
+    pub fn is_near(&self, range: &Range<u64>) -> Result<bool> {
+        let length = range.end - range.start;
+        let samples = length.div_ceil(SAMPLED).min(MOST_SAMPLES);
+        for i in 0..samples {
+            if self.source.load(Relaxed) == 0 {
+                self.read_one(range.start + length / samples * i, &mut [0])?;
+            }
         }
         Ok(self.source.load(Relaxed) == 0)
     }
@@ -216,7 +239,7 @@ impl Disk {
                 self.read_exact(at, bytes, &effort)
             })?;
             let effort = effort.into_inner().unwrap();
-            self.source.store(effort.source(), Relaxed);
+            self.remember(&effort);
             if effort.reads as usize == wanted {
                 return Ok(());
             }
@@ -224,6 +247,27 @@ impl Disk {
             // What was read already is in the page cache now.
             source = effort.source();
         }
+    }
+
+    /// Whether the page cache's own copy of this range can be used. That needs some bytes behind the range, and storage
+    /// that would not take long to read a page again which the cache had to drop.
+    fn can_map(&self, range: &Range<u64>) -> bool {
+        // The last page of a file is filled up with zeros.
+        let end = self.size.next_multiple_of(PAGE);
+        range.end + PADDING as u64 <= end && !self.was_far.load(Relaxed)
+    }
+
+    #[allow(unsafe_code)]
+    fn map(&self, range: &Range<u64>) -> std::io::Result<Bytes> {
+        let size = (range.end - range.start) as usize + PADDING;
+        // SAFETY: nobody may change the file as long as the image is open, and `Store::all` notices when it got shorter.
+        let map = unsafe { MmapOptions::new().offset(range.start).len(size).map(&self.file) }?;
+        let range = range.clone();
+        Ok(Bytes {
+            data: Vec::new(),
+            map: Some(map),
+            parts: vec![Part { range, at: 0 }],
+        })
     }
 
     /// Make room for these ranges, and list the reads that fill it, unless the window has the bytes.
@@ -274,7 +318,7 @@ impl Disk {
     fn read_one(&self, at: u64, bytes: &mut [u8]) -> Result<()> {
         let effort = Mutex::default();
         self.read_exact(at, bytes, &effort)?;
-        self.source.store(effort.into_inner().unwrap().source(), Relaxed);
+        self.remember(&effort.into_inner().unwrap());
         Ok(())
     }
 
@@ -296,6 +340,8 @@ impl Disk {
 #[derive(Default)]
 pub struct Bytes {
     data: Vec<u8>,
+    /// Takes the place of `data` when the page cache has the bytes.
+    map: Option<Mmap>,
     parts: Vec<Part>,
 }
 
@@ -316,7 +362,8 @@ impl Bytes {
     pub fn padded(&self, start: u64, end: u64) -> &[u8] {
         let Part { range, at } = &self.parts[self.parts.partition_point(|part| part.range.end <= start)];
         let at = at + (start - range.start) as usize;
-        &self.data[at..at + (range.end.min(end) - start) as usize + PADDING]
+        let data = self.map.as_deref().unwrap_or(&self.data);
+        &data[at..at + (range.end.min(end) - start) as usize + PADDING]
     }
 
     /// Room for this many bytes is set aside.
@@ -330,7 +377,7 @@ impl Bytes {
 /// Nobody knows how many requests will follow, so their bytes are rented until they are bought: every request reads
 /// what it needs, until these reads would have cost as much as reading all tiles. Then all tiles are read and kept.
 /// However many requests come, this costs less than twice as much as the better one of always renting and buying at
-/// once.
+/// once. Tiles that the page cache has are mapped instead, which costs less and takes no memory.
 pub struct Store {
     disk: Disk,
     /// From the first tile to the last.
@@ -356,33 +403,56 @@ impl Store {
         }
     }
 
-    /// All tiles, if they are in memory.
-    pub fn all(&self) -> Option<&Bytes> {
-        self.all.get()
+    /// All tiles, if they are in memory. `span` is about what the caller needs. When the tiles are mapped, and the page
+    /// cache does not have it any more, reading it is faster than waiting for one page after the other.
+    pub fn all(&self, span: &Range<u64>) -> Result<Option<&Bytes>> {
+        let all = self.all.get();
+        if all.is_none_or(|all| all.map.is_none()) {
+            return Ok(all);
+        }
+        let size = self.disk.file.metadata().map(|now| now.len());
+        if size.ok() != Some(self.disk.size) {
+            return Err(file_error!("its size has changed since it was opened"));
+        }
+        Ok(if self.disk.is_near(span)? { all } else { None })
     }
 
     /// Pay for reading these ranges, which are merged already. When it is time to buy, this returns all tiles instead.
-    pub fn pay<'r>(&self, ranges: impl Iterator<Item = &'r Range<u64>>) -> Option<&Bytes> {
-        if self.all().is_some() || !self.keep {
-            return self.all();
+    pub fn pay<'r>(&self, span: &Range<u64>, ranges: impl Iterator<Item = &'r Range<u64>>) -> Result<Option<&Bytes>> {
+        if self.all.get().is_some() || !self.keep {
+            return self.all(span);
         }
         let gap = self.disk.gap();
         let cost = |range: &Range<u64>| (range.end - range.start).saturating_add(gap);
         let costs = ranges.map(cost).fold(0, u64::saturating_add);
-        let before = self.spent.fetch_add(costs, Relaxed);
-        if before.saturating_add(costs) < cost(&self.tiles) {
-            return None;
+        let spent = self.spent.fetch_add(costs, Relaxed).saturating_add(costs);
+        let price = cost(&self.tiles);
+        let is_mapped = spent >= price / MAPPING && self.disk.can_map(&self.tiles) && self.disk.is_near(span)?;
+        if spent < price && !is_mapped {
+            return Ok(None);
         }
         // While one thread buys, the others go on renting.
-        let _buying = self.buying.try_lock().ok()?;
-        if self.all().is_none() {
-            let mut all = Bytes::default();
-            // This can fail because of tiles that nobody wants. Then it is tried again when it has paid off once more.
+        let Ok(_buying) = self.buying.try_lock() else {
+            return Ok(None);
+        };
+        if self.all.get().is_none() {
             self.spent.store(0, Relaxed);
-            self.disk.read_many(vec![self.tiles.clone()], &mut all).ok()?;
+            let Some(all) = self.buy(is_mapped) else {
+                return Ok(None);
+            };
             self.all.set(all).ok();
         }
-        self.all()
+        Ok(self.all.get())
+    }
+
+    /// This can fail because of tiles that nobody wants. Then it is tried again when it has paid off once more.
+    fn buy(&self, is_mapped: bool) -> Option<Bytes> {
+        if is_mapped && let Ok(map) = self.disk.map(&self.tiles) {
+            return Some(map);
+        }
+        let mut all = Bytes::default();
+        self.disk.read_many(vec![self.tiles.clone()], &mut all).ok()?;
+        Some(all)
     }
 
     /// Read ranges, which replace what is in `bytes`.
@@ -447,13 +517,16 @@ mod tests {
             gap: Some(gap),
         };
         let store = Store::new(Disk::open(&path, reading).unwrap(), 100..900, keep);
+        // As if it came through a network.
+        store.disk.was_far.store(true, Relaxed);
         std::fs::remove_file(&path).unwrap();
         let range = 100..101;
         let count = (0..5000)
-            .take_while(|_| store.pay(std::iter::once(&range)).is_none())
+            .take_while(|_| store.pay(&range, std::iter::once(&range)).unwrap().is_none())
             .count();
-        assert_eq!(store.all().is_some(), count < 5000);
-        if let Some(all) = store.all() {
+        let all = store.all(&range).unwrap();
+        assert_eq!(all.is_some(), count < 5000);
+        if let Some(all) = all {
             assert_eq!(all.get(100..900), [7; 800]);
         }
         count

@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+memmap2 = "0.9.12"
 
 [build-dependencies]
 cc = "1"

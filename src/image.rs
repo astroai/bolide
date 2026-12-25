@@ -142,7 +142,7 @@ impl Image {
         let ranges = |tiles: &[usize]| tiles.iter().map(|&tile| self.layout.tiles[tile].range()).collect();
         let all = merge(ranges(&tiles), self.store.disk().gap());
         let bytes: u64 = all.iter().map(|range| range.end - range.start).sum();
-        let held = self.store.pay(all.iter());
+        let held = self.store.pay(&(all[0].start..all[all.len() - 1].end), all.iter())?;
         let kernels = *self.kernels.lock().unwrap();
         let groups = (bytes / LARGEST_GROUP) as usize + 1;
         in_parallel(threads, tiles.chunks(tiles.len().div_ceil(groups)).collect(), |tiles| {
@@ -177,7 +177,7 @@ impl Image {
     /// The compressed bytes of a tile.
     pub fn stream(&self, tile: usize) -> Result<Vec<u8>> {
         let range = self.layout.tiles[tile].range();
-        let held = self.store.pay(std::iter::once(&range));
+        let held = self.store.pay(&range, std::iter::once(&range))?;
         self.with_bytes(held, vec![range.clone()], |_, bytes| Ok(bytes.get(range).to_vec()))
     }
 
@@ -196,19 +196,23 @@ impl Image {
                 "the output does not have the size of the cutouts".to_string(),
             ));
         }
-        let (is_held, bytes) = (self.store.all().is_some(), size_of_val(out));
+        let bytes = size_of_val(out);
         let mut jobs: Vec<_> = places.into_iter().zip(out.chunks_exact_mut(height * width)).collect();
         jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
-        let mut parts = match jobs.first() {
-            Some((first, _)) if threads > 1 => {
-                let first = &self.layout.tiles[self.layout.grid.tile_at(first.y, first.x)];
-                // A thread reads for one part after the other. When its reads take long, it should have only one.
-                let is_fast = is_held || self.store.disk().is_near(first.start)?;
-                if is_fast { threads * PARTS_PER_THREAD } else { threads }
-            }
-            _ => 1,
+        let (Some((first, _)), Some((last, _))) = (jobs.first(), jobs.last()) else {
+            return Ok(());
         };
-        if !is_held {
+        let tile = |place: &Place| self.layout.tiles[self.layout.grid.tile_at(place.y, place.x)].range();
+        let (first, last) = (tile(first), tile(last));
+        let span = first.start.min(last.start)..first.end.max(last.end);
+        let mut held = self.store.all(&span)?;
+        let mut parts = 1;
+        if threads > 1 {
+            // A thread reads for one part after the other. When its reads take long, it should have only one.
+            let is_fast = held.is_some() || self.store.disk().is_near(&span)?;
+            parts = if is_fast { threads * PARTS_PER_THREAD } else { threads };
+        }
+        if held.is_none() {
             parts = parts.max(bytes.div_ceil(LARGEST_PART));
         }
         let kernels = *self.kernels.lock().unwrap();
@@ -223,13 +227,12 @@ impl Image {
             self.index.load(&self.layout, &tiles)?;
         }
         // The whole request is planned before anything is read, to know what all of its reads would cost.
-        let mut held = self.store.all();
         let mut ranges = vec![Vec::new(); parts.len()];
         if held.is_none() {
             for (ranges, (places, _)) in ranges.iter_mut().zip(&parts) {
                 *ranges = self.ranges(places, width, self.store.disk().gap())?;
             }
-            held = self.store.pay(ranges.iter().flatten());
+            held = self.store.pay(&span, ranges.iter().flatten())?;
         }
         in_parallel(
             threads,

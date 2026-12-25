@@ -6,6 +6,7 @@ looked at, and then either it or the estimate is wrong.
 """
 
 import functools
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -123,6 +124,8 @@ def of_problems(profile, registry):
         cost, wanted = found.explain(batch.corners, batch.height, batch.width), len(batch.corners) * batch.height
         plan = Plan(wanted * batch.width, cost["decoded_per_wanted"] * wanted * batch.width, cost["bytes"])
         decode = rates["rice_cells"].get(kind) or max(rates["rice_cells"].values())
+        if cost["decoded_per_wanted"] == 1:  # an image without compression
+            decode = math.inf
         return cutouts(profile, plan, decode, max(rates["to_float32"].values())).seconds
 
     return limit

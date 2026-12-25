@@ -13,7 +13,7 @@ import pytest
 from bolide import probes
 from bolide.batches import PADDING, BoxBatch
 from bolide.core import library
-from bolide.gate import BOX
+from bolide.sessions import BOX
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = "hcompress_boxes/reference/engine"

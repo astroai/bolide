@@ -116,8 +116,9 @@ def typical_conversions(rng, n, is_dithered):
     return problems
 
 
-def copy_of_image(rng, path, hdu, place):
-    """Write a file that did not exist before: the image moved round by some pixels, and compressed again.
+def copy_of_image(rng, path, hdu, place, is_compressed=True):
+    """Write a file that did not exist before: the image moved round by some pixels, and compressed again. Returns the
+    HDU that holds it.
 
     Neighbours change places as well. Otherwise a reader that knows the public image would know this one, as soon as it
     has found how far it was moved. The order of neighbours is more than a sidecar has room for.
@@ -130,9 +131,11 @@ def copy_of_image(rng, path, hdu, place):
     pixels = np.roll(pixels, rng.integers(1, pixels.shape, endpoint=True), axis=(0, 1))
     groups = pixels[:, : pixels.shape[1] // MIXED * MIXED]
     groups[:] = rng.permuted(groups.reshape(-1, MIXED), axis=1).reshape(groups.shape)
-    options = {"compress": codecs.get(header["ZCMPTYPE"], header["ZCMPTYPE"])}
-    options["tile_dims"] = [header.get("ZTILE2", 1), header.get("ZTILE1", pixels.shape[1])]
-    if header["ZBITPIX"] < 0:
+    options, copy_hdu = {}, int(is_compressed)
+    if is_compressed:
+        options["compress"] = codecs.get(header["ZCMPTYPE"], header["ZCMPTYPE"])
+        options["tile_dims"] = [header.get("ZTILE2", 1), header.get("ZTILE1", pixels.shape[1])]
+    if is_compressed and header["ZBITPIX"] < 0:
         with fits.open(path, disable_image_compression=True, ignore_missing_end=True) as file:
             table = file[hdu].data
             step = np.median(table["ZSCALE"]) if "ZSCALE" in table.names else header.get("ZSCALE", 0)
@@ -142,7 +145,8 @@ def copy_of_image(rng, path, hdu, place):
     with fitsio.FITS(str(place), "rw") as file:
         for name in "BSCALE", "BZERO", "BLANK":
             if header["ZBITPIX"] > 0 and name in header:
-                file[1].write_key(name, header[name])
+                file[copy_hdu].write_key(name, header[name])
+    return copy_hdu
 
 
 def copy_of_cells(rng, image, problems, place, n_px=128):

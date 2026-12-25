@@ -393,6 +393,35 @@ def test_images_can_be_read_in_any_order_by_many_threads(path, tmp_path):
                 list(pool.map(read, range(8)))
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="it finds the mapped files in /proc")
+@pytest.mark.parametrize("compress", [None, "RICE"])
+def test_an_image_in_the_page_cache_is_mapped(compress, tmp_path):
+    rng, path = np.random.default_rng(3), tmp_path / "image.fits"
+    pixels = rng.integers(0, 99, (300, 1000), "i2")
+    fitsio.write(path, pixels, compress=compress)
+    image, expected = bolide.open(path), pixels.astype("f4")
+    for _ in range(100):  # on a busy machine, the page cache can look like a disk for a moment
+        check_cutouts(rng, image, expected, n=3)
+        if str(path) in Path("/proc/self/maps").read_text():
+            break
+    else:
+        pytest.fail("it is never mapped")
+    check_cutouts(rng, image, expected, n=3)
+    os.truncate(path, os.path.getsize(path) - 2880)
+    with pytest.raises(OSError, match="its size has changed"):
+        image.cutouts([[0, 0]], 64, 64)
+
+
+def test_no_byte_follows_the_last_pixel(tmp_path):
+    """Neither in the file nor in its last page."""
+    pixels = np.random.default_rng(4).integers(0, 256, (63, 2880), "u1")
+    fits.PrimaryHDU(pixels).writeto(tmp_path / "image.fits")
+    assert os.path.getsize(tmp_path / "image.fits") % 4096 == 0
+    image = bolide.open(tmp_path / "image.fits")
+    for _ in range(3):
+        assert (image.cutouts([[0, 0]], 63, 2880)[0] == pixels).all()
+
+
 def test_an_image_can_be_sent_to_another_process(path):
     image = bolide.open(path, cell_px=128, keep=False)
     copy = pickle.loads(pickle.dumps(image))

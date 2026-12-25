@@ -1115,7 +1115,7 @@ def test_what_goes_wrong_before_the_kernel_runs_is_not_its_fault(kernel, judge, 
 
 
 def test_nor_is_a_mistake_of_the_reference(kernel, judge, monkeypatch):
-    monkeypatch.setattr(gate, "REFERENCE", kernel("loops", "-DLOOPS"))
+    monkeypatch.setitem(gate.REFERENCES, "rice_cells", kernel("loops", "-DLOOPS"))
     with pytest.raises(engines.NotJudged, match="the reference gave no answer"):
         judge(kernel("sound"))
 

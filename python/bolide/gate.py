@@ -67,6 +67,7 @@ RESTLESS = 0.05  # part of its pauses in which an engine can seem to work, becau
 REPEAT = 0.5  # an engine that needs less than this part of the time for the same question has kept the answer
 CELL_SIZES = (64, 64, 128, 256)  # pixels of a cell in a contest, one for each image. 64 is what bolide uses itself
 CUTOUTS, FEW_CUTOUTS = 1000, 10  # of each image in a contest between readers. The time of `open` is part of both
+PLAIN = ("CFHT HDU 3", "LS10 HDU 1")  # images that readers also get without compression, as most images are
 IMAGES = 3  # that a program has open at the same time
 
 
@@ -432,9 +433,11 @@ class Trial:
                 self.files[image] = hashlib.file_digest(file, "sha256").hexdigest()
             if self.files[image] != known.get(path, self.files[image]):
                 raise NotJudged(f"{path} is not the file that corpus.toml describes")
-            copy_of_image(rng, path, hdu, place)
-            problems = typical_cutouts(rng, place, 1, f"a copy of {image}", CUTOUTS + FEW_CUTOUTS)
-            copies[image], few[f"{image}, {FEW_CUTOUTS} cutouts"] = problems[:-1], problems[-1:]
+            for kind in [image, f"{image}, not compressed"] if image in PLAIN else [image]:
+                place = self.work / "copies" / f"{len(copies)}.fits"
+                copy_hdu = copy_of_image(rng, path, hdu, place, is_compressed=kind == image)
+                problems = typical_cutouts(rng, place, copy_hdu, f"a copy of {kind}", CUTOUTS + FEW_CUTOUTS)
+                copies[kind], few[f"{kind}, {FEW_CUTOUTS} cutouts"] = problems[:-1], problems[-1:]
         return copies | few
 
     def race(self, best, copies, before=0):
