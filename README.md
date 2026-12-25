@@ -2,10 +2,11 @@
 
 bolide reads cutouts from large FITS images. It works out which bytes of a compressed image hold the pixels that you
 want, reads only those, and decodes only the part of each tile that is needed. Files stay as the archive wrote them. The
-pixels come as NumPy arrays of float32, or of the type that the image has, and equal those of CFITSIO bit for bit.
+pixels come as tensors of PyTorch, or as arrays of JAX or NumPy. They are float32, or have the type of the image, and
+equal those of CFITSIO bit for bit.
 
 It is made for programs that read many small pieces: cutouts at the positions of a catalogue, or training data for a
-neural network. It needs NumPy and nothing else.
+neural network. It needs nothing but Python and the library whose tensors you want.
 
 ## Install
 
@@ -13,20 +14,19 @@ bolide is not on PyPI yet. In a copy of this repository, with Rust 1.88 or later
 
     pip install .
 
-It is tested on Linux with x86-64 processors. The code for 64-bit ARM has only run in an emulator, and nobody has tried
-macOS yet.
+It is tested on Linux with x86-64 processors, and on macOS with an Apple M2. On Linux with 64-bit ARM it has only run in
+an emulator.
 
 ## Use
 
 ```python
-import numpy as np
 import bolide
 
 image = bolide.open("stk-r.fits")  # the first HDU that holds pixels, or for example hdu=1, counted from 0
 image.shape  # (height, width)
 
 corners = [(3000, 2000), (10, 4500)]  # the lowest pixel (y, x) of each cutout, counted from 0
-cutouts = image.cutouts(corners, 64, 64)  # float32 [2, 64, 64]
+cutouts = image.cutouts(corners, 64, 64)  # a torch.Tensor of float32 [2, 64, 64]
 ```
 
 `cutouts[0]` holds the pixels `data[3000:3064, 2000:2064]` of the image that astropy reads. Their last digits can
@@ -34,6 +34,7 @@ differ, because astropy scales 16-bit integers in float32, and CFITSIO and bolid
 A cutout has to lie inside the image. For positions on the sky, astropy finds the corners:
 
 ```python
+import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.wcs import WCS
@@ -43,6 +44,11 @@ rows, columns = wcs.world_to_array_index(SkyCoord([150.1, 150.2], [2.2, 2.3], un
 corners = np.stack([rows, columns], axis=1) - 32
 inside = ((corners >= 0) & (corners <= np.array(image.shape) - 64)).all(axis=1)
 ```
+
+**JAX, NumPy and others.** The same with `bolide.open(path, framework="jax")` or `framework="numpy"`, and any module
+that has `from_dlpack` will do as well. Nothing is copied on the way. The arrays of JAX are on its CPU device, and
+`jax.device_put` sends them to a GPU. Corners can be lists, or tensors of any of these libraries, and
+`cutouts(..., out=tensor)` writes into a tensor of PyTorch or NumPy that is already there.
 
 **Whole images, cubes and other types.** `image.read()` returns everything, in the type that can hold all values, and
 `image.read(start, shape)` a box, with a number for every axis. `cutouts` returns all planes of a cube, and also takes a
@@ -85,7 +91,8 @@ class Cutouts(torch.utils.data.Dataset):
         return self.image.cutouts(self.corners[numbers], 64, 64)
 
 data = Cutouts("stk-r.fits", "stk-r.index", corners[inside])
-loader = torch.utils.data.DataLoader(data, batch_size=256, shuffle=True, num_workers=4, collate_fn=torch.from_numpy)
+as_it_is = torch.utils.data.default_convert
+loader = torch.utils.data.DataLoader(data, batch_size=256, shuffle=True, num_workers=4, collate_fn=as_it_is)
 ```
 
 `help(bolide.open)` describes the other options.

@@ -1,0 +1,188 @@
+"""Tensors of PyTorch, JAX and NumPy, each of which may be missing. So this file imports none of them by itself."""
+
+import array
+import ctypes
+import importlib
+import mmap
+import resource
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import bolide
+from bolide.tensors import Numbers
+
+HEIGHT, WIDTH = 60, 70
+
+
+def pixels(top=0, left=0, height=HEIGHT, width=WIDTH):
+    return [[100 * y + x for x in range(left, left + width)] for y in range(top, top + height)]
+
+
+@pytest.fixture
+def path(tmp_path):
+    """An image of int16 in which every pixel says where it is."""
+    numbers = {"BITPIX": 16, "NAXIS": 2, "NAXIS1": WIDTH, "NAXIS2": HEIGHT}
+    cards = ["SIMPLE  =                    T", *(f"{name:<8}= {value:>20}" for name, value in numbers.items()), "END"]
+    data = array.array("h", sum(pixels(), []))
+    data.byteswap()
+    header = "".join(card.ljust(80) for card in cards).ljust(2880)
+    (tmp_path / "image.fits").write_bytes(header.encode() + data.tobytes().ljust(2880 * 3, b"\0"))
+    return tmp_path / "image.fits"
+
+
+@pytest.fixture(params=["torch", "jax", "numpy"])
+def library(request):
+    pytest.importorskip(request.param)
+    return request.param
+
+
+def module_of(library):
+    return importlib.import_module("jax.numpy" if library == "jax" else library)
+
+
+def tensor(library, numbers, dtype):
+    module = module_of(library)
+    return module.asarray(numbers, dtype=getattr(module, dtype))
+
+
+def address(tensor):
+    for name in "data_ptr", "unsafe_buffer_pointer":
+        if hasattr(tensor, name):
+            return getattr(tensor, name)()
+    return tensor.ctypes.data
+
+
+def test_pixels_become_tensors(library, path):
+    module, image = module_of(library), bolide.open(path, framework=library)
+    kind = {"torch": "Tensor", "jax": "ndarray", "numpy": "ndarray"}[library]
+    cutouts = image.cutouts([(3, 20), (50, 5)], 10, 7)
+    assert isinstance(cutouts, getattr(module, kind)) and cutouts.dtype == module.float32
+    assert cutouts.tolist() == [pixels(3, 20, 10, 7), pixels(50, 5, 10, 7)]
+    everything = image.read()
+    assert everything.dtype == image.dtype == image.stored == module.int16 and everything.tolist() == pixels()
+    assert image.read((3, 20), (10, 7), dtype=module.float32).tolist() == pixels(3, 20, 10, 7)
+    assert image.cutouts([], 10, 7).shape == (0, 10, 7)
+
+
+def test_pytorch_is_the_default(path):
+    torch = pytest.importorskip("torch")
+    assert isinstance(bolide.open(path).read(), torch.Tensor)
+
+
+def test_any_library_takes_the_memory_over(library, path):
+    numbers = bolide.open(path, framework=None).cutouts([(3, 20)], 10, 7)
+    assert (type(numbers), numbers.shape, numbers.dtype) == (Numbers, (1, 10, 7), "float32")
+    taken = module_of(library).from_dlpack(numbers)
+    assert address(taken) == numbers.address and numbers.address % 64 == 0
+    with pytest.raises(BufferError, match="another tensor"):
+        numbers.__dlpack__()
+    del numbers
+    assert taken.tolist() == [pixels(3, 20, 10, 7)]
+
+
+def test_the_first_version_of_dlpack(path):
+    """What libraries ask for that are older than 2024."""
+    torch = pytest.importorskip("torch")
+    numbers = bolide.open(path, framework=None).read()
+    assert torch.from_dlpack(numbers.__dlpack__()).tolist() == pixels()
+
+
+def test_memory_is_given_back(library):
+    """Also when no library takes it over, or when one only asks for the struct."""
+    size, module = 64 << 20, module_of(library)
+
+    def most():  # in bytes
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+
+    def use(way):
+        numbers = Numbers("uint8", (size,))
+        ctypes.memset(numbers.address, 1, size)
+        return way(numbers)
+
+    ways = (lambda numbers: None, lambda numbers: numbers.__dlpack__(), lambda numbers: module.from_dlpack(numbers)[-1])
+    for way in ways:
+        use(way)
+    before = most()
+    for way in ways:
+        for _ in range(10):
+            use(way)
+    assert most() < before + 3 * size
+
+
+def test_corners_can_have_any_form(library, path):
+    image, corners = bolide.open(path, framework=library), [(3, 20), (50, 5)]
+    expected = image.cutouts(corners, 10, 7).tolist()
+    for dtype in ("int32", "uint8") if library == "jax" else ("int64", "int32", "uint8"):
+        assert image.cutouts(tensor(library, corners, dtype), 10, 7).tolist() == expected
+    assert image.cutouts(zip((3, 50), (20, 5)), 10, 7).tolist() == expected
+    first = tensor(library, corners, "int32")[0]
+    assert image.read(first, (10, 7)).tolist() == image.read(first.tolist(), (10, 7)).tolist() == expected[0]
+    for wrong in tensor(library, corners, "float32"), tensor(library, [(3, 20, 1)], "int32"), first:
+        with pytest.raises(ValueError, match="corners should be"):
+            image.cutouts(wrong, 10, 7)
+
+
+def test_pixels_go_into_a_tensor(library, path):
+    module, image = module_of(library), bolide.open(path, framework=None)
+    out = module.zeros((2, 10, 7), dtype=module.float32)
+    corners = [(3, 20), (50, 5)]
+    if library == "jax":  # nobody may change its arrays
+        with pytest.raises(ValueError, match="out should be"):
+            image.cutouts(corners, 10, 7, out=out)
+        return
+    assert image.cutouts(corners, 10, 7, out=out) is out
+    assert out.tolist() == [pixels(3, 20, 10, 7), pixels(50, 5, 10, 7)]
+    for wrong in out[:1], out[:, ::2], module.zeros((2, 10, 7), dtype=module.float64), out.tolist():
+        with pytest.raises(ValueError, match="out should be"):
+            image.cutouts(corners, 10, 7, out=wrong)
+    if library == "torch":
+        with pytest.raises(ValueError, match="out should be"):
+            image.cutouts(corners, 10, 7, out=out.requires_grad_())
+
+
+def test_a_file_in_memory(library, path):
+    data = path.read_bytes()
+    with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+        for file in data, bytearray(data), mapped, tensor(library, list(data), "uint8"):
+            image = bolide.open(file, framework=library)
+            assert image.read().tolist() == pixels()
+            del image  # which keeps `mapped` open
+
+
+def test_workers_of_a_data_loader(path):
+    torch = pytest.importorskip("torch")
+
+    class Cutouts(torch.utils.data.Dataset):
+        def __init__(self):
+            self.image, self.corners = bolide.open(path), torch.tensor([(y, y) for y in range(40)])
+
+        def __len__(self):
+            return len(self.corners)
+
+        def __getitems__(self, numbers):
+            return self.image.cutouts(self.corners[numbers], 10, 7)
+
+    as_it_is = torch.utils.data.default_convert
+    loader = torch.utils.data.DataLoader(Cutouts(), batch_size=16, num_workers=2, collate_fn=as_it_is)
+    assert torch.cat(list(loader)).tolist() == [pixels(y, y, 10, 7) for y in range(40)]
+
+
+def test_nothing_else_is_needed(path):
+    code = """if True:
+        import sys, bolide
+        image = bolide.open(sys.argv[1], framework=None)
+        assert image.dtype == "int16" and image.cutouts([(3, 20)], 10, 7).shape == (1, 10, 7)
+        assert not {"torch", "jax", "numpy"} & set(sys.modules)
+    """
+    source = Path(bolide.__file__).parents[1]
+    subprocess.run([sys.executable, "-c", code, path], check=True, cwd=source)
+
+
+def test_a_library_that_is_missing(path):
+    image = bolide.open(path, framework="no_such_library")
+    assert image.shape == (HEIGHT, WIDTH)
+    with pytest.raises(ModuleNotFoundError, match="no_such_library is not here.*framework="):
+        image.read()

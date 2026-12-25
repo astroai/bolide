@@ -1,5 +1,6 @@
 """Images of any type and with any number of axes against torchfits 1.4.1, which reads them with CFITSIO."""
 
+import functools
 import math
 import os
 import subprocess
@@ -13,6 +14,8 @@ from astropy.io import fits
 import bolide
 
 torch, torchfits = pytest.importorskip("torch"), pytest.importorskip("torchfits")
+
+open_image = functools.partial(bolide.open, framework="numpy")
 
 CODECS = "RICE_1", "GZIP_1", "GZIP_2", "BZIP2_1", "HCOMPRESS_1", "PLIO_1"
 TYPES = "u1", "i1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"
@@ -123,7 +126,7 @@ def test_random_files_equal_torchfits(codec, tmp_path):
         file = path.read_bytes()
         start = last_header(file)
         hdu = int(start > 0)
-        image = bolide.open(path, hdu)
+        image = open_image(path, hdu)
         *outer, width = image.shape
         # It reads compressed images with more than three axes only in parts.
         if codec is None or len(outer) < 3:
@@ -136,10 +139,10 @@ def test_random_files_equal_torchfits(codec, tmp_path):
         small_reads = {"keep": False, "readers": 2, "gap": int(rng.choice([0, 100]))}
         with open(path, "rb") as opened:
             for source, options in ((path, small_reads), (opened, {"header": start}), (file, {"header": start})):
-                image = bolide.open(source, hdu, **options)
+                image = open_image(source, hdu, **options)
                 shape = [int(rng.integers(1, side + 1)) for side in image.shape]
                 starts = np.stack([rng.integers(0, a - b + 1, 4) for a, b in zip(image.shape, shape)], axis=1)
-                dtype = rng.choice([None, "f4", "f8"])
+                dtype = rng.choice([None, "float32", "float64"])
                 whole = image.read(dtype=dtype)
                 for start_of_box, box in zip(starts, image.read(starts, shape, dtype, threads=2)):
                     part = whole[tuple(slice(a, a + n) for a, n in zip(start_of_box, shape))]
@@ -160,8 +163,8 @@ def test_six_axes_and_any_type(codec, dtype, tmp_path):
         pixels[pixels > 0] = rng.choice(SPECIAL, (pixels > 0).sum())
     image = fits.CompImageHDU(pixels, compression_type=codec, tile_shape=(2, 1, 3, 1, 5, 4), quantize_level=0)
     image.writeto(path)
-    image = bolide.open(path)
-    assert image.dtype == dtype
+    image = open_image(path)
+    assert np.dtype(dtype) == image.dtype
     assert np.array_equal(image.read(), pixels, equal_nan=pixels.dtype.kind == "f")
     part = image.read((1, 1, 2, 0, 3, 2), (2, 1, 2, 1, 6, 5), threads=2)
     assert np.array_equal(part, pixels[1:3, 1:2, 2:4, :, 3:9, 2:7], equal_nan=pixels.dtype.kind == "f")
@@ -171,7 +174,7 @@ def test_values_right_behind_the_equals_sign(tmp_path):
     path = tmp_path / "image.fits"
     fits.PrimaryHDU(np.arange(20, dtype="i2").reshape(4, 5)).writeto(path)
     put_cards(path, "BSCALE  =2.5", "BZERO   =-7 / a comment", "BLANK   =3")
-    values = bolide.open(path, 0).read()
+    values = open_image(path, 0).read()
     assert equal(values, torchfits.read_tensor(str(path), 0)) and values[0, 2] == -2 and np.isnan(values[0, 3])
 
 
@@ -179,9 +182,9 @@ def test_images_without_pixels(tmp_path):
     path = tmp_path / "image.fits"
     for shape in (0, 5), (5, 0), (2, 0, 3):
         fits.PrimaryHDU(np.zeros(shape, "i2")).writeto(path, overwrite=True)
-        assert equal(bolide.open(path, 0).read(), torchfits.read_tensor(str(path), 0))
+        assert equal(open_image(path, 0).read(), torchfits.read_tensor(str(path), 0))
     fits.PrimaryHDU().writeto(path, overwrite=True)
-    assert equal(bolide.open(path, 0).read(), torchfits.read_tensor(str(path), 0))
+    assert equal(open_image(path, 0).read(), torchfits.read_tensor(str(path), 0))
 
 
 def test_tiles_of_bzip2_with_several_blocks(tmp_path):
@@ -191,7 +194,7 @@ def test_tiles_of_bzip2_with_several_blocks(tmp_path):
         pixels = rng.integers(-99, 99, shape).astype("i2")
         pixels[: len(pixels) // 3] = 7
         torchfits.write(str(path), torch.from_numpy(pixels), compress="BZIP2_1", tile_shape=shape, overwrite=True)
-        assert equal(bolide.open(path, 1).read(), pixels)
+        assert equal(open_image(path, 1).read(), pixels)
 
 
 # ---- errors ----------------------------------------------------------------------------------------------------------
@@ -235,13 +238,13 @@ def test_headers_that_torchfits_refuses(hdu, name, card, tmp_path):
     else:
         torchfits.write(str(path), torch.from_numpy(pixels), compress="RICE_1", tile_shape=(1, 5))
     file = path.read_bytes()
-    assert equal(bolide.open(path, hdu).read(), torchfits.read_tensor(str(path), hdu))
+    assert equal(open_image(path, hdu).read(), torchfits.read_tensor(str(path), hdu))
     at = file.index(name.encode(), last_header(file))
     path.write_bytes(file[:at] + card.ljust(80).encode() + file[at + 80 :])
     with pytest.raises((RuntimeError, ValueError, OSError)):
         torchfits.read_tensor(str(path), hdu)
     with pytest.raises(OSError):
-        bolide.open(path, hdu).read()
+        open_image(path, hdu).read()
 
 
 OPEN = """
@@ -282,9 +285,9 @@ def test_an_image_behind_random_groups(tmp_path):
     fits.HDUList([fits.GroupsHDU(groups), fits.ImageHDU(pixels)]).writeto(path)
     assert equal(pixels, torchfits.read_tensor(str(path), 1))
     for hdu in 1, None:
-        assert equal(bolide.open(path, hdu).read(), pixels)
+        assert equal(open_image(path, hdu).read(), pixels)
     with pytest.raises(OSError, match="random groups"):
-        bolide.open(path, 0)
+        open_image(path, 0)
 
 
 @pytest.mark.parametrize("how", ["{:8}={}", "{}= {}", "{} = {}", "{:10} = {}"])
@@ -300,14 +303,14 @@ def test_cards_with_the_equals_sign_elsewhere(codec, how, tmp_path):
     else:
         torchfits.write(str(path), torch.from_numpy(pixels), compress=codec, dither_seed=5)
     file, hdu = path.read_bytes(), int(codec is not None)
-    expected = bolide.open(path, hdu).read()
+    expected = open_image(path, hdu).read()
     # Only in the first card of the file, it has to be there.
     start, seen = last_header(file) + 80 * (codec is None and how != "{:8}={}"), 0
     for at in range(start, file.index(b"END     ", start), 80):
         if file[at + 8 : at + 10] == b"= ":
             card = how.format(file[at : at + 8].decode().strip(), file[at + 9 : at + 80].decode().strip())
             path.write_bytes(file[:at] + card.ljust(80).encode() + file[at + 80 :])
-            assert equal(bolide.open(path, hdu).read(), expected), card
+            assert equal(open_image(path, hdu).read(), expected), card
             if not card.startswith("BLANK="):  # which torchfits overlooks
                 assert equal(expected, torchfits.read_tensor(str(path), hdu)), card
             seen += 1
@@ -320,16 +323,16 @@ def test_a_comment_can_hold_any_byte(tmp_path):
     file = bytearray(path.read_bytes())
     file[79] = file[159] = 0xFF
     path.write_bytes(file)
-    assert equal(bolide.open(path, 0).read(), torchfits.read_tensor(str(path), 0))
+    assert equal(open_image(path, 0).read(), torchfits.read_tensor(str(path), 0))
 
 
 @pytest.mark.parametrize("seed", [0, -5, 10001, 2147483647, -2147483648])
 def test_seeds_that_are_out_of_range(seed, tmp_path):
     path, pixels = tmp_path / "image.fits", np.random.default_rng(1).normal(size=(9, 40)).astype("f4")
     torchfits.write(str(path), torch.from_numpy(pixels), compress="RICE_1", tile_shape=(1, 40), dither_seed=3)
-    before = bolide.open(path, 1).read()
+    before = open_image(path, 1).read()
     put_cards(path, f"ZDITHER0= {seed:>20}")
-    after = bolide.open(path, 1).read()
+    after = open_image(path, 1).read()
     assert equal(after, torchfits.read_tensor(str(path), 1)) and not equal(after, before)
 
 
@@ -342,16 +345,16 @@ def test_a_file_that_is_cut_off_is_refused(compress, tmp_path):
         header, start = file[hdu].header, file[hdu].fileinfo()["datLoc"]
     end = start + abs(header["BITPIX"]) // 8 * header["NAXIS1"] * header["NAXIS2"] + header.get("PCOUNT", 0)
     os.truncate(path, end)
-    assert equal(bolide.open(path, hdu).read((0, 0), (2, 30)), np.arange(60, dtype="i2").reshape(2, 30))
+    assert equal(open_image(path, hdu).read((0, 0), (2, 30)), np.arange(60, dtype="i2").reshape(2, 30))
     os.truncate(path, end - 1)
     with pytest.raises(OSError, match="the file ends at byte"):
-        bolide.open(path, hdu)
+        open_image(path, hdu)
 
 
 def test_mistakes_have_clear_errors(tmp_path):
     path, pixels = tmp_path / "image.fits", np.arange(60, dtype="i2").reshape(3, 4, 5)
     fits.PrimaryHDU(pixels).writeto(path)
-    image = bolide.open(path)
+    image = open_image(path)
     assert equal(image.read((1, 2, 3)), pixels[1:, 2:, 3:])
     assert equal(image.read([[0, 0, 0]] * 2, (1, 1, 5)), pixels[[0, 0], :1][:, None])
     for start, shape in ((0, 0, 1), (3, 4, 5)), ((-1, 0, 0), (1, 1, 1)), ((3, 0, 0), (1, 4, 5)):
@@ -364,8 +367,8 @@ def test_mistakes_have_clear_errors(tmp_path):
         with pytest.raises(ValueError):
             image.read(dtype=dtype)
     with pytest.raises(ValueError):
-        image.read(dtype="f4", raw=True)
+        image.read(dtype="float32", raw=True)
     with pytest.raises(ValueError, match="out should be"):
         image.read(out=np.empty((3, 4, 5), "f4"))
     with pytest.raises(OSError):
-        bolide.open(path, 0, header=2880)
+        open_image(path, 0, header=2880)

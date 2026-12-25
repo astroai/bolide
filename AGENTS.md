@@ -69,7 +69,7 @@ which GCC has it. `engines/to_float32/zig` shows how.
 | Python 3.11+ | `ruff format` | `ruff check`, `pytest` |
 | C17 | `clang-format` | `-Wall -Wextra -Werror` |
 
-Lines are at most 120 characters. The runtime needs NumPy and nothing else. The gate also needs fitsio and astropy.
+Lines are at most 120 characters. The library needs nothing but Python. The gate also needs NumPy, fitsio and astropy.
 
 Test images are looked up in `$BOLIDE_DATA`, by default `~/.cache/bolide/data`.
 

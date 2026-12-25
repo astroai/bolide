@@ -1,0 +1,222 @@
+"""Results as tensors of any library, and tensors of any library to read from and to write into.
+
+None of these libraries has to be there. Results go out with DLPack (https://dmlc.github.io/dlpack/latest/), which all
+of them have to take over tensors of each other without a copy.
+"""
+
+import array
+import ctypes as C
+import itertools
+import math
+import operator
+import os
+import struct
+import sys
+
+# rl_type. PyTorch, JAX and NumPy have the same names.
+TYPES = {
+    1: "uint8",
+    2: "int8",
+    3: "uint16",
+    4: "int16",
+    5: "uint32",
+    6: "int32",
+    7: "uint64",
+    8: "int64",
+    9: "float32",
+    10: "float64",
+}
+CODES = {name: code for code, name in TYPES.items()}
+# How the buffer protocol calls them.
+FORMATS = dict(zip("BbHhIiLlQqfd", [*list(TYPES.values())[:8], "uint64", "int64", "float32", "float64"], strict=True))
+
+ALIGNED = 64  # bytes. With less, JAX makes a copy
+LARGE = 4 << 20  # bytes, from which on large pages save time
+
+system = C.CDLL(None)
+allocate, free, advise = system.posix_memalign, system.free, system.madvise
+allocate.argtypes = [C.POINTER(C.c_void_p), C.c_size_t, C.c_size_t]
+free.argtypes, free.restype = [C.c_void_p], None
+advise.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
+
+capsule_of, is_capsule, rename = (getattr(C.pythonapi, f"PyCapsule_{name}") for name in ("New", "IsValid", "SetName"))
+capsule_of.argtypes, capsule_of.restype = [C.c_void_p, C.c_char_p, C.c_void_p], C.py_object
+is_capsule.argtypes = rename.argtypes = [C.py_object, C.c_char_p]
+get_buffer, release_buffer = C.pythonapi.PyObject_GetBuffer, C.pythonapi.PyBuffer_Release
+get_buffer.argtypes, release_buffer.argtypes = [C.py_object, C.c_void_p, C.c_int], [C.c_void_p]
+release_buffer.restype = None
+
+
+def new(framework, dtype, shape):
+    """A new tensor of a framework, which is a module or None, and an object with the `address` of its numbers.
+
+    The numbers have to be there before `finished` makes a tensor of what this returns.
+    """
+    if framework is not None and framework.__name__ in ("torch", "numpy"):
+        tensor = framework.empty(shape, dtype=getattr(framework, dtype))
+        view = View(tensor)
+    else:
+        tensor = view = Numbers(dtype, shape)
+    if view.size >= LARGE and sys.platform == "linux":
+        advise(view.address & -4096, view.size, 14)  # MADV_HUGEPAGE
+    return tensor, view
+
+
+def finished(framework, tensor):
+    return framework.from_dlpack(tensor) if framework and isinstance(tensor, Numbers) else tensor
+
+
+class Numbers:
+    """Memory for numbers in C order. `from_dlpack` of any library makes a tensor of it, once, and without a copy."""
+
+    HEAD = 256  # bytes for a struct of DLPack, and for the shape and the strides of a tensor with up to 11 axes
+    # DLTensor: data, device, its number, axes, kind, bits, lanes, shape, strides, offset. In the old struct, two
+    # pointers follow it. In the new one, the version, these two pointers and the flags come first.
+    OLD, NEW = struct.Struct("PiiiBBHPPQPP"), struct.Struct("IIPPQPiiiBBHPPQ")
+    NAMES = b"dltensor", b"dltensor_versioned"
+    CPU = 1
+    KINDS = {"int": 0, "uint": 1, "float": 2}
+    FREE = C.cast(free, C.c_void_p).value
+
+    _block = _capsule = None
+
+    def __init__(self, dtype, shape):
+        self.dtype, self.shape = dtype, tuple(shape)
+        kind = dtype.rstrip("0123456789")
+        self._type = self.KINDS[kind], int(dtype[len(kind) :])
+        self.size, block = math.prod(shape) * self._type[1] // 8, C.c_void_p()
+        if allocate(C.byref(block), ALIGNED, self.HEAD + self.size):
+            raise MemoryError(f"there is no room for {self.size:,} bytes")
+        self._block, self.address = block.value, block.value + self.HEAD
+
+    def __dlpack_device__(self):
+        return self.CPU, 0
+
+    def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
+        if self._capsule is not None:
+            raise BufferError("another tensor has these numbers now")
+        if dl_device is not None and tuple(dl_device) != (self.CPU, 0):
+            raise BufferError("these numbers are in the memory of the CPU")
+        is_new = max_version is not None and max_version[0] >= 1
+        axes, sides = len(self.shape), self._block + self.NEW.size
+        steps = [math.prod(self.shape[axis + 1 :]) for axis in range(axes)]
+        head = (C.c_char * self.HEAD).from_address(self._block)
+        struct.pack_into(f"{2 * axes}q", head, self.NEW.size, *self.shape, *steps)
+        tensor = self.address, self.CPU, 0, axes, *self._type, 1, sides, sides + 8 * axes, 0
+        # The struct is where the memory starts. So whoever takes it over gives back all of it with `free`.
+        if is_new:
+            self.NEW.pack_into(head, 0, 1, 0, 0, self.FREE, 0, *tensor)
+        else:
+            self.OLD.pack_into(head, 0, *tensor, 0, self.FREE)
+        self._capsule = capsule_of(self._block, self.NAMES[is_new], None)
+        return self._capsule
+
+    def __del__(self, is_capsule=is_capsule, rename=rename, free=free):
+        if self._capsule is not None:
+            if not any(is_capsule(self._capsule, name) for name in self.NAMES):
+                return  # Whoever takes the memory over renames the capsule.
+            rename(self._capsule, b"freed")
+        free(self._block)
+
+
+class Buffer:
+    """The memory of an object that has the buffer protocol, such as bytes and arrays of NumPy and JAX."""
+
+    def __init__(self, data):
+        self._view = (C.c_void_p * 10)()  # Py_buffer, which begins with the address
+        get_buffer(data, self._view, 0)  # BufferError if there are gaps
+        self.address = self._view[0]
+
+    def __del__(self, release=release_buffer):
+        release(self._view)
+
+
+class View:
+    """The memory of a tensor of any library, as long as this object exists. Its numbers lie in C order without gaps.
+
+    size: how many bytes that are
+    is_open: whether one may write into it
+    """
+
+    def __init__(self, tensor):
+        if hasattr(tensor, "data_ptr"):  # PyTorch
+            if tensor.device.type != "cpu" or not tensor.is_contiguous():
+                raise BufferError("these numbers are on another device, or there are gaps between them")
+            self._owner, self.address, self.size = tensor, tensor.data_ptr(), tensor.nbytes
+            self.shape, self.dtype = tuple(tensor.shape), type_name(tensor.dtype)
+            self.is_open = not tensor.requires_grad
+        else:
+            view = memoryview(tensor)
+            self.shape, self.dtype, self.size = view.shape, FORMATS.get(view.format, view.format), view.nbytes
+            self.is_open = not view.readonly
+            if self.is_open and self.size > 0:  # the same as below, and faster
+                self._owner = C.c_char.from_buffer(view)
+                self.address = C.addressof(self._owner)
+            else:
+                self._owner = Buffer(view)
+                self.address = self._owner.address
+
+
+def view_of(tensor):
+    """The `View` of a tensor, or None where there is none."""
+    try:
+        return View(tensor)
+    except (BufferError, RuntimeError, TypeError, ValueError):  # each library has its own for tensors without memory
+        return None
+
+
+def bytes_of(data):
+    """The memory of bytes or of a tensor, or None for the name of a file."""
+    return None if isinstance(data, (str, os.PathLike)) else view_of(data)
+
+
+def integers(numbers, axes, name, one=False, zeros=0):
+    """Rows of integers as int64 for the core, from a tensor of any library or from lists.
+
+    Returns their address, how many rows there are, and what has to exist as long as the address is in use. If `one` is
+    true, a single row may come without a list around it, and then None stands for the number. In front of every row
+    come so many zeros.
+    """
+    view = view_of(numbers)
+    if view and (view.dtype, view.shape[-1:], view.address % 8, zeros) == ("int64", (axes,), 0, 0):
+        match view.shape:
+            case (n, _):
+                return view.address, n, view
+            case (_,) if one:
+                return view.address, None, view
+    error = f"{name} should be integers of shape (n, {axes})"
+    if hasattr(numbers, "dtype"):
+        error += f", not {type_name(numbers.dtype)} of shape {tuple(numbers.shape)}"
+    try:
+        rows = numbers.tolist() if hasattr(numbers, "tolist") else list(numbers)
+        n = None if one and rows and is_integer(rows[0]) else len(rows)
+        rows = [rows] if n is None else rows
+        flat = array.array("q", itertools.chain.from_iterable(rows))
+        if flat and (any(len(row) != axes for row in rows) or type_name(getattr(numbers, "dtype", "")) == "bool"):
+            raise ValueError(error)
+    except (TypeError, OverflowError):
+        raise ValueError(error) from None
+    if not flat:
+        return None, 0, None
+    if zeros:
+        narrow, wide = flat, zeros + axes
+        flat = array.array("q", bytes(8 * len(rows) * wide))
+        for axis in range(axes):
+            flat[zeros + axis :: wide] = narrow[axis::axes]
+    return flat.buffer_info()[0], n, flat
+
+
+def is_integer(number):
+    try:
+        operator.index(number)
+    except (TypeError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def type_name(dtype):
+    """The name that all libraries have for a type: "float32", torch.float32 and numpy.dtype("float32") are the same."""
+    if isinstance(dtype, str):
+        return dtype
+    name = getattr(dtype, "name", None) or getattr(dtype, "__name__", None) or str(dtype).removeprefix("torch.")
+    return name if getattr(dtype, "isnative", True) else f"{name} in another byte order"

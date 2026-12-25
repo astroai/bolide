@@ -1,19 +1,22 @@
-"""Open an image, read it or cutouts of it, explain a request. A thin layer over include/bolide_core.h."""
+"""Open an image, read it or cutouts of it, explain a request. A thin layer over include/bolide_core.h.
+
+It needs nothing but Python, and the library whose tensors it should return.
+"""
 
 import ctypes as C
 import functools
+import importlib
 import math
 import os
 import sys
 import weakref
 from pathlib import Path
 
-import numpy as np
+from bolide import tensors
+from bolide.tensors import CODES, TYPES, bytes_of, integers, is_integer, type_name
 
-from bolide.batches import PADDING, CellBatch
 
-
-def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None):
+def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None, framework="torch"):
     """Open an image with any number of axes. This reads its header and its table, and the rest when it is first needed.
 
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody should
@@ -29,8 +32,10 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
         reads decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage.
     gap: ranges of the file that are closer than this many bytes are read as one. None takes 4 KB, 32 KB or 256 KB.
     header: the first byte of the header of this HDU, if that is known. Then no other header is read.
+    framework: whose tensors the pixels become: "torch", "jax", "numpy", or the name of any other module that has
+        `from_dlpack`. None returns `bolide.tensors.Numbers`, for which this function of any library makes a tensor.
     """
-    return Image(path, hdu, index, cell_px, keep, readers, gap, header)
+    return Image(path, hdu, index, cell_px, keep, readers, gap, header, framework)
 
 
 def built_in_kernels():
@@ -44,16 +49,16 @@ class Image:
     Its files stay open as long as it exists.
 
     shape, tile: the sides of the image and of its tiles, the fastest axis last
-    dtype: the type that can hold all values
+    dtype: the type that can hold all values, as the framework calls it
     stored: the type of the numbers in the file, before BSCALE and BZERO are applied
     """
 
-    def __init__(self, path, hdu, index, cell_px, keep, readers, gap, header=None):
+    def __init__(self, path, hdu, index, cell_px, keep, readers, gap, header=None, framework="torch"):
         for name, number in (("hdu", hdu), ("header", header)):
-            if number is not None and not (isinstance(number, (int, np.integer)) and number >= 0):
+            if number is not None and not (is_integer(number) and number >= 0):
                 raise ValueError(f"{name} should be a number counted from 0, not {number!r}")
         self._lib, self._handle, about = library(), C.c_void_p(), About()
-        self._opened = path, hdu, index, cell_px, keep, readers, gap, header
+        self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
         options = Options(
             hdu=-1 if hdu is None else hdu,
             header=-1 if header is None else header,
@@ -64,9 +69,9 @@ class Image:
             gap=-1 if gap is None else gap,
         )
         where = C.byref(options), C.byref(self._handle)
-        if isinstance(path, (bytes, bytearray, memoryview, np.ndarray)):
-            self._bytes = np.frombuffer(path, np.uint8)
-            self._lib.rl_open_memory(self._bytes.ctypes.data, self._bytes.size, *where)
+        self._bytes = None if hasattr(path, "fileno") else bytes_of(path)
+        if self._bytes:
+            self._lib.rl_open_memory(self._bytes.address, self._bytes.size, *where)
         elif hasattr(path, "fileno"):
             self._lib.rl_open_file(path.fileno(), *where)
         else:
@@ -82,69 +87,88 @@ class Image:
         self._lib.rl_describe(self._handle, C.byref(about))
         self.hdu, self.is_compressed = about.hdu, bool(about.is_compressed)
         self.shape, self.tile = tuple(about.shape[: about.axes]), tuple(about.tile[: about.axes])
-        self.dtype, self.stored = TYPES[about.values], TYPES[about.stored]
+        self._values, self._stored = TYPES[about.values], TYPES[about.stored]
         self.bytepix, self.block, self.cell_px = about.bytepix, about.block, about.cell_px
 
     def __reduce__(self):
         """Another process, such as a worker of a DataLoader, opens the files again, with the built-in kernels."""
         return Image, self._opened
 
+    @functools.cached_property
+    def _framework(self):
+        """The module that makes tensors. Nothing imports it before the first one."""
+        name = self._opened[-1]
+        try:
+            return name and importlib.import_module("jax.numpy" if name == "jax" else name)
+        except ModuleNotFoundError as error:
+            others = '`open` also takes framework="torch", "jax", "numpy" or None'
+            raise ModuleNotFoundError(f"{name} is not here to make tensors of the pixels. {others}") from error
+
+    @property
+    def dtype(self):
+        return getattr(self._framework, self._values) if self._framework else self._values
+
+    @property
+    def stored(self):
+        return getattr(self._framework, self._stored) if self._framework else self._stored
+
     def read(self, start=None, shape=None, dtype=None, raw=False, out=None, threads=1):
         """Read the image or a part of it.
 
-        start: the lowest pixel, with a number for every axis, counted from 0. None takes the first one. An array
-            [n, axes] stands for n boxes of the same shape, and then the result is [n, *shape].
+        start: the lowest pixel, with a number for every axis, counted from 0. None takes the first one. A list or
+            tensor [n, axes] stands for n boxes of the same shape, and then the result is [n, *shape].
         shape: the sides of the box. None takes everything from `start` on.
         dtype: float32, float64, or the type of this image, which None takes. Missing pixels are NaN.
         raw: read the stored numbers instead, without BSCALE and BZERO.
-        out: an array for the result, for example a view of pinned memory.
+        out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
         """
-        starts = (
-            np.zeros(len(self.shape), np.int64) if start is None else as_integers(start, "start", len(self.shape), 1)
-        )
+        start = [0] * len(self.shape) if start is None else start
+        where, n, owner = integers(start, len(self.shape), "start", one=True)
         if shape is None:
-            if starts.ndim > 1:
+            if n is not None:
                 raise ValueError("many boxes need a shape")
-            shape = np.subtract(self.shape, starts)
+            first = (C.c_int64 * len(self.shape)).from_address(where)
+            shape = [side - at for side, at in zip(self.shape, first)]
         shape = tuple(int(side) for side in shape)
-        dtype = np.dtype(dtype or (self.stored if raw else self.dtype))
-        return self._read(starts, shape, starts.shape[:-1] + shape, dtype, raw, out, threads)
+        dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
+        return self._read((where, n, owner), shape, dtype, raw, out, threads)
 
-    def cutouts(self, corners, height, width, out=None, threads=1, dtype=np.float32):
+    def cutouts(self, corners, height, width, out=None, threads=1, dtype="float32"):
         """Read cutouts of height x width pixels as [n, height, width]. Missing pixels are NaN.
 
         An image with more axes gives all of its planes, as [n, ..., height, width].
 
-        corners: integers [n, 2], the lowest pixel (y, x) of each cutout, counted from 0. A cutout cannot reach out of
-            the image.
-        out: an array for the result, for example a view of pinned memory.
+        corners: integers [n, 2], the lowest pixel (y, x) of each cutout, counted from 0, in a list or in a tensor of
+            any library. A cutout cannot reach out of the image.
+        out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
         dtype: float32, float64, or the type of this image.
         """
-        starts, shape = self._boxes(corners, height, width)
-        return self._read(starts, shape, (len(starts), *shape), np.dtype(dtype), False, out, threads)
+        return self._read(*self._boxes(corners, height, width), type_name(dtype), False, out, threads)
 
     def _boxes(self, corners, height, width):
         """Cutouts as boxes on all axes."""
         outer = self.shape[:-2]
         if len(self.shape) < 2:
             raise ValueError("cutouts need an image with two axes or more")
-        starts = as_integers(corners, "corners", 2)
-        if outer:
-            starts = np.pad(starts, ((0, 0), (len(outer), 0)))
-        return starts, (*outer, height, width)
+        return integers(corners, 2, "corners", zeros=len(outer)), (*outer, int(height), int(width))
 
-    def _read(self, starts, box, shape, dtype, raw, out, threads):
+    def _read(self, starts, box, dtype, raw, out, threads):
+        where, n, _ = starts
+        shape = box if n is None else (n, *box)
         if dtype not in CODES:
-            raise ValueError(f"there are no images of {dtype}")
+            raise ValueError(f"dtype should be one of {', '.join(CODES)}, and not {dtype}")
         if len(box) != len(self.shape) or min(box) < 0:
             raise ValueError(f"boxes of {box} do not fit into an image of {self.shape}")
+        framework = self._framework if out is None else None
         if out is None:
-            out = np.empty(shape, dtype)
-        elif out.dtype != dtype or out.shape != shape or not out.flags.carray:
-            raise ValueError(f"out should be a contiguous, aligned, writeable {dtype} array of shape {shape}")
-        n, sides = starts.size // len(box), (C.c_int64 * len(box))(*box)
-        self._lib.rl_read(self._handle, CODES[dtype], raw, address(starts), n, sides, threads, address(out))
-        return out
+            out, to = tensors.new(framework, dtype, shape)
+        else:
+            to = tensors.view_of(out)
+            if to is None or (to.dtype, to.shape) != (dtype, shape) or not to.is_open:
+                raise ValueError(f"out should be a contiguous, writeable {dtype} tensor of shape {shape} on the CPU")
+        sides = (C.c_int64 * len(box))(*box)
+        self._lib.rl_read(self._handle, CODES[dtype], raw, where, 1 if n is None else n, sides, threads, to.address)
+        return tensors.finished(framework, out)
 
     def explain(self, corners, height, width):
         """What a request takes when the index is complete and the image is not in memory.
@@ -155,10 +179,9 @@ class Image:
         cells: how many cells are decoded
         decoded_per_wanted: the pixels in these cells, divided by the pixels of the cutouts
         """
-        (starts, box), cost = self._boxes(corners, height, width), Cost()
-        sides = (C.c_int64 * len(box))(*box)
-        self._lib.rl_explain(self._handle, starts.ctypes.data, len(starts), sides, C.byref(cost))
-        wanted = max(len(starts) * math.prod(box), 1)
+        ((where, n, _owner), box), cost = self._boxes(corners, height, width), Cost()
+        self._lib.rl_explain(self._handle, where, n, (C.c_int64 * len(box))(*box), C.byref(cost))
+        wanted = max(n * math.prod(box), 1)
         return {
             "bytes": cost.bytes,
             "requests": cost.requests,
@@ -184,71 +207,6 @@ class Image:
             raise ValueError(f"operation should be one of {', '.join(KERNELS)}, not {operation!r}")
         kernel = C.CDLL(os.path.abspath(path))[symbol]
         self._lib[f"rl_use_{operation}"](self._handle, C.cast(kernel, C.c_void_p))
-
-    def cell_batch(self, tiles, cells):
-        """The cells number cells[i] of the tiles tiles[i] as a problem for `rice_cells`, with its answer."""
-        numbers, which = np.unique(tiles, return_inverse=True)
-        tile_px, streams, states = zip(*map(self._tile, numbers.tolist()), strict=True)
-        cells = np.asarray(cells, np.int64)
-        n_cells = np.array([len(ends) - 1 for ends in states])[which]
-        if (cells < 0).any() or (cells >= n_cells).any():
-            raise ValueError("a tile does not have so many cells")
-        n_px = np.unique((np.array(tile_px)[which] - cells * self.cell_px).clip(max=self.cell_px))
-        if len(n_px) != 1:
-            raise ValueError(f"all cells should have the same number of pixels, not {n_px.tolist()}")
-        ends = np.stack([states[tile][cell : cell + 2] for tile, cell in zip(which, cells, strict=True)])
-
-        batch = CellBatch(
-            bytepix=self.bytepix,
-            block=self.block,
-            n_px=int(n_px[0]),
-            data=np.concatenate(streams),
-            start=np.cumsum([0, *map(len, streams[:-1])])[which],
-            length=np.array([len(stream) - PADDING for stream in streams], np.uint32)[which],
-            bit=ends[:, 0, 0].copy(),
-            last=ends[:, 0, 1].astype(np.int32),
-            pixels=np.empty((len(cells), n_px[0]), np.int32),
-            end_bit=ends[:, 1, 0].copy(),
-            end_last=ends[:, 1, 1].astype(np.int32),
-        )
-        problem = np.empty(len(cells), CELL)
-        problem["src"] = batch.data.ctypes.data + batch.start
-        problem["len"], problem["bit"], problem["last"] = batch.length, batch.bit, batch.last
-        size = len(cells), batch.bytepix, batch.block, batch.n_px
-        found = np.empty((len(cells), 2), np.uint32)
-        self._lib.rl_rice_cells_scalar(problem.ctypes.data, *size, batch.pixels.ctypes.data, found.ctypes.data)
-        if not np.array_equal(found, ends[:, 1]):
-            raise OSError("the file has changed since it was opened")
-        return batch
-
-    def _tile(self, number):
-        """The pixels in a tile, its stream with the padding, and its states as uint32 [cells + 1, (bit, last)]."""
-        tile = Tile()
-        self._lib.rl_describe_tile(self._handle, number, C.byref(tile))
-        if tile.cells == 0:
-            raise ValueError(f"tile {number} is not compressed with RICE_1 and has no cells")
-        stream = np.zeros(tile.bytes + PADDING, np.uint8)
-        self._lib.rl_read_tile(self._handle, number, stream.ctypes.data)
-        return tile.pixels, stream, np.ctypeslib.as_array(tile.states, (tile.cells + 1, 2)).copy()
-
-
-def as_integers(numbers, name, axes, least=2):
-    """Positions for the core, as [n, axes], or also as [axes] when `least` is 1."""
-    numbers = np.asarray(numbers)
-    if numbers.size == 0:
-        return np.empty((0, axes), np.int64)
-    if numbers.ndim not in (least, 2) or numbers.shape[-1] != axes or numbers.dtype.kind not in "iu":
-        raise ValueError(
-            f"{name} should be integers of shape (n, {axes}), not {numbers.dtype} of shape {numbers.shape}"
-        )
-    numbers = np.ascontiguousarray(numbers, np.int64)
-    return numbers if numbers.flags.aligned else numbers.copy()
-
-
-def address(array):
-    """The first byte of a contiguous array. For small requests, it matters that `array.ctypes.data` is slower."""
-    is_simple = array.size > 0 and array.flags.writeable
-    return C.addressof(C.c_char.from_buffer(array)) if is_simple else array.ctypes.data
 
 
 # The structs of include/bolide_core.h, and rl_cell of include/bolide.h.
@@ -284,14 +242,8 @@ class Tile(C.Structure):
     _fields_ = [*((name, C.c_int64) for name in names), ("states", C.POINTER(C.c_uint32))]
 
 
-# rl_type
-TYPES = dict(enumerate(map(np.dtype, ("u1", "i1", "u2", "i2", "u4", "i4", "u8", "i8", "f4", "f8")), 1))
-CODES = {dtype: code for code, dtype in TYPES.items()}
-
 # The operations whose kernel can be replaced.
 KERNELS = "rice_cells", "to_float32", "hcompress_boxes"
-
-CELL = np.dtype([("src", np.uint64), ("len", np.uint32), ("bit", np.uint32), ("last", np.int32)], align=True)
 
 
 @functools.cache

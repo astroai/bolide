@@ -8,7 +8,7 @@ import bolide
 
 class Image:
     def __init__(self, path, hdu):
-        self._image, self._served = bolide.open(path, hdu), {}
+        self._image, self._served = bolide.open(path, hdu, framework="numpy"), {}
         self.shape = self._image.shape
 
     def cutouts(self, corners, height, width, out):

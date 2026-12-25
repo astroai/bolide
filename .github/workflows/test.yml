@@ -39,7 +39,7 @@ jobs:
 
       # The gate and its tools only work on Linux.
       - if: runner.os == 'macOS'
-        run: pytest tests/test_core.py tests/test_codecs.py
+        run: pytest tests/test_core.py tests/test_codecs.py tests/test_tensors.py
 
       - run: pip wheel --no-deps --wheel-dir dist .
       - uses: actions/upload-artifact@v4

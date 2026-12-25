@@ -1,6 +1,7 @@
 """Every codec and images without compression against CFITSIO: random files, what CFITSIO cannot read, and damage."""
 
 import bz2
+import functools
 import gzip
 import resource
 import subprocess
@@ -18,6 +19,8 @@ import bolide
 from bolide.batches import same_bits
 from bolide.probes import _cfitsio_image as cfitsio
 
+open_image = functools.partial(bolide.open, framework="numpy")
+
 CODECS = ("RICE_1", "GZIP_1", "GZIP_2", "PLIO_1", "HCOMPRESS_1")
 INTEGERS = ("u1", "i2", "u2", "i4", "u4")
 SPECIAL = np.array([0.0, -0.0, 1e-45, -3e-39, 3e38, np.inf, -np.inf, np.nan])
@@ -27,11 +30,9 @@ UNSIGNED = 1 << 63  # BZERO of unsigned 64-bit integers
 def check(path, expected, rng, hdu=None):
     """The whole image, and cutouts of any shape, from memory and from the file, and with a saved index."""
     (*_, height, width), index = expected.shape, f"{path}.index"
-    bolide.open(path, hdu).save_index(index)
+    open_image(path, hdu).save_index(index)
     small_reads = {"readers": 2, "gap": int(rng.choice([0, 100]))}
-    for image in (
-        bolide.open(path, hdu, index, **options) for index in (None, index) for options in ({}, small_reads)
-    ):
+    for image in (open_image(path, hdu, index, **options) for index in (None, index) for options in ({}, small_reads)):
         assert image.shape == expected.shape
         assert same_bits(image.cutouts([[0, 0]], height, width)[0], expected).all()
         for _ in range(4):
@@ -214,7 +215,7 @@ def test_bzip2_as_cfitsio_writes_it(bitpix, tmp_path):
     for damaged in (whole[:-1], whole + b"0"):  # CFITSIO takes neither
         write([bz2.compress(damaged), *tiles[1:]])
         with pytest.raises(OSError, match="tile 0"):
-            bolide.open(path).cutouts([[0, 0]], 1, 1)
+            open_image(path).cutouts([[0, 0]], 1, 1)
 
 
 @pytest.mark.parametrize("dtype", ["i8", "u8"])
@@ -295,14 +296,14 @@ def test_the_first_image_with_pixels_is_taken(tmp_path):
     others = [fits.PrimaryHDU(), table, fits.ImageHDU(np.zeros((0, 3), "f4"))]
     for image in fits.ImageHDU(pixels), fits.CompImageHDU(pixels, compression_type="GZIP_1"):
         fits.HDUList([*others, image, fits.ImageHDU(np.zeros((3, 3)))]).writeto(path, overwrite=True)
-        assert bolide.open(path).hdu == 3
+        assert open_image(path).hdu == 3
         check(path, pixels.astype("f4"), rng)
-        assert [bolide.open(path, hdu).shape for hdu in (0, 2, 3)] == [(0,), (0, 3), (12, 13)]
+        assert [open_image(path, hdu).shape for hdu in (0, 2, 3)] == [(0,), (0, 3), (12, 13)]
         with pytest.raises(OSError, match="HDU 1 is not an image"):
-            bolide.open(path, 1)
+            open_image(path, 1)
     fits.HDUList(others).writeto(path, overwrite=True)
     with pytest.raises(OSError, match="without an image"):
-        bolide.open(path)
+        open_image(path)
 
 
 @pytest.mark.parametrize("codec, outer", [(None, (1, 1)), (None, (2, 3)), ("RICE_1", (1,)), ("HCOMPRESS_1", (3,))])
@@ -318,7 +319,7 @@ def test_cutouts_of_cubes_have_all_planes(codec, outer, tmp_path):
 
 def test_only_the_wanted_bytes_of_plain_images_are_read(tmp_path):
     fits.PrimaryHDU(np.zeros((300, 500), "i2")).writeto(tmp_path / "image.fits")
-    image = bolide.open(tmp_path / "image.fits", readers=1, gap=0)
+    image = open_image(tmp_path / "image.fits", readers=1, gap=0)
     cost = image.explain([[10, 20], [200, 0]], 64, 32)
     assert (cost["bytes"], cost["requests"], cost["decoded_per_wanted"]) == (2 * 64 * 32 * 2, 128, 1)
     assert image.explain([[10, 0]], 50, 500)["requests"] == 1
@@ -383,9 +384,9 @@ def survive(folder, seeds):
         damaged.write_bytes(damage(rng, files[seed % len(files)]))
         start = time.perf_counter()
         try:
-            image = bolide.open(damaged)
+            image = open_image(damaged)
             raw = bool(rng.random() < 0.3)
-            image.read(*random_box(rng, image.shape), None if raw else rng.choice([None, "f4", "f8"]), raw)
+            image.read(*random_box(rng, image.shape), None if raw else rng.choice([None, "float32", "float64"]), raw)
             read += 1
         except (OSError, ValueError):  # anything else is a mistake of the core, such as a panic
             pass
@@ -433,7 +434,7 @@ def test_few_bytes_cannot_claim_many_pixels(codec, tmp_path):
                 claim = claim[: at + 10] + f"{side:>20}".encode() + claim[at + 30 :]
         path.write_bytes(claim)
         with pytest.raises(OSError):
-            bolide.open(path).cutouts([[0, 0]], 1, 1)
+            open_image(path).cutouts([[0, 0]], 1, 1)
 
 
 if __name__ == "__main__":

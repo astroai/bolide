@@ -126,7 +126,7 @@ def main():
         for name, (file, hdu, is_plain) in IMAGES.items():
             (path,) = [str(file.local) for file in corpus.files([file])]
             if is_plain:
-                image, path = bolide.open(path, hdu), f"{folder}/plain.fits"
+                image, path = bolide.open(path, hdu, framework="numpy"), f"{folder}/plain.fits"
                 fits.PrimaryHDU(image.cutouts([[0, 0]], *image.shape)[0]).writeto(path)
                 hdu = 0
             for what, times in time_image(path, hdu, f"{folder}/index", rng).items():
