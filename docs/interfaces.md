@@ -26,6 +26,7 @@ build.rs                   compiles the fastest accepted engines into the core
 planted/<name>             engines with a known bug, which the gate must reject
 gpu/                       the same cells on a GPU
 benchmarks/times.py        times bolide and other readers in many situations, for the tables in these pages
+benchmarks/versions.py     compares two versions of torchfits: images, cutouts, small files, tables, and writing
 census/                    which codecs the public archives use
 ledger/                    the verdicts, the engines they were about, the problems that failed, and machine profiles.
                            The branch `ledger` has those of this project
