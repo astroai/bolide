@@ -22,7 +22,7 @@ use crate::tables::{self, New};
 /// See [`with`]. `names`, `formats` and `units` point to `count` C strings each, but `units` can be NULL, and so can
 /// `name`, which is one.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffcrtb(
+pub unsafe extern "C" fn bolide_ffcrtb(
     handle: *mut Handle,
     kind: c_int,
     rows: i64,
@@ -55,7 +55,7 @@ pub unsafe extern "C" fn ffcrtb(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgnrw(handle: *mut Handle, rows: Option<&mut c_long>, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgnrw(handle: *mut Handle, rows: Option<&mut c_long>, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -68,7 +68,7 @@ pub unsafe extern "C" fn ffgnrw(handle: *mut Handle, rows: Option<&mut c_long>, 
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgncl(handle: *mut Handle, count: Option<&mut c_int>, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgncl(handle: *mut Handle, count: Option<&mut c_int>, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -107,16 +107,16 @@ macro_rules! formats {
 }
 
 formats! {
-    ffgtcl, tables::format;
-    ffgtclll, tables::format;
-    ffeqty, tables::scaled_format;
+    bolide_ffgtcl, tables::format;
+    bolide_ffgtclll, tables::format;
+    bolide_ffeqty, tables::scaled_format;
 }
 
 /// # Safety
 /// See [`with`]. The texts point to room for 70 bytes (`name`), 71 (`unit` and `display`), 10 (`format`) and 20
 /// (`missing`), or are NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgacl(
+pub unsafe extern "C" fn bolide_ffgacl(
     handle: *mut Handle,
     column: c_int,
     name: *mut c_char,
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn ffgacl(
 /// # Safety
 /// See [`with`], and `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgcno(
+pub unsafe extern "C" fn bolide_ffgcno(
     handle: *mut Handle,
     sees_case: c_int,
     name: *const c_char,
@@ -175,7 +175,7 @@ pub unsafe extern "C" fn ffgcno(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fftscl(
+pub unsafe extern "C" fn bolide_fftscl(
     handle: *mut Handle,
     column: c_int,
     scale: c_double,
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn fftscl(
 /// # Safety
 /// See [`with`], and `bytes` points to room for `count` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgtbb(
+pub unsafe extern "C" fn bolide_ffgtbb(
     handle: *mut Handle,
     row: i64,
     first: i64,
@@ -208,7 +208,7 @@ pub unsafe extern "C" fn ffgtbb(
 /// # Safety
 /// See [`with`], and `bytes` points to `count` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffptbb(
+pub unsafe extern "C" fn bolide_ffptbb(
     handle: *mut Handle,
     row: i64,
     first: i64,
@@ -227,7 +227,7 @@ pub unsafe extern "C" fn ffptbb(
 /// # Safety
 /// See [`with`]. `lengths` and `offsets` point to room for `count` numbers each, or are NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgdessll(
+pub unsafe extern "C" fn bolide_ffgdessll(
     handle: *mut Handle,
     column: c_int,
     first: i64,
@@ -290,9 +290,9 @@ fn first_part(first: i64, parts: i64) -> i64 {
 }
 
 /// # Safety
-/// See [`ffpcn`].
+/// See [`bolide_ffpcn`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffpcl(
+pub unsafe extern "C" fn bolide_ffpcl(
     handle: *mut Handle,
     code: c_int,
     column: c_int,
@@ -304,7 +304,7 @@ pub unsafe extern "C" fn ffpcl(
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
-        ffpcn(
+        bolide_ffpcn(
             handle,
             code,
             column,
@@ -323,7 +323,7 @@ pub unsafe extern "C" fn ffpcl(
 /// # Safety
 /// See [`with`]. `values` points to `count` elements of the type `code`, and `missing` to one. Texts are C strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffpcn(
+pub unsafe extern "C" fn bolide_ffpcn(
     handle: *mut Handle,
     code: c_int,
     column: c_int,
@@ -369,7 +369,7 @@ pub unsafe extern "C" fn ffpcn(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffpclu(
+pub unsafe extern "C" fn bolide_ffpclu(
     handle: *mut Handle,
     column: c_int,
     row: i64,
@@ -390,7 +390,7 @@ pub unsafe extern "C" fn ffpclu(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffirow(handle: *mut Handle, after: i64, count: i64, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffirow(handle: *mut Handle, after: i64, count: i64, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| tables::insert_rows(file, after, count)) }
 }
@@ -398,7 +398,7 @@ pub unsafe extern "C" fn ffirow(handle: *mut Handle, after: i64, count: i64, sta
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffdrow(handle: *mut Handle, first: i64, count: i64, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffdrow(handle: *mut Handle, first: i64, count: i64, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| tables::delete_rows(file, first, count)) }
 }
@@ -406,7 +406,7 @@ pub unsafe extern "C" fn ffdrow(handle: *mut Handle, first: i64, count: i64, sta
 /// # Safety
 /// See [`with`], and `name` and `format` are C strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fficol(
+pub unsafe extern "C" fn bolide_fficol(
     handle: *mut Handle,
     column: c_int,
     name: *const c_char,
@@ -424,7 +424,7 @@ pub unsafe extern "C" fn fficol(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffdcol(handle: *mut Handle, column: c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffdcol(handle: *mut Handle, column: c_int, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| tables::delete_column(file, column)) }
 }

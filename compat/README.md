@@ -2,7 +2,8 @@
 
 torchfits 1.x is written in C++ on top of CFITSIO. torchfits 2.0 keeps this C++ and its Python interface, but links to
 this library instead. It has the same names and types ([include/fitsio.h](include/fitsio.h)), reads and writes the same
-bytes, and is written in Rust on top of bolide.
+bytes, and is written in Rust on top of bolide. In the library itself, each name begins with `bolide_`, so that a
+program can have CFITSIO too.
 
 It is a bridge, and it should get shorter. Whatever torchfits does often goes to bolide directly, without this
 interface: reading images and cutouts, and compressing images. When nothing in torchfits calls a function any more, the

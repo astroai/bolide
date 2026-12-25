@@ -13,7 +13,7 @@ use crate::status;
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffthdu(handle: *mut Handle, count: Option<&mut c_int>, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffthdu(handle: *mut Handle, count: Option<&mut c_int>, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -26,7 +26,7 @@ pub unsafe extern "C" fn ffthdu(handle: *mut Handle, count: Option<&mut c_int>, 
 /// # Safety
 /// `handle` is open.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffghdn(handle: *const Handle, number: Option<&mut c_int>) -> c_int {
+pub unsafe extern "C" fn bolide_ffghdn(handle: *const Handle, number: Option<&mut c_int>) -> c_int {
     // SAFETY: the caller says so.
     let current = unsafe { handle.as_ref() }.map_or(0, |handle| handle.position + 1);
     set(number, current);
@@ -36,7 +36,7 @@ pub unsafe extern "C" fn ffghdn(handle: *const Handle, number: Option<&mut c_int
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffghdt(handle: *mut Handle, kind: Option<&mut c_int>, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffghdt(handle: *mut Handle, kind: Option<&mut c_int>, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -49,7 +49,7 @@ pub unsafe extern "C" fn ffghdt(handle: *mut Handle, kind: Option<&mut c_int>, s
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffmahd(
+pub unsafe extern "C" fn bolide_ffmahd(
     handle: *mut Handle,
     number: c_int,
     kind: Option<&mut c_int>,
@@ -70,7 +70,7 @@ pub unsafe extern "C" fn ffmahd(
 /// # Safety
 /// See [`with`], and `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffmnhd(
+pub unsafe extern "C" fn bolide_ffmnhd(
     handle: *mut Handle,
     kind: c_int,
     name: *const c_char,
@@ -84,7 +84,7 @@ pub unsafe extern "C" fn ffmnhd(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffghadll(
+pub unsafe extern "C" fn bolide_ffghadll(
     handle: *mut Handle,
     header: Option<&mut i64>,
     data: Option<&mut i64>,
@@ -106,7 +106,7 @@ pub unsafe extern "C" fn ffghadll(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffrdef(handle: *mut Handle, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffrdef(handle: *mut Handle, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.redefine()) }
 }
@@ -114,7 +114,7 @@ pub unsafe extern "C" fn ffrdef(handle: *mut Handle, status: &mut c_int) -> c_in
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffhdef(handle: *mut Handle, cards: c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffhdef(handle: *mut Handle, cards: c_int, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.reserve(cards.into())) }
 }
@@ -122,7 +122,12 @@ pub unsafe extern "C" fn ffhdef(handle: *mut Handle, cards: c_int, status: &mut 
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffiblk(handle: *mut Handle, blocks: c_long, place: c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffiblk(
+    handle: *mut Handle,
+    blocks: c_long,
+    place: c_int,
+    status: &mut c_int,
+) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| match place {
@@ -137,7 +142,13 @@ pub unsafe extern "C" fn ffiblk(handle: *mut Handle, blocks: c_long, place: c_in
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffshft(handle: *mut Handle, first: i64, length: i64, by: i64, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffshft(
+    handle: *mut Handle,
+    first: i64,
+    length: i64,
+    by: i64,
+    status: &mut c_int,
+) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.shift(first, length, by)) }
 }
@@ -145,7 +156,7 @@ pub unsafe extern "C" fn ffshft(handle: *mut Handle, first: i64, length: i64, by
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffmbyt(handle: *mut Handle, at: i64, may_grow: c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffmbyt(handle: *mut Handle, at: i64, may_grow: c_int, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.seek(at, may_grow != 0)) }
 }
@@ -153,7 +164,12 @@ pub unsafe extern "C" fn ffmbyt(handle: *mut Handle, at: i64, may_grow: c_int, s
 /// # Safety
 /// See [`with`], and `bytes` points to so many bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgbyt(handle: *mut Handle, length: i64, bytes: *mut c_void, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgbyt(
+    handle: *mut Handle,
+    length: i64,
+    bytes: *mut c_void,
+    status: &mut c_int,
+) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| match usize::try_from(length) {
@@ -167,7 +183,12 @@ pub unsafe extern "C" fn ffgbyt(handle: *mut Handle, length: i64, bytes: *mut c_
 /// # Safety
 /// See [`with`], and `bytes` points to so many bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffpbyt(handle: *mut Handle, length: i64, bytes: *const c_void, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffpbyt(
+    handle: *mut Handle,
+    length: i64,
+    bytes: *const c_void,
+    status: &mut c_int,
+) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| match usize::try_from(length) {
@@ -181,7 +202,12 @@ pub unsafe extern "C" fn ffpbyt(handle: *mut Handle, length: i64, bytes: *const 
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffcsum(handle: *mut Handle, blocks: c_long, sum: &mut c_ulong, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffcsum(
+    handle: *mut Handle,
+    blocks: c_long,
+    sum: &mut c_ulong,
+    status: &mut c_int,
+) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -194,7 +220,7 @@ pub unsafe extern "C" fn ffcsum(handle: *mut Handle, blocks: c_long, sum: &mut c
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fits_is_compressed_image(handle: *mut Handle, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_fits_is_compressed_image(handle: *mut Handle, status: &mut c_int) -> c_int {
     let mut is_compressed = false;
     // SAFETY: the caller says so.
     unsafe {
@@ -210,7 +236,7 @@ pub unsafe extern "C" fn fits_is_compressed_image(handle: *mut Handle, status: &
 /// # Safety
 /// See [`with`], and `axes` points to room for `most` numbers or to NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgiprll(
+pub unsafe extern "C" fn bolide_ffgiprll(
     handle: *mut Handle,
     most: c_int,
     bitpix: Option<&mut c_int>,
@@ -221,15 +247,15 @@ pub unsafe extern "C" fn ffgiprll(
     // SAFETY: the caller says so, and the last function writes at most `most` numbers.
     unsafe {
         if let Some(bitpix) = bitpix {
-            ffgidt(handle, bitpix, status);
+            bolide_ffgidt(handle, bitpix, status);
         }
         if let Some(naxis) = naxis {
-            ffgidm(handle, naxis, status);
+            bolide_ffgidm(handle, naxis, status);
         }
         if axes.is_null() {
             *status
         } else {
-            ffgisz(handle, most, axes, status)
+            bolide_ffgisz(handle, most, axes, status)
         }
     }
 }
@@ -237,7 +263,7 @@ pub unsafe extern "C" fn ffgiprll(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgidt(handle: *mut Handle, bitpix: &mut c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgidt(handle: *mut Handle, bitpix: &mut c_int, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -250,7 +276,7 @@ pub unsafe extern "C" fn ffgidt(handle: *mut Handle, bitpix: &mut c_int, status:
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgidm(handle: *mut Handle, naxis: &mut c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgidm(handle: *mut Handle, naxis: &mut c_int, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -263,7 +289,12 @@ pub unsafe extern "C" fn ffgidm(handle: *mut Handle, naxis: &mut c_int, status: 
 /// # Safety
 /// See [`with`], and `axes` points to room for `most` numbers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgisz(handle: *mut Handle, most: c_int, axes: *mut c_long, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgisz(
+    handle: *mut Handle,
+    most: c_int,
+    axes: *mut c_long,
+    status: &mut c_int,
+) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -278,7 +309,7 @@ pub unsafe extern "C" fn ffgisz(handle: *mut Handle, most: c_int, axes: *mut c_l
 /// # Safety
 /// See [`with`], and `starts` points to `count` numbers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fits_set_hdu_starts(
+pub unsafe extern "C" fn bolide_fits_set_hdu_starts(
     handle: *mut Handle,
     starts: *const i64,
     count: c_int,

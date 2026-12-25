@@ -36,7 +36,7 @@ unsafe fn read(file: &mut File, name: *const c_char, comment: *mut c_char) -> Do
 /// # Safety
 /// See [`with`], and that `name` is a C string, `value` points to room for 71 bytes, and `comment` for 73 or is NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgkey(
+pub unsafe extern "C" fn bolide_ffgkey(
     handle: *mut Handle,
     name: *const c_char,
     value: *mut c_char,
@@ -55,9 +55,9 @@ pub unsafe extern "C" fn ffgkey(
 }
 
 /// # Safety
-/// As for [`ffgkey`].
+/// As for [`bolide_ffgkey`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgkys(
+pub unsafe extern "C" fn bolide_ffgkys(
     handle: *mut Handle,
     name: *const c_char,
     value: *mut c_char,
@@ -65,14 +65,14 @@ pub unsafe extern "C" fn ffgkys(
     status: &mut c_int,
 ) -> c_int {
     // SAFETY: the caller says so.
-    unsafe { ffgky(handle, TSTRING, name, value.cast(), comment, status) }
+    unsafe { bolide_ffgky(handle, TSTRING, name, value.cast(), comment, status) }
 }
 
 /// # Safety
-/// As for [`ffgkey`], but `value` points to a number of the type that `code` says, or to two of them for the complex
+/// As for [`bolide_ffgkey`], but `value` points to a number of the type that `code` says, or to two of them for the complex
 /// types.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgky(
+pub unsafe extern "C" fn bolide_ffgky(
     handle: *mut Handle,
     code: c_int,
     name: *const c_char,
@@ -141,7 +141,7 @@ fn parts(value: Done<Vec<u8>>, name: &[u8], function: &str, code: c_int) -> Done
 /// # Safety
 /// See [`with`], and that `name` points to room for 75 bytes, `value` for 71, and `comment` for 73 or is NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgkyn(
+pub unsafe extern "C" fn bolide_ffgkyn(
     handle: *mut Handle,
     number: c_int,
     name: *mut c_char,
@@ -202,7 +202,7 @@ unsafe fn value_at<'a>(value: *const c_void, code: c_int) -> Done<Value<'a>> {
 /// # Safety
 /// See [`with`] and [`value_at`], and that `name` is a C string, and `comment` too or NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffpky(
+pub unsafe extern "C" fn bolide_ffpky(
     handle: *mut Handle,
     code: c_int,
     name: *const c_char,
@@ -221,9 +221,9 @@ pub unsafe extern "C" fn ffpky(
 }
 
 /// # Safety
-/// As for [`ffpky`].
+/// As for [`bolide_ffpky`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffuky(
+pub unsafe extern "C" fn bolide_ffuky(
     handle: *mut Handle,
     code: c_int,
     name: *const c_char,
@@ -266,23 +266,23 @@ macro_rules! writers {
 }
 
 writers! {
-    ffpkyd(value: c_double, decimals: c_int) = add_key(Value::Real(value, decimals));
-    ffukyd(value: c_double, decimals: c_int) = set_key(Value::Real(value, decimals));
-    ffpkym(value: &[c_double; 2], decimals: c_int) = add_key(Value::Complex(*value, decimals));
-    ffukym(value: &[c_double; 2], decimals: c_int) = set_key(Value::Complex(*value, decimals));
-    ffpkyu() = add_key(Value::Undefined);
-    ffukyu() = set_key(Value::Undefined);
-    ffmkyj(value: c_longlong) = change_key(Value::Integer(value));
-    ffikyj(value: c_longlong) = insert_key(Value::Integer(value));
-    ffmkys(value: *const c_char) = change_key(Value::Text(take(value)));
-    ffpkls(value: *const c_char) = add_text(take(value));
-    ffukls(value: *const c_char) = set_text(take(value));
+    bolide_ffpkyd(value: c_double, decimals: c_int) = add_key(Value::Real(value, decimals));
+    bolide_ffukyd(value: c_double, decimals: c_int) = set_key(Value::Real(value, decimals));
+    bolide_ffpkym(value: &[c_double; 2], decimals: c_int) = add_key(Value::Complex(*value, decimals));
+    bolide_ffukym(value: &[c_double; 2], decimals: c_int) = set_key(Value::Complex(*value, decimals));
+    bolide_ffpkyu() = add_key(Value::Undefined);
+    bolide_ffukyu() = set_key(Value::Undefined);
+    bolide_ffmkyj(value: c_longlong) = change_key(Value::Integer(value));
+    bolide_ffikyj(value: c_longlong) = insert_key(Value::Integer(value));
+    bolide_ffmkys(value: *const c_char) = change_key(Value::Text(take(value)));
+    bolide_ffpkls(value: *const c_char) = add_text(take(value));
+    bolide_ffukls(value: *const c_char) = set_text(take(value));
 }
 
 /// # Safety
 /// See [`with`], and that `name` and `card` are C strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffucrd(
+pub unsafe extern "C" fn bolide_ffucrd(
     handle: *mut Handle,
     name: *const c_char,
     card: *const c_char,
@@ -295,15 +295,15 @@ pub unsafe extern "C" fn ffucrd(
 /// # Safety
 /// See [`with`], and that `text` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffpcom(handle: *mut Handle, text: *const c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffpcom(handle: *mut Handle, text: *const c_char, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.add_comment("COMMENT", take(text))) }
 }
 
 /// # Safety
-/// As for [`ffpcom`].
+/// As for [`bolide_ffpcom`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffphis(handle: *mut Handle, text: *const c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffphis(handle: *mut Handle, text: *const c_char, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.add_comment("HISTORY", take(text))) }
 }
@@ -311,7 +311,7 @@ pub unsafe extern "C" fn ffphis(handle: *mut Handle, text: *const c_char, status
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffpcks(handle: *mut Handle, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffpcks(handle: *mut Handle, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, File::set_checksums) }
 }
@@ -319,7 +319,7 @@ pub unsafe extern "C" fn ffpcks(handle: *mut Handle, status: &mut c_int) -> c_in
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffupck(handle: *mut Handle, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffupck(handle: *mut Handle, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, File::update_checksum) }
 }

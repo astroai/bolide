@@ -157,7 +157,7 @@ fn hand_over(to: &mut *mut Handle, status: &mut c_int, open: impl FnOnce() -> Do
 /// # Safety
 /// `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffdkopn(
+pub unsafe extern "C" fn bolide_ffdkopn(
     handle: &mut *mut Handle,
     name: *const c_char,
     mode: c_int,
@@ -171,7 +171,7 @@ pub unsafe extern "C" fn ffdkopn(
 /// # Safety
 /// `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffopentest(
+pub unsafe extern "C" fn bolide_ffopentest(
     soname: c_int,
     handle: &mut *mut Handle,
     name: *const c_char,
@@ -194,7 +194,7 @@ pub unsafe extern "C" fn ffopentest(
 /// # Safety
 /// `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffdkinit(handle: &mut *mut Handle, name: *const c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffdkinit(handle: &mut *mut Handle, name: *const c_char, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     let name = unsafe { take(name) };
     hand_over(handle, status, || Handle::create(&New::literal(name)?))
@@ -203,7 +203,7 @@ pub unsafe extern "C" fn ffdkinit(handle: &mut *mut Handle, name: *const c_char,
 /// # Safety
 /// `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffinit(handle: &mut *mut Handle, name: *const c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffinit(handle: &mut *mut Handle, name: *const c_char, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     let name = unsafe { take(name) };
     hand_over(handle, status, || Handle::create(&New::parse(name)?))
@@ -212,7 +212,7 @@ pub unsafe extern "C" fn ffinit(handle: &mut *mut Handle, name: *const c_char, s
 /// # Safety
 /// `handle` is open, and `name` points to room for 1025 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffflnm(handle: *const Handle, name: *mut c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffflnm(handle: *const Handle, name: *mut c_char, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         match handle.as_ref() {
@@ -226,7 +226,7 @@ pub unsafe extern "C" fn ffflnm(handle: *const Handle, name: *mut c_char, status
 /// # Safety
 /// `handle` is open, and `driver` points to room for 20 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffurlt(handle: *const Handle, driver: *mut c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffurlt(handle: *const Handle, driver: *mut c_char, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         match handle.as_ref() {
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn ffurlt(handle: *const Handle, driver: *mut c_char, stat
 /// # Safety
 /// `handle` is NULL or open.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fits_get_diskfile_fd(handle: *const Handle) -> c_int {
+pub unsafe extern "C" fn bolide_fits_get_diskfile_fd(handle: *const Handle) -> c_int {
     // SAFETY: the caller says so.
     let file = unsafe { handle.as_ref().map(|handle| &*handle.file) };
     let disk = file.and_then(|file| file.storage().file());
@@ -255,7 +255,7 @@ pub unsafe extern "C" fn fits_get_diskfile_fd(handle: *const Handle) -> c_int {
 /// # Safety
 /// `handle` is NULL or open.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fits_get_memory(handle: *const Handle, size: &mut i64) -> *const u8 {
+pub unsafe extern "C" fn bolide_fits_get_memory(handle: *const Handle, size: &mut i64) -> *const u8 {
     // SAFETY: the caller says so.
     let file = unsafe { handle.as_ref().map(|handle| &*handle.file) };
     let bytes = file.and_then(|file| file.storage().bytes());
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn fits_get_memory(handle: *const Handle, size: &mut i64) 
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffflus(handle: *mut Handle, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffflus(handle: *mut Handle, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, File::save) }
 }
@@ -276,7 +276,7 @@ pub unsafe extern "C" fn ffflus(handle: *mut Handle, status: &mut c_int) -> c_in
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffflsh(handle: *mut Handle, _clear: c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffflsh(handle: *mut Handle, _clear: c_int, status: &mut c_int) -> c_int {
     let mut here = 0;
     // SAFETY: the caller says so.
     unsafe { with(handle, &mut here, File::flush) };
@@ -291,7 +291,7 @@ pub unsafe extern "C" fn ffflsh(handle: *mut Handle, _clear: c_int, status: &mut
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffclos(handle: *mut Handle, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffclos(handle: *mut Handle, status: &mut c_int) -> c_int {
     if handle.is_null() {
         *status = status::NULL_INPUT_PTR;
         return *status;
@@ -305,6 +305,6 @@ pub unsafe extern "C" fn ffclos(handle: *mut Handle, status: &mut c_int) -> c_in
 
 /// There is nothing to prepare.
 #[unsafe(no_mangle)]
-pub extern "C" fn fits_init_cfitsio() -> c_int {
+pub extern "C" fn bolide_fits_init_cfitsio() -> c_int {
     0
 }

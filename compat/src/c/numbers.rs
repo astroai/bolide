@@ -90,7 +90,7 @@ macro_rules! from_text {
 }
 
 from_text! {
-    fffstri2, c_short;
-    fffstrint, c_int;
-    fffstri8, c_longlong;
+    bolide_fffstri2, c_short;
+    bolide_fffstrint, c_int;
+    bolide_fffstri8, c_longlong;
 }

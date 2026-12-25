@@ -19,7 +19,7 @@ unsafe extern "C" {
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffghsp(
+pub unsafe extern "C" fn bolide_ffghsp(
     handle: *mut Handle,
     count: Option<&mut c_int>,
     room: Option<&mut c_int>,
@@ -47,7 +47,12 @@ pub unsafe extern "C" fn ffghsp(
 /// # Safety
 /// See [`with`], and `card` points to room for 81 bytes. For the card 0 it can be NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgrec(handle: *mut Handle, number: c_int, card: *mut c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgrec(
+    handle: *mut Handle,
+    number: c_int,
+    card: *mut c_char,
+    status: &mut c_int,
+) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
@@ -66,7 +71,7 @@ pub unsafe extern "C" fn ffgrec(handle: *mut Handle, number: c_int, card: *mut c
 /// # Safety
 /// See [`with`], `name` is a C string, and `card` points to room for 81 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffgcrd(
+pub unsafe extern "C" fn bolide_ffgcrd(
     handle: *mut Handle,
     name: *const c_char,
     card: *mut c_char,
@@ -85,7 +90,7 @@ pub unsafe extern "C" fn ffgcrd(
 /// # Safety
 /// See [`with`], and `card` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffprec(handle: *mut Handle, card: *const c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffprec(handle: *mut Handle, card: *const c_char, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.append(take(card))) }
 }
@@ -93,7 +98,7 @@ pub unsafe extern "C" fn ffprec(handle: *mut Handle, card: *const c_char, status
 /// # Safety
 /// See [`with`], and `name` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffdkey(handle: *mut Handle, name: *const c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffdkey(handle: *mut Handle, name: *const c_char, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.delete(take(name))) }
 }
@@ -101,7 +106,7 @@ pub unsafe extern "C" fn ffdkey(handle: *mut Handle, name: *const c_char, status
 /// # Safety
 /// See [`with`], and `excluded` points to so many C strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffhdr2str(
+pub unsafe extern "C" fn bolide_ffhdr2str(
     handle: *mut Handle,
     without_comments: c_int,
     excluded: *const *const c_char,
@@ -142,9 +147,9 @@ pub unsafe extern "C" fn ffhdr2str(
 }
 
 /// # Safety
-/// `memory` is NULL, or came from `ffhdr2str`, or from `malloc`.
+/// `memory` is NULL, or came from `bolide_ffhdr2str`, or from `malloc`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fffree(memory: *mut c_void, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_fffree(memory: *mut c_void, status: &mut c_int) -> c_int {
     if *status <= 0 {
         // SAFETY: the caller says so, and `free` accepts NULL.
         unsafe { free(memory) };

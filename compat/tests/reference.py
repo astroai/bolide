@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+TREE = Path(os.environ.get("CFITSIO_TREE", "~/astroai/torchfits/extern/cfitsio")).expanduser()
 CACHE = Path(os.environ.get("BOLIDE_REFERENCE", "~/.cache/bolide/cfitsio")).expanduser()
 FLAGS = (
     "-O2 -fPIC -shared -w -ffp-contract=off -D_REENTRANT -DHAVE_BZIP2=1 -DHAVE_FMEMOPEN -DHAVE_FTRUNCATE "
@@ -24,9 +25,9 @@ LEFT_OUT = """
 """.split()
 
 
-def build(tree=None):
+def build(tree=TREE):
     """The library, which is built only once for a tree."""
-    tree = Path(tree or os.environ.get("CFITSIO_TREE", "~/astroai/torchfits/extern/cfitsio")).expanduser()
+    tree = Path(tree)
     sources = sorted(path for path in tree.glob("*.c") if path.stem not in LEFT_OUT)
     if not sources:
         raise FileNotFoundError(f"there is no source of CFITSIO in {tree}. Set CFITSIO_TREE")

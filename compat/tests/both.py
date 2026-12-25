@@ -186,12 +186,15 @@ class Text(Out):
 
 
 class Library:
-    def __init__(self, path):
+    """One of the two. Its `functions` have the names of fitsio.h, whatever prefix they have in the library."""
+
+    def __init__(self, path, prefix=""):
         self.functions = ctypes.CDLL(str(path))
         for name, (kind, arguments) in PROTOTYPES.items():
-            function = getattr(self.functions, name, None)  # not everything is there while this library is written
+            function = getattr(self.functions, prefix + name, None)  # CFITSIO does not have all of them
             if function is not None:
                 function.restype, function.argtypes = kind, [kind for kind, _ in arguments]
+                setattr(self.functions, name, function)
 
     def messages(self):
         """Take all messages off the stack."""
@@ -206,7 +209,7 @@ LIBRARIES = []
 
 def libraries():
     if not LIBRARIES:
-        LIBRARIES.extend([Library(reference.build()), Library(OURS)])
+        LIBRARIES.extend([Library(reference.build()), Library(OURS, "bolide_")])
         theirs = LIBRARIES[0].functions
         theirs.fits_init_cfitsio()
         # What fits_write_pixels does on one thread, where CFITSIO has no name for more.

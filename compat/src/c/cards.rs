@@ -12,7 +12,12 @@ use crate::status::BAD_INDEX_KEY;
 /// # Safety
 /// `root` is a C string, and `name` points to room for 75 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffkeyn(root: *const c_char, value: c_int, name: *mut c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffkeyn(
+    root: *const c_char,
+    value: c_int,
+    name: *mut c_char,
+    status: &mut c_int,
+) -> c_int {
     // SAFETY: the caller says so.
     let (root, give) = unsafe { (take(root), |text: &[u8]| give(text, name, 75)) };
     give(b"");
@@ -32,7 +37,7 @@ pub unsafe extern "C" fn ffkeyn(root: *const c_char, value: c_int, name: *mut c_
 /// # Safety
 /// `name`, `value` and `comment` are C strings, `comment` may be NULL, and `card` points to room for 81 bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffmkky(
+pub unsafe extern "C" fn bolide_ffmkky(
     name: *const c_char,
     value: *const c_char,
     comment: *const c_char,
@@ -52,7 +57,7 @@ pub unsafe extern "C" fn ffmkky(
 /// # Safety
 /// `card` is a C string, `value` points to room for 71 bytes, and `comment` to room for 73 or is NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffpsvc(
+pub unsafe extern "C" fn bolide_ffpsvc(
     card: *const c_char,
     value: *mut c_char,
     comment: *mut c_char,
@@ -74,7 +79,7 @@ pub unsafe extern "C" fn ffpsvc(
 /// # Safety
 /// `value` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffdtyp(value: *const c_char, kind: &mut c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffdtyp(value: *const c_char, kind: &mut c_char, status: &mut c_int) -> c_int {
     run(status, || {
         // SAFETY: the caller says so.
         *kind = cards::kind(unsafe { take(value) })? as c_char;
@@ -85,7 +90,7 @@ pub unsafe extern "C" fn ffdtyp(value: *const c_char, kind: &mut c_char, status:
 /// # Safety
 /// `text` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffc2dd(text: *const c_char, number: &mut c_double, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffc2dd(text: *const c_char, number: &mut c_double, status: &mut c_int) -> c_int {
     run(status, || {
         // SAFETY: the caller says so.
         let (value, done) = cards::number(unsafe { take(text) }, false);
@@ -97,7 +102,7 @@ pub unsafe extern "C" fn ffc2dd(text: *const c_char, number: &mut c_double, stat
 /// # Safety
 /// `tform` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffbnfm(
+pub unsafe extern "C" fn bolide_ffbnfm(
     tform: *const c_char,
     code: Option<&mut c_int>,
     repeat: Option<&mut c_long>,
@@ -122,7 +127,7 @@ pub unsafe extern "C" fn ffbnfm(
 /// # Safety
 /// `tform` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ffasfm(
+pub unsafe extern "C" fn bolide_ffasfm(
     tform: *const c_char,
     code: Option<&mut c_int>,
     width: Option<&mut c_long>,
