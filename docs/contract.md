@@ -64,7 +64,8 @@ image.cutouts(corners, height, width, out)  # fills out, a float32 array of shap
 `corners` is an int64 array of n pairs `(y, x)`, the lowest pixel of each cutout, counted from zero. Every cutout lies
 inside the image.
 
-1. **Values equal CFITSIO's** for `TFLOAT`, with NaN for missing pixels, for every codec that it reads.
+1. **Values equal CFITSIO's** for `TFLOAT`, with NaN for missing pixels, for every codec that it reads and for images
+   without compression. Rule 6 lists the exceptions.
 2. **A keyword that is absent takes the default of the FITS standard.** `BYTEPIX` is 4 and `BLOCKSIZE` is 32.
 3. **Damage raises an exception, or returns.** It never crashes, hangs, or touches memory it does not own. This holds for
    the reference too. CFITSIO 4.6 crashes on some damaged files, so its pixels are the answers, but as an engine it is
@@ -73,6 +74,16 @@ inside the image.
    towards the first thousand cutouts. After `open`, the memory of the process has grown by at most the size of the
    file plus 64 MB. Decoding a whole image in advance breaks this rule.
 5. **One thread**, unless the request says otherwise.
+6. **Where CFITSIO surprises, astronomers get what the file says:**
+   - Floats that are stored as floats keep their value: infinite ones, the smallest ones and minus zero too. When CFITSIO
+     looks for missing pixels, it takes infinite ones for missing and the other two for 0.
+   - A float64 beyond the range of float32 becomes infinite. CFITSIO reports an error.
+   - `BSCALE` and `BZERO` apply to all tiles. CFITSIO forgets them for tiles in the columns `GZIP_COMPRESSED_DATA` and
+     `UNCOMPRESSED_DATA`.
+   - 64-bit integers are read from `GZIP_1`, `GZIP_2` and `NOCOMPRESS` tiles too, which CFITSIO 4.6 and 4.8 cannot do.
+     An integer that is not scaled is rounded to float32 once, not first to float64.
+   - One thing is taken from CFITSIO although the standard does not know it: when `BZERO` is 32768, the integers in
+     `PLIO_1` tiles, and so `BLANK` among them, are 32768 higher than `BZERO` and `BLANK` say.
 
 ## Speed
 
