@@ -439,9 +439,10 @@ fn step(random: &mut Random, file: *mut c_void, room: &mut [u64]) -> c_int {
         37 => call!(file, ffmkys(name.as_ptr(), text.as_ptr(), comment)),
         38 | 39 => call!(file, ffdkey(name.as_ptr())),
         40 | 41 => {
+            call!(file, ffgnrw(&mut rows));
             call!(file, ffghadll(&mut x, &mut y, &mut z));
-            // A file in memory has all bytes that its header asks for, and a checksum reads them.
-            if z.saturating_sub(y) > 1 << 30 {
+            // A file that is open for writing gets all bytes that its header asks for, and a checksum reads them.
+            if z.saturating_sub(y) > 1 << 30 || rows > 1 << 26 {
                 return 0;
             } else if random.once_in(2) {
                 return call!(file, ffpcks());
