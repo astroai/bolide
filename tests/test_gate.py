@@ -975,6 +975,15 @@ def test_a_build_gives_the_same_library_every_time(kernel, judge):
     assert any("another library every time" in verdict["verdict"] for verdict in verdicts), verdicts
 
 
+def test_a_build_sees_a_compiler_that_is_only_on_the_path(kernel, judge, monkeypatch, tmp_path):
+    compiler = tmp_path / "bin" / "my-compiler"
+    compiler.parent.mkdir()
+    compiler.write_text("#!/bin/sh\nexit 7\n")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", str(compiler.parent), prepend=os.pathsep)
+    assert_rejected(judge(kernel("foreign", before="my-compiler &&")), "exit code 7")
+
+
 def test_one_sandbox_cannot_use_up_the_processes_of_another():
     """The limit counts per user, so each sandbox has a user of its own."""
     if not sandbox._is_privileged():

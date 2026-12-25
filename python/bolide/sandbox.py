@@ -31,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 INCLUDE = HERE.parents[1] / "include"  # bolide.h
 NOBODY = 65534  # the user in the sandbox, when it cannot be a user of its own
 USERS = range(61184, 65520)  # numbers that systemd, too, gives to users who exist for a moment
+PATH = "/usr/local/bin:/usr/bin:/bin:/rust/bin"
 OUTPUT = "/tmp/output"  # where a program that is run once leaves its result
 F_ADD_SEALS, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW = 1033, 1, 2, 4  # from <linux/fcntl.h>
 
@@ -90,6 +91,17 @@ def _rust():
     return output_of("rustc", "--print", "sysroot")
 
 
+def _programs(command):
+    """The folders of the programs that a command names, and their places in the sandbox, when they lie outside /usr.
+
+    So a compiler only has to be on the PATH, wherever it comes from. Its folder has to hold everything that it needs.
+    """
+    words = " ".join(map(str, command)).split()
+    found = {word: shutil.which(word) for word in words if "/" not in word}
+    folders = {word: os.path.dirname(os.path.realpath(path)) for word, path in found.items() if path}
+    return {f"/programs/{word}": folder for word, folder in folders.items() if not folder.startswith("/usr/")}
+
+
 def _is_privileged():
     """Whether this process may make namespaces itself. Otherwise bubblewrap makes a user namespace first."""
     rights = next(line for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("CapEff"))
@@ -133,8 +145,7 @@ def _command(program, shown, *, memory, file_size, room=0, proc=False, children=
 
 
 def _start(command, **options):
-    path = "/usr/local/bin:/usr/bin:/bin:/rust/bin"
-    environment = {"PATH": path, "LANG": "C.UTF-8", "HOME": "/tmp", **ONE_THREAD, **options.pop("environment", {})}
+    environment = {"PATH": PATH, "LANG": "C.UTF-8", "HOME": "/tmp", **ONE_THREAD, **options.pop("environment", {})}
     process = subprocess.Popen(command, env=environment, cwd="/", **options)
     with contextlib.suppress(OSError):  # when memory runs out, this is what should go first
         Path(f"/proc/{process.pid}/oom_score_adj").write_text("1000")
@@ -168,6 +179,7 @@ def run(program, shown, result=None, *, seconds, room=512 * MB, file_size=256 * 
     Returns the exit code, what the program printed, and the seconds it took. `result` is empty when there is no such
     file. The program can start others, as compilers do. Raises Ended when it takes too long.
     """
+    programs = _programs(program)
     if _rust():
         shown = {"/rust": _rust(), **shown}
     script = 'cd "$1"; shift; "$@" >&2'
@@ -178,7 +190,8 @@ def run(program, shown, result=None, *, seconds, room=512 * MB, file_size=256 * 
     with open(result or os.devnull, "wb") as output, tempfile.TemporaryFile() as printed:
         start = time.perf_counter()
         options = {"stdin": subprocess.DEVNULL, "stdout": output, "stderr": printed}
-        process = _start(_command(program, shown, **limits), environment=dict(environment), **options)
+        options["environment"] = {"PATH": ":".join([PATH, *programs]), **dict(environment)}
+        process = _start(_command(program, {**programs, **shown}, **limits), **options)
         try:
             code = process.wait(seconds)
         except subprocess.TimeoutExpired:
