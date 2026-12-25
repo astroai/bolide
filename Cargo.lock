@@ -84,6 +84,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-compat"
+version = "0.1.0"
+dependencies = [
+ "bzip2",
+ "flate2",
+ "bolide",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

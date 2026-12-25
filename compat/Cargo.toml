@@ -1,0 +1,15 @@
+[package]
+name = "bolide-compat"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "The functions of CFITSIO that torchfits calls, without CFITSIO"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib", "staticlib"]
+
+[dependencies]
+bolide = { path = ".." }
+bzip2 = "0.6"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
