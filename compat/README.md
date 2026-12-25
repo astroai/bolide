@@ -79,7 +79,7 @@ function goes away.
 | `keys` | keywords with typed values, on top of `header` and `cards` |
 | `images` | creating images, and writing their pixels |
 | `compressed` | the same for compressed ones |
-| `tables` | creating tables, reading and writing whole rows, inserting and removing rows and columns |
+| `tables` | creating tables, reading and writing whole rows, inserting and removing rows, and removing columns |
 | `cells` | writing values into columns: numbers, truth values, bits, texts and missing ones |
 | `heap` | arrays of variable length: their descriptors, a place for new ones, and throwing away what nobody uses |
 | `c` | the C interface: one function per name in `fitsio.h`, each a few lines long |
@@ -104,3 +104,10 @@ return fail(status::BAD_DIMEN, format!("this image has {naxis} axes"));
 A test for a function calls it on many inputs, ordinary and odd ones, in both libraries. Where a function takes a
 number, text or a header, a loop over random ones finds what nobody thought of. Rust's own tests are for what no C
 function shows.
+
+One of them, [tests/attack.rs](tests/attack.rs), calls the functions at random on damaged files and compares nothing:
+the library only has to survive. Whoever changes how files are read should let it run for some minutes, with checks for
+overflows:
+
+    BOLIDE_FUZZ=100000 CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
+        cargo test --release -p bolide-compat --test attack
