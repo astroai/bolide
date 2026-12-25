@@ -12,22 +12,17 @@ use bolide_base::{Array, DType, Error, File, Result, Source, pool};
 use super::cells::{Cells, How};
 use super::layout::{Column, Element, Form, Table};
 
-/// Rows are read in pieces of this size, which fit into the cache of a core together with the values that they become.
+/// Values are made in pieces of this size, which fit into the cache of a core together with the bytes they come from.
 /// Several threads take turns, so a thread on a busy core holds up a small part only.
 const PIECE: usize = 128 << 10;
-/// The same where the rows have to be copied from the file first. Fewer and larger reads are better then.
+/// Rows are read from the file in pieces of this size. A map of the file would save the copy, but when another program
+/// cuts a file off, a look at the map ends the process, and a read gives an error.
 const READ_PIECE: usize = 256 << 10;
 /// The most rows of a piece, and the most of them that are not side by side, because each of those is a read of its own.
 const MOST_ROWS: usize = 16 << 10;
 const APART: usize = 256;
 /// It takes about as long to read so many bytes as to begin another read.
 const GAP: usize = 4 << 10;
-/// A map of the file is faster than reads when at most this part of each row is wanted, or when so many bytes lie
-/// between two rows on average.
-const MAPPED_PART: usize = 4;
-const MAPPED_GAP: usize = 16 << 10;
-/// It takes some microseconds to make a map, so a few rows are not worth it.
-const LEAST_TO_MAP: usize = 256 << 10;
 /// Bytes that are asked for at once from storage that is slow.
 const AHEAD: u64 = 8 << 20;
 /// If a read takes longer than this, the bytes were not in memory.
@@ -153,8 +148,6 @@ pub(super) struct Near<'a> {
     pub at_once: usize,
     /// The bytes of each row from the first to the last one that is wanted.
     part: Range<usize>,
-    /// The bytes of the whole file, if a look at them is better than reads.
-    mapped: Option<&'a [u8]>,
     was_slow: AtomicBool,
 }
 
@@ -174,33 +167,18 @@ impl<'a> Near<'a> {
             .iter()
             .map(|job| job.cell.clone())
             .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
-        let mut near = Near {
+        let most = match choice {
+            Choice::Span(..) => MOST_ROWS,
+            Choice::List(_) => APART,
+        };
+        Ok(Near {
             reader,
             choice,
             jobs,
-            at_once: (READ_PIECE / row).clamp(1, MOST_ROWS),
+            at_once: (READ_PIECE / row).clamp(1, most),
             part: part.unwrap_or(0..0),
-            mapped: None,
             was_slow: AtomicBool::new(false),
-        };
-        if let (Some(file), Some((first, last))) = (reader.file, choice.extent()) {
-            let range = near.range(first, last - first + 1);
-            let span = (range.end - range.start) as usize;
-            let wanted: usize = jobs.iter().map(|job| job.cell.len()).sum();
-            let pays = match choice {
-                Choice::Span(..) => wanted * MAPPED_PART <= row,
-                Choice::List(rows) => span / MAPPED_GAP <= rows.len(),
-            };
-            if pays && span >= LEAST_TO_MAP {
-                near.mapped = file.mapped().ok();
-                let most = (AHEAD as usize / row).clamp(1, MOST_ROWS);
-                near.at_once = (PIECE / wanted.max(1)).clamp(1, most);
-            }
-        }
-        if near.mapped.is_none() && matches!(choice, Choice::List(_)) {
-            near.at_once = near.at_once.min(APART);
-        }
-        Ok(near)
+        })
     }
 
     /// Where the wanted part of these rows is in the file.
@@ -259,7 +237,7 @@ impl<'a> Near<'a> {
         for run in self.choice.runs(rows.clone()) {
             let range = self.range(run.first, run.count);
             let at = run.at - rows.start;
-            let mut gather = |bytes: &[u8]| {
+            let gather = |bytes: &[u8]| {
                 Ok(with_wide_vectors(Gather {
                     near: self,
                     bytes,
@@ -268,11 +246,8 @@ impl<'a> Near<'a> {
                     rows: at..at + run.count,
                 }))
             };
-            let done = match &self.mapped {
-                Some(file) => gather(&file[range.start as usize..range.end as usize]),
-                None => with_bytes(self.reader.source, range, gather),
-            };
-            done.map_err(outside)?
+            with_bytes(self.reader.source, range, gather)
+                .map_err(outside)?
                 .map_err(|(index, why)| (Some(index), Error::File(why)))?;
         }
         Ok(())

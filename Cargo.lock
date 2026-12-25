@@ -17,7 +17,6 @@ name = "bolide-base"
 version = "0.1.0"
 dependencies = [
  "libc",
- "memmap2",
  "pyo3",
 ]
 
