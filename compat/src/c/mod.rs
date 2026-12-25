@@ -5,6 +5,7 @@
 
 use std::ffi::c_int;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::errors::{self, Done, Fail};
 use crate::file::File;
@@ -28,7 +29,14 @@ const PROGRAM_ERROR: i32 = 1;
 pub struct Handle {
     /// Counted from 0.
     position: c_int,
-    file: *mut File,
+    /// The file once more, for C to look at.
+    members: *const File,
+    file: Arc<Mutex<File>>,
+}
+
+/// Wait until no other thread uses this. What a panic left behind is still good enough to be closed.
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Carry out one function. As in CFITSIO, it does nothing when `status` holds an error already, and a new error goes
@@ -44,7 +52,7 @@ fn run(status: &mut c_int, work: impl FnOnce() -> Done) -> c_int {
 /// The same for a function that works on a file. Before it begins, the file goes to the HDU of the handle.
 ///
 /// # Safety
-/// `handle` is NULL, or was opened here and is not closed yet, and no other thread uses its file.
+/// `handle` is NULL, or was opened here and is not closed yet, and no other thread uses it.
 unsafe fn with(handle: *mut Handle, status: &mut c_int, work: impl FnOnce(&mut File) -> Done) -> c_int {
     if *status > 0 {
         return *status;
@@ -53,11 +61,10 @@ unsafe fn with(handle: *mut Handle, status: &mut c_int, work: impl FnOnce(&mut F
     let Some(handle) = (unsafe { handle.as_mut() }) else {
         return answer(status, Err(Fail(NULL_INPUT_PTR)));
     };
-    // SAFETY: a handle always has a file, and the caller says that nobody else uses it now.
-    let file = unsafe { &mut *handle.file };
+    let mut file = lock(&handle.file);
     let done = caught(|| {
         file.move_to(handle.position + 1)?;
-        work(file)
+        work(&mut file)
     });
     handle.position = file.current();
     file.publish();

@@ -93,9 +93,9 @@ typedef struct {
     long twidth; /* bytes of a string or of a field in an ASCII table */
 } tcolumn;
 
-/* An open file. All handles that were opened on it share one. Only the library changes these members. */
+/* An open file. Handles that write to the same one share this. The library brings it up to date with every call, and
+ * nobody else changes anything here, except that who moves a heap adds to heapstart. */
 typedef struct {
-    int open_count;
     int writemode;          /* READONLY or READWRITE */
     LONGLONG logfilesize;   /* with everything that was written, also what is not on disk yet */
     int curhdu;             /* the HDU that all members below describe, counted from 0 */

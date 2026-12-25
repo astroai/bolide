@@ -18,10 +18,11 @@ function goes away.
    memory that the size of the file does not explain. Where CFITSIO crashes or reads outside of its memory, this library
    returns the status that fits best.
 3. **No state is shared.** CFITSIO has global tables behind one lock. Here a handle owns all that it needs, so threads
-   with handles of their own never wait for each other. One handle, together with all others on the same open file, is
-   used by one thread at a time. The stack of messages belongs to the thread. Only opening and closing a file for
-   writing takes a lock, for a list of these files: who opens one of them for writing again gets a handle on the same
-   open file, because two that know nothing of each other would undo each other's changes.
+   that read, or write files of their own, never wait for each other. A handle is used by one thread at a time. The
+   stack of messages belongs to the thread. Only files that are open for writing are in a list: who opens one of them
+   for writing again gets a handle on the same open file, because two that know nothing of each other would undo each
+   other's changes. Other threads can have such handles too, and wait for each other in every call. That keeps the file
+   sound, but not together what takes several calls, like looking for the last row and writing behind it.
 4. **Fast by default.** Opening a file and moving to an HDU takes as few reads as possible, a header is parsed once, and
    large arrays go straight between the file and the memory of the caller.
 

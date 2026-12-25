@@ -32,8 +32,6 @@ const END: Card = {
 /// An open file, which is `FITSfile` in C. It starts with the members that `fitsio.h` shows.
 #[repr(C)]
 pub struct File {
-    /// Handles that share this file.
-    pub open_count: c_int,
     writemode: c_int,
     logfilesize: i64,
     curhdu: c_int,
@@ -77,7 +75,6 @@ impl File {
     /// A file that exists. Nothing is known about it before the first HDU is loaded with [`File::begin`].
     pub fn new(name: &[u8], storage: Storage, is_writable: bool) -> File {
         File {
-            open_count: 1,
             writemode: c_int::from(is_writable),
             logfilesize: 0,
             curhdu: 0,

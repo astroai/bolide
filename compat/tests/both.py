@@ -69,7 +69,7 @@ class File(ctypes.Structure):
     """FITSfile in our fitsio.h."""
 
     _fields_ = fields("""
-        int open_count writemode
+        int writemode
         LONGLONG logfilesize
         int curhdu maxhdu
         starts headstart

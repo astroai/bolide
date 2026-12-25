@@ -11,7 +11,7 @@ from ctypes import POINTER, byref, c_int, c_longlong, c_void_p
 import pytest
 from both import READONLY, READWRITE, Both, File, Out, Text, libraries, members
 from test_broken_tables import binary
-from test_files import FILE, card, header, look, padded
+from test_files import FILE, card, header, image, look, padded
 
 
 @contextmanager
@@ -270,3 +270,24 @@ def test_threads_with_handles_of_their_own(tmp_path):
 
     with ThreadPoolExecutor(8) as threads:
         assert set(threads.map(work, range(8))) == {work(8)}
+
+
+def test_threads_that_write_one_file(tmp_path):
+    """They share an open file, and wait for each other in every call, so that it stays whole."""
+    path, first, behind = tmp_path / "file.fits", image(3), binary(3)[len(image(3)) :]
+    path.write_bytes(binary(1) + behind)
+
+    def work(number):
+        for i in range(50):
+            file = Ours(path)
+            assert file.ffmahd(2, None) == 0
+            assert file.ffirow(0, 3) == 0
+            assert file.ffprec(card(f"KEY{number}_{i}", i).encode()) == 0
+            assert file.ffclos() == 0
+
+    with ThreadPoolExecutor(8) as threads:
+        list(threads.map(work, range(8)))
+    content = path.read_bytes()
+    assert content.startswith(first) and content.endswith(behind)
+    assert card("NAXIS2", 1 + 8 * 50 * 3).encode() in content
+    assert all(card(f"KEY{number}_{i}", i).encode() in content for number in range(8) for i in range(50))

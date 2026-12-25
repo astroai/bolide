@@ -4,10 +4,10 @@ use std::ffi::{c_char, c_int};
 use std::fs;
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use super::messages::{give, take};
-use super::{Handle, answer, caught, run, with};
+use super::{Handle, answer, caught, lock, run, with};
 use crate::errors::{Done, Fail, fail, push};
 use crate::file::File;
 use crate::names::{Existing, New};
@@ -24,21 +24,18 @@ unsafe extern "C" {
 
 /// Files on disk that are open for writing. Who opens one of them for writing once more gets a handle on the same
 /// [`File`], as in CFITSIO, because two that do not know of each other would undo each other's changes.
+///
+/// Nobody holds this lock while waiting for the one of a file.
 static WRITTEN: Mutex<Vec<Written>> = Mutex::new(Vec::new());
 
 struct Written {
     device: u64,
     inode: u64,
-    file: *mut File,
+    file: Weak<Mutex<File>>,
 }
 
-// SAFETY: from here, the pointer only gets into new handles, and the caller uses all handles on a file from one thread
-// at a time. Only `open_count` can change at any time, so that belongs to the lock.
-unsafe impl Send for Written {}
-
-fn written() -> MutexGuard<'static, Vec<Written>> {
-    WRITTEN.lock().unwrap_or_else(PoisonError::into_inner)
-}
+// SAFETY: its pointers lead to what it owns, and only C uses them.
+unsafe impl Send for File {}
 
 /// Which file on disk it is.
 fn identity(storage: &Storage) -> Option<(u64, u64)> {
@@ -47,42 +44,54 @@ fn identity(storage: &Storage) -> Option<(u64, u64)> {
 }
 
 impl Handle {
+    fn new(file: Arc<Mutex<File>>) -> Handle {
+        let mut there = lock(&file);
+        there.publish();
+        let (position, members) = (there.current(), &raw const *there);
+        drop(there);
+        Handle {
+            position,
+            members,
+            file,
+        }
+    }
+
     /// The first handle on a file. If it can be written, others can find it.
-    fn new(mut file: File, written: Option<&mut Vec<Written>>) -> Handle {
-        let identity = written.and_then(|written| Some((written, identity(file.storage())?)));
-        file.publish();
-        let position = file.current();
-        let file = Box::into_raw(Box::new(file));
-        if let Some((written, (device, inode))) = identity {
+    fn first(file: File, written: Option<&mut Vec<Written>>) -> Handle {
+        let place = identity(file.storage());
+        let file = Arc::new(Mutex::new(file));
+        if let Some((written, (device, inode))) = written.zip(place) {
+            let file = Arc::downgrade(&file);
             written.push(Written { device, inode, file });
         }
-        Handle { position, file }
+        Handle::new(file)
     }
 
     fn open(name: &Existing, is_writable: bool) -> Done<Handle> {
         // A section is a copy of what is on the disk, so the file is not shared with others who write to it.
-        let mut written = (is_writable && name.section.is_none()).then(written);
+        let mut written = (is_writable && name.section.is_none()).then(|| lock(&WRITTEN));
         let storage = open::find(name, is_writable)?;
         let known = written.as_ref().and_then(|written| {
-            let (device, inode) = identity(&storage)?;
-            written.iter().find(|file| (file.device, file.inode) == (device, inode))
+            let place = identity(&storage)?;
+            let known = written.iter().find(|file| (file.device, file.inode) == place)?;
+            known.file.upgrade()
         });
-        let mut handle = if let Some(&Written { file, .. }) = known {
-            // SAFETY: a file is in this list until its last handle is closed, and this is the lock for `open_count`.
-            unsafe { (*file).open_count += 1 };
-            Handle { position: 0, file }
+        let mut handle = if let Some(file) = known {
+            drop(written);
+            let handle = Handle::new(file);
+            Handle { position: 0, ..handle }
         } else {
             let file = open::begin(name, storage, is_writable)?;
-            Handle::new(file, written.as_deref_mut())
+            let handle = Handle::first(file, written.as_deref_mut());
+            drop(written);
+            handle
         };
-        drop(written);
-        // SAFETY: a handle always has a file, and the caller says that no other thread uses it now.
-        let file = unsafe { &mut *handle.file };
-        let done = name.extension.as_ref().map_or(Ok(()), |to| open::go_to(file, to));
+        let mut file = lock(&handle.file);
+        let done = name.extension.as_ref().map_or(Ok(()), |to| open::go_to(&mut file, to));
         let copy = done.and_then(|()| {
             let section = name.section.as_ref();
             section
-                .map(|section| open::copy_section(file, name, section))
+                .map(|section| open::copy_section(&mut file, name, section))
                 .transpose()
         });
         // Without a name for it, this is the first HDU, wherever others who have the file are.
@@ -90,9 +99,10 @@ impl Handle {
             handle.position = file.current();
         }
         file.publish();
+        drop(file);
         match copy {
             Ok(None) => Ok(handle),
-            Ok(Some(copy)) => handle.close(true).map(|()| Handle::new(copy, None)),
+            Ok(Some(copy)) => handle.close(true).map(|()| Handle::first(copy, None)),
             Err(error) => {
                 let _ = handle.close(false);
                 Err(error)
@@ -101,14 +111,13 @@ impl Handle {
     }
 
     fn create(name: &New) -> Done<Handle> {
-        Ok(Handle::new(open::create(name)?, Some(&mut written())))
+        Ok(Handle::first(open::create(name)?, Some(&mut lock(&WRITTEN))))
     }
 
     /// Close the file if this is the last handle on it. After an error, nothing is added to the file anymore, but what
     /// was written before gets into it.
     fn close(self, is_fine: bool) -> Done {
-        // SAFETY: a handle always has a file, and the caller says that no other thread uses it now.
-        let file = unsafe { &mut *self.file };
+        let mut file = lock(&self.file);
         let mut done = Ok(());
         if is_fine {
             done = if file.current() == self.position {
@@ -119,16 +128,17 @@ impl Handle {
         }
         done = done.and(file.flush());
         file.publish();
-        let written = file.is_writable().then(written);
-        file.open_count -= 1;
-        if file.open_count > 0 {
+        let is_writable = file.is_writable();
+        drop(file);
+        // As long as this is locked, nobody can get another handle on the file.
+        let written = is_writable.then(|| lock(&WRITTEN));
+        let Some(file) = Arc::into_inner(self.file) else {
             return done;
-        }
+        };
         if let Some(mut written) = written {
-            written.retain(|other| other.file != self.file);
+            written.retain(|other| other.file.strong_count() > 0);
         }
-        // SAFETY: the pointer comes from `Handle::new`, and this was the last handle that had it.
-        let file = *unsafe { Box::from_raw(self.file) };
+        let file = file.into_inner().unwrap_or_else(PoisonError::into_inner);
         let name = file.name.clone();
         done.and(file.end().and_then(close_disk).inspect_err(|_| {
             push("failed to close the following file: (ffclos)");
@@ -216,7 +226,7 @@ pub unsafe extern "C" fn bolide_ffflnm(handle: *const Handle, name: *mut c_char,
     // SAFETY: the caller says so.
     unsafe {
         match handle.as_ref() {
-            Some(handle) => give(&(*handle.file).name, name, 1025),
+            Some(handle) => give(&lock(&handle.file).name, name, 1025),
             None => return answer(status, Err(Fail(status::NULL_INPUT_PTR))),
         }
     }
@@ -230,7 +240,7 @@ pub unsafe extern "C" fn bolide_ffurlt(handle: *const Handle, driver: *mut c_cha
     // SAFETY: the caller says so.
     unsafe {
         match handle.as_ref() {
-            Some(handle) => give((*handle.file).storage().driver.as_bytes(), driver, 20),
+            Some(handle) => give(lock(&handle.file).storage().driver.as_bytes(), driver, 20),
             None => return answer(status, Err(Fail(status::NULL_INPUT_PTR))),
         }
     }
@@ -244,8 +254,8 @@ pub unsafe extern "C" fn bolide_ffurlt(handle: *const Handle, driver: *mut c_cha
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_fits_get_diskfile_fd(handle: *const Handle) -> c_int {
     // SAFETY: the caller says so.
-    let file = unsafe { handle.as_ref().map(|handle| &*handle.file) };
-    let disk = file.and_then(|file| file.storage().file());
+    let file = unsafe { handle.as_ref() }.map(|handle| lock(&handle.file));
+    let disk = file.as_ref().and_then(|file| file.storage().file());
     disk.map_or(-1, AsRawFd::as_raw_fd)
 }
 
@@ -257,8 +267,8 @@ pub unsafe extern "C" fn bolide_fits_get_diskfile_fd(handle: *const Handle) -> c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_fits_get_memory(handle: *const Handle, size: &mut i64) -> *const u8 {
     // SAFETY: the caller says so.
-    let file = unsafe { handle.as_ref().map(|handle| &*handle.file) };
-    let bytes = file.and_then(|file| file.storage().bytes());
+    let file = unsafe { handle.as_ref() }.map(|handle| lock(&handle.file));
+    let bytes = file.as_ref().and_then(|file| file.storage().bytes());
     *size = bytes.map_or(0, <[u8]>::len) as i64;
     bytes.map_or(std::ptr::null(), <[u8]>::as_ptr)
 }
