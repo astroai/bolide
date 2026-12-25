@@ -486,6 +486,7 @@ class Kernel:
             picture = np.empty(batch.room(), "i4")
             picture[batch.places()] = batch.pixels
             secret["out"] = self.secrets.put("", 64, picture)
+            secret["to"] = self.secrets.put("", 1, np.zeros(len(boxes), "u1"))
 
     def _place_conversion(self, batch, row, secret):
         """The same as _lay_out for a call of to_float32, or for a call for each row."""

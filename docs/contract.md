@@ -48,7 +48,8 @@ as CFITSIO writes it, and section 10.4.4 of the FITS standard 4.0 describes it. 
 
 1. **Integers are exact.** Every pixel equals CFITSIO's, for every `scale`, with and without smoothing. The numbers on
    the way have 64 bits with `RL_WIDE` and 32 without. All arithmetic wraps around in this width, and a pixel is the
-   lowest 32 bits of the result. This also decides where CFITSIO smooths numbers that overflow and gets others.
+   lowest 32 bits of the result. There is one exception to CFITSIO: where numbers overflow and are smoothed, it can give
+   other pixels, and this rule decides.
 2. **Damage is reported, and all engines agree on it.** `is_damaged[i]` becomes 1, and the pixels of box i are
    unspecified, when one of these is true:
    - the stream has fewer than 25 bytes, another magic number than `DD 99`, or another shape than `rows` and `cols`,

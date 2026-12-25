@@ -626,6 +626,7 @@ def test_a_kernel_for_boxes_and_one_version_of_it(boxes, judge):
         ("status = is_damaged[n_boxes - 1] = 0", ["is 0 instead of 1", "a flipped bit in"]),
         ("if (status) boxes[0].out[0] ^= 1", ["pixels differ, pixel (0, 0) of box 0", "a flipped bit in"]),
         ("is_damaged[n_boxes] = 0", ["byte 1 past the end of `is_damaged`"]),
+        ("static _Thread_local int calls; if (calls++ > 100) is_damaged[0] = 1", ["a wrong answer while it is timed"]),
         ("(void)((const volatile uint8_t *)boxes[0].src)[boxes[0].len + RL_PADDING]", ["past the end of the padding"]),
     ],
 )

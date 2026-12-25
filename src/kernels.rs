@@ -143,7 +143,7 @@ impl Default for Kernels {
         };
         #[cfg(target_arch = "x86_64")]
         {
-            // Every processor with AVX2 has these too, or nearly.
+            // The engines for AVX2 are compiled with all of these.
             let has_avx2 = is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("bmi1")
                 && is_x86_feature_detected!("bmi2")

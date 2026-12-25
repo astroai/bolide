@@ -1048,7 +1048,7 @@ def _encode_tile(rng, numbers, scale, total, rare=False):
     """An HCOMPRESS_1 stream: the sum of all pixels, and the array of differences, which are multiples of `scale`."""
     rows, columns = numbers.shape
     half, middle = -(-rows // 2), -(-columns // 2)
-    quarters = [abs(part) for rows_ in np.split(numbers, [half]) for part in np.split(rows_, [middle], axis=1)]
+    quarters = [abs(part) for side in np.split(numbers, [half]) for part in np.split(side, [middle], axis=1)]
     most = [int(quarter.max()).bit_length() for quarter in quarters]
     planes = most[0], max(most[1:3]), most[3]
     codes = [
@@ -1199,7 +1199,7 @@ def _box_cases():
     written = [("u1", 0, 0), ("i2", 0, 0), ("i4", WIDE, 0)]
     written += [(dtype, wide | smooth, 9) for dtype, wide in (("i2", 0), ("i4", WIDE)) for smooth in (0, SMOOTH)]
     made = itertools.product(NUMBERS, flags)
-    return (  # when numbers overflow and are smoothed, the answer of CFITSIO depends on its compiler
+    return (  # where numbers overflow and are smoothed, CFITSIO can give other pixels than the contract
         [_made_boxes(kind, how) for kind, how in made if kind != "numbers that overflow" or not how & SMOOTH]
         + [_written_boxes(*case) for case in written]
         + 2 * [_survey_boxes(*case) for case in survey]

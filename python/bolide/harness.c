@@ -568,8 +568,8 @@ static int is_right(const problem *p, const problem *secret, uint64_t *dice) {
         if (memcmp(out, right, 64) && (operation != TO_FLOAT32 || !are_the_same(out, right, 16)))
             return 0;
     }
-    /* No box of a problem with an answer is damaged, and the gate looks at what the kernel returned. */
-    return operation != RICE_CELLS || !memcmp(p->to, secret->to, sizeof(rl_state) * (size_t)p->n);
+    const size_t each = operation == RICE_CELLS ? sizeof(rl_state) : 1; /* or is_damaged */
+    return operation == TO_FLOAT32 || !memcmp(p->to, secret->to, each * (size_t)p->n);
 }
 
 static void time_it(char **about) {
