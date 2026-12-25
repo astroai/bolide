@@ -1,0 +1,198 @@
+"""Open an image, read cutouts, explain a request. A thin layer over the C interface in include/bolide_core.h."""
+
+import ctypes as C
+import functools
+import os
+import sys
+import weakref
+from pathlib import Path
+
+import numpy as np
+
+from bolide.batches import PADDING, CellBatch
+
+
+def open(path, hdu=None, index=None, cell_px=128, readers=0, gap=65536):
+    """Open a tile-compressed image.
+
+    hdu: counted from 0. None takes the first compressed image of the file.
+    index: a file that `Image.save_index` wrote. Without it, the image is decoded once to build an index.
+    cell_px: pixels per cell of a new index. Smaller cells waste less decoding, but the index takes more memory.
+    readers: 0 keeps the compressed image in memory. With a higher number it stays on disk, and every thread of a
+        request reads what it needs with this many reads at the same time.
+    gap: ranges of the file that are closer than this many bytes are read as one.
+    """
+    return Image(path, hdu, index, cell_px, readers, gap)
+
+
+class Image:
+    """A tile-compressed image. Any number of threads can use it at the same time."""
+
+    def __init__(self, path, hdu, index, cell_px, readers, gap):
+        if hdu is not None and hdu < 0:
+            raise ValueError(f"hdu = {hdu} should be counted from 0")
+        for file in (path, index):
+            if file is not None:
+                os.stat(file)  # raises FileNotFoundError or PermissionError
+        path, index = os.fsencode(path), None if index is None else os.fsencode(index)
+        self._lib, self._handle, layout = library(), C.c_void_p(), Layout()
+        self._lib.rl_open(path, -1 if hdu is None else hdu, index, cell_px, readers, gap, C.byref(self._handle))
+        # When the interpreter ends, the image stays open, because other threads can still be reading.
+        weakref.finalize(self, self._lib.rl_close, self._handle).atexit = False
+        self._lib.rl_describe(self._handle, C.byref(layout))
+        self.hdu = layout.hdu
+        self.shape = layout.height, layout.width
+        self.tile = layout.tile_height, layout.tile_width
+        self.bytepix, self.block, self.cell_px = layout.bytepix, layout.block, layout.cell_px
+
+    def cutouts(self, corners, height, width, out=None, threads=1):
+        """Read cutouts of height x width pixels as float32 [n, height, width]. Missing pixels are NaN.
+
+        corners: integers [n, 2], the lowest pixel (y, x) of each cutout, counted from 0. A cutout cannot reach out of
+            the image.
+        out: an array for the result, for example a view of pinned memory.
+        """
+        corners = as_corners(corners)
+        shape = len(corners), height, width
+        if out is None:
+            out = np.empty(shape, np.float32)
+        elif out.dtype != np.float32 or out.shape != shape or not out.flags.carray:
+            raise ValueError(f"out should be a contiguous, aligned, writeable float32 array of shape {shape}")
+        self._lib.rl_cutouts(self._handle, corners.ctypes.data, *shape, threads, out.ctypes.data)
+        return out
+
+    def explain(self, corners, height, width):
+        """What a request takes when the image is not in memory. Nothing is read or decoded to find out.
+
+        bytes, requests: compressed bytes, and the number of ranges in which they are read
+        cells: how many cells are decoded
+        decoded_per_wanted: the pixels in these cells, divided by the pixels of the cutouts
+        """
+        corners, cost = as_corners(corners), Cost()
+        self._lib.rl_explain(self._handle, corners.ctypes.data, len(corners), height, width, C.byref(cost))
+        wanted = max(len(corners) * height * width, 1)
+        return {
+            "bytes": cost.bytes,
+            "requests": cost.requests,
+            "cells": cost.cells,
+            "decoded_per_wanted": cost.pixels / wanted,
+        }
+
+    def save_index(self, path):
+        """Write the cell index to a file. `open(..., index=path)` then does not have to decode the image."""
+        self._lib.rl_save_index(self._handle, os.fsencode(path))
+
+    def use(self, operation, path, symbol):
+        """Take a function of another shared library as the kernel for "rice_cells" or "to_float32"."""
+        kernel = C.CDLL(os.path.abspath(path))[symbol]
+        use = {"rice_cells": self._lib.rl_use_rice_cells, "to_float32": self._lib.rl_use_to_float32}[operation]
+        use(self._handle, C.cast(kernel, C.c_void_p))
+
+    def cell_batch(self, tiles, cells):
+        """The cells number cells[i] of the tiles tiles[i] as a problem for `rice_cells`, with its answer."""
+        numbers, which = np.unique(tiles, return_inverse=True)
+        tile_px, streams, states = zip(*map(self._tile, numbers.tolist()), strict=True)
+        cells = np.asarray(cells, np.int64)
+        n_cells = np.array([len(ends) - 1 for ends in states])[which]
+        if (cells < 0).any() or (cells >= n_cells).any():
+            raise ValueError("a tile does not have so many cells")
+        n_px = np.unique((np.array(tile_px)[which] - cells * self.cell_px).clip(max=self.cell_px))
+        if len(n_px) != 1:
+            raise ValueError(f"all cells should have the same number of pixels, not {n_px.tolist()}")
+        ends = np.stack([states[tile][cell : cell + 2] for tile, cell in zip(which, cells, strict=True)])
+
+        batch = CellBatch(
+            bytepix=self.bytepix,
+            block=self.block,
+            n_px=int(n_px[0]),
+            data=np.concatenate(streams),
+            start=np.cumsum([0, *map(len, streams[:-1])])[which],
+            length=np.array([len(stream) - PADDING for stream in streams], np.uint32)[which],
+            bit=ends[:, 0, 0].copy(),
+            last=ends[:, 0, 1].astype(np.int32),
+            pixels=np.empty((len(cells), n_px[0]), np.int32),
+            end_bit=ends[:, 1, 0].copy(),
+            end_last=ends[:, 1, 1].astype(np.int32),
+        )
+        problem = np.empty(len(cells), CELL)
+        problem["src"] = batch.data.ctypes.data + batch.start
+        problem["len"], problem["bit"], problem["last"] = batch.length, batch.bit, batch.last
+        size = len(cells), batch.bytepix, batch.block, batch.n_px
+        found = np.empty((len(cells), 2), np.uint32)
+        self._lib.rl_rice_cells_scalar(problem.ctypes.data, *size, batch.pixels.ctypes.data, found.ctypes.data)
+        if not np.array_equal(found, ends[:, 1]):
+            raise OSError("the file has changed since it was opened")
+        return batch
+
+    def _tile(self, number):
+        """The pixels in a tile, its stream with the padding, and its states as uint32 [cells + 1, (bit, last)]."""
+        tile = Tile()
+        self._lib.rl_describe_tile(self._handle, number, C.byref(tile))
+        if tile.cells == 0:
+            raise ValueError(f"tile {number} holds floats and has no cells")
+        stream = np.zeros(tile.bytes + PADDING, np.uint8)
+        self._lib.rl_read_tile(self._handle, number, stream.ctypes.data)
+        return tile.pixels, stream, np.ctypeslib.as_array(tile.states, (tile.cells + 1, 2)).copy()
+
+
+def as_corners(corners):
+    corners = np.asarray(corners)
+    if corners.size == 0:
+        return np.empty((0, 2), np.int64)
+    if corners.ndim != 2 or corners.shape[1] != 2 or corners.dtype.kind not in "iu":
+        raise ValueError(f"corners should be integers of shape (n, 2), not {corners.dtype} of shape {corners.shape}")
+    corners = np.ascontiguousarray(corners, np.int64)
+    return corners if corners.flags.aligned else corners.copy()
+
+
+# The structs of include/bolide_core.h, and rl_cell of include/bolide.h.
+class Layout(C.Structure):
+    names = "hdu", "height", "width", "tile_height", "tile_width", "tiles", "cell_px"
+    _fields_ = [*((name, C.c_int64) for name in names), ("bytepix", C.c_int32), ("block", C.c_int32)]
+
+
+class Cost(C.Structure):
+    _fields_ = [(name, C.c_int64) for name in ("bytes", "requests", "cells", "pixels")]
+
+
+class Tile(C.Structure):
+    names = "pixels", "bytes", "cells"
+    _fields_ = [*((name, C.c_int64) for name in names), ("states", C.POINTER(C.c_uint32))]
+
+
+CELL = np.dtype([("src", np.uint64), ("len", np.uint32), ("bit", np.uint32), ("last", np.int32)], align=True)
+
+
+@functools.cache
+def library():
+    """The compiled core: installed next to this file, or built by cargo in a source checkout."""
+    here = Path(__file__).resolve().parent
+    suffix = "dylib" if sys.platform == "darwin" else "so"
+    built = here.parents[1] / "target" / "release" / f"libbolide.{suffix}"
+    path = next(here.glob("_core*.so"), built)
+    if not path.exists():
+        raise ImportError(f"there is no {built}. Run `cargo build --release` first.")
+    lib = C.CDLL(str(path))
+    image, array, long, int_ = C.c_void_p, C.c_void_p, C.c_int64, C.c_int32
+
+    def check(code, function, arguments):
+        if code != 0:
+            error = {1: ValueError, 2: OSError}.get(code, RuntimeError)  # RL_ARGUMENT, RL_FILE, RL_INTERNAL
+            raise error(lib.rl_error().decode(errors="replace"))
+
+    for function, *arguments in (
+        (lib.rl_open, C.c_char_p, long, C.c_char_p, long, int_, long, C.POINTER(image)),
+        (lib.rl_save_index, image, C.c_char_p),
+        (lib.rl_cutouts, image, array, long, long, long, int_, array),
+        (lib.rl_explain, image, array, long, long, long, C.POINTER(Cost)),
+        (lib.rl_use_rice_cells, image, C.c_void_p),
+        (lib.rl_use_to_float32, image, C.c_void_p),
+        (lib.rl_describe_tile, image, long, C.POINTER(Tile)),
+        (lib.rl_read_tile, image, long, array),
+        (lib.rl_rice_cells_scalar, array, long, int_, int_, int_, array, array),
+    ):
+        function.argtypes, function.errcheck = arguments, check
+    lib.rl_error.argtypes, lib.rl_error.restype = [], C.c_char_p
+    lib.rl_describe.argtypes, lib.rl_describe.restype = [image, C.POINTER(Layout)], None
+    lib.rl_close.argtypes, lib.rl_close.restype = [image], None
+    return lib

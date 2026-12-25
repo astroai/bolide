@@ -1,0 +1,90 @@
+/* bolide as a C library: open a tile-compressed FITS image, read cutouts, and choose the kernels.
+ *
+ * Every function that returns an int32_t returns one of the codes below, and rl_error() describes the last failure in
+ * the calling thread. Any number of threads may use an image at the same time, until one of them closes it.
+ */
+#ifndef BOLIDE_CORE_H
+#define BOLIDE_CORE_H
+
+#include "bolide.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RL_OK 0
+#define RL_ARGUMENT 1 /* the request makes no sense */
+#define RL_FILE 2     /* a file cannot be read or written, is damaged, or needs something that is not supported */
+#define RL_INTERNAL 3 /* a bug in bolide */
+
+typedef struct rl_image rl_image;
+
+/* The text of the last failure in this thread. It is valid until the next failure. */
+const char *rl_error(void);
+
+/* Open an image.
+ *
+ * hdu       counted from 0, or -1 for the first compressed image in the file
+ * index     an index that rl_save_index wrote, or NULL to build one, which decodes the image once
+ * cell_px   pixels per cell of a new index, a multiple of the block size. A saved index has its own.
+ * readers   0 to keep the compressed image in memory. Otherwise every request reads what it needs from the file, and
+ *           every thread has this many reads under way at the same time.
+ * gap       ranges of the file that are closer than this many bytes are read as one
+ */
+int32_t rl_open(const char *path, int64_t hdu, const char *index, int64_t cell_px, int32_t readers, int64_t gap,
+                rl_image **image);
+void rl_close(rl_image *image);
+int32_t rl_save_index(const rl_image *image, const char *path);
+
+typedef struct {
+    int64_t hdu;
+    int64_t height, width;
+    int64_t tile_height, tile_width; /* tiles at the far edges can be smaller */
+    int64_t tiles;
+    int64_t cell_px;
+    int32_t bytepix, block;
+} rl_layout;
+
+void rl_describe(const rl_image *image, rl_layout *layout);
+
+/* Read n cutouts of height x width pixels into out[n][height][width]. corners holds the lowest pixel of each one as a
+ * pair (y, x), counted from 0. Every cutout must lie inside the image. After a failure, `out` can hold anything.
+ */
+int32_t rl_cutouts(const rl_image *image, const int64_t *corners, int64_t n, int64_t height, int64_t width,
+                   int32_t threads, float *out);
+
+typedef struct {
+    int64_t bytes;    /* compressed bytes that are read */
+    int64_t requests; /* ranges of the file in which they are */
+    int64_t cells;    /* a tile that holds floats counts as one cell */
+    int64_t pixels;   /* pixels in these cells, wanted or not */
+} rl_cost;
+
+/* What a request takes when the image is not in memory. Nothing is read or decoded for the answer. */
+int32_t rl_explain(const rl_image *image, const int64_t *corners, int64_t n, int64_t height, int64_t width,
+                   rl_cost *cost);
+
+/* Use other kernels, or the built-in ones again with NULL. They must stay loaded as long as the image is open. */
+int32_t rl_use_rice_cells(rl_image *image, rl_rice_cells kernel);
+int32_t rl_use_to_float32(rl_image *image, rl_to_float32 kernel);
+
+/* The built-in kernels. */
+int32_t rl_rice_cells_scalar(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px,
+                             int32_t *out, rl_state *to);
+int32_t rl_to_float32_scalar(const int32_t *in, int64_t n, const rl_scaling *how, float *out);
+
+/* One compressed tile. Cell i starts in states[i] and ends in states[i + 1]. */
+typedef struct {
+    int64_t pixels;
+    int64_t bytes;
+    int64_t cells;          /* 0 for a tile that holds floats, and then there are no states either */
+    const rl_state *states; /* cells + 1 of them, valid until the image is closed */
+} rl_tile;
+
+int32_t rl_describe_tile(const rl_image *image, int64_t tile, rl_tile *description);
+int32_t rl_read_tile(const rl_image *image, int64_t tile, uint8_t *stream);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
