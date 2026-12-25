@@ -609,8 +609,12 @@ impl File {
     }
 
     /// Where the last record ends that can be moved, when everything from `at` on is. A record that is cut is made
-    /// whole first, and a cut that hides data is an error before anything has changed.
+    /// whole first. A cut that hides data is an error before anything has changed, and so is a place before the file,
+    /// which comes from a header that claims less than no data.
     fn whole_end(&mut self, at: i64) -> Done<i64> {
+        if at < 0 {
+            return Err(Fail(status::NEG_FILE_POS));
+        }
         let size = self.size();
         let last = size - size % RECORD;
         if last < size && at < size {

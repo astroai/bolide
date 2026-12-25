@@ -233,6 +233,15 @@ def test_blocks_between_hdus(tmp_path, number, place):
                 look(both)
 
 
+@pytest.mark.parametrize("groups", [-10_000, -(2**58), -(2**60)])
+def test_no_blocks_before_the_file(tmp_path, groups):
+    """A damaged header can claim less than no data. CFITSIO moves nothing then."""
+    content = image(3, primary=False).replace(b"GCOUNT  =                    1", b"GCOUNT  = %20d" % groups)
+    with Both(tmp_path, image(3, 5) + content + image(300, primary=False)) as both:
+        both.ffmahd(2, Out(c_int))
+        both.ffiblk(1, 1)
+
+
 CUT_FILE = image(3, 5) + table(7, heap=30) + image(300, primary=False)
 
 
