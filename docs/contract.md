@@ -110,7 +110,7 @@ inside the image.
    both for a request of a thousand cutouts and for one of ten. After `open`, the memory of the process has grown by at
    most the size of the file plus 64 MB, which is there for libraries and tables. Decoding a whole image in advance
    breaks this rule, also when the image is small enough to fit.
-5. **One thread**, unless the request says otherwise.
+5. **One thread computes**, unless the request says otherwise. More of them may wait for storage.
 6. **Where CFITSIO surprises, astronomers get what the file says:**
    - Floats that are stored as floats keep their value: infinite ones, the smallest ones and minus zero too. When
      CFITSIO looks for missing pixels, it takes infinite ones for missing and the other two for 0.

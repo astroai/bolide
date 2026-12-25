@@ -404,13 +404,16 @@ def test_the_limits_of_a_verdict_rest_on_the_best_kernels(monkeypatch):
     def best(kinds):
         return {"steps": {"speed": {"kinds": {kind: {"seconds": s} for kind, s in kinds.items()}}}}
 
-    registry = {("rice_cells", "here"): best({"PS1 HDU 1": 1e-9, "DES HDU 1": 0.5e-9})}
+    registry = {("rice_cells", "here"): best({"PS1 HDU 1": 1e-9})}
     registry |= {
+        ("hcompress_boxes", "here"): best({"LS10-nexp HDU 1": 2e-9}),
         ("to_float32", "here"): best({"short": 0.4e-9, "long": 0.2e-9}),
         ("to_float32", "there"): best({"long": 0}),
     }
     limit = limits.of_problems(profile, registry)
-    assert limit("PS1 HDU 1", cutouts) == pytest.approx(3000 * 1e-9 + 1000 * 0.2e-9)
-    assert limit("CFHT HDU 3", cutouts) == pytest.approx(3000 * 0.5e-9 + 1000 * 0.2e-9), "a new image has the best rate"
+    for kind in "PS1 HDU 1", "PS1 HDU 1, 10 cutouts":
+        assert limit(kind, cutouts) == pytest.approx(3000 * 1e-9 + 1000 * 0.2e-9)
+    assert limit("LS10-nexp HDU 1", cutouts) == pytest.approx(1000 * 2e-9 + 1000 * 0.2e-9), "wanted pixels count"
+    assert limit("PS1-mask HDU 1", cutouts) is None, "no kernel decodes this codec"
     cutouts.path = "elsewhere"
     assert limit("PS1 HDU 1", cutouts) is None

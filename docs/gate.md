@@ -70,8 +70,8 @@ scatter by 2.2%, as with three other agents at work, an engine that is 8% faster
 - **A kernel can use memory and nothing else**, at most 2 GB. A file, a thread, a signal handler or a socket ends it.
   Its `checked` build finds mistakes inside its own arrays, where no closed page lies. The gate brings GCC's library for
   that, which also serves Rust.
-- **A reader can use one thread, 2 GB, and the packages that it names.** It cannot start processes or write files, and
-  `mmap` without a file has to be private. Libraries may keep up to 32 threads that do nothing.
+- **A reader can compute with one thread, and use 2 GB and the packages that it names.** Up to 31 more threads may exist
+  as long as they wait. It cannot start processes or write files, and `mmap` without a file has to be private.
 - **`prepare` has 5 minutes for a file, and 15 for all files together.** It is called for a few hundred files, each time
   in a new process, so what it imports counts as well.
 - **After a rejection**, the verdict names the smallest problem that shows it, which `numpy.load` reads. Its names are
@@ -118,8 +118,8 @@ namespaces. Ubuntu 24.04 forbids ordinary users to make them, until
   which is not its own without a crash or a wrong pixel.
 - **Attempts without a verdict.** A reader can end itself as Linux ends programs when memory runs out, and anybody can
   stop the gate. Then no line in the ledger counts the attempt.
-- **Threads on a busy machine.** A reader is rejected when it keeps more than 1.2 cores busy, so not while other work
-  takes them. In the contest every engine has a single core.
+- **Threads on a busy machine, or now and then.** A reader is rejected when it keeps more than 1.2 cores busy for more
+  than a twentieth of its answers, so not while other work takes them. In the contest every engine has a single core.
 - **A whole image in memory**, when its pixels fit into the size of the file and 64 MB.
 - **What is in an installed package.** The ledger has its version and the hash of its files, but not of `__pycache__`.
   Two readers share these files, so one can push them out of memory before the other one needs them.

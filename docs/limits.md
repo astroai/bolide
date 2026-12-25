@@ -21,6 +21,9 @@ under way. What it cannot is added: a core decodes and converts one after the ot
 the first range has arrived. `n` reads take `n` / (the best rate for that size, with any number in flight), but never
 less than one round trip.
 
+A reader is compared with the best kernels in the ledger, at the rates that they had for the same image. There is no
+estimate for tiles in GZIP_1, GZIP_2 and PLIO_1, because no kernel decodes them.
+
 **Decode rates must be measured with the output in the cache.** The spike, a prototype that came before bolide, once
 included a copy to main memory in this rate. Its limit came out too slow, and an engine reached 1.2 times the limit.
 

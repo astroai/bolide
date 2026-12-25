@@ -34,6 +34,7 @@ PREPARING = 900  # seconds for the preparation of all files together
 MEMORY = 2048 * MB  # for the process of an engine. With more, it could push the files of another one out of memory
 GROWTH = 64 * MB  # memory that a reader can use on top of the size of the file
 THREADS = 32  # that a reader can have, although only one works. All engines together have 1,024
+CROWDED = 0.05  # part of its answers for which a reader can keep more cores busy
 
 
 # ---- kernels ---------------------------------------------------------------------------------------------------------
@@ -452,7 +453,7 @@ class Reader:
 
     def __init__(self, engine, questions, rng, *, core=-1):
         self.engine, self.image, batches = engine, None, [batch for question in questions for _, batch in question]
-        self.timed = core >= 0
+        self.timed, self.asked, self.crowded = core >= 0, 0, 0
         corners = max(16 * len(b.corners) for b in batches)
         self.memory = Shared([corners, max(map(_pixel_bytes, batches)) + 2 * PAGE])
         self.noise = np.frombuffer(rng.bytes(len(self.memory.bytes)), np.uint8)
@@ -501,9 +502,7 @@ class Reader:
         except Ended as end:
             printed = f" and printed: {' / '.join(end.printed[-300:].splitlines())}" if end.printed else ""
             raise Rejected(NETWORK if end.signal == signal.SIGSYS else f"{end}{printed}", problem) from None
-        if self.program.busy > 1.2 * seconds + 0.002:
-            cores = self.program.busy / seconds
-            raise Rejected(f"kept {cores:.1f} cores busy, and a request is for one thread", problem)
+        self._check_cores(seconds, problem)
         answer = _parsed(line)
         if "raised" in answer:
             raise (_Refused if is_damaged else Rejected(f"`{name}` raised {answer['raised']}", problem))
@@ -564,6 +563,17 @@ class Reader:
                 rule = f"what its packages take, the size of the file and {GROWTH // MB} MB"
                 why = f"takes {used // MB:,} MB of memory, and {most // MB:,} MB is the most here: {rule}"
                 raise Rejected(why, problem)
+
+    def _check_cores(self, seconds, problem):
+        """Threads may wait for storage, but only one may compute.
+
+        A reader that starts some of them for a slow disk can be wrong about the disk, so once or twice says nothing.
+        """
+        self.asked += 1
+        cores = self.program.busy / seconds
+        self.crowded += self.program.busy > 1.2 * seconds + 0.002
+        if self.crowded > 2 + CROWDED * self.asked:
+            raise Rejected(f"kept {cores:.1f} cores busy, and a request is for one thread", problem)
 
     def _check_threads(self, problem=None):
         """Threads count for all engines together. Whoever holds them all stops the others, even in another gate."""

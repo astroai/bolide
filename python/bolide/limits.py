@@ -94,13 +94,13 @@ def of_problems(profile, registry):
     """The limit of each problem that the gate times: a function of its kind and its batch, in seconds or None.
 
     A kernel has a law. A reader has an estimate from the best kernels in the ledger for this machine. There is none as
-    long as these are missing, and for images that the core cannot plan.
+    long as these are missing, and for tiles in GZIP and PLIO, for which there are no kernels.
     """
-    machine, rates = profile["processor"]["name"], {}
-    for operation in "rice_cells", "to_float32":
-        if entry := registry.get((operation, machine)):
-            kinds = entry["steps"]["speed"]["kinds"]
-            rates[operation] = {kind: 1 / of["seconds"] for kind, of in kinds.items()}
+    rates = {}
+    for operation in "rice_cells", "hcompress_boxes", "to_float32":
+        entry = registry.get((operation, profile["processor"]["name"]))
+        kinds = entry["steps"]["speed"]["kinds"] if entry else {}
+        rates[operation] = {kind: 1 / of["seconds"] for kind, of in kinds.items()}
 
     @functools.cache
     def image(path, hdu):
@@ -119,13 +119,19 @@ def of_problems(profile, registry):
         if isinstance(batch, ScaleBatch):
             loaded = batch.stored.nbytes + (0 if batch.dither is None else batch.dither.nbytes)
             return kernel(profile, batch.stored.size, loaded).seconds
-        if len(rates) < 2 or not (found := image(batch.path, batch.hdu)):
+        if not rates["to_float32"] or not (found := image(batch.path, batch.hdu)):
             return None
         cost, wanted = found.explain(batch.corners, batch.height, batch.width), len(batch.corners) * batch.height
         plan = Plan(wanted * batch.width, cost["decoded_per_wanted"] * wanted * batch.width, cost["bytes"])
-        decode = rates["rice_cells"].get(kind) or max(rates["rice_cells"].values())
+        name = kind.partition(",")[0]  # "10 cutouts" may follow
         if cost["decoded_per_wanted"] == 1:  # an image without compression
             decode = math.inf
+        elif name in rates["hcompress_boxes"]:  # whose rates are for wanted pixels
+            plan.decoded, decode = plan.wanted, rates["hcompress_boxes"][name]
+        elif name in rates["rice_cells"]:
+            decode = rates["rice_cells"][name]
+        else:
+            return None
         return cutouts(profile, plan, decode, max(rates["to_float32"].values())).seconds
 
     return limit

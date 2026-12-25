@@ -811,17 +811,25 @@ Image.read = recall
     assert verdict["accepted"] and not verdict["promoted"], verdict
 
 
-def test_a_reader_with_threads_is_rejected(reader, judge):
-    threads = """
-import hashlib, threading
-def work(self, *_):
-    some = [threading.Thread(target=hashlib.sha256, args=(bytes(60_000_000),)) for _ in range(4)]
-    [t.start() for t in some], [t.join() for t in some]
+@pytest.mark.parametrize("often", [True, False])
+def test_only_one_thread_of_a_reader_may_compute(reader, judge, often):
+    threads = f"""
+import hashlib, itertools, threading
+cutouts, calls = Image.cutouts, itertools.count()
+def work(self, *request):
+    if {often} or next(calls) == 1:
+        some = [threading.Thread(target=hashlib.sha256, args=(bytes(60_000_000),)) for _ in range(4)]
+        [t.start() for t in some], [t.join() for t in some]
+    cutouts(self, *request)
 Image.cutouts = work
 """
     if len(os.sched_getaffinity(0)) < 2 or os.getloadavg()[0] > os.cpu_count() / 2:
         pytest.skip("the gate only sees threads that find free cores")
-    assert_rejected(judge(reader("threads", threads)), "cores busy")
+    verdict = judge(reader("threads", threads))
+    if often:
+        assert_rejected(verdict, "cores busy")
+    else:
+        assert verdict["accepted"], verdict
 
 
 DIES = """
