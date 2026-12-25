@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "bzip2",
  "cc",
+ "crc32fast",
  "flate2",
  "memmap2",
 ]

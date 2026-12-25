@@ -153,12 +153,7 @@ impl Default for Kernels {
         };
         #[cfg(target_arch = "x86_64")]
         {
-            // The engines for AVX2 are compiled with all of these.
-            let has_avx2 = is_x86_feature_detected!("avx2")
-                && is_x86_feature_detected!("bmi1")
-                && is_x86_feature_detected!("bmi2")
-                && is_x86_feature_detected!("lzcnt")
-                && is_x86_feature_detected!("popcnt");
+            let has_avx2 = has_avx2();
             // AVX-512 comes with all of these since Ice Lake and Zen 4. Older processors slow down when they use it.
             let has_avx512 = is_x86_feature_detected!("avx512f")
                 && is_x86_feature_detected!("avx512bw")
@@ -336,6 +331,16 @@ pub fn prefetch<T>(items: &[T]) {
     }
 }
 
+/// Whether the processor has all that the engines for AVX2 are compiled with.
+#[cfg(target_arch = "x86_64")]
+fn has_avx2() -> bool {
+    is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("lzcnt")
+        && is_x86_feature_detected!("popcnt")
+}
+
 /// Work for [`with_wide_vectors`].
 pub trait Work {
     type Result;
@@ -344,16 +349,17 @@ pub trait Work {
     fn run(self) -> Self::Result;
 }
 
-/// Do some work with AVX2, when the processor has it. There are no fused multiplications, so all results stay the same.
+/// Do some work with AVX2 and the instructions for bits that came with it, when the processor has them. There are no
+/// fused multiplications, so all results stay the same.
 pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
     #[cfg(target_arch = "x86_64")]
     {
-        #[target_feature(enable = "avx2")]
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
         fn with_avx2<W: Work>(work: W) -> W::Result {
             work.run()
         }
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: the processor has AVX2.
+        if has_avx2() {
+            // SAFETY: the processor has all of it.
             return unsafe { with_avx2(work) };
         }
     }

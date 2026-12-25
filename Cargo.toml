@@ -21,6 +21,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 bzip2 = "0.6.1"
+crc32fast = "1.5"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 memmap2 = "0.9.12"
 

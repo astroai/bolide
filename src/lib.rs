@@ -16,6 +16,8 @@ pub mod blocks;
 mod bunzip2;
 #[allow(unsafe_code)]
 mod c_api;
+#[allow(unsafe_code)]
+pub mod deflate;
 pub mod disk;
 pub mod dither;
 pub mod encode;
