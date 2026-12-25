@@ -5,6 +5,7 @@ has to change every line since, and the hash of the last line shows it. Next to 
 was judged, by their hash, and the problems that engines failed at.
 """
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -39,31 +40,40 @@ def _hash(entry):
 def append(verdict, home=None):
     """Add a verdict. Returns the line as it stands in the ledger.
 
-    Raises Outdated when it promotes an engine, and another gate has promoted one since the contest.
+    Raises Outdated when it promotes an engine that has not raced against the one that is first now, because another gate
+    has promoted that one since, or found out that its rival is wrong.
     """
     place = folder(home)
     place.mkdir(parents=True, exist_ok=True)
-    with open(place / "ledger.jsonl", "a+") as file:
-        fcntl.flock(file, fcntl.LOCK_EX)
-        file.seek(0)
-        found = _parsed(file)
+    with _locked(place):
+        found = entries(home)
         if verdict["promoted"]:
-            best = _registry(found).get((verdict["engine"]["operation"], verdict["machine"]["name"]))
-            if best and best["engine"]["source"] != (verdict["against"] or {}).get("source"):
-                raise Outdated(f"{best['engine']['name']} has taken the first place in the meantime")
+            first = _ranking([*found, {**verdict, "promoted": False}], *_where(verdict))[:1]
+            if first and not (verdict["against"] and _identity(first[0]["engine"]) == _identity(verdict["against"])):
+                raise Outdated(f"{first[0]['engine']['name']} has taken the first place in the meantime")
         last, now = found[-1:], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         entry = {"n": last[0]["n"] + 1 if last else 1, "time": now, **json.loads(json.dumps(verdict))}
         entry["previous"] = last[0]["hash"] if last else START
         entry["hash"] = _hash(entry)
-        size = file.seek(0, os.SEEK_END)
-        try:
-            file.write(json.dumps(entry) + "\n")
+        # A gate that is killed here, or finds the disk full, must not leave half a line, which would stop all others.
+        book, new = place / "ledger.jsonl", place / "ledger.jsonl.new"
+        with open(new, "wb") as file:
+            file.write((book.read_bytes() if book.exists() else b"") + json.dumps(entry).encode() + b"\n")
             file.flush()
             os.fsync(file.fileno())
-        except OSError:  # half a line, for example on a full disk, would break the ledger for everybody
-            os.ftruncate(file.fileno(), size)
-            raise
+        os.replace(new, book)
     return entry
+
+
+@contextlib.contextmanager
+def _locked(place):
+    """Let one gate at a time write to a ledger."""
+    descriptor = os.open(place, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def entries(home=None):
@@ -122,16 +132,6 @@ def keep(sources, name, home=None):
                 raise
 
 
-def keep_package(package, name, home=None):
-    """Keep a copy of a package, which needs a folder around it, because it has a name."""
-    with tempfile.TemporaryDirectory() as folder:
-        if package.is_dir():
-            shutil.copytree(package, Path(folder) / package.name, ignore=shutil.ignore_patterns("__pycache__"))
-        else:
-            shutil.copyfile(package, Path(folder) / package.name)
-        keep(folder, name, home)
-
-
 def source(name, home=None):
     return folder(home) / "sources" / name
 
@@ -139,25 +139,32 @@ def source(name, home=None):
 # ---- what follows from the verdicts ----------------------------------------------------------------------------------
 
 
-def registry(home=None):
-    """The best engine for each operation and machine: {(operation, machine): line}.
+def ranking(operation, machine, home=None):
+    """The lines that promoted an engine for this operation on the machine of this name, the best engine first.
 
-    It is the last one that was promoted there, unless the same engine was rejected later.
+    Each of them was faster than the next. An engine is out as soon as a later verdict finds it wrong, its own or that
+    of another engine that raced against it.
     """
-    return _registry(entries(home))
+    return _ranking(entries(home), operation, machine)
 
 
-def _registry(lines):
-    promoted = {}
+def _ranking(lines, operation, machine):
+    promoted = []
     for entry in lines:
-        if not entry["engine"]:
+        if _where(entry) != (operation, machine):
             continue
-        line = promoted.setdefault((entry["engine"]["operation"], entry["machine"]["name"]), [])
+        out = [_identity(engine) for engine in entry.get("failed", ())]
+        if entry["promoted"] or not entry["accepted"]:
+            out.append(_identity(entry["engine"]))
+        promoted = [other for other in promoted if _identity(other["engine"]) not in out]
         if entry["promoted"]:
-            line.append(entry)
-        elif not entry["accepted"]:
-            line[:] = [other for other in line if _identity(other["engine"]) != _identity(entry["engine"])]
-    return {key: line[-1] for key, line in promoted.items() if line}
+            promoted.append(entry)
+    return promoted[::-1]
+
+
+def _where(entry):
+    """The operation and the machine of a verdict. Engines compete only when both are the same."""
+    return (entry["engine"] or {}).get("operation"), entry["machine"]["name"]
 
 
 def _identity(engine):
@@ -167,17 +174,24 @@ def _identity(engine):
 
 def best(operation, machine, home=None):
     """The line of the best engine for an operation on the machine of this name, or None."""
-    return registry(home).get((operation, machine))
+    return next(iter(ranking(operation, machine, home)), None)
 
 
-def losers(operation, machine, home=None):
-    """How many engines have raced against the best one and lost, since it was promoted."""
-    first = (best(operation, machine, home) or {"n": 0})["n"]
+def registry(home=None):
+    """The best engine for each operation and machine: {(operation, machine): line}."""
+    lines = entries(home)
+    found = {where: _ranking(lines, *where) for where in map(_where, lines) if where[0]}
+    return {where: ranked[0] for where, ranked in found.items() if ranked}
+
+
+def losers(rival, machine, home=None):
+    """How many engines have raced against this one on a machine and lost."""
     return sum(
-        entry["n"] > first
+        entry["accepted"]
+        and not entry["promoted"]
         and entry["machine"]["name"] == machine
-        and (entry["engine"] or {}).get("operation") == operation
-        and "gain" in entry["steps"].get("speed", {})
+        and bool(entry["against"])
+        and _identity(entry["against"]) == _identity(rival)
         for entry in entries(home)
     )
 
@@ -197,25 +211,32 @@ def scoreboard(home=None):
 def replay(judge, machine, home=None):
     """Judge every engine of this machine again, with the seed and the opponent that it had.
 
-    Yields the old line, the new verdict, and how they differ, or None. The ledger stays as it is.
+    Yields the old line, the new verdict or None, and how they differ or None. No line is added to the ledger.
     """
     latest = {}
     for entry in entries(home):
         if entry["engine"] and entry["machine"]["name"] == machine:
-            latest[entry["engine"]["source"]] = entry
-    for name, entry in latest.items():
-        against = source(entry["against"]["source"], home) if entry["against"] else ""
-        verdict = judge(source(name, home), entry["seed"], against=against, home=home)
-        yield entry, verdict, _difference(entry, verdict)
+            latest[str(_identity(entry["engine"]))] = entry
+    for entry in latest.values():
+        try:
+            verdict = judge(entry["engine"], entry["seed"], against=entry["against"] or "", home=home)
+        except Exception as why:  # the others can still be judged
+            yield entry, None, f"there is no answer now: {why}"
+        else:
+            yield entry, verdict, _difference(entry, verdict)
 
 
 def _difference(old, new):
-    """What a verdict says that the old one does not, in words. The gain differs when the ranges have nothing in common."""
-    if new["engine"] and new["engine"]["source"] != old["engine"]["source"]:
-        return "the sources in the ledger are not those that were judged"
+    """What a verdict says that the old one does not, in words.
+
+    The gain differs when the ranges have nothing in common. A contest that ended early has no range, only a median.
+    """
     if new["accepted"] != old["accepted"]:
         return "it is accepted now" if new["accepted"] else "it is rejected now"
-    before, now = ((verdict["steps"].get("speed", {}).get("gain") or (None,) * 3)[1:] for verdict in (old, new))
-    if None not in (*before, *now) and (before[0] > now[1] or before[1] < now[0]):
+    before, now = (verdict["steps"].get("speed", {}).get("gain") for verdict in (old, new))
+    if not before or not now or before[1] is now[1] is None:
+        return None
+    (_, *before), (_, *now) = ((gain if gain[1] else gain[:1] * 3) for gain in (before, now))
+    if before[0] > now[1] or before[1] < now[0]:
         return "it is slower now" if before[0] > now[1] else "it is faster now"
     return None

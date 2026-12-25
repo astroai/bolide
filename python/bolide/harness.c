@@ -233,9 +233,14 @@ static void allow_only_memory(void) {
                                 __NR_mmap, __NR_munmap, __NR_mprotect, __NR_mremap, __NR_madvise, __NR_clock_gettime,
                                 __NR_getrandom, __NR_getcpu, __NR_sched_yield, __NR_restart_syscall,
                                 /* the way in which abort() ends a process */
-                                __NR_rt_sigprocmask, __NR_getpid, __NR_gettid, __NR_tgkill};
+                                __NR_rt_sigprocmask, __NR_getpid, __NR_gettid};
     load_call();
     for_calls(calls, LENGTH(calls), ALLOW);
+    const int start = begin(__NR_tgkill);
+    load_low(2);
+    if_equal(SIGABRT, ALLOW); /* SIGKILL would look as if the machine had no memory left */
+    act(TRAP);
+    end(start);
     act(TRAP);
     install();
 }
