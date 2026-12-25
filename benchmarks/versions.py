@@ -1,4 +1,4 @@
-"""Compare two versions of torchfits: reads of survey images, small files, writes, and tables.
+"""Compare two versions of torchfits: images, headers and tables, from memory and from disk, and all ways to write.
 
     python benchmarks/versions.py FOLDER [--old PYTHON --new PYTHON [GROUP ...]]
 
@@ -89,11 +89,17 @@ def drop(path):
     return path
 
 
+def plain(folder):
+    """The same for images without compression."""
+    for dtype in "int16", "float32":
+        yield f"plain {dtype}", str(plain_image(folder, dtype)), 0, (4096, 4096)
+
+
 def images(clock, folder):
     """Whole images."""
     import torchfits
 
-    for name, path, hdu, _ in surveys():
+    for name, path, hdu, _ in [*surveys(), *plain(folder)]:
         read = partial(torchfits.read_tensor, hdu=hdu)
         warm(path)
         clock(f"{name}: whole image, ms", partial(read, path))
@@ -106,9 +112,8 @@ def images(clock, folder):
 
 def cutouts(clock, folder):
     """Cutouts of 64 x 64 at random places."""
-    plain = [(f"plain {dtype}", plain_image(folder, dtype), 0, (4096, 4096)) for dtype in ("int16", "float32")]
-    for name, path, hdu, shape in [*surveys(), *plain]:
-        cutouts_of(clock, name, str(path), hdu, shape)
+    for name, path, hdu, shape in [*surveys(), *plain(folder)]:
+        cutouts_of(clock, name, path, hdu, shape)
 
 
 def cutouts_of(clock, name, path, hdu, shape):
@@ -175,6 +180,71 @@ def small(clock, folder):
     clock("small files: data loader with 2 workers, µs each", list, running, 16 * n - 64)
 
 
+def headers(clock, folder):
+    """Headers, and the ways to open a file and to change its HDUs."""
+    import torchfits
+
+    cards, image, last = {f"KEY{i}": i / 7 for i in range(200)}, pixels("float32", SIDE), 40
+    files = [folder / f"headers-{i}.fits" for i in range(100)]
+    ones = [str(kept(path, partial(torchfits.write, data=image, header=cards))) for path in files]
+    many = str(kept(folder / "headers-many.fits", partial(torchfits.write, data=[pixels("int16", SIDE)] * (last + 1))))
+    copy = str(folder / f"copy-{os.getpid()}.fits")
+
+    def forget(paths, drop_too=False):
+        torchfits.clear_all_caches()
+        for path in paths:
+            drop(path) if drop_too else warm(path)
+        return paths
+
+    def all_headers(paths):
+        for path in paths:
+            with torchfits.open(path) as file:
+                for hdu in file:
+                    len(hdu.header)
+
+    def fresh(source):
+        return shutil.copyfile(source, copy)
+
+    def each(work, *arguments):
+        return lambda paths: [work(path, *arguments) for path in paths]
+
+    first, again = partial(forget, ones), lambda: ones
+    clock("header: 200 cards of a new file, µs", each(torchfits.read_header), first, 100)
+    clock("header: the same once more, µs", each(torchfits.read_header), again, 100)
+    clock(
+        "header: 3 of 200 cards of a new file, µs", each(torchfits.read_keys, ["KEY5", "KEY90", "NAXIS1"]), first, 100
+    )
+    clock("header: the last of 41 HDUs of a new file, µs", each(torchfits.read_header, last), partial(forget, [many]))
+    clock("header: all of a new file with 1 HDU, µs", all_headers, first, 100)
+    clock("header: all of a new file with 41 HDUs, µs", all_headers, partial(forget, [many]))
+    clock("header: how many HDUs a new file has, µs", each(torchfits.read_num_hdus), partial(forget, [many]))
+    clock("header: the shape of a new image, µs", each(torchfits.read_shape), first, 100)
+    if CAN_DROP:
+        cold, coldest = partial(forget, ones, True), partial(forget, [many], True)
+        clock("header: 200 cards from a cold disk, µs", each(torchfits.read_header), cold, 100)
+        clock("header: the last of 41 HDUs from a cold disk, µs", each(torchfits.read_header, last), coldest)
+    change = torchfits.update_header
+    clock("change file: one card, µs", each(change, {"KEY5": 1.5}), lambda: [fresh(ones[0])])
+    clock("change file: 100 new cards, µs", each(change, {f"NEW{i}": i for i in range(100)}), lambda: [fresh(ones[0])])
+    image = pixels("int16", SIDE)
+    clock(
+        "change file: insert an HDU into 41, ms",
+        lambda path: torchfits.insert_hdu(path, image, 5),
+        partial(fresh, many),
+    )
+    clock(
+        "change file: replace 1 of 41 HDUs, ms",
+        lambda path: torchfits.replace_hdu(path, 5, image),
+        partial(fresh, many),
+    )
+    clock("change file: delete 1 of 41 HDUs, ms", lambda path: torchfits.delete_hdu(path, 5), partial(fresh, many))
+    clock(
+        "checksum: write that of 64 MB, ms", torchfits.write_checksums, partial(fresh, plain_image(folder, "float32"))
+    )
+    clock("checksum: verify that of 64 MB, ms", partial(torchfits.verify_checksums, copy))
+    os.unlink(copy)
+
+
 def pixels(dtype, side):
     """A sky with some structure and noise."""
     import numpy as np
@@ -211,6 +281,9 @@ def writes(clock, folder):
         for codec in CODECS[:-1] if dtype == "float32" else CODECS:  # PLIO_1 knows no floats
             write = partial(torchfits.write, str(path), image, overwrite=True, compress=codec or False)
             clock(f"write {dtype}, {codec or 'plain'}, ms", write)
+    image = pixels("float32", SIDE)
+    many = [partial(torchfits.write, str(path), image, overwrite=True)] * 100
+    clock("write small files, µs each", lambda: [write() for write in many], share=100)
     path.unlink()
 
 
@@ -262,6 +335,11 @@ def tables(clock, folder):
         where = f"c0 < {300 * int(share[:-2])}"
         clock(f"table: all columns where {share} of the rows match, ms", partial(table.read_torch, wide, where=where))
         clock(f"table: 3 columns where {share} match, ms", partial(table.read_torch, wide, columns=some, where=where))
+    if CAN_DROP:
+        clock("table: all 50 columns from a cold disk, ms", table.read_torch, partial(drop, wide))
+        clock(
+            "table: 3 of 50 columns from a cold disk, ms", partial(table.read_torch, columns=some), partial(drop, wide)
+        )
     clock("table: 1,000 random rows at once, ms", lambda rows: table.read(wide, rows=rows), places)
 
     def one_by_one(rows):
@@ -319,6 +397,7 @@ def changes(clock, folder):
 GROUPS = {
     "images": images,
     "cutouts": cutouts,
+    "headers": headers,
     "small": small,
     "writes": writes,
     "tables": tables,
