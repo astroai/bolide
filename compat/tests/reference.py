@@ -14,8 +14,8 @@ from pathlib import Path
 
 TREE = Path(os.environ.get("CFITSIO_TREE", "~/astroai/torchfits/extern/cfitsio")).expanduser()
 CACHE = Path(os.environ.get("BOLIDE_REFERENCE", "~/.cache/bolide/cfitsio")).expanduser()
-FLAGS = (
-    "-O2 -fPIC -shared -w -ffp-contract=off -D_REENTRANT -DHAVE_BZIP2=1 -DHAVE_FMEMOPEN -DHAVE_FTRUNCATE "
+FLAGS = (  # with -fsigned-char, CFITSIO writes the same messages on ARM as elsewhere
+    "-O2 -fPIC -shared -w -ffp-contract=off -fsigned-char -D_REENTRANT -DHAVE_BZIP2=1 -DHAVE_FMEMOPEN -DHAVE_FTRUNCATE "
     "-DHAVE_UNISTD_H -DMINDIRECT=8640 -DNIOBUF=80"
 ).split()
 # Programs, examples, and parts for other systems.

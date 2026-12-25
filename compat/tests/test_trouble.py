@@ -75,7 +75,7 @@ def test_what_did_not_get_to_the_disk_is_written_later(tmp_path):
         assert file.ffmbyt(2880, 1) == 0
         assert file.ffpbyt(len(data), data) == 0
         assert file.ffflsh(0) == 106
-        assert file.messages == [b"Error writing data buffer to file:", str(path).encode()]
+        assert b"".join(file.messages) == b"Error writing data buffer to file:" + str(path).encode()
         assert file.ffflsh(0) == 106
     assert file.ffflsh(0) == 0
     assert path.read_bytes() == content
@@ -91,7 +91,7 @@ def test_a_close_tells_that_something_is_missing(tmp_path, size, name):
         done = file.ffpbyt(len(data), data)
         assert (done == 106) if size > 32768 and name == "file.fits" else (done == 0)
         assert file.ffclos() == (106 if name == "file.fits" else 110)
-        assert file.messages[-1] == str(tmp_path / name).encode()
+        assert b"".join(file.messages).endswith(str(tmp_path / name).encode())  # in pieces of 80 characters
     # The same without trouble.
     file, data, content = new_file(tmp_path / f"good-{name}", size)
     file.ffmbyt(2880, 1)
