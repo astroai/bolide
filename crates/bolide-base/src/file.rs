@@ -1,8 +1,10 @@
 //! Files that are read at an offset, from any number of threads.
 
+use std::ffi::CString;
 use std::fs::Metadata;
 use std::io;
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -270,6 +272,26 @@ impl<T: Source + ?Sized> Source for Arc<T> {
     fn whole(&self) -> Option<Shared> {
         (**self).whole()
     }
+}
+
+/// Give each of two files the name of the other one, in one step, so that nobody ever finds one of the names without a
+/// file. Not every system can do that, and not every file system.
+pub fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    let name = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(io::Error::from);
+    let (a, b) = (name(a)?, name(b)?);
+    // SAFETY: both are strings with an end, and stay until the call returns.
+    #[cfg(target_os = "linux")]
+    let failed = unsafe {
+        let here = libc::AT_FDCWD;
+        libc::syscall(libc::SYS_renameat2, here, a.as_ptr(), here, b.as_ptr(), libc::RENAME_EXCHANGE) != 0
+    };
+    // SAFETY: as above.
+    #[cfg(target_os = "macos")]
+    let failed = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) != 0 };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err(io::ErrorKind::Unsupported.into());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if failed { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use bolide_compat::storage::Pieces;
 
 use super::cards::{self, Header};
 use super::columns::Change;
-use super::sum::Sum;
+use crate::checksums::Sum;
 use super::{failed, set_checksums};
 
 /// How an image is compressed.

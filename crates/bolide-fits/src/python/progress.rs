@@ -53,10 +53,10 @@ impl Progress {
         Progress(CURRENT.with_borrow(Clone::clone))
     }
 
-    pub fn add(&mut self, planned: i64, done: i64) {
+    pub fn add(&self, planned: u64, done: u64) {
         if let Some(counters) = &self.0 {
-            counters.planned.fetch_add(planned.max(0) as u64, Relaxed);
-            counters.done.fetch_add(done.max(0) as u64, Relaxed);
+            counters.planned.fetch_add(planned, Relaxed);
+            counters.done.fetch_add(done, Relaxed);
         }
     }
 }

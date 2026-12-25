@@ -11,7 +11,7 @@ use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, Column, IMAGE_HDU, RECORD,
 use bolide_compat::{errors, heap, status, tables};
 
 use super::columns::{Arrays, How, Payload, Put, Ready, Target};
-use super::sum::Sum;
+use crate::checksums::Sum;
 use super::{change, failed, finish};
 
 /// The largest number in a descriptor of 8 bytes, which has two of them.

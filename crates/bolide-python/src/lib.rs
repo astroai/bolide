@@ -1,6 +1,8 @@
 //! `bolide._native`: arrays, threads and FITS files for Python.
 
-use bolide_base::{files, memory, pool};
+use std::path::PathBuf;
+
+use bolide_base::{file, files, memory, pool};
 use pyo3::prelude::*;
 
 /// Files that are open because somebody has used them not long ago.
@@ -11,7 +13,7 @@ fn open_files() -> usize {
 
 /// Forget what is known about a file, before and after it changes.
 #[pyfunction]
-fn forget_file(path: std::path::PathBuf) {
+fn forget_file(path: PathBuf) {
     files::forget(path);
 }
 
@@ -26,6 +28,12 @@ fn forget_all_files() {
 #[pyfunction]
 fn keep_files(files: usize, bytes: usize) {
     files::keep(files, bytes);
+}
+
+/// Give each of two files the name of the other one, in one step. It is an `OSError` where that is not possible.
+#[pyfunction]
+fn exchange_files(a: PathBuf, b: PathBuf) -> PyResult<()> {
+    Ok(file::exchange(&a, &b)?)
 }
 
 /// The threads that one call can have now.
@@ -61,6 +69,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(forget_file, module)?)?;
     module.add_function(wrap_pyfunction!(forget_all_files, module)?)?;
     module.add_function(wrap_pyfunction!(keep_files, module)?)?;
+    module.add_function(wrap_pyfunction!(exchange_files, module)?)?;
     module.add_function(wrap_pyfunction!(threads, module)?)?;
     module.add_function(wrap_pyfunction!(processors, module)?)?;
     module.add_function(wrap_pyfunction!(set_threads, module)?)?;

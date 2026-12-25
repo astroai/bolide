@@ -9,10 +9,11 @@ pub mod cards;
 pub mod columns;
 pub mod images;
 pub mod rows;
-pub mod sum;
 pub mod tables;
 
 use std::fs::OpenOptions;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::time::Instant;
 
 use bolide_base::{Error, Result};
@@ -22,7 +23,7 @@ use bolide_compat::storage::Storage;
 use bolide_compat::structure::{DATA_UNDEFINED, IMAGE_HDU};
 use bolide_compat::{errors, status};
 
-use crate::{fits, names};
+use crate::{checksums, fits, names};
 
 /// Why something could not be written.
 pub(crate) fn failed(what: impl std::fmt::Display, fail: Fail) -> Error {
@@ -110,6 +111,20 @@ pub fn set_checksums(file: &mut File, sum: Option<u32>) -> Result<()> {
     file.header.next = 0;
     let done = file.set_checksums_with(sum);
     done.map_err(|fail| failed("Failed to write FITS checksums", fail))
+}
+
+/// The same for data that are in the file already, which several threads read.
+pub fn sum_up(file: &mut File, threads: usize) -> Result<()> {
+    let mut done = || -> Done {
+        file.finish()?;
+        file.flush()
+    };
+    done().map_err(|fail| failed("Failed to write FITS checksums", fail))?;
+    let (range, path) = (file.layout.datastart as u64..file.next_start() as u64, Path::new("this file"));
+    let Some(disk) = file.storage().file() else { return set_checksums(file, None) };
+    let read = |bytes: &mut [u8], at| disk.read_exact_at(bytes, at).map_err(|error| Error::io(path, &error));
+    let sum = checksums::sum(range, threads, read, |_| ())?;
+    set_checksums(file, Some(sum))
 }
 
 /// Write DATASUM as the caller has computed it, and bring CHECKSUM up to date if there is one.

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use bolide::encode::Codec;
 use bolide_base::python::View;
@@ -16,6 +17,7 @@ use pyo3::{intern, wrap_pyfunction};
 
 use super::progress::Progress;
 use super::{away, raised};
+use crate::checksums::{self, Answer};
 use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Payload, Row, Texts};
 use crate::writing::images::{self, Compression};
@@ -23,6 +25,7 @@ use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::tables::{self, Format, New, Null, Schema};
 use crate::writing;
 use crate::writing::images::Stream;
+use crate::Fits;
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_file, module)?)?;
@@ -37,6 +40,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(delete_key, module)?)?;
     module.add_function(wrap_pyfunction!(write_checksums, module)?)?;
     module.add_function(wrap_pyfunction!(write_datasum, module)?)?;
+    module.add_function(wrap_pyfunction!(verify_checksums, module)?)?;
     module.add_class::<ImageStream>()?;
     module.add_class::<TableStream>()
 }
@@ -498,11 +502,11 @@ fn write_file(
         let pixels = hdu.pixels()?;
         let options = hdu.mapping("_compression")?;
         let how = codec.flatten().map(|codec| compression(codec, options.as_ref())).transpose()?;
-        let mut progress = Progress::of_thread();
+        let progress = Progress::of_thread();
         away(py, || match (&pixels, &how) {
             (Some(pixels), Some(how)) => {
-                images::add_compressed(&mut file, pixels, how, header, threads, &mut |more, done| progress.add(more, done))?;
-                if checksum { writing::set_checksums(&mut file, None) } else { Ok(()) }
+                images::add_compressed(&mut file, pixels, how, header, threads, &mut |more, done| progress.add(more as u64, done as u64))?;
+                if checksum { writing::sum_up(&mut file, threads) } else { Ok(()) }
             }
             _ => {
                 let pixels = pixels.as_ref().map(|pixels| pixels as &dyn Numbers);
@@ -694,9 +698,24 @@ fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str) -> PyResult<()>
 fn write_checksums(py: Python<'_>, path: &str, hdu: usize) -> PyResult<()> {
     change(py, path, || {
         let mut file = writing::change(path, hdu, "to write its checksums")?;
-        writing::set_checksums(&mut file, None)?;
+        writing::sum_up(&mut file, pool::available())?;
         writing::finish(file, "writing FITS checksums")
     })
+}
+
+/// What DATASUM and CHECKSUM of an HDU say: 1 if they are right, -1 if not, and 0 if they are not there.
+#[pyfunction]
+fn verify_checksums(py: Python<'_>, path: &str, hdu: i64) -> PyResult<(i32, i32)> {
+    let progress = Progress::of_thread();
+    let answers = away(py, || {
+        checksums::verify(&Fits::open(path)?, hdu, pool::available(), |more, done| progress.add(more, done))
+    })?;
+    let number = |answer| match answer {
+        Answer::Unknown => 0,
+        Answer::Right => 1,
+        Answer::Wrong => -1,
+    };
+    Ok((number(answers.0), number(answers.1)))
 }
 
 /// Write a DATASUM that the caller has computed, and bring CHECKSUM up to date if there is one.
@@ -792,9 +811,9 @@ impl ImageStream {
 
     /// Write the rows from `first` on, which are those that follow the last ones.
     fn write(&self, py: Python<'_>, block: &Bound<'_, PyAny>, first: usize) -> PyResult<()> {
-        let (view, mut progress) = (View::of(block)?, Progress::of_thread());
+        let (view, progress) = (View::of(block)?, Progress::of_thread());
         self.stream.go_on(py, "the stream", |stream| {
-            stream.write(&view, first, pool::available(), &mut |more, done| progress.add(more, done))
+            stream.write(&view, first, pool::available(), &mut |more, done| progress.add(more as u64, done as u64))
         })
     }
 
@@ -808,9 +827,24 @@ impl ImageStream {
 struct TableStream {
     stream: Open<rows::Stream>,
     path: String,
+    rows: AtomicUsize,
     /// The bytes of a row.
     #[pyo3(get)]
     row_bytes: usize,
+}
+
+impl TableStream {
+    fn go_on(
+        &self,
+        py: Python<'_>,
+        work: impl FnOnce(&mut rows::Stream) -> bolide_base::Result<()> + Send,
+    ) -> PyResult<()> {
+        self.stream.go_on(py, "the stream", |stream| {
+            work(stream)?;
+            self.rows.store(stream.rows(), Relaxed);
+            Ok(())
+        })
+    }
 }
 
 #[pymethods]
@@ -818,7 +852,12 @@ impl TableStream {
     #[new]
     fn new(py: Python<'_>, path: String, hdu: usize) -> PyResult<TableStream> {
         let stream = change(py, &path, || rows::Stream::open(&path, hdu))?;
-        Ok(TableStream { row_bytes: stream.row_bytes(), stream: Open::new(stream), path })
+        Ok(TableStream {
+            path,
+            rows: stream.rows().into(),
+            row_bytes: stream.row_bytes(),
+            stream: Open::new(stream),
+        })
     }
 
     /// Add rows, whose values are what the file has, whatever TSCAL and TZERO say.
@@ -830,9 +869,7 @@ impl TableStream {
         logical_nulls: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let mut new = NewRows::new(columns, logical_nulls)?;
-        self.stream.go_on(py, "the stream", |stream| {
-            stream.append(new.batch(Stored::All)?, way(true, MOST_SHORT))
-        })
+        self.go_on(py, |stream| stream.append(new.batch(Stored::All)?, way(true, MOST_SHORT)))
     }
 
     /// Add rows as their bytes, from an array with one axis for the rows and one for the bytes.
@@ -845,12 +882,13 @@ impl TableStream {
             let text = format!("rows are {width} bytes wide, the table's are {}", self.row_bytes);
             return Err(PyValueError::new_err(text));
         }
-        self.stream.go_on(py, "the stream", |stream| stream.append_bytes(bytes))
+        self.go_on(py, |stream| stream.append_bytes(bytes))
     }
 
+    /// So many rows does the table have, also when the file is closed.
     #[getter]
-    fn num_rows(&self, py: Python<'_>) -> PyResult<usize> {
-        self.stream.go_on(py, "the stream", |stream| Ok(stream.rows()))
+    fn num_rows(&self) -> usize {
+        self.rows.load(Relaxed)
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {

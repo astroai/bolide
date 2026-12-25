@@ -8,7 +8,7 @@ use bolide_compat::{formats, heap, tables};
 use super::cards::{self, Header, Put, Value, check_text};
 use super::columns::{CREATE, Payload, Target};
 use super::rows::{self, MOST_SHORT, Rows};
-use super::sum::Sum;
+use crate::checksums::Sum;
 use super::{failed, set_checksums};
 
 /// A column of a new table.
