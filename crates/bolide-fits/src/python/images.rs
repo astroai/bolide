@@ -40,7 +40,9 @@ pub fn give(py: Python<'_>, array: Array) -> PyResult<Bound<'_, PyAny>> {
     array.into_python(py, LIBRARY.get())
 }
 
-fn give_all(py: Python<'_>, arrays: Vec<Array>) -> PyResult<Vec<Bound<'_, PyAny>>> {
+type Objects<'py> = Vec<Bound<'py, PyAny>>;
+
+fn give_all(py: Python<'_>, arrays: Vec<Array>) -> PyResult<Objects<'_>> {
     arrays.into_iter().map(|array| give(py, array)).collect()
 }
 
@@ -202,7 +204,7 @@ fn read_images_and_headers<'py>(
     header: &Bound<'py, PyType>,
     card: &Bound<'py, PyType>,
     raw: bool,
-) -> PyResult<(Vec<Bound<'py, PyAny>>, Vec<Bound<'py, PyAny>>)> {
+) -> PyResult<(Objects<'py>, Objects<'py>)> {
     let (fits, arrays, hdus) = away(py, || {
         let fits = Fits::open(path)?;
         let arrays = images::read_hdus(&fits, path, &hdus, raw)?;

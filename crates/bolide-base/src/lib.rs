@@ -2,7 +2,7 @@
 //!
 //! [`array`] has memory for numbers that PyTorch, JAX and NumPy take over without a copy. [`pool`] has the threads that
 //! all readers of a process share. [`file`] reads files at an offset and knows when they have changed, and [`files`]
-//! keeps those open that were used last, with what is known about them. [`lock`] is a lock that a child process can
+//! keeps those open that were used last, with what is known about them. [`memory`] keeps what was freed for the next one. [`lock`] is a lock that a child process can
 //! open. [`Error`] says what went wrong, and which exception that is in Python.
 //!
 //! With the feature `python` there is `python`, which hands arrays to other libraries and takes theirs. A crate for a
@@ -19,6 +19,8 @@ pub mod file;
 pub mod files;
 #[allow(unsafe_code)]
 pub mod lock;
+#[allow(unsafe_code)]
+pub mod memory;
 #[allow(unsafe_code)]
 pub mod pool;
 #[cfg(feature = "python")]

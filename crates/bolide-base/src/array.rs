@@ -1,15 +1,11 @@
 //! Numbers in memory that other libraries can take over.
 
-use std::alloc::{Layout, alloc, dealloc};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+pub use crate::memory::ALIGNED;
+use crate::memory::Block;
 use crate::{Error, Result};
-
-/// Memory starts at a multiple of this many bytes. With less, JAX makes a copy.
-pub const ALIGNED: usize = 64;
-/// From this size on, large pages save time.
-const LARGE: usize = 4 << 20;
 
 /// The types of numbers that libraries have. All have all of them, except for `BFloat16`, which NumPy lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,7 +126,7 @@ elements!(
 pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 enum Owner {
-    Us(Layout),
+    Us(#[allow(dead_code)] Block),
     Other(#[allow(dead_code)] Shared),
 }
 
@@ -138,6 +134,7 @@ enum Owner {
 pub(crate) struct Memory {
     start: NonNull<u8>,
     size: usize,
+    #[allow(dead_code)]
     owner: Owner,
 }
 
@@ -148,18 +145,8 @@ unsafe impl Sync for Memory {}
 
 impl Memory {
     fn new(size: usize) -> Result<Memory> {
-        let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
-        let layout = Layout::from_size_align(size.max(1), ALIGNED).map_err(|_| no_room())?;
-        // SAFETY: the size is not 0.
-        let start = NonNull::new(unsafe { alloc(layout) }).ok_or_else(no_room)?;
-        #[cfg(target_os = "linux")]
-        if size >= LARGE {
-            // SAFETY: this only asks for a number.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-            let first = start.as_ptr().map_addr(|address| address & !(page - 1));
-            // SAFETY: this only advises the system about pages of ours. What else is on the first one does not change.
-            unsafe { libc::madvise(first.cast(), size, libc::MADV_HUGEPAGE) };
-        }
+        let block = Block::new(size)?;
+        let start = block.start;
         // Whatever is there now counts as written. So a reader gets the memory as plain bytes, without the time that it
         // would take to set them to 0 first.
         // SAFETY: the empty code has access to the memory, and leaves it as it is.
@@ -167,7 +154,7 @@ impl Memory {
         Ok(Memory {
             start,
             size,
-            owner: Owner::Us(layout),
+            owner: Owner::Us(block),
         })
     }
 
@@ -179,15 +166,6 @@ impl Memory {
     fn bytes(&self) -> &[u8] {
         // SAFETY: these bytes are ours, and they count as written.
         unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.size) }
-    }
-}
-
-impl Drop for Memory {
-    fn drop(&mut self) {
-        if let Owner::Us(layout) = self.owner {
-            // SAFETY: `new` allocated it with this layout.
-            unsafe { dealloc(self.start.as_ptr(), layout) };
-        }
     }
 }
 

@@ -188,9 +188,12 @@ fn parse_header<'py>(
     fill(&text, card, mapping)
 }
 
+/// Keywords with their values, and all cards.
+type Contents = (Py<PyDict>, Py<PyList>);
+
 /// The headers of a file that somebody asked for, as objects of Python.
 #[derive(Default)]
-struct Parsed(Lock<HashMap<usize, (Py<PyDict>, Py<PyList>)>>);
+struct Parsed(Lock<HashMap<usize, Contents>>);
 
 impl Fact for Parsed {
     fn memory(&self) -> usize {

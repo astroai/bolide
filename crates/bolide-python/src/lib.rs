@@ -1,6 +1,6 @@
 //! `bolide._native`: arrays, threads and FITS files for Python.
 
-use bolide_base::{files, pool};
+use bolide_base::{files, memory, pool};
 use pyo3::prelude::*;
 
 /// Files that are open because somebody has used them not long ago.
@@ -15,9 +15,11 @@ fn forget_file(path: std::path::PathBuf) {
     files::forget(path);
 }
 
+/// Forget all files, and give the memory back that waits for the next array.
 #[pyfunction]
 fn forget_all_files() {
     files::clear();
+    memory::clear();
 }
 
 /// Keep so many files open, and with them so many bytes of what is known about them.

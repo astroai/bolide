@@ -94,9 +94,9 @@ impl Cutouts {
             return Err(Error::Argument("the size of a cutout cannot be negative".into()));
         };
         let most = (of_image[axes - 1] as i64, of_image[axes - 2] as i64);
-        let mut starts = vec![0; corners.len() / 2 * axes];
-        for (i, (corner, start)) in corners.chunks_exact(2).zip(starts.chunks_exact_mut(axes)).enumerate() {
-            let (x, y) = (corner[0], corner[1]);
+        let (corners, _) = corners.as_chunks::<2>();
+        let mut starts = vec![0; corners.len() * axes];
+        for (i, (&[x, y], start)) in corners.iter().zip(starts.chunks_exact_mut(axes)).enumerate() {
             if x < 0 || y < 0 || x > most.0 - width || y > most.1 - height {
                 return Err(Error::Argument(format!(
                     "cutout {i} with {width} x {height} pixels at x = {x}, y = {y} reaches outside of the image with \
@@ -106,7 +106,7 @@ impl Cutouts {
             }
             (start[axes - 1], start[axes - 2]) = (x, y);
         }
-        let mut shape = vec![corners.len() / 2];
+        let mut shape = vec![corners.len()];
         shape.extend(&of_image[..axes - 2]);
         shape.extend([high, wide]);
         Ok(Cutouts { image, starts, shape })
