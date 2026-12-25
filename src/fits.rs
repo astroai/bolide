@@ -171,7 +171,8 @@ impl Column {
         })
     }
 
-    /// The number of elements of an array in the heap and its first byte there, or None when the column does not hold arrays.
+    /// The number of elements of an array in the heap and its first byte there, or None when the column does not hold
+    /// arrays.
     pub fn descriptor(&self, row: &[u8]) -> Option<(u64, u64)> {
         let bytes = row.get(self.start..)?;
         let narrow = |at: usize| Some(u64::from(u32::from_be_bytes(*bytes.get(at..)?.first_chunk()?)));

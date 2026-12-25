@@ -75,8 +75,8 @@ inside the image.
    file plus 64 MB. Decoding a whole image in advance breaks this rule.
 5. **One thread**, unless the request says otherwise.
 6. **Where CFITSIO surprises, astronomers get what the file says:**
-   - Floats that are stored as floats keep their value: infinite ones, the smallest ones and minus zero too. When CFITSIO
-     looks for missing pixels, it takes infinite ones for missing and the other two for 0.
+   - Floats that are stored as floats keep their value: infinite ones, the smallest ones and minus zero too. When
+     CFITSIO looks for missing pixels, it takes infinite ones for missing and the other two for 0.
    - A float64 beyond the range of float32 becomes infinite. CFITSIO reports an error.
    - `BSCALE` and `BZERO` apply to all tiles. CFITSIO forgets them for tiles in the columns `GZIP_COMPRESSED_DATA` and
      `UNCOMPRESSED_DATA`.

@@ -1,4 +1,5 @@
-//! The core of bolide: from a FITS image, compressed or not, to the pixels of any cutouts, as fast as the kernels allow.
+//! The core of bolide: from a FITS image, compressed or not, to the pixels of any cutouts, as fast as the kernels
+//! allow.
 //!
 //! Read the modules in this order: [`fits`] and [`layout`] understand the file, [`index`] remembers where decoding can
 //! start, [`plan`] finds the cells that a request needs, and [`image`] carries the plan out. [`kernels`] is the border

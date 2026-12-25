@@ -1,5 +1,6 @@
 """Every codec and images without compression against CFITSIO: random files, what CFITSIO cannot read, and damage."""
 
+import gzip
 import resource
 import subprocess
 import sys
@@ -199,8 +200,6 @@ def test_64_bit_integers_without_compression_are_rounded_once(dtype, tmp_path):
 @pytest.mark.parametrize("scaling", [None, (0.5, 3.0)])
 def test_floats_among_quantized_tiles_keep_their_values(column, scaling, tmp_path):
     """With ZBLANK, CFITSIO would make 0 of the smallest ones and of minus zero, and NaN of the infinite ones."""
-    import gzip
-
     rng, path = np.random.default_rng(4), tmp_path / "image.fits"
     floats = np.stack([rng.permutation(SPECIAL) for _ in range(6)]).astype(">f4")
     stored = [gzip.compress(row.tobytes()) if column.startswith("G") else row for row in floats]

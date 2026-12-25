@@ -1,8 +1,9 @@
 //! HCOMPRESS_1, section 10.4.4 of the FITS standard 4.0. `docs/hcompress.md` explains the method in plain words.
 //!
 //! An image tile is stored as a pyramid. Four neighbouring pixels are replaced by their sum h0 and three differences:
-//! hx between the rows, hy between the columns, hc across the diagonals. The sums form a picture of half the size, which
-//! is treated in the same way, until one number is left. The coefficients of a tile fill an array of the tile's size:
+//! hx between the rows, hy between the columns, hc across the diagonals. The sums form a picture of half the size,
+//! which is treated in the same way, until one number is left. The coefficients of a tile fill an array of the tile's
+//! size:
 //!
 //! ```text
 //! h0 | hy        and the quarter h0 is divided again in the same way
@@ -320,8 +321,8 @@ impl<N: Number> Work for RowOfBlocks<'_, N> {
     }
 }
 
-/// Turn one sum and three differences of level `k` back into four pixels, which still have to be divided. The compressor dropped the lowest bits of h0,
-/// hx and hy, because they follow from the bits of hc and from each other.
+/// Turn one sum and three differences of level `k` back into four pixels, which still have to be divided. The
+/// compressor dropped the lowest bits of h0, hx and hy, because they follow from the bits of hc and from each other.
 #[inline(always)]
 fn split<N: Number>(h0: N, hx: N, hy: N, hc: N, k: usize) -> [N; 4] {
     let (bit0, bit1) = (N::new(1) << k, N::new(2) << k);
@@ -417,7 +418,8 @@ fn adjust<N: Number>(number: N, slope: N, (low, high): (N, N), unit: usize, limi
 
 // ---- from the stream to the pyramid --------------------------------------------------------------------------------
 
-/// The bits of a stream, the highest of each byte first. Bits after the end are zero, so the reader checks the position.
+/// The bits of a stream, the highest of each byte first. Bits after the end are zero, so the reader checks the
+/// position.
 struct Bits<'a> {
     stream: &'a [u8],
     at: usize,
@@ -548,8 +550,8 @@ static WINDOWS: [Window; 1 << WINDOW] = {
     windows
 };
 
-/// All coefficients of a tile, and after them a row and a number that stay zero. The first coefficient should be the sum
-/// of all pixels, but nobody needs it here.
+/// All coefficients of a tile, and after them a row and a number that stay zero. The first coefficient should be the
+/// sum of all pixels, but nobody needs it here.
 fn read_coefficients<N: Number>(stream: &[u8], header: &Header) -> Option<Vec<N>> {
     let &Header {
         height, width, planes, ..

@@ -369,8 +369,8 @@ impl Columns {
             Coding::Gzip { .. } | Coding::Plain(_) if !is_quantized => kind.size(),
             _ => 4,
         };
-        // Until May 2011, CFITSIO stored the floats of a tile as they are when it could not turn them into integers, and
-        // it still stores whole images in this way. Now it packs such floats with GZIP.
+        // Until May 2011, CFITSIO stored the floats of a tile as they are when it could not turn them into integers,
+        // and it still stores whole images in this way. Now it packs such floats with GZIP.
         let plain = column("UNCOMPRESSED_DATA").and_then(|column| Some((column, Coding::Plain(column.elements?))));
         let packed = Coding::Gzip {
             shuffled: false,

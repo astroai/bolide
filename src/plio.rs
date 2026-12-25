@@ -1,7 +1,8 @@
 //! PLIO_1, the line lists of IRAF for masks, section 10.4.3 of the FITS standard 4.0.
 //!
 //! A list is a program of 16-bit words. The highest four bits are an instruction, and the rest is its number. The
-//! program keeps a value, which starts at 1, and writes runs of zeros or of this value from the first pixel to the last.
+//! program keeps a value, which starts at 1, and writes runs of zeros or of this value from the first pixel to the
+//! last.
 
 /// Read a word, big-endian, if there is one.
 fn word(list: &[u8], at: usize) -> Option<usize> {

@@ -586,10 +586,8 @@ def _picture(rng, shape, dtype, content=CONTENT_OF_TILES):
     """An image with this content, or with a patch of each kind on a sky."""
     is_float = np.dtype(dtype).kind == "f"
     low, high = (-1e4, 1e4) if is_float else (int(np.iinfo(dtype).min), int(np.iinfo(dtype).max))
-    low, high = (
-        max(low, -(1 << 62)),
-        min(high, 1 << 62),
-    )  # float64, in which this is painted, cannot tell 2^63 - 1 from 2^63
+    # this is painted in float64, which cannot tell 2^63 - 1 from 2^63
+    low, high = max(low, -(1 << 62)), min(high, 1 << 62)
     y, x = np.indices(shape)
 
     def paint(kind):
