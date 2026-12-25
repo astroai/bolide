@@ -1,0 +1,129 @@
+//! A lock that a child process can open.
+
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
+use std::sync::Once;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+/// Counts the forks that led to this process, from 1.
+static PROCESS: AtomicU32 = AtomicU32::new(1);
+
+/// A lock for work that takes less than a microsecond, such as a look at a map.
+///
+/// `fork` copies only the thread that calls it. What another thread has locked at this moment stays locked in the
+/// child for ever, and can be half changed. This lock notices that, and begins again with `T::default()`. So it is
+/// for what can be found out again.
+#[derive(Default)]
+pub struct Lock<T> {
+    /// 0, or the process whose thread has it.
+    owner: AtomicU32,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: only one thread at a time gets to the value.
+unsafe impl<T: Send> Send for Lock<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for Lock<T> {}
+
+pub struct Locked<'a, T>(&'a Lock<T>);
+
+impl<T: Default> Lock<T> {
+    pub const fn new(value: T) -> Lock<T> {
+        Lock {
+            owner: AtomicU32::new(0),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    pub fn lock(&self) -> Locked<'_, T> {
+        static FORKS: Once = Once::new();
+        extern "C" fn count() {
+            PROCESS.fetch_add(1, Ordering::Relaxed);
+        }
+        FORKS.call_once(|| {
+            // SAFETY: `count` only adds to a number, which a child may do.
+            unsafe { libc::pthread_atfork(None, None, Some(count)) };
+        });
+        let us = PROCESS.load(Ordering::Relaxed);
+        for look in 1u32.. {
+            match self.owner.compare_exchange(0, us, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(other) if other != us => {
+                    let taken = self
+                        .owner
+                        .compare_exchange(other, us, Ordering::Acquire, Ordering::Relaxed);
+                    if taken.is_ok() {
+                        // SAFETY: the thread that had it is not in this process, and we have it now. What is there may
+                        // be half changed, so nobody looks at it any more, not even to drop it.
+                        unsafe { self.value.get().write(T::default()) };
+                        break;
+                    }
+                }
+                Err(_) if look % 128 == 0 => std::thread::sleep(Duration::from_micros(50)),
+                Err(_) if look % 16 == 0 => std::thread::yield_now(),
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+        Locked(self)
+    }
+}
+
+impl<T> Deref for Locked<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: this thread has the lock.
+        unsafe { &*self.0.value.get() }
+    }
+}
+
+impl<T> DerefMut for Locked<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: as above.
+        unsafe { &mut *self.0.value.get() }
+    }
+}
+
+impl<T> Drop for Locked<'_, T> {
+    fn drop(&mut self) {
+        self.0.owner.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_thread_at_a_time() {
+        let lock = Lock::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..10_000).for_each(|_| *lock.lock() += 1));
+            }
+        });
+        assert_eq!(*lock.lock(), 80_000);
+    }
+
+    #[test]
+    fn a_child_opens_what_another_thread_had_locked() {
+        static LOCK: Lock<u32> = Lock::new(5);
+        let locked = LOCK.lock();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // SAFETY: the child only looks at the lock and ends.
+                unsafe {
+                    let child = libc::fork();
+                    if child == 0 {
+                        libc::_exit(*LOCK.lock() as i32);
+                    }
+                    let mut status = -1;
+                    libc::waitpid(child, &mut status, 0);
+                    assert_eq!(status, 0);
+                }
+            });
+        });
+        assert_eq!(*locked, 5);
+    }
+}

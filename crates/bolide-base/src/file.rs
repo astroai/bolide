@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use memmap2::{Mmap, MmapOptions};
 
+use crate::files::{self, Fact, Known};
 use crate::{Error, Result};
 
 /// One version of one file. Every change of a file, of its name or of its rights sets the last of these times, and no
@@ -84,11 +85,11 @@ pub fn check(range: &Range<u64>, size: u64) -> Result<usize> {
 }
 
 /// A file that is open for reading.
-#[derive(Debug)]
 pub struct File {
-    file: std::fs::File,
+    pub(crate) file: std::fs::File,
     path: PathBuf,
-    version: Version,
+    pub(crate) version: Version,
+    pub(crate) known: Known,
 }
 
 impl File {
@@ -99,7 +100,17 @@ impl File {
             if !std::fs::metadata(&path)?.is_file() {
                 return Err(io::Error::other("this is not a file"));
             }
-            std::fs::File::open(&path)
+            for tries in 0.. {
+                let file = std::fs::File::open(&path);
+                match file.as_ref().err().and_then(io::Error::raw_os_error) {
+                    // This process has as many open files as it may.
+                    Some(libc::EMFILE) if tries == 0 => files::clear(),
+                    // macOS says so when somebody replaces a symbolic link at this moment.
+                    Some(libc::EINVAL) if cfg!(target_os = "macos") && tries < 10 => std::thread::yield_now(),
+                    _ => return file,
+                }
+            }
+            unreachable!()
         };
         let file = open().map_err(|error| Error::io(&path, &error))?;
         File::new(file, path)
@@ -110,7 +121,12 @@ impl File {
         let path = path.into();
         let about = file.metadata().map_err(|error| Error::io(&path, &error))?;
         let version = Version::of(&about);
-        Ok(File { file, path, version })
+        Ok(File {
+            file,
+            path,
+            version,
+            known: Known::default(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -119,6 +135,12 @@ impl File {
 
     pub fn file(&self) -> &std::fs::File {
         &self.file
+    }
+
+    /// What somebody has found out about this version of the file, for as long as it is open. It begins as
+    /// `T::default()`.
+    pub fn known<T: Fact>(&self) -> Arc<T> {
+        self.known.get()
     }
 
     /// Whether its path still leads to the version that was opened.

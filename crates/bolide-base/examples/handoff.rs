@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bolide_base::python::{Library, View};
-use bolide_base::{Array, DType, Error, File, Source, pool};
+use bolide_base::{Array, DType, Error, Source, files, pool};
 use pyo3::prelude::*;
 
 fn dtype_of(name: &str) -> PyResult<DType> {
@@ -56,7 +56,7 @@ fn count_into(tensor: &Bound<'_, PyAny>) -> PyResult<()> {
 #[pyo3(signature = (path, library=Library::PyTorch))]
 fn read(py: Python<'_>, path: PathBuf, library: Library) -> PyResult<Py<PyAny>> {
     let array = py.detach(|| {
-        let file = File::open(&path)?;
+        let file = files::open(&path)?;
         let mut array = Array::new(DType::Int16, &[file.size() as usize / 2])?;
         let parts = array.bytes_mut().chunks_mut(1 << 20).enumerate().collect();
         pool::run_each(parts, pool::available(), |(i, part)| {
@@ -78,6 +78,13 @@ fn use_pool(py: Python<'_>, n: usize, threads: usize) -> (usize, usize) {
         });
     });
     (seen.into_inner().unwrap().len(), pool::size())
+}
+
+/// Open a file so many times, and say how many files are open.
+#[pyfunction]
+fn open_again(py: Python<'_>, path: PathBuf, times: usize) -> PyResult<usize> {
+    py.detach(|| (0..times).try_for_each(|_| files::open(&path).map(drop)))?;
+    Ok(files::count())
 }
 
 #[pyfunction]
@@ -107,6 +114,7 @@ fn handoff(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(count_into, module)?)?;
     module.add_function(wrap_pyfunction!(read, module)?)?;
     module.add_function(wrap_pyfunction!(use_pool, module)?)?;
+    module.add_function(wrap_pyfunction!(open_again, module)?)?;
     module.add_function(wrap_pyfunction!(set_pool, module)?)?;
     module.add_function(wrap_pyfunction!(fail, module)?)
 }
