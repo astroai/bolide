@@ -11,7 +11,7 @@ use crate::hcompress;
 use crate::kernels::Scaling;
 use crate::numbers::Kind;
 use crate::rice::{Rice, wrap};
-use crate::{Result, file_error, hash};
+use crate::{Result, file_error};
 
 /// DEFLATE cannot pack anything more tightly than this.
 const MOST_INFLATION: u64 = 1032;
@@ -163,15 +163,15 @@ pub struct Layout {
     pub rice: Rice,
     pub dither: Option<Dither>,
     pub tiles: Vec<Tile>,
-    /// A hash of the header and the table, which tells this image from others.
-    pub fingerprint: u64,
+    /// Where the header and the table are in the file. They tell this image from others.
+    pub head: Range<u64>,
 }
 
 impl Layout {
-    /// Read the description of one HDU, counted from 0, or of the first one that holds an image with two axes.
-    pub fn read(disk: &Disk, wanted: Option<usize>) -> Result<Layout> {
-        let mut start = 0;
-        for hdu in 0.. {
+    /// Read the description of one HDU, counted from 0, or of the first one that holds an image with two axes. The search
+    /// begins with the HDU number `first`, whose header is at byte `start`.
+    pub fn read(disk: &Disk, wanted: Option<usize>, first: usize, mut start: u64) -> Result<Layout> {
+        for hdu in first.. {
             if start >= disk.size {
                 let wanted = wanted.map_or("an image with two axes".to_string(), |wanted| format!("HDU {wanted}"));
                 return Err(file_error!("the file ends after {hdu} HDUs, without {wanted}"));
@@ -229,7 +229,7 @@ impl Layout {
             rice: Rice::DEFAULT,
             dither: None,
             tiles: (0..grid.tiles()).map(tile).collect(),
-            fingerprint: header.fingerprint,
+            head: start - header.size..start,
         })
     }
 
@@ -246,7 +246,7 @@ impl Layout {
         let table = disk.read(start..start.saturating_add(table_size))?;
         let heap = start.saturating_add(header.size("THEAP", Some(table_size))?);
         let columns = Columns::new(header, rice, heap)?;
-        let mut tiles = Vec::new();
+        let mut tiles = Vec::with_capacity(rows as usize);
         for (i, row) in table.chunks_exact(row_size as usize).enumerate() {
             let tile = columns.tile(row, grid.pixels(i) as u64, disk.size);
             tiles.push(tile.map_err(|error| file_error!("tile {i}: {error}"))?);
@@ -261,7 +261,7 @@ impl Layout {
             rice,
             dither: Dither::new(header)?,
             tiles,
-            fingerprint: hash(header.fingerprint, &table),
+            head: start - header.size..start + table_size,
         })
     }
 }

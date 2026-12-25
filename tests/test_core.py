@@ -1,9 +1,12 @@
 """The core against CFITSIO: survey images, random synthetic files, saved indexes, and kernels from other libraries."""
 
+import functools
 import os
 import shutil
+import struct
 import subprocess
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import fitsio
@@ -61,7 +64,7 @@ def test_survey_images_equal_cfitsio(name, tmp_path):
     height, width = image.shape
     image.save_index(tmp_path / "index")
     assert os.path.getsize(tmp_path / "index") < path.stat().st_size / 10
-    on_disk = bolide.open(path, hdu, index=tmp_path / "index", readers=4)
+    on_disk = bolide.open(path, hdu, index=tmp_path / "index", keep=False, readers=4)
     rng = np.random.default_rng(1)
     for y in range(0, height, 1000):
         rows = min(1000, height - y)
@@ -210,8 +213,11 @@ def test_random_files_equal_cfitsio(write, tmp_path):
         rng, path = np.random.default_rng(seed), tmp_path / f"{seed}.fits"
         with warnings.catch_warnings(action="ignore"):
             write(rng, path)
-        options = {"cell_px": int(rng.choice([32, 128, 1024])), "readers": int(rng.choice([0, 0, 2]))}
-        check_cutouts(rng, bolide.open(path, **options), cfitsio(path, 1))
+        options = {"keep": bool(rng.integers(2)), "readers": int(rng.choice([1, 2])), "gap": int(rng.choice([0, 9999]))}
+        image = bolide.open(path, cell_px=rng.choice([None, 32, 128, 1024]), **options)
+        check_cutouts(rng, image, cfitsio(path, 1), n=3)
+        image.save_index(tmp_path / "index")
+        check_cutouts(rng, bolide.open(path, index=tmp_path / "index", **options), cfitsio(path, 1))
 
 
 # ---- one small file --------------------------------------------------------------------------------------------------
@@ -242,11 +248,43 @@ def test_keywords_can_replace_columns(tmp_path):
 
 
 def test_a_saved_index_gives_the_same_pixels(path, tmp_path):
-    image = bolide.open(path, cell_px=64)
+    image = bolide.open(path, cell_px=96)
     image.save_index(tmp_path / "index")
     again = bolide.open(path, index=tmp_path / "index")
-    assert again.cell_px == 64
+    assert again.cell_px == 96
     assert same_bits(again.cutouts([[0, 0]], *image.shape), image.cutouts([[0, 0]], *image.shape)).all()
+
+
+def test_an_index_leads_to_its_image(tmp_path):
+    path, index = tmp_path / "images.fits", tmp_path / "index"
+    images = np.random.default_rng(3).integers(0, 99, (3, 50, 60), np.int16)
+    with fitsio.FITS(path, "rw") as file:
+        for image in images:
+            file.write(image, compress="RICE_1")
+    bolide.open(path, hdu=2).save_index(index)
+    image = bolide.open(path, index=index)
+    assert image.hdu == 2 and (image.cutouts([[0, 0]], 50, 60) == images[1]).all()
+    with pytest.raises(OSError, match="another image"):
+        bolide.open(path, hdu=1, index=index)
+
+
+def test_an_index_stays_small(tmp_path):
+    """Images that compress well get larger cells, and in the end no states at all."""
+    rng, index = np.random.default_rng(3), tmp_path / "index"
+    noise, mask = rng.normal(0, 9, (500, 1000)).astype(np.int16), (rng.random((500, 1000)) < 1e-4).astype(np.uint8)
+    for name, data, tile, cells in (
+        ("noise", noise, (1, 1000), {64}),
+        ("mask", mask, (500, 1000), {1024, 2048, 4096}),
+        ("small tiles", mask, (10, 10), {64}),
+    ):
+        path = tmp_path / f"{name}.fits"
+        fitsio.write(path, data, compress="RICE_1", tile_dims=tile)
+        bolide.open(path).save_index(index)
+        assert os.path.getsize(index) <= path.stat().st_size / 10, name
+        image = bolide.open(path, index=index)
+        assert image.cell_px in cells, name
+        assert (image.cutouts([[0, 0]], *data.shape) == data).all()
+    assert os.path.getsize(index) == 64
 
 
 def test_a_wrong_index_is_an_error(path, tmp_path):
@@ -256,13 +294,104 @@ def test_a_wrong_index_is_an_error(path, tmp_path):
     with pytest.raises(OSError, match="another image"):
         bolide.open(other, index=index)
     good = index.read_bytes()
+
+    def read(tile):
+        bolide.open(path, index=index).cutouts([[tile, 0]], 1, 350)
+
     for at in [*range(0, len(good), 97), len(good) - 1]:
-        index.write_bytes(good[:at] + bytes([good[at] ^ 1]) + good[at + 1 :])
-        with pytest.raises(OSError):
-            bolide.open(path, index=index)
-        index.write_bytes(good[:at])
-        with pytest.raises(OSError):
-            bolide.open(path, index=index)
+        if (at - 64) // 8 == 7:
+            continue  # the entry of a tile that has no states
+        for bad in good[:at] + bytes([good[at] ^ 1]) + good[at + 1 :], good[:at]:
+            index.write_bytes(bad)
+            with pytest.raises(OSError):
+                bolide.open(path, index=index).cutouts([[0, 0]], 100, 350)
+    # Damage concerns only the tiles that it hits, and tiles cannot be exchanged.
+    entry = [slice(64 + 8 * tile, 72 + 8 * tile) for tile in range(100)]
+    bad = bytearray(good)
+    bad[entry[20]], bad[entry[21]] = good[entry[21]], good[entry[20]]
+    index.write_bytes(bad)
+    read(19)
+    read(23)
+    for tile in 20, 21, 22:
+        with pytest.raises(OSError, match=f"tile {tile}"):
+            read(tile)
+
+
+def test_the_index_file_is_what_its_description_says(path, tmp_path):
+    """A reader that knows nothing but docs/index-format.md."""
+
+    def checksum(start, data):
+        lanes, total = [start] * 4, len(data)
+        data = data + bytes(-total % 32)
+
+        def step(value, word):
+            value = (value ^ word) * 0x9E3779B97F4A7C15 % 2**64
+            return (value << 32 | value >> 32) % 2**64
+
+        for i, (word,) in enumerate(struct.iter_unpack("<Q", data)):
+            lanes[i % 4] = step(lanes[i % 4], word)
+        return functools.reduce(step, lanes, total)
+
+    def numbers(data):
+        number = shift = 0
+        for byte in data:
+            number |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                yield (number >> 1) ^ -(number & 1)
+                number = shift = 0
+
+    image = bolide.open(path)
+    image.save_index(tmp_path / "index")
+    data, file = (tmp_path / "index").read_bytes(), path.read_bytes()
+    name, size, start, end, fingerprint, hdu, cell_px, check = struct.unpack("<8s7Q", data[:64])
+    assert (name, size, hdu, cell_px, check) == (b"RLCELLS\2", len(file), 1, 64, checksum(0, data[:56]))
+    assert file[start:].startswith(b"XTENSION") and fingerprint == checksum(0, file[start:end])
+    first = 0
+    for tile, (last, check) in enumerate(struct.iter_unpack("<2I", data[64 : 64 + 8 * 100])):
+        packed = data[864 + first : 864 + last]
+        first = last
+        assert check == checksum(tile, packed) % 2**32
+        if tile == 7:
+            assert not packed
+            continue
+        pixel, *steps = numbers(packed)
+        lengths = np.cumsum(steps[::2])
+        states = np.stack([32 + np.cumsum([0, *lengths]), np.cumsum([pixel, *steps[1::2]])], axis=1)
+        assert (states.astype(np.uint32) == image._tile(tile)[2]).all()
+
+
+def test_images_can_be_read_in_any_order_by_many_threads(path, tmp_path):
+    expected = cfitsio(path, 1)
+    bolide.open(path).save_index(tmp_path / "index")
+    for index in None, tmp_path / "index":
+        for _ in range(20):
+            image = bolide.open(path, index=index, gap=0)
+
+            def read(seed, image=image):
+                check_cutouts(np.random.default_rng(seed), image, expected, n=2)
+
+            with ThreadPoolExecutor(4) as pool:
+                list(pool.map(read, range(8)))
+
+
+def test_damage_in_a_tile_concerns_nobody_else(path, tmp_path):
+    good = bolide.open(path)
+    good.save_index(tmp_path / "index")
+    size, data = len(good._tile(50)[1]) - PADDING, bytearray(path.read_bytes())
+    at = data.find(good._tile(50)[1][:size].tobytes())
+    data[at + 4 : at + size] = b"\xff" * (size - 4)
+    (tmp_path / "bad.fits").write_bytes(data)
+    for index in None, tmp_path / "index":
+        image = bolide.open(tmp_path / "bad.fits", index=index)
+        for _ in range(2):
+            for rows in slice(0, 50), slice(51, 100):
+                corner, height = [[rows.start, 0]], rows.stop - rows.start
+                assert same_bits(image.cutouts(corner, height, 350), good.cutouts(corner, height, 350)).all()
+            with pytest.raises(OSError, match="tile 50"):
+                image.cutouts([[40, 0]], 20, 350)
+    with pytest.raises(OSError, match="tile 50"):
+        bolide.open(tmp_path / "bad.fits").build_index(threads=2)
 
 
 def test_explain_counts_what_is_needed(path):
@@ -380,6 +509,10 @@ def test_other_kernels(path, tmp_path):
         image.use("rice_cells", library, symbol)
         with pytest.raises(OSError, match="tile 5, cell 2"):
             image.cutouts([[5, 128]], 1, 64)
+        fresh = bolide.open(path)  # there is no index yet that could disagree
+        fresh.use("rice_cells", library, symbol)
+        with pytest.raises(OSError, match="cell 0"):
+            fresh.cutouts([[8, 128]], 64, 64)
     image.use("rice_cells", library, "good")
     image.use("to_float32", library, "one")
     assert (image.cutouts([[10, 100]], 64, 64) == 1).all()

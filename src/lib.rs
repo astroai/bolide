@@ -55,10 +55,22 @@ macro_rules! file_error {
 }
 pub(crate) use file_error;
 
-/// FNV-1a, a checksum that notices every change of a single byte. Start with [`HASH_START`] and go on with the result.
+/// A checksum that takes 32 bytes at a time. It notices every change within one group of 8 bytes, and others with
+/// near certainty. `docs/index-format.md` defines it.
 pub(crate) fn hash(start: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(start, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-    })
+    let step = |hash: u64, word: u64| (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32);
+    let mut lanes = [start; 4];
+    let mut add = |group: &[u8; 32]| {
+        for (lane, word) in lanes.iter_mut().zip(group.as_chunks().0) {
+            *lane = step(*lane, u64::from_le_bytes(*word));
+        }
+    };
+    let (groups, rest) = bytes.as_chunks();
+    groups.iter().for_each(&mut add);
+    if !rest.is_empty() {
+        let mut group = [0; 32];
+        group[..rest.len()].copy_from_slice(rest);
+        add(&group);
+    }
+    lanes.into_iter().fold(bytes.len() as u64, step)
 }
-pub(crate) const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;
