@@ -1073,9 +1073,8 @@ def _odd_tile(rng, kind, shape, wide, scale):
         size = rng.integers(0, 1 << bits, shape) >> rng.integers(0, bits, shape)
         total = int(rng.integers(-(1 << 63), 1 << 63))
     else:
-        zeros, top = {"a few differences": (0.998, 8), "noise": (0.1, 5)}.get(
-            kind, (0.5, rng.integers(min(room, 40)) + 1)
-        )
+        some = {"a few differences": (0.998, 8), "noise": (0.1, 5)}
+        zeros, top = some.get(kind, (0.5, 1 + rng.integers(min(room, 40))))
         size = rng.integers(0, 1 << top, shape) >> rng.integers(0, top, shape)
         size[rng.random(shape) < zeros] = 0
         total = int(rng.integers(-1 << room, 1 << room))
@@ -1336,7 +1335,7 @@ CELL_DAMAGE = (
 
 
 def _damage_boxes(rng, batch, kind):
-    """The batch with this kind of damage, without answers. Every kind but the last ones leaves the header alone."""
+    """The batch with this kind of damage, without answers."""
     data, length, tile = batch.data.copy(), batch.length.copy(), batch.tile.copy()
     k = int(rng.integers(len(length)))
     start, end = int(batch.start[k]), int(batch.start[k]) + int(length[k])
@@ -1366,7 +1365,11 @@ def _damage_boxes(rng, batch, kind):
     elif kind == "a tile of another shape":  # that still has room for the box, because the caller sees to this
         tile[k] = np.maximum(rng.choice([1, 2, 300, (1 << 22) + 1, (1 << 31) - 1], 2), batch.corner[k] + batch.size[k])
         if (tile[k] < 1000).all() and rng.random() < 0.7:  # the stream says the same
-            header[2:10] = np.frombuffer(tile[k].astype(">i4").tobytes(), "u1")
+            header[2:10] = tile[k].astype(">i4").view("u1")
+    elif kind == "a tile that is too large":
+        tile[k] = ((1 << 22) + 1, 2) if rng.random() < 0.5 else (1 << 16, (1 << 12) + 1)
+        batch = replace(batch, corner=np.minimum(batch.corner, 1), size=np.minimum(batch.size, 1))
+        header[2:10] = tile[k].astype(">i4").view("u1")
     return replace(batch, data=data, length=length, tile=tile, pixels=None)
 
 
@@ -1382,6 +1385,7 @@ BOX_DAMAGE = (
     "a wrong scale or sum",
     "a wrong magic number",
     "a tile of another shape",
+    "a tile that is too large",
 )
 
 WRONG_VALUES = {  # keywords, and values that a reader has to refuse or survive

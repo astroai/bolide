@@ -53,23 +53,13 @@ AT_ONCE = 500  # problems for one process
 CROWD = 50  # problems for several threads at the same time
 PATIENCE = 20  # seconds for one question
 SHRINKING = 30  # seconds to look for the smallest problem that an engine gets wrong
-TOGETHER = {
-    "rice_cells": 60,
-    "to_float32": 60,
-    "hcompress_boxes": 60,
-    "image_cutouts": 600,
-}  # seconds for all questions to one process
+TOGETHER = {"rice_cells": 60, "to_float32": 60, "hcompress_boxes": 60, "image_cutouts": 600}  # seconds for one process
 BUILDING = 300  # seconds for a build, or for the preparation of a file
 PREPARING = 900  # seconds for the preparation of all files together
 PROBING = 600  # seconds for all problems with which a kernel is not timed
 SOURCE = MB  # bytes in all sources of an engine
 
-SESSIONS = {
-    "rice_cells": 15,
-    "to_float32": 15,
-    "hcompress_boxes": 15,
-    "image_cutouts": 6,
-}  # new processes of each engine in a contest
+SESSIONS = {"rice_cells": 15, "to_float32": 15, "hcompress_boxes": 15, "image_cutouts": 6}  # processes of each engine
 FEW = 3  # sessions where no range is needed
 GAIN = 1.05  # how many times as fast an engine has to be to replace another
 RISK = 0.05  # that the range of the gain is wrong. All engines that race against the same one share it
@@ -77,11 +67,7 @@ LOST = 2  # an engine that needs this many times the time of the best one has lo
 HIDDEN = 2  # an engine that is this much faster on a public file than on a copy of it knows the file
 RESTLESS = 0.02  # part of the time of an engine that another one can take without a rejection
 REPEAT = 0.5  # an engine that needs less than this part of the time for the same question has kept the answer
-PIXELS = {
-    "rice_cells": 4 << 20,
-    "to_float32": 8 << 20,
-    "hcompress_boxes": 2 << 20,
-}  # of each kind in a contest between kernels
+PIXELS = {"rice_cells": 4 << 20, "to_float32": 8 << 20, "hcompress_boxes": 2 << 20}  # of each kind in a contest
 CELL_SIZES = (64, 64, 128, 256)  # pixels of a cell in a contest, one for each image. 64 is what bolide uses itself
 MIXED = 8  # neighbours that change places in a copy of an image
 CUTOUTS, FEW_CUTOUTS = 1000, 10  # of each image in a contest between readers. The time of `open` is part of both
@@ -311,21 +297,20 @@ def _is_damaged(batch):
     return (batch.pixels if isinstance(batch, (CellBatch, BoxBatch)) else batch.values) is None
 
 
-def _first_difference(batch, out, right, is_damaged=0):
-    """What is wrong with the pixels that hcompress_boxes wrote, apart from damaged boxes, or None. `right` has them box
-    by box.
+def _wrong_boxes(batch, out, right, is_damaged):
+    """What is wrong with the pixels in `out`, or None. `right` has them box by box, and those of damaged boxes do not
+    count.
     """
     each = batch.size.prod(axis=1)
     out = out.view("i4")[batch.places()]
-    wrong = (out != right) & (np.repeat(is_damaged, each) == 0 if np.ndim(is_damaged) else True)
+    wrong = (out != right) & (np.repeat(is_damaged, each) == 0)
     if not wrong.any():
         return None
     at = int(np.argmax(wrong))
     k = int(np.searchsorted(np.cumsum(each), at, side="right"))
     place = divmod(at - int(each[:k].sum()), int(batch.size[k, 1]))
-    return (
-        f"{wrong.sum():,} of {wrong.size:,} pixels differ, pixel {place} of box {k} is {out[at]} instead of {right[at]}"
-    )
+    count = f"{wrong.sum():,} of {wrong.size:,} pixels differ"
+    return f"{count}, pixel {place} of box {k} is {out[at]} instead of {right[at]}"
 
 
 class Kernel:
@@ -605,9 +590,9 @@ class Kernel:
         """Raise Rejected unless every pixel and every end state has the right bits."""
         batch, out = problem[1], self._written(next(places))
         if isinstance(batch, BoxBatch):
-            if self._written(next(places)).any():
-                raise Rejected("returned 0, but calls a box damaged", problem)
-            if wrong := _first_difference(batch, out, batch.pixels):
+            if (is_damaged := self._written(next(places))).any():
+                raise Rejected(f"returned 0, although is_damaged is {is_damaged.tolist()}", problem)
+            if wrong := _wrong_boxes(batch, out, batch.pixels, is_damaged):
                 raise Rejected(wrong, problem)
             return
         if isinstance(batch, CellBatch):
@@ -1129,7 +1114,7 @@ def _streams_in(place, tiles):
     return data, table[:, 1] + width * tiles, table[:, 0]
 
 
-def copy_of_boxes(rng, image, problems, place, _):
+def copy_of_boxes(rng, image, problems, place):
     """Calls with tiles that nobody can know, made from a real image and compressed by CFITSIO.
 
     Each tile is a window at a random place of a real cutout, mirrored at random. So a kernel needs the same time as for
@@ -1144,7 +1129,7 @@ def copy_of_boxes(rng, image, problems, place, _):
         picture = picture.reshape(-1, batch.pitch[0])
         if (picture.shape >= tile).all():
             pictures.append(picture)
-    calls = PIXELS["hcompress_boxes"] // int(size.prod())
+    calls = PIXELS["hcompress_boxes"] // int(size.prod())  # each has a square of four tiles for itself
     tiles = np.empty((2, 2 * calls, *tile), "i4" if wide else "i2")
     for window in tiles.reshape(-1, *tile):
         picture = pictures[rng.integers(len(pictures))]
@@ -1158,13 +1143,13 @@ def copy_of_boxes(rng, image, problems, place, _):
     data, start, length = _streams_in(place, 4 * calls)
 
     label, question = f"a copy of {image}: a cutout of {size[0]} x {size[1]} pixels", []
-    for k in range(calls):  # each has two by two tiles
+    for k in range(calls):
         corner = rng.integers(0, tile) + (0, 2 * k * tile[1])
         used, places = boxes_of_cutout(corner, size, tile, np.array(mosaic.shape))
         used = used @ (2 * calls, 1)
         batch = BoxBatch(wide, data, start[used], length[used].astype("u4"), **places, pixels=None)
-        batch.pixels = mosaic[tuple(slice(a, a + n) for a, n in zip(corner, size, strict=True))].ravel()[batch.places()]
-        batch.pixels = batch.pixels.astype("i4")
+        cutout = mosaic[corner[0] : corner[0] + size[0], corner[1] : corner[1] + size[1]].astype("i4")
+        batch.pixels = cutout.ravel()[batch.places()]
         question.append((label, batch))
     return question
 
@@ -1521,7 +1506,7 @@ class Trial:
                 if returned != -int(says.any()):
                     raise Rejected(f"returned {returned}, although is_damaged is {says.tolist()}", problem)
                 right = right.view("i4")[problem[1].places()]
-                if wrong := _first_difference(problem[1], out, right, is_damaged):
+                if wrong := _wrong_boxes(problem[1], out, right, is_damaged):
                     raise Rejected(wrong, problem)
         return [returned == -1 for returned, *_ in first]
 
@@ -1545,8 +1530,9 @@ class Trial:
         for (image, problems), n_px in zip(self.survey.items(), sizes, strict=True):
             place = self.work / "copies" / f"{len(copies)}.fits"
             if self.is_kernel:
-                make = copy_of_boxes if self.engine.operation == "hcompress_boxes" else copy_of_cells
-                copies[image] = make(rng, image, problems, place, n_px)
+                has_boxes = self.engine.operation == "hcompress_boxes"
+                make = copy_of_boxes if has_boxes else functools.partial(copy_of_cells, n_px=n_px)
+                copies[image] = make(rng, image, problems, place)
                 continue
             path, hdu = problems[0][1].path, problems[0][1].hdu
             with open(path, "rb") as file:
