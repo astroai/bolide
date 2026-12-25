@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Reads pixels of FITS images without reading or decoding the rest"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-CFITSIO"]
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26"]
 

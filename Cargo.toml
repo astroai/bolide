@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Reads pixels of FITS images without reading or decoding the rest"
 license = "MIT"
-include = ["src", "include", "engines", "build.rs", "LICENSE", "README.md"]
+include = ["src", "include", "engines", "build.rs", "LICENSE", "LICENSE-CFITSIO", "README.md"]
 
 [workspace]
 members = ["compat"]

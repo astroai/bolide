@@ -145,3 +145,7 @@ it against the best one so far. To add a faster engine, start with [AGENTS.md](A
 - [The contract](docs/contract.md): what an engine has to do, and where CFITSIO and bolide differ
 - [The gate](docs/gate.md), [the test images](docs/corpus.md) and [the limits of the machine](docs/limits.md)
 - [How the parts fit](docs/interfaces.md) and [the format of the index](docs/index-format.md)
+
+## Licence
+
+[MIT](LICENSE). Much of bolide follows the source of CFITSIO, whose licence is in [LICENSE-CFITSIO](LICENSE-CFITSIO).
