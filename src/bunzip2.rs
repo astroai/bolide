@@ -4,8 +4,6 @@
 //! It knows what today's encoders write, and gives up on the rest, which can also be right. What it returns has passed
 //! the checksums of the stream.
 
-use flate2::Crc;
-
 /// The bytes in a block, for each step from "BZh1" to "BZh9".
 const STEP: usize = 100_000;
 /// So many symbols in a row have the same code.
@@ -267,7 +265,7 @@ fn write_block(block: &[u32], first: usize, most: usize, out: &mut Vec<u8>) -> O
 
 /// The checksum of bzip2 is that of gzip with all bits in the other direction.
 fn checksum(bytes: &[u8]) -> u32 {
-    let mut sum = Crc::new();
+    let mut sum = crc32fast::Hasher::new();
     for bytes in bytes.chunks(1024) {
         let mut turned = [0; 1024];
         turned
@@ -276,7 +274,7 @@ fn checksum(bytes: &[u8]) -> u32 {
             .for_each(|(to, byte)| *to = byte.reverse_bits());
         sum.update(&turned[..bytes.len()]);
     }
-    sum.sum().reverse_bits()
+    sum.finalize().reverse_bits()
 }
 
 #[cfg(test)]

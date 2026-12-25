@@ -5,9 +5,8 @@ use std::io::Read;
 use std::ops::Range;
 
 use bzip2::bufread::BzDecoder;
-use flate2::bufread::GzDecoder;
-use flate2::{Crc, Decompress, FlushDecompress, Status};
 
+use crate::deflate::{self, Wrapper};
 use crate::disk::Bytes;
 use crate::kernels::{Work, with_wide_vectors};
 use crate::layout::{Coding, Layout, Tile};
@@ -24,7 +23,6 @@ pub struct Room {
     unpacked: Vec<u8>,
     sorted: Vec<u8>,
     block: Vec<u32>,
-    inflate: Option<Decompress>,
 }
 
 impl Room {
@@ -78,15 +76,16 @@ pub fn read(
             let (packed, data) = (bytes.get(place.range()), &mut room.unpacked);
             let most = pixels * size_of::<f64>();
             data.clear();
-            // Usual streams have a way that costs little for a small tile. What is unusual there goes another one.
             let done = if matches!(place.coding, Coding::Gzip { .. }) {
-                let inflate = room.inflate.get_or_insert_with(|| Decompress::new(false));
-                gunzip(inflate, packed, most, data).or_else(|| unpack(GzDecoder::new(packed), most, data))
+                deflate::unpack_more(packed, Wrapper::Gzip, most, data).is_ok()
             } else {
-                bunzip2::decode(packed, most, &mut room.block, data)
-                    .or_else(|| unpack(BzDecoder::new(packed), most, data))
+                // Usual streams have a way that costs little for a small tile. What is unusual goes another one.
+                bunzip2::decode(packed, most, &mut room.block, data).is_some()
+                    || unpack(BzDecoder::new(packed), most, data).is_some()
             };
-            done.ok_or_else(damaged)?;
+            if !done {
+                return Err(damaged());
+            }
             // The header does not say how long the numbers of GZIP are. Old files have 32-bit integers for BITPIX = 16.
             let kind = match (place.coding, data.len() / pixels) {
                 _ if data.len() % pixels != 0 => None,
@@ -155,28 +154,6 @@ pub fn read(
         Coding::Rice => unreachable!("a tile of cells"),
     }
     Ok(())
-}
-
-/// Unpack a stream of gzip whose header has no names or other extras. A new decoder needs a microsecond before it begins,
-/// and `inflate` has done that before. None means that `packed` is something else, or holds more than `most` bytes.
-fn gunzip(inflate: &mut Decompress, packed: &[u8], most: usize, data: &mut Vec<u8>) -> Option<()> {
-    let body = packed.strip_prefix(&[0x1f, 0x8b, 8, 0])?.get(6..)?;
-    inflate.reset(false);
-    // Usually this is enough room, and it keeps small files from asking for much memory.
-    data.reserve(most.min(16 * packed.len()) + 1);
-    let mut rest = body;
-    while inflate.decompress_vec(rest, data, FlushDecompress::None).ok()? != Status::StreamEnd {
-        if data.len() < data.capacity() || data.len() > most {
-            return None;
-        }
-        data.reserve(data.len());
-        rest = &body[inflate.total_in() as usize..];
-    }
-    let end = body[inflate.total_in() as usize..].first_chunk::<8>()?;
-    let mut sum = Crc::new();
-    sum.update(data);
-    let is_right = *end == (u64::from(sum.amount()) << 32 | u64::from(sum.sum())).to_le_bytes();
-    (is_right && data.len() <= most).then_some(())
 }
 
 /// Read a stream of any kind. None means that it is damaged or holds more than `most` bytes.

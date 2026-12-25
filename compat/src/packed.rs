@@ -7,9 +7,9 @@
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 
+use bolide::deflate::{self, Trouble, Wrapper};
 use bzip2::bufread::BzDecoder;
 use flate2::Compression;
-use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 
 const GZIP: &[u8] = &[0x1f, 0x8b];
@@ -28,8 +28,12 @@ pub fn unpack(packed: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     match packed.get(..2) {
         Some(GZIP) => unpack_members(packed, GZIP, &mut out, |packed, out| {
-            let mut member = GzDecoder::new(packed);
-            member.read_to_end(out).map(|_| member.into_inner())
+            match deflate::unpack_more(packed, Wrapper::Gzip, usize::MAX, out) {
+                Ok(read) => Ok(&packed[read..]),
+                Err(Trouble::Cut) => Err(ErrorKind::UnexpectedEof.into()),
+                Err(Trouble::Invalid) => Err(ErrorKind::InvalidData.into()),
+                Err(Trouble::TooLong) => Err(ErrorKind::OutOfMemory.into()),
+            }
         }),
         Some(BZIP2) => unpack_members(packed, BZIP2, &mut out, |packed, out| {
             let mut member = BzDecoder::new(packed);

@@ -1,8 +1,9 @@
 //! Blocks of bytes, as compressed tables hold them: a column of some rows, or one array of variable length. Other than
 //! the tiles of images, they are always wanted as a whole, and as the big-endian bytes that a file has.
 
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::{Compress, Compression, FlushCompress, Status};
 
+use crate::deflate::{self, Trouble, Wrapper};
 use crate::encode;
 use crate::rice::{self, Rice, State};
 use crate::{Result, file_error};
@@ -12,26 +13,26 @@ const AT_ONCE: usize = 1 << 12;
 /// The codes of so many numbers are never as long as this, and 32 bits can count its bits.
 const MOST_BYTES: usize = 1 << 28;
 
-/// Unpack gzip or zlib into exactly this room.
+/// Unpack gzip or zlib into exactly this room. Several streams of gzip in a row count as one, until the room is full.
 pub fn gunzip(packed: &[u8], out: &mut [u8]) -> Result<()> {
-    let mut inflate = if packed.starts_with(&[0x1f, 0x8b]) {
-        Decompress::new_gzip(15)
-    } else {
-        Decompress::new(true)
-    };
+    const GZIP: &[u8] = &[0x1f, 0x8b];
+    let is_gzip = packed.starts_with(GZIP);
+    let wrapper = if is_gzip { Wrapper::Gzip } else { Wrapper::Zlib };
+    let (room, mut read, mut written) = (out.len(), 0, 0);
     loop {
-        let before = (inflate.total_in(), inflate.total_out());
-        let (rest, room) = (&packed[before.0 as usize..], &mut out[before.1 as usize..]);
-        let status = inflate.decompress(rest, room, FlushDecompress::None);
-        let after = (inflate.total_in(), inflate.total_out());
-        let is_full = after.1 == out.len() as u64;
-        match status {
-            Ok(Status::StreamEnd) if is_full => return Ok(()),
-            Ok(Status::StreamEnd) => return Err(file_error!("only {} of {} bytes came out", after.1, out.len())),
-            Ok(_) if after != before => {}
-            Ok(_) if after.0 == packed.len() as u64 => return Err(file_error!("a gzip stream is cut off")),
-            Ok(_) if is_full => return Err(file_error!("more than {} bytes come out", out.len())),
-            _ => return Err(file_error!("this is no valid gzip stream")),
+        let done = deflate::unpack(&packed[read..], wrapper, &mut out[written..]);
+        let (bytes_read, bytes_written) = done.map_err(|trouble| match trouble {
+            Trouble::Cut => file_error!("a gzip stream is cut off"),
+            Trouble::Invalid => file_error!("this is no valid gzip stream"),
+            Trouble::TooLong => file_error!("more than {room} bytes come out"),
+        })?;
+        read += bytes_read;
+        written += bytes_written;
+        if written == room {
+            return Ok(());
+        }
+        if !(is_gzip && packed[read..].starts_with(GZIP)) {
+            return Err(file_error!("only {written} of {room} bytes came out"));
         }
     }
 }
