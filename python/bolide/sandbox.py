@@ -14,6 +14,7 @@ import json
 import math
 import mmap
 import os
+import random
 import select
 import shutil
 import signal
@@ -28,7 +29,8 @@ MB, GB = 1 << 20, 1 << 30
 PAGE = mmap.PAGESIZE
 HERE = Path(__file__).resolve().parent
 INCLUDE = HERE.parents[1] / "include"  # bolide.h
-NOBODY = 65534  # the user in the sandbox
+NOBODY = 65534  # the user in the sandbox, when it cannot be a user of its own
+USERS = range(61184, 65520)  # numbers that systemd, too, gives to users who exist for a moment
 OUTPUT = "/tmp/output"  # where a program that is run once leaves its result
 F_ADD_SEALS, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW = 1033, 1, 2, 4  # from <linux/fcntl.h>
 
@@ -104,7 +106,7 @@ def _command(program, shown, *, memory, file_size, room=0, proc=False, children=
     command = ["bwrap", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts", "--unshare-cgroup-try"]
     command += ["--die-with-parent", "--new-session", "--cap-drop", "ALL"]
     if _is_privileged():
-        user = NOBODY  # harness.c changes to a real user without rights
+        user = random.choice(USERS)  # harness.c becomes this user. Limits count per user, so nobody else may have it
         command += ["--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID"]
     else:
         user = 0  # it stays who it is, and looks like nobody from the inside
@@ -191,7 +193,7 @@ def check():
     """Raise Unavailable unless a program in the sandbox is as confined as this module says."""
     script = f"""
     hole() {{ echo "the sandbox has a hole here: $1"; exit 1; }}
-    test $(id -u) = {NOBODY} || hole "the user is $(id -u)"
+    test $(id -u) -ge {USERS[0]} || hole "the user is $(id -u)"
     for file in /leak /dev/leak /usr/leak; do touch $file 2>&- && hole "$file can be written"; done
     for file in /etc/passwd {_folder()}; do test -e $file && hole "$file can be seen"; done
     test $(grep -c : /proc/net/dev) -le 1 || hole "there is a network"
