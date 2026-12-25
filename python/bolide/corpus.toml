@@ -8,6 +8,7 @@
 #   whole    the length of the archive's file, when only a part is kept
 #   hdus     the HDUs to use, counted from 0
 #   like     another file of the same kind. A draw of probes takes one of each kind
+#   slow     probes leave it out, because a reader that decodes whole tiles would need minutes for them
 #   table    the HDUs hold tables, not images
 #   tests    what a careless reader gets wrong here
 
@@ -185,6 +186,16 @@ size = 711360
 sha256 = "6dd662dff279b93d82261dd24398dfb68dc34cf641b8acbe362c632177199ded"
 hdus = [1]
 tests = "Mask of the stack: GZIP_1 of 16-bit integers that BZERO makes unsigned"
+
+[[file]]
+name = "ZTF"
+path = "ztf/difference.fits.fz"
+address = "https://irsa.ipac.caltech.edu/ibe/data/ztf/products/sci/2018/0714/212465/ztf_20180714212465_000681_zr_c01_o_q1_scimrefdiffimg.fits.fz"
+size = 7001280
+sha256 = "7103ce8cbda160c3862a764aadf3d0349b8ea7c9463ece6a9bfbeb97d493b584"
+hdus = [1]
+slow = true
+tests = "ZTF difference image: one tile holds all 9.5 million pixels, and the random sequence starts again almost a thousand times"
 
 [[file]]
 name = "HMI"

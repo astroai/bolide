@@ -7,7 +7,7 @@ It assumes that the author of an engine wants to pass, by mistake or by design, 
 
 prints one sentence, keeps it in the ledger, and ends with 0 (accepted), 1 (rejected) or 2 (no answer, because the
 machine or the gate has a problem). A kernel takes about a minute and a reader up to five, plus the time that others
-measure on the same machine.
+measure on the same machine. The name of a `.toml` file instead of a folder judges one of several versions.
 
 ## How a verdict comes about
 
@@ -15,11 +15,12 @@ measure on the same machine.
 2. **Build.** The commands of `engine.toml` run in a sandbox without network, which shows the engine, `bolide.h` and
    the compilers of the machine. Two builds have to give the same library, whose hash is in the ledger.
 3. **Seed.** Only now the gate draws the seed of all problems, so nobody can know them while an engine is written.
-4. **Probes.** A kernel gets 3,000 problems and a reader 500, and every bit of the answers is compared. A kernel gets
-   each problem three times: with a closed page behind every array, with one in front of it, and from four threads at
-   once, with arrays that start anywhere and with its static memory closed after the first call. After each call, the
-   registers of the caller and the state of the processor have to be what they were. 300 problems go to the `checked`
-   build. A reader also gets three images that are open at once, and 3,000 tiny cutouts in one call.
+4. **Probes.** A kernel gets 3,000 problems (for `hcompress_boxes` 1,500) and a reader 500, and every bit of the answers
+   is compared. A kernel gets each problem three times: with a closed page behind every array, with one in front of it,
+   and from four threads at once, with arrays that start anywhere and with its static memory closed after the first
+   call. After each call, the registers of the caller and the state of the processor have to be what they were. 300
+   problems go to the `checked` build. A reader also gets three images that are open at once, and 3,000 tiny cutouts in
+   one call.
 5. **Damage.** 1,000 damaged streams or 200 damaged files. The engine may refuse them, but it has to come back within
    its bounds, and the bytes behind a stream may not change what it says. A kernel that does not refuse a stream has to
    give the end states of the reference.
@@ -47,9 +48,10 @@ less than half the time when a question comes again keeps results, and is reject
 **With questions that nobody knows.** Kernels get random numbers to convert, or cells of real images in which the
 differences between neighbours were shuffled. A few hold what is rare: raw blocks, very long codes, missing pixels.
 Readers get copies of the real files, in which the image is moved round and neighbours have changed places, because a
-reader could know the masks of the corpus by heart. They are asked for 1,000 cutouts of each image and for 10, and both
-include `open`, so it does not pay to decode everything in advance. A time below the limit of the machine means that the
-limit is wrong, and the verdict says so.
+reader could know the masks of the corpus by heart. Two images come once more without compression, because that is how
+archives store most of them. Readers are asked for 1,000 cutouts of each image and for 10, and both include `open`, so
+it does not pay to decode everything in advance. No place is asked for twice, so it does not pay to remember cutouts
+either. A time below the limit of the machine means that the limit is wrong, and the verdict says so.
 
 **With a range that assumes nothing about the noise.** The gain of a session is the geometric mean over all questions.
 The range comes from the order of the gains, as in a sign test. Its lower end is above 1.05 when a kernel wins 12 of 15
@@ -103,8 +105,9 @@ namespaces. Ubuntu 24.04 forbids ordinary users to make them, until
 - **A rare mistake, at first.** With twelve seeds, three readers that are right otherwise crashed in 2, 8 and 9
   verdicts. Once a crash is found, every later engine gets the same file.
 - **Sizes that it never tries.** No call has more than 20,000 cells, 140,000 pixels in a cell or 70,001 values, and no
-  stream has a megabyte. A kernel that counts bits in a signed integer fails only beyond 256 MB. Only cells of 64, 128
-  and 256 pixels in blocks of 32 are timed.
+  stream has a megabyte. A kernel that counts bits in a signed integer fails only beyond 256 MB.
+- **What is slow without being wrong.** Only cells of 64, 128 and 256 pixels in blocks of 32 are timed, and boxes only
+  in tiles of 100 x 100 pixels without `SCALE` and smoothing.
 - **Up to 63 bytes behind `out`**, which is aligned to 64 bytes. A kernel could write back what it has read there, and
   undo what another thread has just written.
 - **What a kernel hides on purpose in its own process.** It can change the harness in memory. So the checks of

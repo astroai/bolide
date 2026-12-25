@@ -282,6 +282,17 @@ def test_the_first_image_with_two_axes_is_taken(tmp_path):
         bolide.open(path)
 
 
+@pytest.mark.parametrize("codec, extra", [(None, 2), ("RICE_1", 1), ("HCOMPRESS_1", 1)])
+def test_axes_of_length_1_do_not_count(codec, extra, tmp_path):
+    """Images from radio telescopes have two more axes, for the polarization and the frequency."""
+    rng, path, ones = np.random.default_rng(7), tmp_path / "image.fits", (1,) * extra
+    pixels = rng.normal(0, 100, (*ones, 60, 70)).astype("f4")
+    fitsio.write(path, pixels, compress=codec, tile_dims=codec and (*ones, 16, 32))
+    expected = fitsio.read(path)
+    assert expected.shape == pixels.shape
+    check(path, expected.reshape(60, 70), rng)
+
+
 def test_only_the_wanted_bytes_of_plain_images_are_read(tmp_path):
     fits.PrimaryHDU(np.zeros((300, 500), "i2")).writeto(tmp_path / "image.fits")
     image = bolide.open(tmp_path / "image.fits", readers=1, gap=0)

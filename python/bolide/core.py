@@ -15,12 +15,15 @@ from bolide.batches import PADDING, CellBatch
 def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None):
     """Open an image with two axes. This reads its header and its table, and the rest when it is first needed.
 
+    More axes are no problem when their length is 1, as in images from radio telescopes.
+
     hdu: counted from 0. None takes the one that the index is about, or the first image with two axes.
     index: a file that `Image.save_index` wrote. Without it, a tile is decoded from its start when it is needed, as any
         other reader does all the time. The second time puts it into the index, and later ones are fast.
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
-    keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have read about as much,
-        so one cutout costs one cutout, and many cost less than twice as much as reading it at once.
+    keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as much,
+        so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
+        cache is mapped instead, so nobody should cut it off meanwhile: that would end this process.
     readers: how many reads every thread of a request has under way at the same time. None lets the time of the last
         reads decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage.
     gap: ranges of the file that are closer than this many bytes are read as one. None takes 4 KB, 32 KB or 256 KB.
@@ -113,10 +116,11 @@ class Image:
         self._lib.rl_save_index(self._handle, os.fsencode(path))
 
     def use(self, operation, path, symbol):
-        """Take a function of another shared library as the kernel for "rice_cells" or "to_float32"."""
+        """Take a function of another shared library as the kernel for one of KERNELS."""
+        if operation not in KERNELS:
+            raise ValueError(f"operation should be one of {', '.join(KERNELS)}, not {operation!r}")
         kernel = C.CDLL(os.path.abspath(path))[symbol]
-        use = {"rice_cells": self._lib.rl_use_rice_cells, "to_float32": self._lib.rl_use_to_float32}[operation]
-        use(self._handle, C.cast(kernel, C.c_void_p))
+        self._lib[f"rl_use_{operation}"](self._handle, C.cast(kernel, C.c_void_p))
 
     def cell_batch(self, tiles, cells):
         """The cells number cells[i] of the tiles tiles[i] as a problem for `rice_cells`, with its answer."""
@@ -190,6 +194,9 @@ class Tile(C.Structure):
     _fields_ = [*((name, C.c_int64) for name in names), ("states", C.POINTER(C.c_uint32))]
 
 
+# The operations whose kernel can be replaced.
+KERNELS = "rice_cells", "to_float32", "hcompress_boxes"
+
 CELL = np.dtype([("src", np.uint64), ("len", np.uint32), ("bit", np.uint32), ("last", np.int32)], align=True)
 
 
@@ -216,8 +223,7 @@ def library():
         (lib.rl_save_index, image, C.c_char_p),
         (lib.rl_cutouts, image, array, long, long, long, int_, array),
         (lib.rl_explain, image, array, long, long, long, C.POINTER(Cost)),
-        (lib.rl_use_rice_cells, image, C.c_void_p),
-        (lib.rl_use_to_float32, image, C.c_void_p),
+        *((getattr(lib, f"rl_use_{operation}"), image, C.c_void_p) for operation in KERNELS),
         (lib.rl_describe_tile, image, long, C.POINTER(Tile)),
         (lib.rl_read_tile, image, long, array),
         (lib.rl_rice_cells_scalar, array, long, int_, int_, int_, array, array),

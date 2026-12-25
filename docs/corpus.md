@@ -1,7 +1,7 @@
 # The real files and the probes
 
-The gate accepts an engine that solves its problems, the probes. What the probes do not cover, nobody notices. This
-page says where they come from, what they leave out, and how to add a file.
+The gate accepts an engine that solves its problems, the probes. What the probes do not cover, nobody notices. This page
+says where they come from, what they leave out, and how to add a file.
 
 ## Files
 
@@ -10,19 +10,19 @@ what a careless reader gets wrong there. None of them needs a login.
 
 ```
 bolide corpus list            what there is, and what is on this machine
-bolide corpus fetch           all of it, about 460 MB
+bolide corpus fetch           all of it, about 470 MB
 bolide corpus fetch PS1 HMI   only these
 bolide corpus check           compare every file with its SHA-256
 ```
 
-The files go to `$BOLIDE_DATA`, by default `~/.cache/bolide/data`. An interrupted download goes on where it
-stopped, and a file gets its final name only when its SHA-256 is right. Only one download runs at a time, so an
-archive never sees more than one connection from a machine.
+The files go to `$BOLIDE_DATA`, by default `~/.cache/bolide/data`. An interrupted download goes on where it stopped,
+and a file gets its final name only when its SHA-256 is right. Only one download runs at a time, so an archive never
+sees more than one connection from a machine.
 
 ## Probes
 
-[`probes.py`](../python/bolide/probes.py) makes the problems. Each generator goes through a list of cases, and a
-draw of `probes.ENOUGH[name]` batches contains every case. Places, sizes and values are drawn anew each time.
+[`probes.py`](../python/bolide/probes.py) makes the problems. Each generator goes through a list of cases, and a draw
+of `probes.ENOUGH[name]` batches contains every case. Places, sizes and values are drawn anew each time.
 
 | Generator | Problems from | Answers from |
 |---|---|---|
@@ -35,15 +35,18 @@ Images without compression come in every `BITPIX`, in the primary HDU and in an 
 with `BLANK`, as unsigned integers, and with floats that a careless reader changes: NaN with unusual bits, infinite and
 subnormal numbers, and minus zero. HCOMPRESS tiles come lossless and with `SCALE`, with and without `SMOOTH`.
 
-CFITSIO is the reference, so the engine `cfitsio`, which calls it, is right by definition. No answer comes from any other
-engine.
+CFITSIO is the reference, so the engine `cfitsio`, which calls it, is right by definition. No answer comes from any
+other engine.
 
-The encoder is needed because CFITSIO chooses a number of low bits that suits the pixels. Rare codes hardly ever
-occur in its streams, and the longest runs of zero bits never do. `tests/test_probes.py` checks the encoder against
-CFITSIO, and it checks that typical mistakes in decoding and scaling are caught.
+The encoder is needed because CFITSIO chooses a number of low bits that suits the pixels. Rare codes hardly ever occur
+in its streams, and the longest runs of zero bits never do. `tests/test_probes.py` checks the encoder against CFITSIO,
+and it checks that typical mistakes in decoding and scaling are caught.
 
-`python tests/test_probes.py [seed]` prints what a draw covers and which part of the contract it misses. The test
-suite fails when anything is missing.
+`python tests/test_probes.py [seed]` prints what a draw covers and which part of the contract it misses. The test suite
+fails when anything is missing.
+
+The image of ZTF is in the corpus for `tests/test_core.py` and `benchmarks/times.py` only. One tile holds all of its 9.5
+million pixels. Readers that decode whole tiles are not wrong, but they would need minutes for each problem.
 
 ## Not covered
 
@@ -58,12 +61,12 @@ suite fails when anything is missing.
   reference.
 - One `ZSCALE` and `ZZERO` for all tiles, as keywords. The standard allows it, but CFITSIO only looks for columns and
   takes the integers for the bits of floats. bolide follows the standard.
-- Real files with blocks of 16, with `Q` descriptors, with a gap before the heap, or of more than 4 GB. None was
-  found. Synthetic files stand in for them.
+- Real files with blocks of 16, with `Q` descriptors, with a gap before the heap, or of more than 4 GB. None was found.
+  Synthetic files stand in for them.
 
 ## Adding a file
 
 A file is worth adding when it breaks a careless reader in a way that no other file does. Give it an entry in
-`corpus.toml`, whose first lines explain the fields, and take the SHA-256 from the archive if it publishes one. A
-file of more than 100 MB should be cut with `size` and `whole`: the first `size` bytes are enough when they contain
-all tiles that the HDU needs. The probes then use it, and a test tells when `probes.ENOUGH` has to grow.
+`corpus.toml`, whose first lines explain the fields, and take the SHA-256 from the archive if it publishes one. A file
+of more than 100 MB should be cut with `size` and `whole`: the first `size` bytes are enough when they contain all tiles
+that the HDU needs. The probes then use it, and a test tells when `probes.ENOUGH` has to grow.

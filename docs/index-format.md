@@ -4,9 +4,9 @@ A tile that is compressed with RICE_1 can only be decoded from its start, unless
 some place inside it. The cell index holds such states, so that a cutout decodes little more than its own pixels.
 
 **It fills itself.** `bolide.open(path)` reads the header and the table, and decodes nothing. The first request that
-touches a tile decodes it from its start to the last pixel that is wanted, as any other reader has to do. The second
-one decodes it to its end and notes its states, and all later ones use them. `image.build_index()` does this for all
-tiles at once.
+touches a tile decodes it from its start to the last pixel that is wanted, as any other reader has to do. The second one
+decodes it to its end and notes its states, and all later ones use them. `image.build_index()` does this for all tiles
+at once.
 
 **It can be saved.** `image.save_index(path)` completes the index and writes it to a file. With
 `bolide.open(..., index=path)`, a request reads the states of the tiles that it touches, and no tile is ever decoded
@@ -53,8 +53,8 @@ whose `bit` is always `8 * BYTEPIX`. Then every cell has two numbers for the sta
 Both are taken modulo 2^32, as signed 32-bit integers `d`. Each becomes `(d << 1) ^ (d >> 31)`, which keeps small
 numbers of either sign small. The result takes one byte for every seven bits, the lowest first, and the highest bit of a
 byte says that more follow. For example, take a tile with `BYTEPIX = 4` that starts with the pixel 5 and has two cells.
-The first one ends at bit 100 with the pixel 7, and the second one at bit 166 with the pixel 6. So the states are
-(32, 5), (100, 7) and (166, 6), the numbers are 5, 68, 2, -2, -1, and the bytes are `0A 88 01 04 03 01`.
+The first one ends at bit 100 with the pixel 7, and the second one at bit 166 with the pixel 6. So the states are (32,
+5), (100, 7) and (166, 6), the numbers are 5, 68, 2, -2, -1, and the bytes are `0A 88 01 04 03 01`.
 
 **Checksum.** It has a start value of 64 bits and takes bytes in groups of 32. The last group is filled up with zeros.
 All numbers have 64 bits, and `*` drops what does not fit:
@@ -119,22 +119,25 @@ directory, and a tile that is touched for the first time needs one more read for
 slower than `open` found it, the request plans again, which costs one more read for each of the two files. This was
 counted with reads that wait for 30 ms, and `tests/test_core.py` counts it too.
 
-**Times** were measured by hand and not by the gate, on a busy machine with an Intel Xeon processor, on one thread, with
-64 x 64 pixels at random positions. Each one is the best of at least 4 medians. The second number in the first table is
-for files that the page cache had to drop before, on a local disk.
+**Times.** `benchmarks/times.py` made these tables, on an Intel Xeon with AVX-512, with one thread and cutouts of 64 x
+64 pixels at random places. They are medians. In the first table, the second number is for files that the page cache had
+to drop before, on a local disk.
 
-| One cutout from a file that is not open, ms | PS1 | CFHT | LS10 | DES |
-| --- | --- | --- | --- | --- |
-| with a saved index | 0.25 / 0.95 | 0.16 / 0.35 | 0.08 / 0.32 | 0.39 / 0.97 |
-| without one | 0.41 / 0.73 | 0.20 / 0.53 | 0.13 / 0.25 | 0.54 / 0.99 |
-| torchfits 1.4.1 | 1.87 / 2.19 | 0.79 / 1.08 | 0.20 / 0.42 | 2.85 / 3.23 |
-| fitsio 1.4.2 | 7.19 / 7.45 | 9.33 / 11.1 | 0.67 / 0.99 | 11.2 / 11.9 |
+| One cutout from a file that is not open, ms | Pan-STARRS | MegaCam | Legacy Survey | DES | ZTF |
+| --- | --- | --- | --- | --- | --- |
+| with a saved index | 0.25 / 1.1 | 0.17 / 0.5 | 0.08 / 0.45 | 0.38 / 1.4 | 0.73 / 1.1 |
+| without one | 0.42 / 1.1 | 0.21 / 0.9 | 0.12 / 0.36 | 0.59 / 1.5 | 16 / 20 |
+| torchfits 1.4.1 | 1.9 / 2.4 | 0.81 / 1.4 | 0.22 / 0.6 | 2.9 / 3.4 | 72 / 71 |
+| fitsio 1.4.2 | 16 / 17 | 25 / 28 | 3.9 / 4.4 | 12 / 13 | 175 / 176 |
 
-| With a saved index, µs | PS1 | CFHT | LS10 | DES |
-| --- | --- | --- | --- | --- |
-| `open` | 147 | 113 | 46 | 247 |
-| the first cutout | 101 | 51 | 34 | 109 |
-| a later one, when the image is in memory | 17 | 13 | 16 | 17 |
-| one of 2,000 in a call | 9 | 5 | 8 | 10 |
-| a later one, torchfits | 1,710 | 506 | 92 | 2,750 |
-| a later one, fitsio | 6,750 | 1,970 | 400 | 10,600 |
+| With a saved index, µs | Pan-STARRS | MegaCam | Legacy Survey | DES | ZTF |
+| --- | --- | --- | --- | --- | --- |
+| `open` | 147 | 115 | 47 | 253 | 21 |
+| the first cutout | 93 | 46 | 28 | 108 | 664 |
+| a later one, when the image is in memory | 17 | 14 | 17 | 18 | 17 |
+| one of 2,000 in a call | 8 | 5 | 8 | 10 | 10 |
+| a later one, torchfits | 1,717 | 514 | 95 | 2,774 | 9,097 |
+| a later one, fitsio | 6,181 | 1,959 | 396 | 10,613 | 9,007 |
+
+The image of ZTF is a single tile of 9.5 million pixels. The first cutout has to check and unpack all of its states, and
+other readers have to decode all of its pixels.

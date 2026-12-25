@@ -1,6 +1,7 @@
 """Does the ledger find every change in the past, and do the registry and the scoreboard follow from it?"""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -278,6 +279,16 @@ def test_the_commands_answer_with_their_exit_codes(home, capsys):
     assert run("ledger", "check") == (1, "broken: line 1 is not a verdict\n")
     for command in ["ledger", "show"], ["scoreboard"]:
         assert run(*command)[0] == 2, "a broken ledger answers nothing"
+
+
+def test_nobody_has_to_read_to_the_end(home):
+    """As in `bolide scoreboard | head`."""
+    add("one", promoted=True)
+    reads, writes = os.pipe()
+    os.close(reads)
+    ended = subprocess.run([sys.executable, "-m", "bolide.cli", "scoreboard"], stdout=writes, stderr=subprocess.PIPE)
+    os.close(writes)
+    assert (ended.returncode, ended.stderr) == (0, b"")
 
 
 def test_an_engine_cannot_write_lines_of_its_own(capsys):

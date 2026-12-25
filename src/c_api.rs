@@ -13,7 +13,7 @@ use std::{ptr, slice};
 
 use crate::disk::Reading;
 use crate::image::{Cost, Image, Options};
-use crate::kernels::{Kernels, RiceCells, ToFloat32};
+use crate::kernels::{HcompressBoxes, Kernels, RiceCells, ToFloat32};
 use crate::rice::State;
 use crate::{Error, Result};
 
@@ -248,6 +248,17 @@ pub unsafe extern "C" fn rl_use_to_float32(image: &Image, kernel: Option<ToFloat
     run(|| {
         // SAFETY: the caller says so.
         image.set_kernels(|kernels| unsafe { kernels.use_to_float32(kernel) });
+        Ok(())
+    })
+}
+
+/// # Safety
+/// The kernel keeps every rule of `docs/contract.md`, and stays loaded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rl_use_hcompress_boxes(image: &Image, kernel: Option<HcompressBoxes>) -> i32 {
+    run(|| {
+        // SAFETY: the caller says so.
+        image.set_kernels(|kernels| unsafe { kernels.use_hcompress_boxes(kernel) });
         Ok(())
     })
 }

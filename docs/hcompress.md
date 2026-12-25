@@ -37,9 +37,9 @@ It keeps the numbers as bit planes for as long as it can, because one word then 
    become pixels for up to 64 blocks at a time. A tile without any difference has one value, which fills the box.
 
 CFITSIO computes with 64 bits unless `ZBITPIX` is 8 or 16. The sum of all pixels and the number of bit planes often show
-that 32 bits are enough, and then the decoder uses 32. The AVX-512 code that turns numbers into pixels is for the
-usual tiles, with 32 bits, a small `SCALE` and no smoothing. All others take a general path, which the compiler turns
-into vectors.
+that 32 bits are enough, and then the decoder uses 32. The AVX-512 code that turns numbers into pixels is for the usual
+tiles, with 32 bits, a small `SCALE` and no smoothing. All others take a general path, which the compiler turns into
+vectors.
 
 ## What limits it
 
@@ -57,9 +57,8 @@ one value:
 With AVX-512, about half the time of a whole tile goes into the first three steps, and a small box saves the rest. Two
 thirds of the tiles of the first mask and four fifths of the second hold only one value, and take 0.4 microseconds each.
 
-An index that says where the codes are does not help here. A prototype made cutouts of 64 x 64 pixels from tiles of
-256 x 256 pixels 1.3 to 1.4 times as fast, and those from the masks slower. Its numbers are in commit 8e73d7b of this
-page.
+An index that says where the codes are does not help here. A prototype made cutouts of 64 x 64 pixels from tiles of 256
+x 256 pixels 1.3 to 1.4 times as fast, and those from the masks slower. Its numbers are in commit 8e73d7b of this page.
 
 ## The times
 
@@ -79,16 +78,16 @@ little over AVX2 for such boxes, because both need nearly the same time for the 
 times as fast in four races, and only the last one, which is in the table, was clear enough for the gate.
 
 Whole cutouts with `image.cutouts`, in microseconds, from a file in the page cache, on one core. CFITSIO 4.6 was called
-through fitsio, one cutout at a time. Both took turns.
+through fitsio, one cutout at a time, and both took turns. In the last column, 500 cutouts came with one call.
 
-| image | cutout | CFITSIO | bolide |
-|---|---|---:|---:|
-| `maskbits` HDU 1 | 64 x 64 | 566 | 7.2 |
-| | 160 x 160 | 1302 | 23 |
-| `maskbits` HDU 2 | 64 x 64 | 386 | 5.3 |
-| | 160 x 160 | 970 | 20 |
-| `nexp-r` | 64 x 64 | 515 | 10 |
-| | 160 x 160 | 1257 | 31 |
+| image | cutout | CFITSIO | bolide | bolide, many in a call |
+|---|---|---:|---:|---:|
+| `maskbits` HDU 1 | 64 x 64 | 555 | 19 | 5.9 |
+| | 160 x 160 | 1289 | 41 | 30 |
+| `maskbits` HDU 2 | 64 x 64 | 398 | 15 | 4.3 |
+| | 160 x 160 | 992 | 32 | 23 |
+| `nexp-r` | 64 x 64 | 517 | 24 | 9.0 |
+| | 160 x 160 | 1268 | 58 | 34 |
 
 All these images have tiles of 100 x 100 pixels, no `SCALE` and no smoothing. The gate checks other tiles, `SCALE` and
 smoothing too, but does not time them.

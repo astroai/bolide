@@ -24,6 +24,8 @@ const PLIO_SHIFT: i64 = 32768;
 const LARGEST_TILE: u64 = 1 << 28;
 /// Pixels in the tiles into which a plain image is cut.
 const PLAIN_TILE: u64 = 1 << 20;
+/// The highest NAXIS that the standard allows.
+const MOST_AXES: i64 = 999;
 
 /// How an image is cut into tiles. Tiles at the far edges can be smaller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,12 +186,13 @@ impl Layout {
             let header = Header::read(disk, start)?;
             let data = start + header.size;
             if wanted.is_none_or(|wanted| wanted == hdu) {
-                let has_two_axes = |axes| header.integer(axes).is_ok_and(|axes| axes == Some(2));
                 match header.text("XTENSION") {
-                    Some("BINTABLE") if header.text("ZIMAGE") == Some("T") && has_two_axes("ZNAXIS") => {
+                    Some("BINTABLE") if header.text("ZIMAGE") == Some("T") && has_two_axes(&header, "ZNAXIS") => {
                         return Layout::compressed(disk, hdu, &header, data);
                     }
-                    None | Some("IMAGE") if has_two_axes("NAXIS") => return Layout::plain(disk, hdu, &header, data),
+                    None | Some("IMAGE") if has_two_axes(&header, "NAXIS") => {
+                        return Layout::plain(disk, hdu, &header, data);
+                    }
                     _ if wanted.is_some() => return Err(file_error!("HDU {hdu} is not an image with two axes")),
                     _ => {}
                 }
@@ -274,6 +277,13 @@ impl Layout {
             head: start - header.size..start + table_size,
         })
     }
+}
+
+/// Whether an image has two axes. Images from radio telescopes often have more, for the frequency and the polarization,
+/// with a length of 1. They count as well.
+fn has_two_axes(header: &Header, name: &str) -> bool {
+    let is_one = |axis| matches!(header.integer(&format!("{name}{axis}")), Ok(Some(1)));
+    matches!(header.integer(name), Ok(Some(axes)) if (2..=MOST_AXES).contains(&axes) && (3..=axes).all(is_one))
 }
 
 /// A parameter of the codec, which the header gives by its name.

@@ -114,9 +114,9 @@ How to read the measurement:
   conversion should read its pixels in that order.
 
 **The bet:** each thread writes its pixels in a row, four at a time, and a cell has 64 pixels. Such cells cost 10% in
-the pure rate and save a third of the pixels, on every route. But with 8 bytes per state their index has 7 to 23% of the
-bytes of the file, and the contract allows 10%. So the index has to become denser first. Until then, 128, which is
-already 11% for CFHT.
+the pure rate and save a third of the pixels, on every route. In memory their states have 8 bytes each, which is 7 to
+23% of the bytes of the file. A saved index packs them into a third of that, so it stays below the tenth that the
+contract allows. The experiment uses cells of 128 pixels, and those of 64 for one image.
 
 ## What did not help
 

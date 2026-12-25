@@ -207,6 +207,14 @@ impl Kernels {
         self.to_float32 = kernel.unwrap_or(Kernels::default().to_float32);
     }
 
+    /// Use another kernel, or the built-in one again.
+    ///
+    /// # Safety
+    /// The kernel keeps every rule of `docs/contract.md`.
+    pub unsafe fn use_hcompress_boxes(&mut self, kernel: Option<HcompressBoxes>) {
+        self.hcompress_boxes = kernel.unwrap_or(Kernels::default().hcompress_boxes);
+    }
+
     /// Decode cells of `n_px` pixels each. Returns whether the kernel reported damage.
     pub fn rice_cells(&self, cells: &[Cell], rice: Rice, n_px: usize, out: &mut [i32], to: &mut [State]) -> bool {
         assert!(n_px > 0 && cells.len().checked_mul(n_px) == Some(out.len()) && cells.len() == to.len());

@@ -126,20 +126,19 @@ A few files each, picked by hand. They show what exists, not how much of it ther
 
 - **NOIRLab** reset every connection from this machine, so no header was read. CADC lists 13 million of its files, and
   11 million of them end in `.fz`.
-- **Rubin** releases its images only to people with data rights. The stamps of 3I/ATLAS on Zenodo are public cutouts
-  and say nothing about the native files.
+- **Rubin** releases its images only to people with data rights. The stamps of 3I/ATLAS on Zenodo are public cutouts and
+  say nothing about the native files.
 
 ## What it means for bolide
 
-1. **Keep Rice first, and start with 16-bit integers in one-row tiles.** They make up 89% of the tiled pixels at CADC.
+1. **Rice comes first, above all 16-bit integers in tiles of one row.** They make up 89% of the tiled pixels at CADC.
    Dithered floats come next, because the Legacy Survey, DES and ZTF use them.
-2. **Then do the image without a codec.** It holds more pixels than Rice at CADC, and everything read from HST, JWST and
-   Euclid. The work is planning the reads, swapping bytes and `to_float32`. Float32 and unsigned 16-bit integers cover
-   80% of it.
-3. **HCOMPRESS is the next codec, for masks only.** Legacy Survey masks and exposure maps use it, in its lossless form.
-   PLIO (DES masks) and GZIP (Pan-STARRS masks) follow. All three hold few bytes, but a training sample with masks
-   needs them every time. CFITSIO as the fallback, or a decoded cache, is enough until a kernel exists.
-4. **Test on ZTF raw.** A reader that decodes whole tiles decodes 9.5 million pixels for one cutout.
+2. **Images without a codec matter as much.** They hold more pixels than Rice at CADC, and everything read from HST,
+   JWST and Euclid. The work is planning the reads and swapping bytes. Float32 and unsigned 16-bit integers cover 80% of
+   it.
+3. **HCOMPRESS, PLIO and GZIP are for masks.** Those of the Legacy Survey use HCOMPRESS, in its lossless form, DES uses
+   PLIO, and Pan-STARRS uses GZIP. All three hold few bytes, but a training sample with masks needs them every time.
+4. **An index pays most for ZTF.** A reader that decodes whole tiles decodes 9.5 million pixels for one cutout.
 
 A reader must survive these, and each was seen in a real file:
 

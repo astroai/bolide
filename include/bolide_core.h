@@ -23,14 +23,16 @@ typedef struct rl_image rl_image;
 const char *rl_error(void);
 
 /* Open an image. This reads the header and the table, and everything else is read when it is first needed. The files
- * must not change while the image is open: many changes would go unnoticed, and give wrong pixels.
+ * must not change while the image is open. Many changes would go unnoticed and give wrong pixels, and when a file is
+ * cut off, the system can end the process, because bolide maps files into memory.
  *
- * hdu       counted from 0, or -1 for the one that the index is about, or for the first image with two axes
+ * hdu       counted from 0, or -1 for the one that the index is about, or for the first image with two axes. More axes
+ *           are no problem when their length is 1
  * index     an index that rl_save_index wrote, or NULL. Then a tile is decoded from its start when it is needed, and
  *           after the second time the index knows it.
  * cell_px   pixels per cell, a multiple of the block size, or 0 for an automatic choice. A saved index has its own.
  * keep      0 to read from the file always. Otherwise the compressed image is read once and kept in memory, as soon as
- *           the requests have read about as much as that.
+ *           the requests have cost about as much as that. When the page cache has the file, it is mapped instead.
  * readers   the number of reads at the same time, for every thread of a request, or 0 to let the time of the last reads
  *           decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage
  * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 4 KB, 32 KB or 256 KB
@@ -80,6 +82,7 @@ const char *rl_built_in_kernels(void);
 /* Use other kernels, or the built-in ones again with NULL. They must stay loaded as long as the image is open. */
 int32_t rl_use_rice_cells(rl_image *image, rl_rice_cells kernel);
 int32_t rl_use_to_float32(rl_image *image, rl_to_float32 kernel);
+int32_t rl_use_hcompress_boxes(rl_image *image, rl_hcompress_boxes kernel);
 
 /* The built-in kernels that run on every processor. */
 int32_t rl_rice_cells_scalar(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px,

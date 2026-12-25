@@ -10,7 +10,8 @@ when both are NaN. So the smallest numbers stay what they are, and minus zero is
 
 ## Operation `rice_cells`
 
-A kernel. It turns compressed bytes into stored integers. The C types are in [`include/bolide.h`](../include/bolide.h).
+A kernel. It turns compressed bytes into stored integers. The C types are in
+[`include/bolide.h`](../include/bolide.h).
 
 A stream is one tile compressed with RICE_1, which some files call RICE_ONE, as section 10.4.1 of the FITS standard 4.0
 defines it: the first pixel raw and big-endian, then blocks of `block` pixels, each with its own field for the number of
@@ -78,8 +79,8 @@ A kernel. It turns stored integers into physical values.
 1. **Every step is a separate float64 operation**, rounded to nearest, in the order written. The result is rounded to
    float32 once. Multiplication and addition are never fused. On four survey images a fused multiply-add changed 14% of
    all pixels, among them every pixel that is exactly zero in one image.
-2. **Missing pixels become NaN**, when `RL_HAS_BLANK` is set and the stored value equals `blank`. This comes before
-   the next rule, when `blank` is `RL_ZERO_CODE`.
+2. **Missing pixels become NaN**, when `RL_HAS_BLANK` is set and the stored value equals `blank`. This comes before the
+   next rule, when `blank` is `RL_ZERO_CODE`.
 3. **`RL_EXACT_ZERO`** makes the stored value `RL_ZERO_CODE` exactly 0. This is how SUBTRACTIVE_DITHER_2 keeps zeros.
 4. `in` and `out` never overlap. They and `dither` are aligned to 4 bytes, and each may start at another distance from a
    multiple of 64. `n` can be any number from 0 up.
@@ -102,9 +103,9 @@ inside the image.
 1. **Values equal CFITSIO's** for `TFLOAT`, with NaN for missing pixels, for every codec that it reads and for images
    without compression. Rule 6 lists the exceptions.
 2. **A keyword that is absent takes the default of the FITS standard.** `BYTEPIX` is 4 and `BLOCKSIZE` is 32.
-3. **Damage raises an exception, or returns.** It never crashes, hangs, or touches memory it does not own. This holds for
-   the reference too. CFITSIO 4.6 crashes on some damaged files, so its pixels are the answers, but as an engine it is
-   rejected.
+3. **Damage raises an exception, or returns.** It never crashes, hangs, or touches memory it does not own. This holds
+   for the reference too. CFITSIO 4.6 crashes on some damaged files, so its pixels are the answers, but as an engine it
+   is rejected.
 4. **Preparation is declared.** The sidecar holds at most a tenth of the bytes of the file. The time of `open` counts,
    both for a request of a thousand cutouts and for one of ten. After `open`, the memory of the process has grown by at
    most the size of the file plus 64 MB, which is there for libraries and tables. Decoding a whole image in advance
@@ -114,8 +115,9 @@ inside the image.
    - Floats that are stored as floats keep their value: infinite ones, the smallest ones and minus zero too. When
      CFITSIO looks for missing pixels, it takes infinite ones for missing and the other two for 0.
    - A float64 beyond the range of float32 becomes infinite. CFITSIO reports an error.
-   - `BSCALE` and `BZERO` apply to all tiles. CFITSIO forgets them for tiles in the columns `GZIP_COMPRESSED_DATA` and
-     `UNCOMPRESSED_DATA`.
+   - `BSCALE` and `BZERO` apply once to all tiles. CFITSIO forgets them for tiles in the columns `GZIP_COMPRESSED_DATA`
+     and `UNCOMPRESSED_DATA`. It applies them twice where they undo `ZSCALE` and `ZZERO`, so that both together are 1
+     and 0.
    - 64-bit integers are read from `GZIP_1`, `GZIP_2` and `NOCOMPRESS` tiles too, which CFITSIO 4.6 and 4.8 cannot do.
      An integer that is not scaled is rounded to float32 once, not first to float64.
    - One thing is taken from CFITSIO although the standard does not know it: when `BZERO` is 32768, the integers in

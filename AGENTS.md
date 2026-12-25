@@ -14,7 +14,7 @@ You need Linux, Python 3.11 or later, Rust 1.88 or later, GCC and bubblewrap. In
 
     python3 -m venv .venv && . .venv/bin/activate
     pip install -e '.[gate]' pytest ruff
-    bolide corpus fetch     # 460 MB of real images, which every verdict needs
+    bolide corpus fetch     # 470 MB of real images, which every verdict needs
     bolide machine          # once, in some seconds. Without it, a verdict does not say how far the limit is
 
 After a change in `src/`, or in an engine that `build.rs` lists, run the second line again. The gate judges the core
@@ -22,9 +22,9 @@ that it installed, and not what `cargo build` leaves in `target/`.
 
 ## Write a faster engine
 
-1. **Choose an operation.** `rice_cells` decodes, and `to_float32` converts what was decoded. Both are kernels, each of
-   them one C function. `image_cutouts` is a whole reader. `bolide scoreboard` shows where the most time is left, once
-   your ledger has verdicts.
+1. **Choose an operation.** `rice_cells` and `hcompress_boxes` decode, and `to_float32` converts what was decoded. They
+   are kernels, each of them one C function. `image_cutouts` is a whole reader. `bolide scoreboard` shows where the
+   most time is left, once your ledger has verdicts.
 2. **Copy the engine that comes closest**, for example `engines/to_float32/avx512`, and give the copy a `name` of its
    own in `engine.toml`.
 3. **Make it fast.** A small program of your own that calls your library and the old one in turns answers in seconds.
@@ -53,8 +53,8 @@ which GCC has it. `engines/to_float32/zig` shows how.
 1. **Correct first, then simple, then fast.** An answer that differs in one bit is wrong. Between two correct solutions
    within 5% of each other, the shorter one wins.
 2. **Only the gate says that an engine is good.** Do not quote a speed that the gate did not measure.
-3. **Never touch the gate, the probes or the ledger in the same change as an engine.** After a change to the gate or
-   the probes, run `bolide ledger replay`, which judges every engine again and lists the verdicts that differ.
+3. **Never touch the gate, the probes or the ledger in the same change as an engine.** After a change to the gate or the
+   probes, run `bolide ledger replay`, which judges every engine again and lists the verdicts that differ.
 4. **Say why in comments, not what.** Name things so that the code reads like the contract. No dead code, no options
    that nothing uses, no log of past attempts.
 5. **Files from archives are untrusted input.** Check every offset and length before use. In Rust, `unsafe` lives only

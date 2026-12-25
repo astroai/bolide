@@ -44,11 +44,12 @@ corners = np.stack([rows, columns], axis=1) - 32
 inside = ((corners >= 0) & (corners <= np.array(image.shape) - 64)).all(axis=1)
 ```
 
-**Ask for many cutouts in one call.** Each one then takes about a third of the time or less.
+**Ask for many cutouts in one call.** Each one then takes about half the time.
 
 **Save an index** when you will read many cutouts from a file again. It has at most a tenth of the size of the
-compressed image, and lets the first cutout from a tile start in the middle of it. For a single cutout it gains nothing,
-because it has to be read as well. Without one, bolide builds the index in memory while you read.
+compressed image, and lets the first cutout from a tile start in the middle of it. Without one, bolide builds the
+index in memory while you read. For a single cutout from a cold file a saved index gains little, because it has to be
+read as well, unless the tiles are very large.
 
 ```python
 image.save_index("stk-r.index")
@@ -79,42 +80,47 @@ loader = torch.utils.data.DataLoader(data, batch_size=256, shuffle=True, num_wor
 
 ## How fast it is
 
-Microseconds for a cutout of 64 x 64 pixels at a random position, from images that are open and in the page cache:
+Microseconds for a cutout of 64 x 64 pixels at a random place, from images that are open and in the page cache:
 
-| | Pan-STARRS | MegaCam | Legacy Survey | DES |
-| --- | --- | --- | --- | --- |
-| bolide, 2,000 in a call | 11 | 6 | 8 | 10 |
-| bolide, one in a call | 31 | 22 | 30 | 57 |
-| torchfits 1.4.1 | 1,750 | 520 | 100 | 2,800 |
-| astropy, `section` | 4,700 | 2,300 | 510 | 6,950 |
-| fitsio 1.4.2 (CFITSIO) | 6,800 | 2,000 | 400 | 10,700 |
+| | Pan-STARRS | MegaCam | Legacy Survey | DES | ZTF | mask | not compressed |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| bolide, 2,000 in a call | 8 | 5 | 8 | 10 | 10 | 4 | 6 |
+| bolide, one in a call | 17 | 14 | 17 | 18 | 17 | 9 | 11 |
+| torchfits 1.4.1 | 1,720 | 510 | 95 | 2,770 | 9,100 | 117 | 8 |
+| rustfits 0.2.0 | 25 | 16 | 71 | 2,810 | 92,800 | 52 | 45 |
+| astropy 8.0.3, `section` | 4,510 | 2,210 | 490 | 6,830 | 143,000 | 416 | 400 |
+| fitsio 1.4.2 (CFITSIO) | 6,180 | 1,960 | 400 | 10,600 | 9,010 | 523 | 119 |
 
-These are medians on one thread of an Intel Xeon with AVX-512, which had other work to do, and bolide had a saved
-index. The images are compressed with RICE_1, in tiles of one row or, for the Legacy Survey, of 100 x 100 pixels.
+These are medians on one thread of an Intel Xeon with AVX-512. The first five images are compressed with RICE_1, in
+tiles of one row, of 100 x 100 pixels (Legacy Survey), or in a single one (ZTF). The mask is one of the Legacy Survey,
+in HCOMPRESS_1, and the last image has the pixels of the DES one as float32. rustfits keeps tiles that it has decoded,
+up to the size of the file. `benchmarks/times.py` makes such tables on any machine.
 
-The gate described below times whole visits, with `open`, to copies of 15 compressed images, among them small masks, for
-10 and for 1,000 cutouts. There bolide was 5.0 times as fast as torchfits (95% range 4.6 to 5.3).
+What to expect elsewhere:
 
-The gain depends on what you do:
+- **One cutout from a file that is not open** takes 0.05 to 0.7 ms with a saved index, and torchfits needs 0.04 to 72
+  ms. From a cold disk these are 0.3 to 1.4 ms and 0.6 to 71 ms.
+- **100 cutouts from a file on a cold disk** take 1 to 50 ms, and torchfits needs 16 to 980 ms.
+- **On storage that is shared over a network**, nearly all of the time is waiting. bolide notices this and reads up to
+  64 ranges at once. On `/arc` at CANFAR it opened a file and read 65 cutouts in 70 to 340 ms, and torchfits in 260 to
+  1,490 ms.
+- **Whole images** take torchfits 2 to 6 times as long, and fitsio 4 to 19 times.
+- **Without compression**, torchfits is as fast when the page cache has the file. From a cold disk it takes about three
+  times as long.
 
-- **One cutout from a file that is not open yet** takes 0.1 to 1 ms from the page cache. From a cold disk it takes 0.4
-  to 1.3 ms without an index, and up to 2 ms with one. torchfits needs 0.5 to 3.2 ms and 0.6 to 4.2 ms.
-- **100 cutouts from a file on a cold disk** take 7 to 60 ms with a saved index, and 7 to 83 ms without. torchfits needs
-  45 to 580 ms.
-- **Whole images** of the table take torchfits 2.3 to 2.8 times as long, and fitsio 8 to 10 times.
-- **Other compression** has no states inside a tile to start from. HCOMPRESS_1 with tiles of 100 x 100 pixels took 21 to
-  37 µs, and torchfits 225 µs.
-- **Images without compression gain nothing.** torchfits and astropy map the file into memory and need 13 µs for a
-  cutout, where bolide needs 44 µs. Whole images take bolide 1.7 times as long as torchfits.
+The gate described below times whole visits, with `open`, to copies of 15 compressed images, among them small masks, and
+to two without compression, for 10 and for 1,000 cutouts. There bolide was GAIN times as fast as torchfits (95% range
+RANGE).
 
 ## When to use something else
 
 - **To write files, or to read tables, cubes and headers:** astropy, or fitsio, which wraps CFITSIO.
-- **For images without compression, tables as tensors, or data on a GPU:** torchfits.
+- **For tables as tensors, or data on a GPU:** torchfits.
 - **For exact integers above 16,777,216, or float64:** any other reader, because bolide returns float32.
 
-bolide reads images with two axes, plain or compressed as tiles with RICE_1, GZIP_1, GZIP_2, HCOMPRESS_1 or PLIO_1. A
-file that gzip has packed as a whole (`.fits.gz`) has to be unpacked first, and a URL has to be downloaded.
+bolide reads images with two axes, plain or compressed as tiles with RICE_1, GZIP_1, GZIP_2, HCOMPRESS_1 or PLIO_1.
+More axes are no problem when their length is 1, as in images from radio telescopes. A file that gzip has packed as a
+whole (`.fits.gz`) has to be unpacked first, and a URL has to be downloaded.
 
 ## How it stays correct
 

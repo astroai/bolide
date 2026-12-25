@@ -10,7 +10,10 @@ python/bolide/
   probes.py                makes problems from real files, from synthetic files, and damaged ones
   sandbox.py               runs a program that can reach nothing but its inputs
   worker.py, harness.c     what runs inside the sandbox and calls the engine
-  gate.py                  poses the problems, measures the time, gives the verdict
+  gate.py                  the rules: what an engine has to go through, and when it wins a race
+  engines.py               reads the folder of an engine, and builds it
+  sessions.py              a program that runs an engine in the sandbox, and answers questions
+  problems.py              makes the questions of a race, and keeps problems that engines failed at
   ledger.py                keeps every verdict in a chain, and derives the registry and the scoreboard
   machine.py, machine.c    measures the machine: memory, storage, network, processor
   machine.x86_64           machine.c compiled, for machines without a compiler
@@ -20,6 +23,7 @@ engines/<operation>/<name> engines, each with an engine.toml
 build.rs                   compiles the fastest accepted engines into the core
 planted/<name>             engines with a known bug, which the gate must reject
 gpu/                       the same cells on a GPU
+benchmarks/times.py        times bolide and other readers in many situations, for the tables in these pages
 census/                    which codecs the public archives use
 ledger/                    the verdicts, the engines they were about, the problems that failed, and machine profiles
 ```
@@ -45,25 +49,25 @@ module = "engine.py"
 packages = ["fitsio"]             # Python packages that the module imports
 ```
 
-`{include}` is the folder of `bolide.h`, and `{out}` the library to write. `checked` builds the same code with a memory
-checker, `-fsanitize=address`, and every kernel needs it.
+`{include}` is the folder of `bolide.h`, and `{out}` the library to write. `checked` builds the same code with a
+memory checker, `-fsanitize=address`, and every kernel needs it.
 
 A folder can hold several versions of one kernel, which differ in their compiler flags. Each has a `.toml` file of its
 own, and `bolide gate engines/hcompress_boxes/planes/avx2.toml` judges that one. The name of the folder alone means
 its `engine.toml`.
 
-**What ships.** `build.rs` lists the accepted engines that are compiled into the library, with the flags of their `build`
-command. `open` takes the fastest ones that the processor can run, and scalar ones where there are none.
+**What ships.** `build.rs` lists the accepted engines that are compiled into the library, with the flags of their
+`build` command. `open` takes the fastest ones that the processor can run, and scalar ones where there are none.
 
-A folder holds text files only, at most 1 MB in all. A reader imports its packages at the top of its module, because
-the memory that they take is free only until the first `open`.
+A folder holds text files only, at most 1 MB in all. A reader imports its packages at the top of its module, because the
+memory that they take is free only until the first `open`.
 
 ## Python interfaces
 
 ```python
 import bolide
 
-image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers=1, gap=65536)
+image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None)
 image.shape, image.tile, image.bytepix, image.block             # (height, width), (height, width), 1|2|4, 16|32
 image.cutouts(corners, height, width, out=None, threads=1)      # float32 [n, height, width]
 image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
@@ -86,7 +90,7 @@ probes.ENOUGH[name]                                             # a draw of so m
 from bolide import gate, ledger, limits, machine
 profile = machine.measure(storage=None)                         # dict, which `bolide machine` saves in the ledger
 limit = limits.of_problems(profile, ledger.registry())          # function of a kind and a batch, in seconds or None
-verdict = gate.judge(folder, seed=None, limit=limit, against=None)  # builds, probes, damages, times, audits
+verdict = gate.judge(engine, seed=None, limit=limit, against=None)  # a folder, a .toml, or verdict["engine"]
 ledger.append(verdict)
 ledger.best(operation, machine)                                 # the accepted engine that is fastest there
 ```
@@ -97,10 +101,18 @@ ledger, so a verdict can be repeated but not foreseen.
 A label says in words what is special about a problem. For a real file it starts with its name and HDU, as in
 `PS1 HDU 1: ...`, because the gate times engines on copies of these files.
 
-`open` reads the header and the table, and nothing else. Without a saved index, a tile is decoded from its start until
-its second visit, and from then on the index has its states. Requests read the ranges that they need, `readers` of them
-at the same time, and ranges closer than `gap` bytes as one. When all these reads together would have cost as much as
-reading the whole image, it is read once and stays in memory, unless `keep` is false. [index-format.md](index-format.md)
-has the details and the times.
+`open` reads the header and the table, and hardly anything else. Without a saved index, a tile is decoded from its start
+until its second visit, and from then on the index has its states. [index-format.md](index-format.md) has the details
+and the times.
+
+**How requests read.** A request reads the ranges that it needs, `readers` of them at the same time, and ranges closer
+than `gap` bytes as one. When the caller gives no numbers, the average time of the last reads decides whether the file
+comes from the page cache, from a disk or from shared storage, and each of them has numbers of its own.
+
+**When an image stays in memory.** bolide adds up what the reads of an image have cost. When this reaches the cost of
+reading all of it, it is read once and kept, unless `keep` is false. So a visit never costs more than about twice as
+much as the best plan. An image in the page cache is mapped instead of read, already at an eighth of that cost, and
+takes no memory of its own. When a program makes such a file shorter meanwhile, the next access ends the process, as
+with every mapped file.
 
 The command line ends with 0 for yes, 1 for no, and 2 when there is no answer.

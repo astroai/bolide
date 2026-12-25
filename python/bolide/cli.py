@@ -3,6 +3,7 @@
 import argparse
 import functools
 import json
+import os
 import re
 import sys
 import traceback
@@ -121,14 +122,16 @@ def _show(options):
 
     entries = ledger.entries()
     if options.line is None:
-        for entry in entries:
-            says = " / ".join(entry["verdict"].splitlines())  # an engine must not write lines of its own here
-            print(f"{entry['n']:5} {entry['time']} {(entry['engine'] or {}).get('name', '?'):24} {says}")
+        _print(
+            f"{entry['n']:5} {entry['time']} {(entry['engine'] or {}).get('name', '?'):24} "
+            + " / ".join(entry["verdict"].splitlines())  # an engine must not write lines of its own here
+            for entry in entries
+        )
         return 0
     if not 1 <= options.line <= len(entries):
         print(f"there are {len(entries)} verdicts", file=sys.stderr)
         return 2
-    print(json.dumps(entries[options.line - 1], indent=1))
+    _print([json.dumps(entries[options.line - 1], indent=1)])
     return 0
 
 
@@ -148,13 +151,22 @@ def _replay(options):
 def _scoreboard(options):
     from bolide import ledger
 
-    print(f"{'score':>6} {'time':>22}  {'operation':15} {'engine':24} what")
+    lines = [f"{'score':>6} {'time':>22}  {'operation':15} {'engine':24} what"]
     for row in ledger.scoreboard():
         times, unit = UNITS[row["unit"]]
         score = "?" if row["score"] is None else f"{row['score']:.2f}"
-        what = f"{row['kind']} on {row['machine']}"
-        print(f"{score:>6} {row['seconds'] * times:8.3g} {unit:13}  {row['operation']:15} {row['engine']:24} {what}")
+        time = f"{row['seconds'] * times:8.3g} {unit:13}"
+        lines.append(f"{score:>6} {time}  {row['operation']:15} {row['engine']:24} {row['kind']} on {row['machine']}")
+    _print(lines)
     return 0
+
+
+def _print(lines):
+    """Print lines until nobody reads on, as in `bolide scoreboard | head`."""
+    try:
+        print(*lines, sep="\n", flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # Python writes the rest when it ends
 
 
 if __name__ == "__main__":

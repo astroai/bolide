@@ -1279,8 +1279,8 @@ def _made_file(case):
 
 
 def _survey_images():
-    """(file, HDU) of every image in the corpus. Of files that are alike, only the first."""
-    images = [f for f in corpus.files() if not f.table and not f.like]
+    """(file, HDU) of every image in the corpus that is not slow. Of files that are alike, only the first."""
+    images = [f for f in corpus.files() if not (f.table or f.like or f.slow)]
     missing = [f.name for f in images if not f.is_here]
     if missing:
         raise FileNotFoundError(f"probes need {', '.join(missing)}: run `bolide corpus fetch`")

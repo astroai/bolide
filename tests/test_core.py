@@ -26,6 +26,7 @@ SURVEYS = {
     "cfht": ("cfht/806045p.part.fits.fz", 3),
     "ls10": ("ls10/image-r.fits.fz", 1),
     "des": ("des/r.fits.fz", 1),
+    "ztf": ("ztf/difference.fits.fz", 1),
 }
 
 
@@ -555,6 +556,11 @@ def test_other_kernels(path, tmp_path):
             for (int64_t i = 0; i < n; i++) out[i] = 1;
             return 0;
         }
+        int32_t two(const rl_box *boxes, int64_t n, int32_t flags, uint8_t *is_damaged) {
+            is_damaged[0] = 0;
+            for (int32_t i = 0; i < boxes->height * boxes->width; i++) boxes->out[i] = 2;
+            return 0;
+        }
     """)
     library, include = tmp_path / "kernels.so", Path(__file__).parents[1] / "include"
     command = ["cc", "-shared", "-fPIC", f"-I{include}", "-o", library, tmp_path / "kernels.c", core.library()._name]
@@ -574,3 +580,10 @@ def test_other_kernels(path, tmp_path):
     image.use("rice_cells", library, "good")
     image.use("to_float32", library, "one")
     assert (image.cutouts([[10, 100]], 64, 64) == 1).all()
+
+    fitsio.write(tmp_path / "mask.fits", np.zeros((50, 60), "i2"), compress="HCOMPRESS", tile_dims=(50, 60))
+    mask = bolide.open(tmp_path / "mask.fits")
+    mask.use("hcompress_boxes", library, "two")
+    assert (mask.cutouts([[10, 20]], 30, 40) == 2).all()
+    with pytest.raises(ValueError, match="one of rice_cells, to_float32, hcompress_boxes"):
+        mask.use("image_cutouts", library, "two")

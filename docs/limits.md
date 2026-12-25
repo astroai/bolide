@@ -24,7 +24,7 @@ less than one round trip.
 **Decode rates must be measured with the output in the cache.** The spike, a prototype that came before bolide, once
 included a copy to main memory in this rate. Its limit came out too slow, and an engine reached 1.2 times the limit.
 
-## This machine
+## The machine of the examples
 
 A virtual machine with 4 CPUs of an Intel Xeon with AVX-512 and an ext4 disk, shared with other work:
 
@@ -80,10 +80,46 @@ plans: small ranges at once, and one long range.
 The spike chose well for the way it reads. It goes through the page cache, where a long read takes twice as long: 0.53
 instead of 0.23 ms for 768 KB in the profile. With `O_DIRECT` the long read would win for Pan-STARRS and DES.
 
+## A CANFAR session
+
+A session with 4 CPUs of an Intel Xeon Platinum 8568Y+, on 25 December 2026. `/arc` is storage that all sessions share
+over the network, and `/scratch` a disk of the computer on which the session runs. The files had just been written, so
+the servers of `/arc` could still have them in memory.
+
+| Random reads past the page cache | 1 in flight | 16 in flight | 128 in flight |
+| --- | --- | --- | --- |
+| `/arc`, 4 KB | 31 ms, 0.1 MB/s | 18 ms, 3 MB/s | 3 ms, 38 MB/s |
+| `/arc`, 256 KB | 41 ms, 8 MB/s | 42 ms, 121 MB/s | 40 ms, 1.0 GB/s |
+| `/arc`, 4 MB | 69 ms, 59 MB/s | 70 ms, 904 MB/s | 159 ms, 1.7 GB/s |
+| `/scratch`, 4 KB | 69 µs, 56 MB/s | 73 µs, 855 MB/s | 114 µs, 4.3 GB/s |
+| `/scratch`, 256 KB | 411 µs, 657 MB/s | 821 µs, 5.0 GB/s | 5.4 ms, 7.0 GB/s |
+| `/scratch`, 4 MB | 1.0 ms, 4.0 GB/s | 9.4 ms, 8.2 GB/s | 74 ms, 6.2 GB/s |
+
+On `/arc` nearly all of the time is waiting. A read of 256 KB hardly takes longer than one of 4 KB, and 128 reads take
+no longer than one. So the planner starts 64 of them at once there, and reads through gaps of up to 256 KB. With 16 or
+128 reads, or gaps of 64 KB or 1 MB, the times below stayed the same within the noise of 30%.
+
+They are for cutouts of 64 x 64 pixels from files that this computer had not read before, and medians of 6 copies:
+
+| `open` and 65 cutouts in two calls, on `/arc`, ms | Pan-STARRS | MegaCam | Legacy Survey | DES |
+| --- | --- | --- | --- | --- |
+| bolide | 234 | 108 | 68 | 339 |
+| bolide, saved index | 219 | 85 | 84 | 353 |
+| torchfits 1.4.1 | 890 | 274 | 258 | 1,493 |
+
+| One cutout from each of 256 files of the Legacy Survey, on `/arc`, files/s | 16 at once | 128 at once |
+| --- | --- | --- |
+| bolide | 122 | 289 |
+| bolide, saved index | 84 | 351 |
+| torchfits 1.4.1 | 118 | 110 |
+
+Another run gave rates that differ by up to 25%. An index does not pay for a single cutout on such storage, because it
+is one more file to open.
+
 ## What can make a limit wrong
 
-- **A noisy neighbour.** On this machine the same measurement differs by up to a factor of 2 between runs. Rates are
-  medians of several turns in the profile, and a limit uses the best turn.
+- **A noisy neighbour.** On the machine of the examples, the same measurement differs by up to a factor of 2 between
+  runs. Rates are medians of several turns in the profile, and a limit uses the best turn.
 - **Data that are not cold.** Every profile says how cold its data were and how it knows. It cannot see into the memory
   of a storage server. A second read of the same ranges shows whether such a memory exists.
 - **A better plan.** A limit belongs to a plan. Reading or decoding less is always allowed, and gives a new limit.

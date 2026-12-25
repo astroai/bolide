@@ -36,6 +36,7 @@ class File:
     link: str | None = None
     whole: int | None = None
     like: str | None = None
+    slow: bool = False
     table: bool = False
 
     @property
