@@ -10,7 +10,7 @@ use crate::compressed::{Encoding, Request};
 use crate::errors::{Done, Fail, fail, push};
 use crate::header::{Header, matches};
 use crate::status;
-use crate::storage::Storage;
+use crate::storage::{Pieces, Storage};
 use crate::structure::{
     self, ASCII_TBL, BINARY_TBL, CARD, Cards, Column, DATA_UNDEFINED, Hdu, IMAGE_HDU, Layout, RECORD, whole_records,
 };
@@ -774,17 +774,16 @@ impl File {
         self.storage.write(at, bytes).map_err(|_| self.unwritable())
     }
 
-    /// Write many bytes, of which `make` makes one piece after the other. It gets the distance of a piece from `at`, and
-    /// runs on up to `threads` threads.
+    /// Write many bytes, of which `make` makes one piece after the other, as [`Storage::write_pieces`] says.
     pub fn put_pieces(
         &mut self,
         at: u64,
         length: usize,
-        threads: usize,
+        pieces: Pieces,
         make: impl Fn(usize, &mut [u8]) + Sync,
     ) -> Done {
         self.begin_write(at, length)?;
-        let done = self.storage.write_pieces(at, length, threads, make);
+        let done = self.storage.write_pieces(at, length, pieces, make);
         done.map_err(|_| self.unwritable())
     }
 

@@ -11,6 +11,7 @@ use crate::file::File;
 use crate::formats::TBYTE;
 use crate::numbers::{self, Meaning, Number};
 use crate::status;
+use crate::storage::Pieces;
 use crate::structure::IMAGE_HDU;
 
 /// What an image says about itself when it is the first HDU.
@@ -192,7 +193,12 @@ pub fn write<T: Pixel>(
         return file.put(at, bytes);
     }
     let overflow = AtomicBool::new(false);
-    file.put_pieces(at, pixels.len() * size, threads, |from, out| {
+    let pieces = Pieces {
+        unit: size,
+        keeps: false,
+        threads,
+    };
+    file.put_pieces(at, pixels.len() * size, pieces, |from, out| {
         let part = &pixels[from / size..][..out.len() / size];
         let any = numbers::write(code, part, meaning, out, size).unwrap_or_default();
         overflow.fetch_or(any, Relaxed);

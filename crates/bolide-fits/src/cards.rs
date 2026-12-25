@@ -23,7 +23,7 @@ pub enum Value<'a> {
     Logical(bool),
     Integer(i64),
     /// An integer with more than 64 bits.
-    Large(&'a str),
+    Large(Cow<'a, str>),
     Real(f64),
     Complex(f64, f64),
     Text(Cow<'a, str>),
@@ -387,7 +387,7 @@ fn number(text: &str) -> Option<Value<'_>> {
     }
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
-        return Some(text.parse().map_or(Value::Large(text), Value::Integer));
+        return Some(text.parse().map_or(Value::Large(text.into()), Value::Integer));
     }
     real(text).map(Value::Real)
 }
@@ -418,7 +418,7 @@ mod tests {
         let text: String = cards.iter().map(|card| format!("{card:80}")).collect();
         let own = |value| match value {
             Value::Text(text) => Value::Text(Cow::Owned(String::from(text))),
-            Value::Large(_) => Value::Large("large"),
+            Value::Large(_) => Value::Large("large".into()),
             Value::Nothing => Value::Nothing,
             Value::Logical(value) => Value::Logical(value),
             Value::Integer(value) => Value::Integer(value),
@@ -440,7 +440,7 @@ mod tests {
         let text = |text: &str| Value::Text(text.to_owned().into());
         assert_eq!(value("17 / days"), Value::Integer(17));
         assert_eq!(value("-9223372036854775808"), Value::Integer(i64::MIN));
-        assert_eq!(value("9223372036854775808"), Value::Large("large"));
+        assert_eq!(value("9223372036854775808"), Value::Large("large".into()));
         assert_eq!(value("1D5"), Value::Real(1e5));
         assert_eq!(value("+.5d-1"), Value::Real(0.05));
         assert_eq!(value("5 junk"), text("5 junk"));

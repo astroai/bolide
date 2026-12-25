@@ -34,6 +34,14 @@ const BYTES_PER_THREAD: usize = 1 << 22;
 /// read of 256 KB takes hardly longer than one of a byte.
 const SOURCES: [(u128, u128, usize); 3] = [(25, 1, 1 << 12), (1000, 10, 1 << 15), (u128::MAX / 1000, 0, 1 << 18)];
 
+/// How [`Storage::write_pieces`] takes bytes to pieces.
+#[derive(Clone, Copy, Debug)]
+pub struct Pieces {
+    pub unit: usize,
+    pub keeps: bool,
+    pub threads: usize,
+}
+
 pub struct Storage {
     /// Whether these bytes are the only ones: a copy of a section, and not a file that is packed.
     pub is_scratch: bool,
@@ -306,47 +314,65 @@ impl Storage {
     }
 
     /// Write many bytes, of which `make` makes one piece after the other. It gets the distance of a piece from `at`, and
-    /// runs on up to `threads` threads. When that fails, the file does not get longer.
+    /// runs on up to `threads` threads. A piece is a multiple of `unit` long, except for the last one. When `keeps` is
+    /// true, it holds what is there now, and `make` changes only a part of it. After an error, the file does not get
+    /// longer.
     pub fn write_pieces(
         &mut self,
         at: u64,
         length: usize,
-        threads: usize,
+        Pieces { unit, keeps, threads }: Pieces,
         make: impl Fn(usize, &mut [u8]) + Sync,
     ) -> io::Result<()> {
         if length < DIRECT {
             let mut bytes = vec![0; length];
+            if keeps {
+                self.read(at, &mut bytes)?;
+            }
             make(0, &mut bytes);
             return self.write(at, &bytes);
         }
         let Some(end) = at.checked_add(length as u64) else {
             return Err(ErrorKind::FileTooLarge.into());
         };
+        if keeps && end > self.size {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
         self.fill(end)?;
         self.leave(at, end)?;
         let threads = threads.clamp(1, length / BYTES_PER_THREAD + 1);
+        let piece = (PIECE / unit.max(1)).max(1).saturating_mul(unit.max(1)).min(length);
         match &mut self.place {
             Place::Memory(all) => {
-                let pieces = all[at as usize..end as usize].chunks_mut(PIECE).enumerate().collect();
-                let _ = in_parallel(threads, pieces, |(i, piece)| {
-                    make(i * PIECE, piece);
+                let pieces = all[at as usize..end as usize].chunks_mut(piece).enumerate().collect();
+                let _ = in_parallel(threads, pieces, |(i, bytes)| {
+                    make(i * piece, bytes);
                     Ok(())
                 });
             }
             Place::Disk(file) => {
+                // What was never written is zero, and the file may end before it.
+                let stored = self.stored;
                 let next = AtomicUsize::new(0);
-                let done = in_parallel(threads, vec![(); threads], |()| {
-                    let mut room = vec![0; PIECE.min(length)];
-                    loop {
-                        let from = next.fetch_add(PIECE, Relaxed);
-                        if from >= length {
-                            return Ok(());
-                        }
-                        let piece = &mut room[..PIECE.min(length - from)];
-                        make(from, piece);
-                        let done = file.write_all_at(piece, at + from as u64);
-                        done.map_err(|error| bolide::Error::File(error.to_string()))?;
+                let work = |room: &mut [u8]| -> io::Result<bool> {
+                    let from = next.fetch_add(piece, Relaxed);
+                    if from >= length {
+                        return Ok(false);
                     }
+                    let (bytes, start) = (&mut room[..piece.min(length - from)], at + from as u64);
+                    if keeps {
+                        let there = stored.saturating_sub(start).min(bytes.len() as u64) as usize;
+                        file.read_exact_at(&mut bytes[..there], start)?;
+                        bytes[there..].fill(0);
+                    }
+                    make(from, bytes);
+                    file.write_all_at(bytes, start)?;
+                    Ok(true)
+                };
+                let done = in_parallel(threads, vec![(); threads], |()| {
+                    let mut room = vec![0; piece];
+                    while work(&mut room).map_err(|error| bolide::Error::File(error.to_string()))? {}
+                    Ok(())
                 });
                 if let Err(error) = done {
                     if end > self.stored {

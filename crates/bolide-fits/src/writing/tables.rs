@@ -1,0 +1,293 @@
+//! New tables.
+
+use bolide_base::{DType, Error, Result};
+use bolide_compat::file::File;
+use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, RECORD};
+use bolide_compat::{formats, heap, tables};
+
+use super::cards::{self, Header, Put, Value, check_text};
+use super::columns::{CREATE, Payload, Target};
+use super::rows::{self, MOST_SHORT, Rows};
+use super::sum::Sum;
+use super::{failed, set_checksums};
+
+/// A column of a new table.
+pub struct New<'a> {
+    pub name: String,
+    pub payload: Payload<'a>,
+    pub schema: Schema,
+}
+
+/// What the caller says about a column. Everything else follows from its values, which are those that the file stores,
+/// whatever `scale` and `zero` say they mean.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Schema {
+    /// TFORM.
+    pub format: Option<String>,
+    pub unit: String,
+    pub null: Option<Null>,
+    pub scale: Option<f64>,
+    pub zero: Option<f64>,
+    /// TDIM.
+    pub dim: String,
+}
+
+/// TNULL, which is a text in an ASCII table.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Null {
+    Number(i64),
+    Text(String),
+}
+
+/// A format of a binary table in its parts, such as `3PJ(5)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Format {
+    pub repeat: usize,
+    pub is_array: bool,
+    /// The letter of the type, in capitals.
+    pub letter: u8,
+}
+
+impl Format {
+    pub fn new(text: &str) -> Result<Format> {
+        let text = text.trim().to_ascii_uppercase();
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        let repeat = match &text[..digits] {
+            "" => 1,
+            digits => digits
+                .parse()
+                .map_err(|_| Error::Internal(format!("TFORM repeat count overflows long: {text}")))?,
+        };
+        let rest = &text.as_bytes()[digits..];
+        let is_array = matches!(rest.first(), Some(b'P' | b'Q'));
+        let letter = rest.get(usize::from(is_array)).copied().unwrap_or_default();
+        // A repeat of 0 is not one that anybody can write.
+        Ok(Format { repeat: repeat.max(1), is_array, letter })
+    }
+}
+
+fn letter(dtype: DType) -> Result<char> {
+    Ok(match dtype {
+        DType::Bool => 'L',
+        // A signed byte is stored with the same bits, and TZERO says how to read them.
+        DType::UInt8 | DType::Int8 => 'B',
+        DType::Int16 => 'I',
+        DType::Int32 => 'J',
+        DType::Int64 => 'K',
+        DType::Float32 => 'E',
+        DType::Float64 => 'D',
+        DType::Complex64 => 'C',
+        DType::Complex128 => 'M',
+        _ => return Err(Error::Internal(format!("Unsupported table dtype: {}", dtype.name()))),
+    })
+}
+
+fn ascii_format(dtype: DType) -> Result<&'static str> {
+    let cannot = |what| Err(Error::Internal(format!("ASCII table writing does not support {what} columns")));
+    Ok(match dtype {
+        DType::UInt8 => "I3",
+        DType::Int8 => "I4",
+        DType::Int16 => "I6",
+        DType::Int32 => "I11",
+        DType::Int64 => "I20",
+        // So many digits give every number back.
+        DType::Float32 => "E16.8",
+        DType::Float64 => "E24.16",
+        DType::Bool => return cannot("logical (bool)"),
+        DType::Complex64 | DType::Complex128 => return cannot("complex"),
+        _ => return Err(Error::Internal(format!("Unsupported table dtype: {}", dtype.name()))),
+    })
+}
+
+impl New<'_> {
+    fn wrong<T>(&self, why: impl std::fmt::Display) -> Result<T> {
+        Err(Error::Argument(format!("Column '{}': {why}", self.name)))
+    }
+
+    fn rows(&self) -> usize {
+        match &self.payload {
+            Payload::Numbers(from) | Payload::Logicals(from, _) => from.shape().first().copied().unwrap_or(1),
+            Payload::Texts(texts) => texts.count(),
+            Payload::Arrays(rows) => rows.len(),
+            Payload::Missing => 0,
+        }
+    }
+
+    /// TFORM for the values, or the one of the caller when they fit it.
+    fn format(&self, is_ascii: bool) -> Result<String> {
+        let wanted = self.schema.format.as_deref();
+        let parts = wanted.map(Format::new).transpose()?;
+        match &self.payload {
+            Payload::Numbers(from) | Payload::Logicals(from, _) => {
+                let (rows, each) = match *from.shape() {
+                    [] => (1, 1),
+                    [rows] => (rows, 1),
+                    [rows, each] => (rows, each),
+                    ref shape => {
+                        let shape: Vec<_> = shape.iter().map(ToString::to_string).collect();
+                        let text = format!("must be 1D or 2D, got {}D (shape {})", shape.len(), shape.join("x"));
+                        return Err(Error::Internal(format!("Column '{}' {text}", self.name)));
+                    }
+                };
+                if each == 0 {
+                    let why = "zero-width vector columns are not supported: drop the column or give it at least one \
+                               element";
+                    let text = format!("has zero elements per row (shape ({rows}, 0)); {why}");
+                    return Err(Error::Argument(format!("Column '{}' {text}", self.name)));
+                }
+                let (Some(wanted), Some(parts)) = (wanted, parts) else {
+                    let dtype = from.dtype();
+                    return if is_ascii {
+                        Ok(ascii_format(dtype)?.into())
+                    } else {
+                        Ok(format!("{each}{}", letter(dtype)?))
+                    };
+                };
+                if !is_ascii && rows > 0 && parts.repeat != each {
+                    return self.wrong(format_args!(
+                        "schema format '{wanted}' has {} elements per row but the data has {each}; pass a (rows, \
+                         repeat) array",
+                        parts.repeat
+                    ));
+                }
+                Ok(wanted.into())
+            }
+            Payload::Texts(texts) => {
+                texts.check()?;
+                Ok(match wanted {
+                    Some(wanted) => wanted.into(),
+                    None if is_ascii => format!("A{}", texts.longest().max(1)),
+                    None => format!("{}A", texts.longest().max(1)),
+                })
+            }
+            Payload::Arrays(rows) => {
+                // An array without numbers says nothing about the others.
+                let mut found = rows.iter().filter(|row| row.count() > 0).map(|row| row.dtype);
+                let dtype = found.next();
+                if found.any(|other| Some(other) != dtype) {
+                    return Err(Error::Internal("VLA column rows must share a single dtype".into()));
+                }
+                match (wanted, dtype.or(rows.first().map(|row| row.dtype))) {
+                    (Some(wanted), _) => Ok(wanted.into()),
+                    (None, Some(dtype)) => Ok(format!("1P{}", letter(dtype)?)),
+                    (None, None) => Err(Error::Argument(format!(
+                        "column '{0}': cannot infer a FITS format from an empty sequence; pass an array or \
+                         schema={{'{0}': {{'format': ...}}}}",
+                        self.name
+                    ))),
+                }
+            }
+            Payload::Missing => Err(Error::Internal(format!("column '{}' has no values", self.name))),
+        }
+    }
+
+    /// Whether descriptors of 8 bytes are too short for one of the arrays, and how many bytes they have together.
+    fn heap(&self, format: &str) -> (bool, u64) {
+        let Payload::Arrays(rows) = &self.payload else { return (false, 0) };
+        let code = formats::binary(format.as_bytes()).map_or(0, |format| -format.code.abs());
+        let bytes = |count: usize| heap::bytes(code, count as i64).unwrap_or(i64::MAX) as u64;
+        let is_long = rows.iter().any(|row| row.count() as u64 > MOST_SHORT);
+        (is_long, rows.iter().map(|row| bytes(row.count())).fold(0, u64::saturating_add))
+    }
+}
+
+/// Add a table to a file.
+pub fn add(
+    file: &mut File,
+    columns: Vec<New<'_>>,
+    header: Header<'_>,
+    is_ascii: bool,
+    has_checksums: bool,
+    threads: usize,
+) -> Result<()> {
+    let Some(rows) = columns.first().map(New::rows) else {
+        return Err(Error::Internal("a table needs at least one column".into()));
+    };
+    let mut table = Vec::new();
+    let (mut is_long, mut bytes) = (false, 0u64);
+    for column in &columns {
+        check_text(&column.name, "table column name")?;
+        check_text(&column.schema.unit, "table column unit")?;
+        if column.rows() != rows {
+            let text = format!("Column row count mismatch: '{}' has {} rows, not {rows}", column.name, column.rows());
+            return Err(Error::Internal(text));
+        }
+        let format = column.format(is_ascii)?;
+        let (has_long, added) = column.heap(&format);
+        (is_long, bytes) = (is_long | has_long, bytes.saturating_add(added));
+        table.push(format);
+    }
+    if is_long || bytes > MOST_SHORT {
+        for (format, column) in table.iter_mut().zip(&columns) {
+            if let Payload::Arrays(_) = column.payload {
+                *format = format.replace(['P', 'p'], "Q");
+            }
+        }
+    }
+    let table: Vec<_> = table
+        .iter()
+        .zip(&columns)
+        .map(|(format, column)| tables::New {
+            name: column.name.as_bytes(),
+            format: format.as_bytes(),
+            unit: column.schema.unit.as_bytes(),
+        })
+        .collect();
+    let cannot = |fail| failed("Failed to create table", fail);
+    let kind = if is_ascii { ASCII_TBL } else { BINARY_TBL };
+    tables::create(file, kind, rows as i64, &table, b"Table").map_err(cannot)?;
+
+    // The header comes before the rows, which would have to move when it gets longer later.
+    cards::put_header(file, Header { cards: &[], ..header })?;
+    for (number, column) in (1..).zip(&columns) {
+        put_schema(file, number, &column.schema)?;
+    }
+    cards::put_all(file, header.cards)?;
+    if has_checksums {
+        file.reserve(2).map_err(cannot)?;
+    }
+    file.define().map_err(cannot)?;
+
+    let mut ready = Vec::new();
+    for (index, column) in columns.into_iter().enumerate().filter(|_| rows > 0) {
+        let target = Target { index, name: &column.name, is_stored: true, what: CREATE };
+        ready.push(target.prepare(file, column.payload, rows)?);
+    }
+    let sum = has_checksums.then(Sum::default);
+    rows::put(file, ready, Rows { first: 0, count: rows, are_new: true }, sum.as_ref(), threads, CREATE)?;
+    let Some(sum) = sum else { return Ok(()) };
+    if is_ascii {
+        // The blanks that fill the last record count too.
+        const FILL: [u8; RECORD as usize] = [b' '; RECORD as usize];
+        let bytes = file.layout.heapstart as usize;
+        sum.add(bytes, &FILL[..bytes.next_multiple_of(FILL.len()) - bytes]);
+    }
+    set_checksums(file, Some(sum.get()))
+}
+
+/// The cards that say what the numbers of a column mean.
+fn put_schema(file: &mut File, number: usize, schema: &Schema) -> Result<()> {
+    let null = schema.null.as_ref().map(|null| match null {
+        &Null::Number(null) => Value::Integer(null),
+        Null::Text(null) => Value::Text(null.into()),
+    });
+    let zero = schema.zero.map(|zero| match zero {
+        // An offset for integers that `i64` does not have, with all its digits.
+        9223372036854775808.0 => Value::Large("9223372036854775808".into()),
+        zero if zero == (zero as i64) as f64 => Value::Integer(zero as i64),
+        zero => Value::Real(zero),
+    });
+    let dim = Some(&schema.dim).filter(|dim| !dim.is_empty());
+    let values = [
+        ("TNULL", null),
+        ("TSCAL", schema.scale.map(Value::Real)),
+        ("TZERO", zero),
+        ("TDIM", dim.map(|dim| Value::Text(dim.into()))),
+    ];
+    for (name, value) in values {
+        if let Some(value) = value {
+            cards::put(file, &format!("{name}{number}"), &value, "", Put::Set)?;
+        }
+    }
+    Ok(())
+}

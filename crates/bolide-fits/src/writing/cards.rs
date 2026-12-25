@@ -1,0 +1,280 @@
+//! Keywords that somebody wants to have in a header.
+
+use bolide_base::{Error, Result};
+use bolide_compat::file::File;
+use bolide_compat::keys;
+use bolide_compat::structure::{ASCII_TBL, IMAGE_HDU};
+use bolide_compat::{cards, errors, formats, status};
+
+use super::failed;
+pub use crate::cards::Value;
+
+/// The longest text that fits into one card.
+const LONGEST: usize = 68;
+
+/// A keyword that is about to be written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub key: String,
+    pub value: Value<'static>,
+    pub comment: String,
+}
+
+impl Entry {
+    /// Or the reason why it cannot be.
+    pub fn new(key: &str, value: Value<'static>, comment: &str) -> Result<Entry> {
+        match &value {
+            Value::Text(text) => check_text(text, "header value")?,
+            Value::Large(digits) if digits.len() > LONGEST => {
+                let text = format!("FITS header integer has too many digits for one card: {key}");
+                return Err(Error::Internal(text));
+            }
+            _ => {}
+        }
+        check_text(comment, "header comment")?;
+        let is_blank = key.bytes().all(|c| c == b' ');
+        Ok(Entry {
+            key: if is_blank { String::new() } else { clean_key(key)? },
+            value,
+            comment: comment.into(),
+        })
+    }
+}
+
+/// FITS has nothing but printable ASCII. What else is in a text is refused, because without it, it would be another
+/// text.
+pub fn check_text(text: &str, what: &str) -> Result<()> {
+    match text.bytes().position(|c| !(b' '..=b'~').contains(&c)) {
+        None => Ok(()),
+        Some(index) => Err(Error::Argument(format!(
+            "{what} must contain only printable ASCII characters (32..126); unexpected byte {} at index {index}",
+            text.as_bytes()[index]
+        ))),
+    }
+}
+
+/// A keyword without the blanks around it and without HIERARCH, in capitals.
+pub fn clean_key(key: &str) -> Result<String> {
+    check_text(key, "FITS keyword")?;
+    let clean = key.trim_matches(' ').to_ascii_uppercase();
+    let clean = match clean.strip_prefix("HIERARCH ") {
+        Some(rest) => rest.trim_start_matches(' ').to_owned(),
+        None => clean,
+    };
+    if clean.is_empty() {
+        return Err(Error::Argument(format!("FITS keyword '{key}' is empty")));
+    }
+    let takes_blanks = clean.len() > 8 || clean.contains(' ');
+    let is_fine = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c) || (takes_blanks && c == ' ');
+    match clean.chars().find(|&c| !is_fine(c)) {
+        None => Ok(clean),
+        Some(wrong) => Err(Error::Argument(format!(
+            "invalid FITS keyword '{key}': character '{wrong}' is not allowed; a keyword uses only letters, digits, '-', \
+             '_' and '.' (a HIERARCH or longer-than-8 keyword may also contain spaces)"
+        ))),
+    }
+}
+
+/// The number in a keyword such as TFORM12. A longer one is no keyword of a column.
+pub fn number_in(key: &str, name: &str) -> Option<usize> {
+    let digits = key.strip_prefix(name)?;
+    let is_number = !digits.is_empty() && key.len() <= 8 && digits.bytes().all(|c| c.is_ascii_digit());
+    is_number.then(|| digits.parse().ok()).flatten().filter(|&number| number > 0)
+}
+
+/// Whether a keyword follows from the data. Another value for it would say that they are something else.
+pub fn is_structural(key: &str) -> bool {
+    const NAMES: [&str; 12] = [
+        "END", "SIMPLE", "XTENSION", "BITPIX", "NAXIS", "EXTEND", "PCOUNT", "GCOUNT", "TFIELDS", "THEAP", "DATASUM",
+        "CHECKSUM",
+    ];
+    NAMES.contains(&key) || has_number(key, "NAXIS")
+}
+
+fn has_number(key: &str, name: &str) -> bool {
+    let digits = key.strip_prefix(name).unwrap_or_default();
+    !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Whether a compressed image has its own value for a keyword.
+pub fn is_of_compression(key: &str) -> bool {
+    const NAMES: [&str; 10] = [
+        "ZIMAGE", "ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZPCOUNT", "ZGCOUNT", "ZHECKSUM", "ZDATASUM", "ZQUANTIZ",
+        "ZDITHER0",
+    ];
+    NAMES.contains(&key) || ["ZNAXIS", "ZTILE", "ZNAME", "ZVAL"].iter().any(|name| has_number(key, name))
+}
+
+/// How a keyword gets into a header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// In the place of the first one with this name.
+    Set,
+    /// Behind the last card.
+    Add,
+}
+
+/// Give a keyword a value.
+pub fn put(file: &mut File, key: &str, value: &Value<'_>, comment: &str, how: Put) -> Result<()> {
+    let comment = Some(comment.as_bytes()).filter(|comment| !comment.is_empty());
+    let name = key.as_bytes();
+    let simple = match value {
+        Value::Nothing => keys::Value::Undefined,
+        &Value::Logical(is_true) => keys::Value::Logical(is_true),
+        &Value::Integer(number) => keys::Value::Integer(number),
+        &Value::Real(number) => keys::Value::Real(number, digits_of(&[number])),
+        &Value::Complex(real, imaginary) => keys::Value::Complex([real, imaginary], digits_of(&[real, imaginary])),
+        Value::Text(text) if text.len() <= LONGEST => keys::Value::Text(text.as_bytes()),
+        Value::Text(text) => {
+            let done = match how {
+                Put::Set => file.set_text(name, text.as_bytes(), comment),
+                Put::Add => file.add_text(name, text.as_bytes(), comment),
+            };
+            return done.map_err(|fail| cannot_put(key, fail)).and_then(|()| announce_long_texts(file));
+        }
+        Value::Large(digits) => {
+            let card = cards::make(name, digits.as_bytes(), comment.unwrap_or_default());
+            let done = card.and_then(|card| match how {
+                Put::Set => file.set_card(name, &card),
+                Put::Add => file.append(&card),
+            });
+            return done.map_err(|fail| cannot_put(key, fail));
+        }
+    };
+    let done = match how {
+        Put::Set => file.set_key(name, simple, comment),
+        Put::Add => file.add_key(name, simple, comment),
+    };
+    done.map_err(|fail| cannot_put(key, fail))
+}
+
+fn cannot_put(key: &str, fail: errors::Fail) -> Error {
+    failed(format_args!("Failed to write FITS header keyword: {key}"), fail)
+}
+
+/// A header with a text that goes on in the next card says so, once.
+fn announce_long_texts(file: &mut File) -> Result<()> {
+    if file.find("LONGSTRN", 0).is_some() {
+        return Ok(());
+    }
+    let comment = "The HEASARC Long String Convention may be used.";
+    put(file, "LONGSTRN", &Value::Text("OGIP 1.0".into()), comment, Put::Set)
+}
+
+/// The digits that give a number back, as [`keys::Value`] wants them. Most numbers need no more than 15.
+fn digits_of(numbers: &[f64]) -> i32 {
+    let is_exact = |&number: &f64| {
+        let mut text = String::new();
+        cards::printf(&mut text, number, b'G', 15);
+        text.parse() == Ok(number)
+    };
+    if numbers.iter().all(is_exact) { -15 } else { -17 }
+}
+
+/// What the caller wants to have in the header of a new HDU.
+#[derive(Clone, Copy, Default)]
+pub struct Header<'a> {
+    /// Keywords with values. What follows from the data stays as it is.
+    pub keys: &'a [Entry],
+    /// Whole cards, with comments and with those that have no value. They come after the others.
+    pub cards: &'a [Entry],
+    /// Whether the image is compressed, or the keywords may come from one that was.
+    pub was_compressed: bool,
+}
+
+pub(super) fn put_header(file: &mut File, header: Header<'_>) -> Result<()> {
+    let is_table = !header.keys.is_empty() && file.kind().is_ok_and(|kind| kind != IMAGE_HDU);
+    let columns = file.columns.len();
+    for Entry { key, value, comment } in header.keys {
+        let is_fixed = is_structural(key)
+            || (header.was_compressed && is_of_compression(key))
+            || (is_table && ["TTYPE", "TBCOL"].iter().any(|name| number_in(key, name).is_some()));
+        let is_wrong = |file: &mut File, number| match value {
+            Value::Text(format) if number <= columns => !fits_layout(file, number, format),
+            _ => true,
+        };
+        if is_fixed || (is_table && number_in(key, "TFORM").is_some_and(|number| is_wrong(file, number))) {
+            continue;
+        }
+        put(file, key, value, comment, Put::Set)?;
+    }
+    put_all(file, header.cards)
+}
+
+/// Write a list of cards. A keyword that is there already gets the new value, except for those of comments, which come
+/// behind the others. What follows from the data stays as it is.
+pub fn put_all(file: &mut File, entries: &[Entry]) -> Result<()> {
+    for Entry { key, value, comment } in entries {
+        if key.is_empty() {
+            let Value::Text(text) = value else {
+                return Err(Error::Internal("a blank-keyword card holds text".into()));
+            };
+            put_comment(file, " ", text)?;
+            continue;
+        }
+        if is_structural(key) {
+            continue;
+        }
+        if let (Some(number), Value::Text(format)) = (number_in(key, "TFORM"), value)
+            && !fits_layout(file, number, format)
+        {
+            continue;
+        }
+        match key.as_str() {
+            "HISTORY" | "COMMENT" => match value {
+                Value::Text(text) => put_comment(file, key, text)?,
+                Value::Nothing => put_comment(file, key, comment)?,
+                _ => return Err(Error::Internal(format!("{key} text must be a str"))),
+            },
+            // The first card with this name goes on with the text of another keyword.
+            "CONTINUE" => put(file, key, value, comment, Put::Add)?,
+            _ => put(file, key, value, comment, Put::Set)?,
+        }
+    }
+    Ok(())
+}
+
+fn put_comment(file: &mut File, key: &str, text: &str) -> Result<()> {
+    if text.is_empty() {
+        let done = file.append(format!("{key:8}").as_bytes());
+        return done.map_err(|fail| cannot_put(key, fail));
+    }
+    file.add_comment(key, text.as_bytes()).map_err(|fail| cannot_put(key, fail))
+}
+
+/// Whether TFORM of a column can become this one without a change to the data, such as `J` for `1J`.
+fn fits_layout(file: &mut File, number: usize, format: &str) -> bool {
+    file.header.next = 0;
+    let kind = file.kind().unwrap_or(IMAGE_HDU);
+    let there = file.header.text(format!("TFORM{number}").as_bytes());
+    errors::clear();
+    match there {
+        Ok(there) if kind != IMAGE_HDU => is_same_layout(&there, format.as_bytes(), kind == ASCII_TBL),
+        _ => true,
+    }
+}
+
+/// Whether two formats describe cells with the same bytes.
+pub fn is_same_layout(a: &[u8], b: &[u8], is_ascii: bool) -> bool {
+    let is_same = if is_ascii {
+        matches!((formats::ascii(a), formats::ascii(b)), (Ok(a), Ok(b)) if (a.code, a.width) == (b.code, b.width))
+    } else {
+        // `PJ` and `QJ` differ in the size of their descriptors only.
+        let is_long = |format: &[u8]| format.to_ascii_uppercase().contains(&b'Q');
+        matches!((formats::binary(a), formats::binary(b)), (Ok(a), Ok(b)) if a == b) && is_long(a) == is_long(b)
+    };
+    errors::clear();
+    is_same
+}
+
+/// Remove a keyword.
+pub fn remove(file: &mut File, key: &str) -> Result<()> {
+    file.header.next = 0;
+    match file.delete(key.as_bytes()) {
+        Err(errors::Fail(status::KEY_NO_EXIST)) => {
+            errors::clear();
+            Err(Error::Internal(format!("Header keyword not found: {key}")))
+        }
+        done => done.map_err(|fail| failed(format_args!("Failed to delete FITS header keyword: {key}"), fail)),
+    }
+}

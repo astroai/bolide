@@ -3,7 +3,9 @@
 mod file;
 mod headers;
 mod images;
+mod progress;
 mod tables;
+mod writing;
 
 use std::sync::Arc;
 
@@ -18,7 +20,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     headers::register(module)?;
     images::register(module)?;
     file::register(module)?;
-    tables::register(module)
+    tables::register(module)?;
+    progress::register(module)?;
+    writing::register(module)
 }
 
 /// What Python raises. The users of torchfits have always caught a `RuntimeError` for everything about a file.

@@ -122,6 +122,13 @@ elements!(
     [f64; 2] = Complex128
 );
 
+/// Bytes as the numbers that they are, if these are whole and begin where the processor wants them to.
+pub fn typed<T: Element>(bytes: &[u8]) -> Option<&[T]> {
+    // SAFETY: any bytes are a valid value of such a type.
+    let (before, numbers, after) = unsafe { bytes.align_to() };
+    (before.is_empty() && after.is_empty()).then_some(numbers)
+}
+
 /// Bytes that somebody else has and that stay where they are, such as those of a mapped file.
 pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 

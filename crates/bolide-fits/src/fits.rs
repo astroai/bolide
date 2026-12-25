@@ -140,7 +140,7 @@ pub struct Fits {
 }
 
 /// Why an HDU could not be read, as an exception says it.
-fn error(what: impl std::fmt::Display, Fail(status): Fail) -> Error {
+pub(crate) fn error(what: impl std::fmt::Display, Fail(status): Fail) -> Error {
     let mut text = String::new();
     while let Some(message) = errors::pop() {
         // Messages quote cards, and those can hold any byte.

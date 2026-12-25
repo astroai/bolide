@@ -8,7 +8,7 @@ use pyo3::types::PyDict;
 use pyo3::{ffi, intern};
 
 use super::dlpack::{self, Managed, Versioned};
-use crate::{DType, Element, Error, Result};
+use crate::{DType, Element, Error, Numbers, Result};
 
 /// The memory of a tensor of PyTorch, JAX or NumPy, or of any other object that has the buffer protocol or DLPack. It
 /// stays there as long as this exists.
@@ -250,22 +250,41 @@ impl View {
     /// Copy the numbers in C order, in the order of bytes that they have.
     pub fn copy_to(&self, out: &mut [u8]) {
         assert_eq!(out.len(), self.size());
-        if let Ok(bytes) = self.bytes() {
-            return out.copy_from_slice(bytes);
+        match self.bytes() {
+            Ok(bytes) => out.copy_from_slice(bytes),
+            Err(_) => self.collect(0, out),
         }
+    }
+
+    /// Copy some of the numbers to where they lie side by side.
+    fn collect(&self, first: usize, out: &mut [u8]) {
         let size = self.dtype.size();
-        let mut index = vec![0; self.shape.len()];
-        for number in out.chunks_exact_mut(size) {
-            let steps = index.iter().zip(&self.strides).map(|(&i, step)| i as isize * step);
-            let from = self.start.wrapping_offset(steps.sum());
-            // SAFETY: the index is inside of the shape, so the owner says that this number is there.
-            unsafe { std::ptr::copy_nonoverlapping(from, number.as_mut_ptr(), size) };
-            for (i, n) in index.iter_mut().zip(&self.shape).rev() {
-                *i += 1;
-                if *i < *n {
+        // So many numbers have no gaps between them, whatever the axes before `outer` do.
+        let (mut run, mut outer) = (1, self.shape.len());
+        while outer > 0 && (self.shape[outer - 1] == 1 || self.strides[outer - 1] == (run * size) as isize) {
+            run *= self.shape[outer - 1];
+            outer -= 1;
+        }
+        let (shape, strides) = (&self.shape[..outer], &self.strides[..outer]);
+        let mut index = vec![0; outer];
+        let (mut block, mut skip) = (first / run, first % run);
+        for (i, &n) in index.iter_mut().zip(shape).rev() {
+            (*i, block) = (block % n, block / n);
+        }
+        let steps = index.iter().zip(strides).map(|(&i, step)| i as isize * step);
+        let mut from = self.start.wrapping_offset(steps.sum());
+        let mut rest = out;
+        while !rest.is_empty() {
+            let (part, more) = rest.split_at_mut(((run - skip) * size).min(rest.len()));
+            // SAFETY: the index is inside of the shape, so the owner says that these numbers are there.
+            unsafe { copy(from.wrapping_add(skip * size), part) };
+            (rest, skip) = (more, 0);
+            for ((i, &n), &step) in index.iter_mut().zip(shape).zip(strides).rev() {
+                (*i, from) = (*i + 1, from.wrapping_offset(step));
+                if *i < n {
                     break;
                 }
-                *i = 0;
+                (*i, from) = (0, from.wrapping_offset(step.wrapping_mul(-(n as isize))));
             }
         }
     }
@@ -291,6 +310,50 @@ impl View {
             return Err(Error::Argument("these numbers are not aligned".into()));
         }
         Ok(())
+    }
+}
+
+impl Numbers for View {
+    fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    fn is_swapped(&self) -> bool {
+        self.is_swapped
+    }
+
+    fn part<'a>(&'a self, first: usize, count: usize, room: &'a mut Vec<u8>) -> &'a [u8] {
+        let size = self.dtype.size();
+        let all = self.shape.iter().product();
+        assert!(first <= all && count <= all - first, "there are only {all} numbers");
+        if let Ok(bytes) = self.bytes() {
+            return &bytes[first * size..][..count * size];
+        }
+        room.resize(count * size, 0);
+        self.collect(first, room);
+        room
+    }
+}
+
+/// Copy a few bytes without a call for the usual sizes of one number.
+///
+/// # Safety
+/// `from` points to as many bytes as `to` has.
+#[inline(always)]
+unsafe fn copy(from: *const u8, to: &mut [u8]) {
+    // SAFETY: the caller says so.
+    unsafe {
+        match to.len() {
+            1 => to[0] = *from,
+            2 => std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), 2),
+            4 => std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), 4),
+            8 => std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), 8),
+            size => std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), size),
+        }
     }
 }
 
