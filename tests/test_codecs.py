@@ -24,9 +24,13 @@ UNSIGNED = 1 << 63  # BZERO of unsigned 64-bit integers
 
 
 def check(path, expected, rng, hdu=None):
-    """The whole image, and cutouts of any shape, from memory and from the file."""
-    height, width = expected.shape
-    for image in (bolide.open(path, hdu), bolide.open(path, hdu, readers=2, gap=int(rng.choice([0, 100])))):
+    """The whole image, and cutouts of any shape, from memory and from the file, and with a saved index."""
+    (height, width), index = expected.shape, f"{path}.index"
+    bolide.open(path, hdu).save_index(index)
+    small_reads = {"readers": 2, "gap": int(rng.choice([0, 100]))}
+    for image in (
+        bolide.open(path, hdu, index, **options) for index in (None, index) for options in ({}, small_reads)
+    ):
         assert image.shape == expected.shape
         assert same_bits(image.cutouts([[0, 0]], height, width)[0], expected).all()
         for _ in range(4):

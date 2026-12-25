@@ -6,7 +6,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -99,60 +98,16 @@ def integers(rng, shape, dtype):
             return rng.normal(50, 10 ** rng.uniform(0, 6), shape).clip(low, high).astype(dtype)
 
 
-def floats(rng, shape, dtype):
-    """Noise with missing pixels, exact zeros, and parts that cannot be turned into integers."""
-    values = rng.normal(rng.normal(0, 100), 10 ** rng.uniform(-3, 3), shape)
-    match rng.integers(5):
-        case 0:
-            values[rng.random(shape) < 0.1] = np.nan
-        case 1:
-            values[rng.random(shape) < 0.3] = 0
-        case 2:
-            values[: shape[0] // 2] = 7.25
-        case 3:
-            values *= np.where(rng.random(shape) < 0.01, 1e30, 1)
-    return values.astype(dtype)
-
-
-def random_image(rng):
-    shape = tuple(int(n) for n in rng.integers(1, rng.choice([5, 80, 400], 2)))
-    dtype = rng.choice([np.uint8, np.int16, np.int32, np.uint16, np.uint32, np.float32, np.float64])
-    data = (floats if dtype in (np.float32, np.float64) else integers)(rng, shape, dtype)
-    tile = [int(rng.choice([1, n, n + 7, 32, rng.integers(1, n + 1)])) for n in shape]
-    return data, tile
-
-
-def write_with_fitsio(rng, path):
-    data, tile = random_image(rng)
-    options = {}
-    if data.dtype.kind == "f":
-        method = rng.choice(["NO_DITHER", "SUBTRACTIVE_DITHER_1", "SUBTRACTIVE_DITHER_2"])
-        options = {"qmethod": method, "qlevel": float(rng.choice([4, 16, 0.5, -0.01]))}
-        if method != "NO_DITHER":
-            options["dither_seed"] = int(rng.integers(1, 10001))
-    with fitsio.FITS(path, "rw", clobber=True) as file:
-        file.write(data, compress="RICE_1", tile_dims=tile, **options)
-
-
-def write_with_astropy(rng, path):
-    data, tile = random_image(rng)
-    header, options = fits.Header(), {}
-    if data.dtype.kind == "f":
-        method, seed = int(rng.choice([-1, 1, 2])), int(rng.integers(1, 10001))
-        options = {"quantize_method": method, "dither_seed": seed, "quantize_level": float(rng.choice([4, 0.5, -0.01]))}
-    elif data.dtype.kind == "i":
-        header["BLANK"] = int(rng.choice(data.ravel()))
-    tile = tuple(min(n, side) for n, side in zip(tile, data.shape))
-    fits.CompImageHDU(data, header, compression_type="RICE_1", tile_shape=tile, **options).writeto(path)
-
-
 def arrays(parts):
     """Arrays of any lengths, as a column of a table."""
     return np.array([*parts, None], object)[:-1]
 
 
 def write_by_hand(rng, path):
-    """What the standard allows and these two never write: blocks of 16, a ZBLANK column, defaults left out."""
+    """What the standard allows and no library writes: blocks of 16, a ZBLANK column, defaults left out.
+
+    tests/test_codecs.py reads what CFITSIO and astropy write.
+    """
     codecs = pytest.importorskip("astropy.io.fits.hdu.compressed._codecs")
     bytepix, block, is_float = int(rng.choice([1, 2, 4])), int(rng.choice([16, 32])), rng.random() < 0.5
     bitpix = int(rng.choice([-32, -64])) if is_float else 8 * bytepix
@@ -208,12 +163,10 @@ def write_by_hand(rng, path):
     table.writeto(path)
 
 
-@pytest.mark.parametrize("write", [write_with_fitsio, write_with_astropy, write_by_hand])
-def test_random_files_equal_cfitsio(write, tmp_path):
-    for seed in range(60):
+def test_random_files_equal_cfitsio(tmp_path):
+    for seed in range(100):
         rng, path = np.random.default_rng(seed), tmp_path / f"{seed}.fits"
-        with warnings.catch_warnings(action="ignore"):
-            write(rng, path)
+        write_by_hand(rng, path)
         options = {"keep": bool(rng.integers(2)), "readers": int(rng.choice([1, 2])), "gap": int(rng.choice([0, 9999]))}
         image = bolide.open(path, cell_px=rng.choice([None, 32, 128, 1024]), **options)
         check_cutouts(rng, image, cfitsio(path, 1), n=3)

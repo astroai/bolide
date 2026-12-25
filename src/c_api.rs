@@ -12,7 +12,7 @@ use std::path::Path;
 use std::{ptr, slice};
 
 use crate::disk::Reading;
-use crate::image::{Image, Options};
+use crate::image::{Cost, Image, Options};
 use crate::kernels::{Kernels, RiceCells, ToFloat32};
 use crate::rice::State;
 use crate::{Error, Result};
@@ -38,15 +38,6 @@ pub struct RawLayout {
     cell_px: i64,
     bytepix: i32,
     block: i32,
-}
-
-/// `rl_cost`
-#[repr(C)]
-pub struct RawCost {
-    bytes: i64,
-    requests: i64,
-    cells: i64,
-    pixels: i64,
 }
 
 /// `rl_tile`
@@ -224,19 +215,12 @@ pub unsafe extern "C" fn rl_explain(
     n: i64,
     height: i64,
     width: i64,
-    cost: &mut MaybeUninit<RawCost>,
+    cost: &mut MaybeUninit<Cost>,
 ) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
         let corners = unsafe { pairs(corners, n) }?;
-        let takes = image.explain(corners, size("height", height)?, size("width", width)?)?;
-        let [requests, cells, pixels] = [takes.requests, takes.cells, takes.pixels].map(|n| n as i64);
-        cost.write(RawCost {
-            bytes: takes.bytes as i64,
-            requests,
-            cells,
-            pixels,
-        });
+        cost.write(image.explain(corners, size("height", height)?, size("width", width)?)?);
         Ok(())
     })
 }

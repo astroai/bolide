@@ -42,16 +42,17 @@ pub struct Options<'a> {
     pub reading: Reading,
 }
 
-/// What a request takes when the index is complete and the image is not in memory.
+/// `rl_cost`: what a request takes when the index is complete and the image is not in memory.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cost {
     /// Compressed bytes, and the number of ranges in which they are read.
     pub bytes: u64,
-    pub requests: usize,
+    pub requests: u64,
     /// Cells, and the pixels in them. A tile without cells counts as one, and so does a row of a cutout from an image
     /// that is not compressed.
-    pub cells: usize,
-    pub pixels: usize,
+    pub cells: u64,
+    pub pixels: u64,
 }
 
 pub struct Image {
@@ -138,11 +139,8 @@ impl Image {
         if tiles.is_empty() {
             return Ok(());
         }
-        let ranges = |tiles: &[usize]| {
-            let ranges = tiles.iter().map(|&tile| self.layout.tiles[tile].range());
-            merge(ranges.collect(), self.store.disk().gap())
-        };
-        let all = ranges(&tiles);
+        let ranges = |tiles: &[usize]| tiles.iter().map(|&tile| self.layout.tiles[tile].range()).collect();
+        let all = merge(ranges(&tiles), self.store.disk().gap());
         let bytes: u64 = all.iter().map(|range| range.end - range.start).sum();
         let held = self.store.pay(all.iter());
         let kernels = *self.kernels.lock().unwrap();
@@ -284,7 +282,7 @@ impl Image {
         let ranges = self.ranges(&places, width, self.store.disk().gap())?;
         let mut cost = Cost {
             bytes: ranges.iter().map(|range| range.end - range.start).sum(),
-            requests: ranges.len(),
+            requests: ranges.len() as u64,
             cells: 0,
             pixels: 0,
         };
@@ -292,16 +290,16 @@ impl Image {
         let (mut chunk, mut others) = (Chunk::new(self.index.cell_px, usize::MAX), Vec::new());
         walk(grid, &places, width, |tile, segments| {
             if self.layout.tiles[tile].coding != Coding::Rice {
-                cost.pixels += tiles::locate(&self.layout, tile, segments, &mut others);
+                cost.pixels += tiles::locate(&self.layout, tile, segments, &mut others) as u64;
                 return Ok(());
             }
             chunk.clear();
             chunk.add(tile, grid.pixels(tile), segments);
-            cost.cells += chunk.cells.len();
-            cost.pixels += chunk.n_px;
+            cost.cells += chunk.cells.len() as u64;
+            cost.pixels += chunk.n_px as u64;
             Ok(())
         })?;
-        cost.cells += others.len();
+        cost.cells += others.len() as u64;
         Ok(cost)
     }
 
