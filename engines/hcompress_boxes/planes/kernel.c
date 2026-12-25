@@ -1,14 +1,15 @@
-// The decoder for one box. kernel.c, avx2.c and avx512.c each compile this file for one kind of processor.
+// hcompress_boxes on whole bit planes. The options of the compiler choose between the versions for AVX-512, for AVX2
+// and for any processor. docs/hcompress.md explains the method.
 //
-// It works on bit planes as long as it can. A plane lies in memory as rows of 64-bit words, and most steps treat 64
-// coefficients at once:
+// The numbers stay in bit planes as long as possible. A plane lies in memory as rows of 64-bit words, and most steps
+// treat 64 coefficients at once:
 //
 //     read_tree   the Huffman codes of one plane become one byte per tree node. Only this runs code after code
 //     place       these bytes become words of ones, level by level, for all planes that wait
 //     bitmap      a plane that was stored without a tree
 //     read_signs  one more plane
 //     inverse     planes become numbers, and numbers become pixels, only where the box needs them
-#include "../hcompress.h"
+#include "bolide.h"
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +26,25 @@ typedef uint64_t u64;
 
 // 12 bits of a stream give up to four codes. Bits 0 to 5: their length in the stream, bits 8 to 10: how many they are,
 // bits 16 to 31: the codes, four bits each, the first one lowest.
-extern uint32_t hcompress_codes[4096] __attribute__((visibility("hidden")));
+static uint32_t code_table[4096];
+static const uint8_t code_bits[16] = {6, 3, 3, 4, 3, 4, 5, 5, 3, 5, 4, 5, 4, 5, 6, 4};
+
+__attribute__((constructor)) static void fill_code_table(void) {
+    static const uint8_t code[16] = {0x3e, 0, 1, 8, 2, 9, 0x1a, 0x1b, 3, 0x1c, 0xa, 0x1d, 0xb, 0x1e, 0x3f, 0xc};
+    for (uint32_t i = 0; i < 4096; i++) {
+        uint32_t found = 0;
+        int n = 0, used = 0;
+        for (int v = 0; v < 16 && n < 4; v++) {
+            const int after = used + code_bits[v];
+            if (after <= 12 && (i >> (12 - after) & ((1u << code_bits[v]) - 1)) == code[v]) {
+                found |= (uint32_t)v << (16 + 4 * n++);
+                used = after;
+                v = -1; // on to the next code
+            }
+        }
+        code_table[i] = found | (uint32_t)n << 8 | (uint32_t)used;
+    }
+}
 
 static inline int min(int a, int b) {
     return a < b ? a : b;
@@ -188,16 +207,15 @@ static int ones(const uint8_t *p, int n) {
 
 // The number of bits that n <= 16 codes had in the stream.
 static int length(const uint8_t *codes, int n) {
-    static const uint8_t bits[16] = {6, 3, 3, 4, 3, 4, 5, 5, 3, 5, 4, 5, 4, 5, 6, 4};
 #ifdef __SSSE3__
     const __m128i number = _mm_set_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
-    __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)bits), _mm_loadu_si128((const __m128i *)codes));
+    __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)code_bits), _mm_loadu_si128((const __m128i *)codes));
     v = _mm_sad_epu8(_mm_and_si128(v, _mm_cmpgt_epi8(_mm_set1_epi8((char)n), number)), _mm_setzero_si128());
     return _mm_cvtsi128_si32(v) + _mm_extract_epi16(v, 4);
 #else
     int sum = 0;
     for (int i = 0; i < n; i++)
-        sum += bits[codes[i]];
+        sum += code_bits[codes[i]];
     return sum;
 #endif
 }
@@ -215,7 +233,7 @@ static u64 read_tree(const uint8_t *src, u64 len, u64 at, const quarter *q, wait
         while (w < r + n) {
             unsigned used = 0;
             for (int i = 0; i < 4; i++) {
-                const uint32_t e = hcompress_codes[buf >> 52];
+                const uint32_t e = code_table[buf >> 52];
 #ifdef __BMI2__
                 const uint32_t bytes = _pdep_u32(e >> 16, 0x0f0f0f0f);
 #else
@@ -696,22 +714,22 @@ static void plan(const rl_box *b, int levels, int margin, area *blocks) {
     }
 }
 
-// Returns the position after the last sign, or 0.
-static uint32_t box(const rl_box *b, int32_t flags, workshop *w) {
+// Decodes one box. Returns -1 if its stream is damaged.
+static int box(const rl_box *b, int32_t flags, workshop *w) {
     const uint8_t *src = b->src;
     const u64 len = b->len;
     if (b->rows < 2 || b->cols < 2 || b->rows > RL_TILE_ROWS || (int64_t)b->rows * b->cols > RL_TILE_PIXELS)
-        return 0;
-    if (len <= HEADER || len > UINT32_MAX / 8 || src[0] != 0xdd || src[1] != 0x99)
-        return 0;
+        return -1;
+    if (len <= HEADER || src[0] != 0xdd || src[1] != 0x99)
+        return -1;
     if (be32(src + 2) != (uint32_t)b->rows || be32(src + 6) != (uint32_t)b->cols)
-        return 0;
+        return -1;
     const int levels = halvings(max(b->rows, b->cols)), most = max(max(src[22], src[23]), src[24]);
     const int64_t scale = max((int32_t)be32(src + 10), 1), limit = flags & RL_SMOOTH ? scale / 2 : 0;
     const int64_t sum = (int64_t)be64(src + 14);
     int wide = (flags & RL_WIDE) != 0;
     if (most > (wide ? 63 : 31))
-        return 0;
+        return -1;
     // Most tiles do not need the 64 bits. Without smoothing no number gets larger than the largest sum, plus three of
     // the largest differences, plus some rounding
     const int64_t enough = 1 << 29, rounding = 8ll << levels, room = enough / scale - rounding;
@@ -728,15 +746,15 @@ static uint32_t box(const rl_box *b, int32_t flags, workshop *w) {
             for (int x = 0; x < width; x++)
                 row[x] = value;
         }
-        return src[HEADER] >> 4 ? 0 : (HEADER + 1) * 8;
+        return src[HEADER] >> 4 ? -1 : 0;
     }
     if (set_up(w, b->rows, b->cols))
-        return 0;
+        return -1;
     layout *t = &w->t;
     const size_t groups = (size_t)(most + 8) / 8;
     u64 *nz = need(&w->planes, (t->cells * (1 + 8 * groups) + 24) * 8);
     if (!nz)
-        return 0;
+        return -1;
     u64 *bits = nz + (t->cells + 15) / 8 * 8;
     memset(nz, 0, (size_t)(bits - nz + (ptrdiff_t)t->cells * 8) * 8);
     for (int i = 0; i < 4; i++) {
@@ -747,12 +765,9 @@ static uint32_t box(const rl_box *b, int32_t flags, workshop *w) {
     }
     memset(w->s.n, 0, sizeof w->s.n);
     w->s.total = w->s.now.n = 0;
-    u64 at = read_planes(src, len, t, &w->s);
-    if (at > len * 8)
-        return 0;
-    at = read_signs(src, len, (at + 7) / 8 * 8, t, w->cells);
-    if (at > len * 8)
-        return 0;
+    const u64 at = read_planes(src, len, t, &w->s);
+    if (at > len * 8 || read_signs(src, len, (at + 7) / 8 * 8, t, w->cells) > len * 8)
+        return -1;
 
     area blocks[32];
     plan(b, levels, limit > 0, blocks);
@@ -761,23 +776,23 @@ static uint32_t box(const rl_box *b, int32_t flags, workshop *w) {
         numbers += (size_t)(2 * (blocks[k].y1 - blocks[k].y0 + 1)) * (size_t)wide_row(blocks[k].x1 - blocks[k].x0 + 1);
     void *pictures = need(&w->pictures, numbers * (wide ? sizeof(int64_t) : sizeof(int32_t)));
     if (!pictures)
-        return 0;
+        return -1;
     if (wide)
         inverse_64(t, b, blocks, levels, sum, scale, limit, pictures);
     else
         inverse_32(t, b, blocks, levels, sum, scale, limit, pictures);
-    return (uint32_t)at;
+    return 0;
 }
 
-int32_t BOXES(const rl_box *boxes, int64_t n_boxes, int32_t flags, uint32_t *to) {
+int32_t hcompress_boxes(const rl_box *boxes, int64_t n_boxes, int32_t flags, uint8_t *is_damaged) {
     workshop w = {0};
-    int32_t bad = 0;
+    int32_t status = 0;
     for (int64_t i = 0; i < n_boxes; i++) {
-        to[i] = box(&boxes[i], flags, &w);
-        bad |= to[i] == 0;
+        is_damaged[i] = box(&boxes[i], flags, &w) != 0;
+        status |= -is_damaged[i];
     }
     free(w.lists.memory);
     free(w.planes.memory);
     free(w.pictures.memory);
-    return -bad;
+    return status;
 }

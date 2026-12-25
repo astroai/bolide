@@ -110,11 +110,11 @@ static int NAME(level)(const num *a, int rows, int cols, int k, num limit, rect 
     return 0;
 }
 
-// All coefficients of a tile. Returns the position after the last sign, or 0 if the stream is damaged.
-static uint32_t NAME(coefficients)(const rl_box *b, num *a, uint8_t *code, num *scale) {
+// All coefficients of a tile. Returns -1 if the stream is damaged.
+static int NAME(coefficients)(const rl_box *b, num *a, uint8_t *code, num *scale) {
     stream s = {b->src, 0, (uint64_t)b->len * 8};
     if (b->len < HEADER || take(&s, 16) != 0xdd99)
-        return 0;
+        return -1;
     const uint32_t rows = take(&s, 16) << 16 | take(&s, 16), cols = take(&s, 16) << 16 | take(&s, 16);
     *scale = (int32_t)(take(&s, 16) << 16 | take(&s, 16));
     uint64_t sum = 0;
@@ -122,17 +122,17 @@ static uint32_t NAME(coefficients)(const rl_box *b, num *a, uint8_t *code, num *
         sum = sum << 16 | take(&s, 16);
     const int planes[3] = {(int)take(&s, 8), (int)take(&s, 8), (int)take(&s, 8)};
     if (rows != (uint32_t)b->rows || cols != (uint32_t)b->cols)
-        return 0;
+        return -1;
 
     for (int q = 0; q < 4; q++) {
         const int lower = q / 2, right = q % 2, n = planes[lower + right];
         const int h = shrink(b->rows - lower, 1), w = shrink(b->cols - right, 1);
         num *first = a + (int64_t)lower * shrink(b->rows, 1) * b->cols + right * shrink(b->cols, 1);
         if (n > MAX_PLANES)
-            return 0;
+            return -1;
         for (int p = n - 1; p >= 0; p--) {
             if (plane(&s, h, w, code))
-                return 0;
+                return -1;
             for (int y = 0; y < h; y++)
                 for (int x = 0; x < w; x++)
                     first[(int64_t)y * b->cols + x] |=
@@ -140,35 +140,34 @@ static uint32_t NAME(coefficients)(const rl_box *b, num *a, uint8_t *code, num *
         }
     }
     if (take(&s, 4) != 0) // the planes end with a zero
-        return 0;
+        return -1;
     s.at = (s.at + 7) / 8 * 8;
     for (int64_t i = 0; i < (int64_t)b->rows * b->cols; i++)
         if (a[i] && take(&s, 1))
             a[i] = -a[i];
     a[0] = (num)sum;
-    return s.at <= s.end ? (uint32_t)s.at : 0;
+    return s.at <= s.end ? 0 : -1;
 }
 
-static uint32_t NAME(box)(const rl_box *b, int smooth) {
+static int NAME(box)(const rl_box *b, int smooth) {
     const int64_t pixels = (int64_t)b->rows * b->cols;
-    if (b->rows < 2 || b->cols < 2 || b->rows > RL_TILE_ROWS || pixels > RL_TILE_PIXELS || b->len > UINT32_MAX / 8)
-        return 0;
+    if (b->rows < 2 || b->cols < 2 || b->rows > RL_TILE_ROWS || pixels > RL_TILE_PIXELS)
+        return -1;
     num *a = calloc((size_t)pixels, sizeof(num)), *out = malloc((size_t)b->height * (size_t)b->width * sizeof(num));
     uint8_t *code = malloc((size_t)shrink(b->rows, 1) * (size_t)shrink(b->cols, 1));
     num scale;
-    uint32_t end = a && out && code ? NAME(coefficients)(b, a, code, &scale) : 0;
-    if (end) {
+    int status = a && out && code ? NAME(coefficients)(b, a, code, &scale) : -1;
+    if (!status) {
         for (int64_t i = 0; i < pixels && scale > 1; i++)
             a[i] *= scale;
         const rect r = {b->y, b->x, b->height, b->width};
-        if (NAME(level)(a, b->rows, b->cols, 0, smooth && scale > 1 ? scale / 2 : 0, r, out))
-            end = 0;
-        for (int y = 0; y < b->height && end; y++)
+        status = NAME(level)(a, b->rows, b->cols, 0, smooth && scale > 1 ? scale / 2 : 0, r, out);
+        for (int y = 0; y < b->height && !status; y++)
             for (int x = 0; x < b->width; x++)
                 b->out[y * b->pitch + x] = (int32_t)out[(int64_t)y * b->width + x];
     }
     free(a);
     free(out);
     free(code);
-    return end;
+    return status;
 }

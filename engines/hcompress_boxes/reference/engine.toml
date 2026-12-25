@@ -1,6 +1,6 @@
-name = "scalar"
+name = "reference"
 operation = "hcompress_boxes"
-about = "Follows CFITSIO's decoder step by step. Written to be read, not to be fast."
+about = "Follows CFITSIO's decoder step by step. Written to be read, and the yardstick for the others."
 language = "c"
 needs = []
 

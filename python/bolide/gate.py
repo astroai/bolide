@@ -37,28 +37,39 @@ import numpy as np
 from astropy.io import fits
 
 from bolide import corpus, ledger, machine, sandbox
-from bolide.batches import PADDING, CellBatch, CutoutBatch, ScaleBatch, same_bits
+from bolide.batches import PADDING, BoxBatch, CellBatch, CutoutBatch, ScaleBatch, boxes_of_cutout, same_bits
 from bolide.sandbox import MB, PAGE, Ended, Program, Shared
 
 HERE = Path(__file__).resolve().parent
 CONTRACT = int(re.search(r"#define RL_CONTRACT (\d+)", (sandbox.INCLUDE / "bolide.h").read_text())[1])
 TIMING_LOCK = "/tmp/bolide-timing.lock"  # AGENTS.md names it
 
-REFERENCE = sandbox.INCLUDE.parent / "engines" / "rice_cells" / "reference"  # says where damaged streams end
-PROBES = {"rice_cells": 3000, "to_float32": 3000, "image_cutouts": 500}  # problems with answers
-DAMAGED = {"rice_cells": 1000, "to_float32": 0, "image_cutouts": 200}  # problems without
+ENGINES = sandbox.INCLUDE.parent / "engines"
+REFERENCES = {name: ENGINES / name / "reference" for name in ("rice_cells", "hcompress_boxes")}  # for damaged streams
+PROBES = {"rice_cells": 3000, "to_float32": 3000, "hcompress_boxes": 1500, "image_cutouts": 500}  # with answers
+DAMAGED = {"rice_cells": 1000, "to_float32": 0, "hcompress_boxes": 1000, "image_cutouts": 200}  # problems without
 CHECKED = 300  # of both for the build with a memory checker
 AT_ONCE = 500  # problems for one process
 CROWD = 50  # problems for several threads at the same time
 PATIENCE = 20  # seconds for one question
 SHRINKING = 30  # seconds to look for the smallest problem that an engine gets wrong
-TOGETHER = {"rice_cells": 60, "to_float32": 60, "image_cutouts": 600}  # seconds for all questions to one process
+TOGETHER = {
+    "rice_cells": 60,
+    "to_float32": 60,
+    "hcompress_boxes": 60,
+    "image_cutouts": 600,
+}  # seconds for all questions to one process
 BUILDING = 300  # seconds for a build, or for the preparation of a file
 PREPARING = 900  # seconds for the preparation of all files together
 PROBING = 600  # seconds for all problems with which a kernel is not timed
 SOURCE = MB  # bytes in all sources of an engine
 
-SESSIONS = {"rice_cells": 15, "to_float32": 15, "image_cutouts": 6}  # new processes of each engine in a contest
+SESSIONS = {
+    "rice_cells": 15,
+    "to_float32": 15,
+    "hcompress_boxes": 15,
+    "image_cutouts": 6,
+}  # new processes of each engine in a contest
 FEW = 3  # sessions where no range is needed
 GAIN = 1.05  # how many times as fast an engine has to be to replace another
 RISK = 0.05  # that the range of the gain is wrong. All engines that race against the same one share it
@@ -66,7 +77,11 @@ LOST = 2  # an engine that needs this many times the time of the best one has lo
 HIDDEN = 2  # an engine that is this much faster on a public file than on a copy of it knows the file
 RESTLESS = 0.02  # part of the time of an engine that another one can take without a rejection
 REPEAT = 0.5  # an engine that needs less than this part of the time for the same question has kept the answer
-PIXELS = {"rice_cells": 4 << 20, "to_float32": 8 << 20}  # of each kind in a contest between kernels
+PIXELS = {
+    "rice_cells": 4 << 20,
+    "to_float32": 8 << 20,
+    "hcompress_boxes": 2 << 20,
+}  # of each kind in a contest between kernels
 CELL_SIZES = (64, 64, 128, 256)  # pixels of a cell in a contest, one for each image. 64 is what bolide uses itself
 MIXED = 8  # neighbours that change places in a copy of an image
 CUTOUTS, FEW_CUTOUTS = 1000, 10  # of each image in a contest between readers. The time of `open` is part of both
@@ -123,12 +138,20 @@ KERNEL_FIELDS = {"symbol": WORD, "build": PLAIN, "checked": PLAIN}
 READER_FIELDS = {"module": r"\w[\w.-]{0,99}"}
 
 
-def read_sources(folder, work):
-    """Copy the sources of an engine, so that nobody can change them any more. Returns the copy and its hash."""
+def read_sources(place, work):
+    """Copy the sources of an engine, so that nobody can change them any more. Returns the copy and its hash.
+
+    `place` is the folder of the engine, or one of several .toml files in it, which becomes the engine.toml of the copy.
+    """
+    folder, about = (place, "engine.toml") if place.is_dir() else (place.parent, place.name)
     copy, digest, total = work / "source", hashlib.sha256(), 0
     copy.mkdir(parents=True)
-    for path in sorted(Path(folder).rglob("*")):
+    for path in sorted(folder.rglob("*")):
         name = path.relative_to(folder)
+        if path.suffix == ".toml" and path.parent == folder:
+            if path.name != about:
+                continue
+            name = Path("engine.toml")
         if any(part.startswith((".", "__pycache__")) or part.endswith((".so", ".o")) for part in name.parts):
             continue  # what git ignores
         if not re.fullmatch(r"[\w .+/-]+", str(name), re.ASCII):
@@ -153,7 +176,7 @@ def read_sources(folder, work):
 
 def read_engine(folder, work):
     """Copy an engine, and check its engine.toml."""
-    copy, source = read_sources(folder, work)
+    copy, source = read_sources(Path(folder), work)
     try:
         about = tomllib.loads((copy / "engine.toml").read_text())
     except FileNotFoundError:
@@ -212,6 +235,8 @@ def _check_start(printed):
 QUESTIONS, ANSWERS, SECRETS = 0x300000000000, 0x300080000000, 0x300100000000
 CELL = np.dtype([("src", "u8"), ("len", "u4"), ("bit", "u4"), ("last", "i4")], align=True)
 STATE = np.dtype([("bit", "u4"), ("last", "i4")])
+BOX = np.dtype([("src", "u8"), ("len", "u4"), ("tile", "i4", 2), ("corner", "i4", 2), ("size", "i4", 2), ("out", "u8"),
+                ("pitch", "i8")], align=True)  # fmt: skip
 SCALING = np.dtype([("scale", "f8"), ("zero", "f8"), ("dither", "u8"), ("blank", "i4"), ("flags", "i4")], align=True)
 PROBLEM = np.dtype([("in", "u8"), ("out", "u8"), ("to", "u8"), ("n", "i8"), ("rows", "i8"), ("bytepix", "i4"),
                     ("block", "i4"), ("n_px", "i4"), ("how", SCALING)], align=True)  # fmt: skip
@@ -239,6 +264,7 @@ class _Place:
     name: str
     address: int  # for the kernel
     range: slice  # for the gate, in the bytes of the memory
+    gaps: np.ndarray | None = None  # which of these bytes nobody may change
 
 
 class _Area:
@@ -283,7 +309,24 @@ def _group(question):
 
 def _is_damaged(batch):
     """Whether nobody knows the answer, so that the engine may refuse to give one."""
-    return (batch.pixels if isinstance(batch, CellBatch) else batch.values) is None
+    return (batch.pixels if isinstance(batch, (CellBatch, BoxBatch)) else batch.values) is None
+
+
+def _first_difference(batch, out, right, is_damaged=0):
+    """What is wrong with the pixels that hcompress_boxes wrote, apart from damaged boxes, or None. `right` has them box
+    by box.
+    """
+    each = batch.size.prod(axis=1)
+    out = out.view("i4")[batch.places()]
+    wrong = (out != right) & (np.repeat(is_damaged, each) == 0 if np.ndim(is_damaged) else True)
+    if not wrong.any():
+        return None
+    at = int(np.argmax(wrong))
+    k = int(np.searchsorted(np.cumsum(each), at, side="right"))
+    place = divmod(at - int(each[:k].sum()), int(batch.size[k, 1]))
+    return (
+        f"{wrong.sum():,} of {wrong.size:,} pixels differ, pixel {place} of box {k} is {out[at]} instead of {right[at]}"
+    )
 
 
 class Kernel:
@@ -388,12 +431,12 @@ class Kernel:
         return now / first
 
     def survive(self, question):
-        """Ask about a damaged problem. Returns the return code and the end states."""
+        """Ask about a damaged problem. Returns the return code, `out`, and the end states or which boxes are damaged."""
         _, _, (code,) = self._pose(question)
         self._check_bounds(question)
         if code not in (0, -1):
             raise Rejected(f"returned {code}, which is neither 0 nor -1", question[0])
-        return code, self._written(self.writes.places[1]).view(STATE).copy()
+        return code, *(self._written(place).copy() for place in self.writes.places)
 
     def _lay_out(self, question):
         """Place everything that a question is about.
@@ -409,16 +452,17 @@ class Kernel:
                 self.writes.places = []  # the next answers go to the same places
             if isinstance(batch, CellBatch):
                 self._place_cells(batch, table[k], secrets[k], streams)
+            elif isinstance(batch, BoxBatch):
+                self._place_boxes(batch, table[k], secrets[k], streams)
             else:
                 if k % group == 0:
                     self.reads.places = []  # and so do the inputs that the clerk brings
                 self._place_conversion(batch, table[k], secrets[k])
         return table, secrets
 
-    def _place_cells(self, batch, row, secret, streams):
-        """The same as _lay_out for a call of rice_cells. `streams` holds the addresses of those that have a place."""
-        cells, places = np.zeros(len(batch.start), CELL), []
-        padding = self.rng.integers(256, size=(len(cells), PADDING), dtype="u1")
+    def _place_streams(self, batch, streams):
+        """Place the streams of a batch. `streams` holds the addresses of those that have a place. Returns all."""
+        places, padding = [], self.rng.integers(256, size=(len(batch.start), PADDING), dtype="u1")
         for k, (start, length) in enumerate(zip(batch.start.tolist(), batch.length.tolist(), strict=True)):
             key = id(batch.data), start, length
             if key not in streams:
@@ -426,7 +470,13 @@ class Kernel:
                 stream[length:] = padding[k]
                 streams[key] = self.reads.put("a stream", 1, stream)
             places.append(streams[key])
-        cells["src"], cells["len"], cells["bit"], cells["last"] = places, batch.length, batch.bit, batch.last
+        return places
+
+    def _place_cells(self, batch, row, secret, streams):
+        """The same as _lay_out for a call of rice_cells."""
+        cells = np.zeros(len(batch.start), CELL)
+        cells["src"], cells["len"] = self._place_streams(batch, streams), batch.length
+        cells["bit"], cells["last"] = batch.bit, batch.last
         row["in"], row["n"] = self.reads.put("the cells", 8, cells), len(cells)
         row["bytepix"], row["block"], row["n_px"] = batch.bytepix, batch.block, batch.n_px
         row["out"] = self.writes.put("`out`", 64, 4 * len(cells) * batch.n_px)
@@ -435,6 +485,23 @@ class Kernel:
             ends = np.zeros(len(cells), STATE)
             ends["bit"], ends["last"] = batch.end_bit, batch.end_last
             secret["out"], secret["to"] = self.secrets.put("", 64, batch.pixels), self.secrets.put("", 4, ends)
+
+    def _place_boxes(self, batch, row, secret, streams):
+        """The same as _lay_out for a call of hcompress_boxes."""
+        boxes = np.zeros(len(batch.start), BOX)
+        row["out"] = self.writes.put("`out`", 4, 4 * batch.room())
+        self.writes.places[-1].gaps = gaps = np.ones((batch.room(), 4), bool)
+        gaps[batch.places()] = False
+        row["to"] = self.writes.put("`is_damaged`", 1, len(boxes))
+        boxes["src"], boxes["len"] = self._place_streams(batch, streams), batch.length
+        boxes["tile"], boxes["corner"], boxes["size"] = batch.tile, batch.corner, batch.size
+        boxes["out"], boxes["pitch"] = row["out"] + 4 * batch.at.astype("u8"), batch.pitch
+        row["in"], row["n"], row["n_px"] = self.reads.put("the boxes", 8, boxes), len(boxes), batch.room()
+        row["how"]["flags"] = batch.flags
+        if self.timed and not _is_damaged(batch):  # these leave no gaps in `out`
+            picture = np.empty(batch.room(), "i4")
+            picture[batch.places()] = batch.pixels
+            secret["out"] = self.secrets.put("", 64, picture)
 
     def _place_conversion(self, batch, row, secret):
         """The same as _lay_out for a call of to_float32, or for a call for each row."""
@@ -497,7 +564,7 @@ class Kernel:
         changed = self.writes.memory.bytes != self.noise
         changed[self.writes.memory.slots[0]] = False
         for place in self.writes.places:
-            changed[place.range] = False
+            changed[place.range] &= False if place.gaps is None else place.gaps.ravel()
         if changed.any():
             where = self._where(self.writes.memory.address + int(np.argmax(changed)))
             raise Rejected(f"wrote to {where}", question[0])
@@ -515,7 +582,7 @@ class Kernel:
         if distance(place) > 1 << 20:
             return f"the address {address:#x}, which has nothing to do with the question"
         if not distance(place):
-            return place.name
+            return place.name if place.gaps is None else f"a pixel of {place.name} that belongs to no box"
         name = "the padding of a stream" if place.name == "a stream" else place.name
         return f"byte {distance(place)} {'in front of' if address < place.address else 'past the end of'} {name}"
 
@@ -538,6 +605,12 @@ class Kernel:
     def _compare(self, problem, places):
         """Raise Rejected unless every pixel and every end state has the right bits."""
         batch, out = problem[1], self._written(next(places))
+        if isinstance(batch, BoxBatch):
+            if self._written(next(places)).any():
+                raise Rejected("returned 0, but calls a box damaged", problem)
+            if wrong := _first_difference(batch, out, batch.pixels):
+                raise Rejected(wrong, problem)
+            return
         if isinstance(batch, CellBatch):
             out, want, to = out.view("i4").reshape(batch.pixels.shape), batch.pixels, self._written(next(places))
             wrong = out != want
@@ -759,7 +832,7 @@ class Reader:
         return self.engine.sidecars[key]
 
 
-OPERATIONS = {"rice_cells": Kernel, "to_float32": Kernel, "image_cutouts": Reader}
+OPERATIONS = {"rice_cells": Kernel, "to_float32": Kernel, "hcompress_boxes": Kernel, "image_cutouts": Reader}
 
 
 class _Refused(Exception):
@@ -1022,11 +1095,7 @@ def copy_of_cells(rng, image, problems, place, n_px=128):
     tiles[hard] = rng.integers(1 << 8 * bytepix, size=weaker.shape) >> weaker
 
     fitsio.write(str(place), tiles, compress="RICE", tile_dims=[1, tiles.shape[1]], clobber=True)
-    with fits.open(place, disable_image_compression=True) as file:
-        width, at = file[1].header["NAXIS1"], file[1].fileinfo()["datLoc"]
-    data = np.append(np.fromfile(place, "u1")[at:], np.zeros(PADDING, "u1"))
-    table = data[: width * len(tiles)].view(">i4").reshape(len(tiles), -1).astype("i8")
-    length, start = table[:, 0], table[:, 1] + width * len(tiles)
+    data, start, length = _streams_in(place, len(tiles))
 
     # Where a cell ends follows from the field in front of each block, which says how the differences are stored.
     change = np.diff(tiles, axis=1, prepend=tiles[:, :1]).view(signed).astype("i8")
@@ -1052,17 +1121,68 @@ def copy_of_cells(rng, image, problems, place, n_px=128):
     return [(label, CellBatch(bytepix, block, n_px, data, *call)) for call in zip(*calls, strict=True)]
 
 
+def _streams_in(place, tiles):
+    """The bytes of a file that CFITSIO has written, and where the stream of each tile starts in them, and its length."""
+    with fits.open(place, disable_image_compression=True) as file:
+        width, at = file[1].header["NAXIS1"], file[1].fileinfo()["datLoc"]
+    data = np.append(np.fromfile(place, "u1")[at:], np.zeros(PADDING, "u1"))
+    table = data[: width * tiles].view(">i4").reshape(tiles, -1).astype("i8")
+    return data, table[:, 1] + width * tiles, table[:, 0]
+
+
+def copy_of_boxes(rng, image, problems, place, _):
+    """Calls with tiles that nobody can know, made from a real image and compressed by CFITSIO.
+
+    Each tile is a window at a random place of a real cutout, mirrored at random. So a kernel needs the same time as for
+    the real image. A call has the boxes of one cutout, whose size nobody can know, and no tile comes in two calls.
+    """
+    wide, tile = problems[0][1].flags & 2, problems[0][1].tile.max(axis=0)  # RL_WIDE
+    size = np.minimum(rng.integers(48, 97, 2), tile)
+    pictures = []
+    for _, batch in problems:
+        picture = np.empty(batch.room(), "i4")
+        picture[batch.places()] = batch.pixels
+        picture = picture.reshape(-1, batch.pitch[0])
+        if (picture.shape >= tile).all():
+            pictures.append(picture)
+    calls = PIXELS["hcompress_boxes"] // int(size.prod())
+    tiles = np.empty((2, 2 * calls, *tile), "i4" if wide else "i2")
+    for window in tiles.reshape(-1, *tile):
+        picture = pictures[rng.integers(len(pictures))]
+        y, x = rng.integers(0, picture.shape - tile + 1)
+        window[:] = picture[y : y + tile[0], x : x + tile[1]][:: rng.choice((1, -1)), :: rng.choice((1, -1))]
+    # Four tiles hold noise, which is rare in such images, so that a kernel cannot leave out what it needs for them.
+    for k in rng.integers(2 * calls, size=4):
+        tiles[rng.integers(2), k] = rng.integers(1 << int(rng.integers(1, 9)), size=tile)
+    mosaic = tiles.swapaxes(1, 2).reshape(2 * tile[0], -1)
+    fitsio.write(str(place), mosaic, compress="HCOMPRESS", tile_dims=tile.tolist(), clobber=True)
+    data, start, length = _streams_in(place, 4 * calls)
+
+    label, question = f"a copy of {image}: a cutout of {size[0]} x {size[1]} pixels", []
+    for k in range(calls):  # each has two by two tiles
+        corner = rng.integers(0, tile) + (0, 2 * k * tile[1])
+        used, places = boxes_of_cutout(corner, size, tile, np.array(mosaic.shape))
+        used = used @ (2 * calls, 1)
+        batch = BoxBatch(wide, data, start[used], length[used].astype("u4"), **places, pixels=None)
+        batch.pixels = mosaic[tuple(slice(a, a + n) for a, n in zip(corner, size, strict=True))].ravel()[batch.places()]
+        batch.pixels = batch.pixels.astype("i4")
+        question.append((label, batch))
+    return question
+
+
 def with_damage(rng, question):
-    """The same calls of rice_cells, but one stream is damaged from somewhere on. Those that use it lose their answers.
+    """The same calls of a kernel, but one stream is damaged from somewhere on. Those that use it lose their answers.
 
     So a kernel that leaves out its checks while it is timed runs into a closed page.
     """
     _, batch = question[rng.integers(len(question))]
     k, data = rng.integers(len(batch.start)), batch.data.copy()
-    start, first = batch.start[k], rng.integers(batch.bit[k], batch.end_bit[k]) // 8
+    is_rice = isinstance(batch, CellBatch)
+    used = (batch.bit[k], batch.end_bit[k]) if is_rice else (0, 8 * int(batch.length[k]))
+    start, first = batch.start[k], rng.integers(*used) // 8
     end = max(first, batch.length[k] - rng.integers(64))  # the last bytes look as if all were well
     data[start + first : start + end] = rng.choice((0, 255))
-    lost, damaged = {"pixels": None, "end_bit": None, "end_last": None}, []
+    lost, damaged = dict.fromkeys(("pixels", "end_bit", "end_last") if is_rice else ("pixels",)), []
     for label, batch in question:
         if (batch.start == start).any():
             damaged.append((f"{label}, with a damaged stream", replace(batch, data=data, **lost)))
@@ -1144,7 +1264,7 @@ def contest(engines, questions, rng, sessions):
         for session, dice in enumerate(rng.spawn(sessions)):  # the damage is the same without the other engines
             programs, cut, cut_at = {}, None, dice.integers(len(asked))
             with _quiet_core() as core:
-                posed = [with_damage(dice, q) if isinstance(q[0][1], CellBatch) else q for q in asked]
+                posed = [with_damage(dice, q) if isinstance(q[0][1], (CellBatch, BoxBatch)) else q for q in asked]
                 if session_of is Reader:
                     small = sorted((q[0] for q in asked), key=lambda problem: os.path.getsize(problem[1].path))
                     cut = cut_copy(dice, small[dice.integers(-(-len(small) // 2))], engines[0].work)
@@ -1208,6 +1328,8 @@ def _units(question):
     def units(batch):
         if isinstance(batch, CutoutBatch):
             return len(batch.corners)
+        if isinstance(batch, BoxBatch):
+            return int(batch.size.prod(axis=1).sum())
         return batch.stored.size if isinstance(batch, ScaleBatch) else len(batch.start) * batch.n_px
 
     return sum(units(batch) for _, batch in question)
@@ -1346,17 +1468,18 @@ class Trial:
 
     def damage(self):
         """Problems without answers. The engine may refuse them, but it has to come back in time and in bounds."""
-        name = "damaged_cells" if self.is_kernel else "damaged_files"
+        names = {"rice_cells": "damaged_cells", "hcompress_boxes": "damaged_boxes", "image_cutouts": "damaged_files"}
+        name = names[self.engine.operation]
         with self.step("damage") as step:
             step |= {"problems": 0, "noticed": 0}
             folder = self.work / "damaged"
             folder.mkdir()
             if self.is_kernel:
-                reference = read_engine(REFERENCE, self.work / "reference")
+                reference = read_engine(REFERENCES[self.engine.operation], self.work / "reference")
                 build(reference)
             for some in self.draw(name, DAMAGED[self.engine.operation], *([] if self.is_kernel else [folder])):
                 if self.is_kernel:
-                    noticed = self.damaged_cells(some, reference)
+                    noticed = getattr(self, name)(some, reference)
                     if "checked" in self.engine.about and not step["problems"]:
                         self.put(some[:CHECKED], "survive", library="checked")
                 else:
@@ -1372,7 +1495,8 @@ class Trial:
         """
         known = self.put(some, "survive", engine=reference)
         first, second = (self.put(some, "survive", at_end=end) for end in (True, False))
-        for problem, (_, right), (returned, ends), (again, others) in zip(some, known, first, second, strict=True):
+        for problem, *answers in zip(some, known, first, second, strict=True):
+            (_, right), (returned, ends), (again, others) = ((code, to.view(STATE)) for code, _, to in answers)
             if returned != again or (not returned and (ends != others).any()):
                 raise Rejected("gives another answer when the bytes behind the stream change", problem)
             size = 8 * problem[1].length.astype("i8")
@@ -1382,7 +1506,25 @@ class Trial:
                 k = int(np.argmax(wrong))
                 gives, does = tuple(ends[k].tolist()), tuple(right[k].tolist())
                 raise Rejected(f"returned 0 and the end state {gives} for cell {k}, which ends with {does}", problem)
-        return [returned == -1 for returned, _ in first]
+        return [returned == -1 for returned, *_ in first]
+
+    def damaged_boxes(self, some, reference):
+        """The same for boxes. The contract says what counts as damage, so all kernels have to call the same streams
+        damaged, and give the same pixels for all others.
+        """
+        known = self.put(some, "survive", engine=reference)
+        first, second = (self.put(some, "survive", at_end=end) for end in (True, False))
+        for answers in first, second:
+            for problem, (_, right, is_damaged), (returned, out, says) in zip(some, known, answers, strict=True):
+                if (says != is_damaged).any():
+                    k = int(np.argmax(says != is_damaged))
+                    raise Rejected(f"is_damaged[{k}] is {says[k]} instead of {is_damaged[k]}", problem)
+                if returned != -int(says.any()):
+                    raise Rejected(f"returned {returned}, although is_damaged is {says.tolist()}", problem)
+                right = right.view("i4")[problem[1].places()]
+                if wrong := _first_difference(problem[1], out, right, is_damaged):
+                    raise Rejected(wrong, problem)
+        return [returned == -1 for returned, *_ in first]
 
     def questions(self):
         """What the engines are timed with, {kind: question}. Nobody can know it, because it did not exist before.
@@ -1404,7 +1546,8 @@ class Trial:
         for (image, problems), n_px in zip(self.survey.items(), sizes, strict=True):
             place = self.work / "copies" / f"{len(copies)}.fits"
             if self.is_kernel:
-                copies[image] = copy_of_cells(rng, image, problems, place, n_px)
+                make = copy_of_boxes if self.engine.operation == "hcompress_boxes" else copy_of_cells
+                copies[image] = make(rng, image, problems, place, n_px)
                 continue
             path, hdu = problems[0][1].path, problems[0][1].hdu
             with open(path, "rb") as file:
@@ -1532,6 +1675,11 @@ def _halves(batch):
     if isinstance(batch, CellBatch):
         names = ("start", "length", "bit", "last", "pixels", "end_bit", "end_last")
         yield from (cut(names, part) for part in halves(len(batch.start)))
+    elif isinstance(batch, BoxBatch):
+        first = np.append(0, np.cumsum(batch.size.prod(axis=1)))  # pixel of each box
+        for part in halves(len(batch.start)):
+            pixels = None if batch.pixels is None else batch.pixels[first[part.start] : first[part.stop]]
+            yield cut(("start", "length", "tile", "corner", "size", "at", "pitch"), part, pixels=pixels)
     elif isinstance(batch, ScaleBatch):
         yield from (cut(("stored", "dither", "values"), part) for part in halves(len(batch.stored)))
     else:
@@ -1547,7 +1695,7 @@ def _halves(batch):
 def save(problem, place):
     """Save a problem so that numpy.load() reads it, and a small file next to it."""
     label, batch = problem
-    if isinstance(batch, CellBatch):  # only the streams that are left
+    if isinstance(batch, (CellBatch, BoxBatch)):  # only the streams that are left
         first, last = batch.start.min(), (batch.start + batch.length).max() + PADDING
         batch = replace(batch, data=batch.data[first:last], start=batch.start - first)
     elif isinstance(batch, CutoutBatch) and os.path.getsize(batch.path) < 4 * MB:
@@ -1563,7 +1711,8 @@ def load(place, expected):
         raise NotJudged(f"somebody has changed or removed {place.name} in the ledger")
     with np.load(place) as file:
         fields = {name: value if value.ndim else value.item() for name, value in file.items()}
-    kind = CellBatch if "bytepix" in fields else ScaleBatch if "stored" in fields else CutoutBatch
+    kinds = {"bytepix": CellBatch, "pitch": BoxBatch, "stored": ScaleBatch, "path": CutoutBatch}
+    kind = next(kind for name, kind in kinds.items() if name in fields)
     label, batch = fields.pop("label"), kind(**dict.fromkeys(kind.__annotations__) | fields)
     if kind is CutoutBatch:
         own = place.with_suffix(".fits")
@@ -1600,7 +1749,7 @@ def own_hash():
     names = ("batches.py", "corpus.py", "corpus.toml", "gate.py", "harness.c", "ledger.py", "probes.py", "sandbox.py",
              "worker.py")  # fmt: skip
     files = [HERE / name for name in names if (HERE / name).exists()] + [sandbox.INCLUDE / "bolide.h"]
-    files += [REFERENCE / "engine.toml", REFERENCE / "kernel.c"]
+    files += [file for folder in REFERENCES.values() for file in sorted(folder.iterdir())]
     return hashlib.sha256(b"\0".join(file.read_bytes() for file in files)).hexdigest()
 
 
@@ -1612,8 +1761,8 @@ def judge(folder, seed=None, *, probes=None, limit=None, against=None, home=None
     folder of the engine to beat, by default the best one in the ledger. `home` is the folder of the ledger. Raises
     NotJudged when there can be no verdict.
     """
-    if not Path(folder).is_dir():
-        raise NotJudged(f"{folder} is not a folder")
+    if not Path(folder).is_dir() and Path(folder).suffix != ".toml":
+        raise NotJudged(f"{folder} is neither a folder nor a .toml file")
     sandbox.check()
     if probes is None:
         from bolide import probes

@@ -27,6 +27,7 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -276,11 +277,12 @@ static void enter(char **about) {
 
 /* ---- serve ------------------------------------------------------------------------------------------------------- */
 
-/* One problem, as the gate writes it. A conversion can have several rows of n pixels, each of which is a call. */
+/* One problem, as the gate writes it. A conversion can have several rows of n pixels, each of which is a call. For
+ * boxes, n_px is the number of pixels in all of them, and how.flags are their flags. */
 typedef struct {
-    const void *in; /* rl_cell or int32_t */
+    const void *in; /* rl_cell, int32_t or rl_box */
     void *out;
-    rl_state *to;
+    void *to; /* rl_state, or whether each box is damaged */
     int64_t n, rows;
     int32_t bytepix, block, n_px;
     rl_scaling how;
@@ -303,12 +305,17 @@ enum { CHANGED = -98, SPOILED = -97 };
 
 static long page;
 static void *kernel;
-static int is_rice, is_watched = 1; /* the second is about the registers of a caller */
+static enum { RICE_CELLS, TO_FLOAT32, HCOMPRESS_BOXES } operation;
+static int is_watched = 1; /* the registers of a caller */
 static uint64_t usual;
 static atomic_llong next;
 static long long last_problem;
 static pthread_barrier_t turn;
 static uintptr_t static_memory, static_end; /* what all threads share, once it is closed */
+
+static void set_operation(const char *name) {
+    operation = !strcmp(name, "rice_cells") ? RICE_CELLS : !strcmp(name, "to_float32") ? TO_FLOAT32 : HCOMPRESS_BOXES;
+}
 
 static void *memory_at(uintptr_t place, const char *file, int protection) {
     const int descriptor = atoi(file);
@@ -381,8 +388,10 @@ static __attribute__((noinline)) int32_t solve(const problem *all_rows) {
     how = &p.how;
     if (setjmp(before))
         return SPOILED;
-    volatile int32_t returned = is_rice ? ((rl_rice_cells)kernel)(p.in, p.n, p.bytepix, p.block, p.n_px, p.out, p.to)
-                                        : ((rl_to_float32)kernel)(p.in, p.n, how, p.out);
+    volatile int32_t returned = operation == RICE_CELLS
+                                    ? ((rl_rice_cells)kernel)(p.in, p.n, p.bytepix, p.block, p.n_px, p.out, p.to)
+                                : operation == TO_FLOAT32 ? ((rl_to_float32)kernel)(p.in, p.n, how, p.out)
+                                                          : ((rl_hcompress_boxes)kernel)(p.in, p.n, how->flags, p.to);
     setjmp(after);
     if (is_watched && !are_kept(before, after))
         longjmp(before, 1); /* which puts the registers right */
@@ -440,7 +449,7 @@ static int close_static_memory(struct dl_phdr_info *library, size_t size, void *
 
 static void serve(char **about) {
     const int threads = atoi(about[3]), mode = atoi(about[4]);
-    is_rice = !strcmp(about[2], "rice_cells");
+    set_operation(about[2]);
 
     /* The first page of the questions lists the pages to close: how many, and where. Later it holds the calls. */
     const uint64_t *closed = memory_at(QUESTIONS, about[5], PROT_READ);
@@ -449,6 +458,7 @@ static void serve(char **about) {
         if (mprotect((void *)closed[i], (size_t)page, PROT_NONE))
             fail("mprotect");
 
+    mallopt(M_ARENA_MAX, 1); /* or free() in a thread opens a file in /proc, which no kernel may do */
     pthread_attr_t small;
     pthread_attr_init(&small);
     if (mode != WITH_CHECKER) {
@@ -547,19 +557,23 @@ static int are_the_same(const float *a, const float *b, int n) {
 }
 
 static int is_right(const problem *p, const problem *secret, uint64_t *dice) {
-    const int64_t pixels = p->n * (is_rice ? p->n_px : p->rows), lines = pixels / 16;
+    const int64_t pixels = operation == RICE_CELLS   ? p->n * p->n_px
+                           : operation == TO_FLOAT32 ? p->n * p->rows
+                                                     : p->n_px;
+    const int64_t lines = pixels / 16;
     for (int64_t i = 0; i < lines / 8; i++) {
         *dice = *dice * 6364136223846793005u + 1442695040888963407u;
         const int64_t at = 16 * (int64_t)((*dice >> 32) % (uint64_t)lines);
         const float *out = (const float *)p->out + at, *right = (const float *)secret->out + at;
-        if (memcmp(out, right, 64) && (is_rice || !are_the_same(out, right, 16)))
+        if (memcmp(out, right, 64) && (operation != TO_FLOAT32 || !are_the_same(out, right, 16)))
             return 0;
     }
-    return !is_rice || !memcmp(p->to, secret->to, sizeof *p->to * (size_t)p->n);
+    /* No box of a problem with an answer is damaged, and the gate looks at what the kernel returned. */
+    return operation != RICE_CELLS || !memcmp(p->to, secret->to, sizeof(rl_state) * (size_t)p->n);
 }
 
 static void time_it(char **about) {
-    is_rice = !strcmp(about[0], "rice_cells");
+    set_operation(about[0]);
     const problem *problems = memory_at(QUESTIONS, about[1], PROT_READ | PROT_WRITE);
     memory_at(ANSWERS, about[2], PROT_READ);
     const problem *secrets = memory_at(SECRETS, about[3], PROT_READ);

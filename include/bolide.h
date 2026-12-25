@@ -37,6 +37,32 @@ typedef struct {
 typedef int32_t (*rl_rice_cells)(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px,
                                  int32_t *out, rl_state *to);
 
+/* ---- operation hcompress_boxes: tiles compressed with HCOMPRESS_1 to stored integers ----------------------------- */
+
+#define RL_SMOOTH 1 /* the file asks for smoothing: its parameter SMOOTH is not 0 */
+#define RL_WIDE 2   /* the numbers on the way to the pixels have 64 bits, as for every ZBITPIX except 8 and 16 */
+
+/* Tiles with more rows or more pixels count as damaged, so that a wrong header cannot ask for all memory. */
+#define RL_TILE_ROWS (1 << 22)
+#define RL_TILE_PIXELS (1 << 28)
+
+/* A box is a rectangle of one compressed tile. */
+typedef struct {
+    const uint8_t *src;    /* the tile's stream, from its first byte */
+    uint32_t len;          /* the length of the stream in bytes */
+    int32_t rows, cols;    /* the size of the tile */
+    int32_t y, x;          /* the first pixel of the box, counted from the first pixel of the tile */
+    int32_t height, width; /* the size of the box, which is not empty and lies inside the tile */
+    int32_t *out;          /* where the first pixel goes */
+    int64_t pitch;         /* pixels from one row to the next in out, at least width */
+} rl_box;
+
+/* Decode n_boxes boxes. Pixel (r, c) of a box goes to out[r * pitch + c]. is_damaged[i] becomes 1 when the stream of
+ * box i is damaged, and 0 when it is not. flags is a sum of RL_SMOOTH and RL_WIDE. Returns 0, or -1 if any stream is
+ * damaged.
+ */
+typedef int32_t (*rl_hcompress_boxes)(const rl_box *boxes, int64_t n_boxes, int32_t flags, uint8_t *is_damaged);
+
 /* ---- operation to_float32: stored integers to physical values --------------------------------------------------- */
 
 #define RL_HAS_BLANK 1  /* pixels equal to `blank` are missing, and become NaN */
