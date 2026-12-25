@@ -7,7 +7,8 @@ use bolide_base::numbers::Numbers;
 use bolide_base::{DType, Error, Result};
 use bolide_compat::file::File;
 use bolide_compat::formats::{
-    self, Print, TBIT, TBYTE, TCOMPLEX, TDBLCOMPLEX, TDOUBLE, TFLOAT, TLOGICAL, TLONG, TLONGLONG, TSHORT, TSTRING,
+    self, Print, TBIT, TBYTE, TCOMPLEX, TDBLCOMPLEX, TDOUBLE, TFLOAT, TLOGICAL, TLONG, TLONGLONG, TSBYTE, TSHORT,
+    TSTRING, TULONG, TULONGLONG, TUSHORT,
 };
 use bolide_compat::numbers::{self, Meaning};
 use bolide_compat::structure::{ASCII_TBL, Column};
@@ -99,8 +100,8 @@ pub(super) enum Change {
     Logical,
     /// Every eight truth values become a byte.
     Bits,
-    /// Everything else, with scaling.
-    Convert { dtype: DType, code: i32, meaning: Meaning },
+    /// Everything else, with scaling. Complex numbers have two parts.
+    Convert { dtype: DType, code: i32, meaning: Meaning, parts: usize },
     /// Text in a field of so many bytes.
     Print { dtype: DType, print: Print, meaning: Meaning, width: usize },
 }
@@ -111,9 +112,13 @@ const PLAIN: Meaning = Meaning { scale: 1.0, zero: 0.0 };
 fn stored_type(code: i32) -> Option<DType> {
     Some(match code {
         TBYTE => DType::UInt8,
+        TSBYTE => DType::Int8,
         TSHORT => DType::Int16,
+        TUSHORT => DType::UInt16,
         TLONG => DType::Int32,
+        TULONG => DType::UInt32,
         TLONGLONG => DType::Int64,
+        TULONGLONG => DType::UInt64,
         TFLOAT => DType::Float32,
         TDOUBLE => DType::Float64,
         TCOMPLEX => DType::Complex64,
@@ -137,7 +142,12 @@ impl Change {
         is_ascii: bool,
         is_stored: bool,
     ) -> Option<Change> {
-        let code = column.tdatatype.abs();
+        let is_shifted = !is_stored && (column.tscale, column.tzero) == (1.0, 32768.0);
+        let code = match column.tdatatype.abs() {
+            // The offset for unsigned numbers means that the file has signed ones, also under this letter.
+            TUSHORT if is_shifted => TSHORT,
+            code => code,
+        };
         let is_truth = matches!(dtype, DType::Bool | DType::UInt8);
         let meaning = Meaning { scale: column.tscale, zero: column.tzero };
         let meaning = if is_stored { PLAIN } else { meaning };
@@ -173,8 +183,20 @@ impl Change {
         if meaning.scale == 1.0 && meaning.zero == shift {
             return same(true);
         }
-        let is_real = !matches!(stored, DType::Complex64 | DType::Complex128);
-        (is_number && is_real).then_some(Change::Convert { dtype, code, meaning })
+        let part = |dtype| match dtype {
+            DType::Complex64 => Some(DType::Float32),
+            DType::Complex128 => Some(DType::Float64),
+            _ => None,
+        };
+        Some(match (part(dtype), part(stored)) {
+            (Some(dtype), Some(stored)) => {
+                let code = if stored == DType::Float32 { TFLOAT } else { TDOUBLE };
+                Change::Convert { dtype, code, meaning, parts: 2 }
+            }
+            // `numbers::write` does not know the last one, which no file should have.
+            (None, None) if is_number && code != TULONGLONG => Change::Convert { dtype, code, meaning, parts: 1 },
+            _ => return None,
+        })
     }
 
     /// The bytes in the file of so many numbers side by side.
@@ -183,7 +205,7 @@ impl Change {
             Change::Swap { size, .. } => count * size,
             Change::Logical => count,
             Change::Bits => count.div_ceil(8),
-            Change::Convert { code, .. } => count * stored_type(code).map_or(1, DType::size),
+            Change::Convert { code, parts, .. } => count * parts * stored_type(code).map_or(1, DType::size),
             Change::Print { width, .. } => count * width,
         }
     }
@@ -216,9 +238,9 @@ impl Change {
                     }
                 }
             }
-            Change::Convert { dtype, code, meaning } => {
+            Change::Convert { dtype, code, meaning, parts } => {
                 let size = stored_type(code).map_or(1, DType::size);
-                let convert = Convert { from, each, out, stride, size, code, meaning };
+                let convert = Convert { from, each: each * parts, out, stride, size, code, meaning };
                 return for_type(dtype, convert);
             }
             Change::Print { dtype, print, meaning, width } => {
