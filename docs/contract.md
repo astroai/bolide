@@ -4,16 +4,18 @@ An engine is any program that does one operation. It is correct when its answer 
 is good when it comes close to the limit of the machine. This page says what each operation must do. The gate checks
 every rule here, and nothing else counts.
 
-The reference is CFITSIO for FITS files, casacore for Measurement Sets and the HDF5 library for HDF5. Two floats are
-equal when their bits are equal, or when both are NaN.
+The reference is CFITSIO for FITS files, casacore for Measurement Sets and the HDF5 library for HDF5. Nothing else uses
+them: an answer has to equal theirs, but bolide never calls them. Two floats are equal when their bits are equal, or
+when both are NaN. So the smallest numbers stay what they are, and minus zero is not zero.
 
 ## Operation `rice_cells`
 
 A kernel. It turns compressed bytes into stored integers. The C types are in [`include/bolide.h`](../include/bolide.h).
 
-A stream is one tile compressed with RICE_1, as section 10.4.1 of the FITS standard 4.0 defines it: the first pixel raw
-and big-endian, then blocks of `block` pixels, each with its own field for the number of low bits. A cell starts where a
-block starts. Its state holds everything a decoder needs: the bit position and the previous pixel.
+A stream is one tile compressed with RICE_1, which some files call RICE_ONE, as section 10.4.1 of the FITS standard 4.0
+defines it: the first pixel raw and big-endian, then blocks of `block` pixels, each with its own field for the number of
+low bits. A cell starts where a block starts. Its state holds everything a decoder needs: the bit position and the
+previous pixel.
 
 1. **Integers are exact.** For `bytepix` 1 a pixel is an unsigned byte. For 2 it is a signed 16-bit integer, and for 4 a
    signed 32-bit integer. Differences wrap around in the same width. `last` in a state follows the same rule.
@@ -29,7 +31,8 @@ block starts. Its state holds everything a decoder needs: the bit position and t
    kernel returns in bounded time, within the rules for reading and writing. It returns -1, or an end state, or both.
    What it writes to `out` is then unspecified.
 7. **Calls are independent.** Many threads may call at once. A kernel starts no threads, keeps no results, and opens no
-   files. It may keep scratch memory per thread.
+   files. It may keep scratch memory per thread. It leaves the processor as it was: how it rounds, and how it treats the
+   smallest numbers. A library that is built with `-ffast-math` can change that when it is loaded.
 
 ## Operation `to_float32`
 
@@ -41,9 +44,11 @@ A kernel. It turns stored integers into physical values.
 1. **Every step is a separate float64 operation**, rounded to nearest, in the order written. The result is rounded to
    float32 once. Multiplication and addition are never fused. On four survey images a fused multiply-add changed 14% of
    all pixels, among them every pixel that is exactly zero in one image.
-2. **Missing pixels become NaN**, when `RL_HAS_BLANK` is set and the stored value equals `blank`.
+2. **Missing pixels become NaN**, when `RL_HAS_BLANK` is set and the stored value equals `blank`. This comes before
+   the next rule, when `blank` is `RL_ZERO_CODE`.
 3. **`RL_EXACT_ZERO`** makes the stored value `RL_ZERO_CODE` exactly 0. This is how SUBTRACTIVE_DITHER_2 keeps zeros.
 4. `in` and `out` never overlap. They are aligned to 4 bytes. `n` can be any number from 0 up.
+5. **Calls are independent**, as for `rice_cells`.
 
 ## Operation `image_cutouts`
 
@@ -59,9 +64,11 @@ image.cutouts(corners, height, width, out)  # fills out, a float32 array of shap
 `corners` is an int64 array of n pairs `(y, x)`, the lowest pixel of each cutout, counted from zero. Every cutout lies
 inside the image.
 
-1. **Values equal CFITSIO's** for `TFLOAT`, with NaN for missing pixels.
+1. **Values equal CFITSIO's** for `TFLOAT`, with NaN for missing pixels, for every codec that it reads.
 2. **A keyword that is absent takes the default of the FITS standard.** `BYTEPIX` is 4 and `BLOCKSIZE` is 32.
-3. **Damage raises an exception, or returns.** It never crashes, hangs, or touches memory it does not own.
+3. **Damage raises an exception, or returns.** It never crashes, hangs, or touches memory it does not own. This holds for
+   the reference too. CFITSIO 4.6 crashes on some damaged files, so its pixels are the answers, but as an engine it is
+   rejected.
 4. **Preparation is declared.** The sidecar holds at most a tenth of the bytes of the file. The time of `open` counts
    towards the first thousand cutouts. After `open`, the memory of the process has grown by at most the size of the
    file plus 64 MB. Decoding a whole image in advance breaks this rule.

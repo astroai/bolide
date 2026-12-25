@@ -262,10 +262,12 @@ def caches():
 
 def processor():
     row = dict(re.findall(r"^([^\t:]+)\s*: ?(.*)$", text("/proc/cpuinfo").split("\n\n")[0], re.MULTILINE))
+    kind = ("model name", "cpu family", "model", "stepping", "CPU implementer", "CPU part")
     allowed = sorted(os.sched_getaffinity(0))
     quota = cpu_quota()
     siblings = {text(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list", str(c)) for c in allowed}
     return {
+        "name": " ".join([platform.machine(), *(row[part] for part in kind if part in row)]),  # the ledger goes by it
         "architecture": platform.machine(),
         "model": row.get("model name") or row.get("CPU part"),
         "family_model_stepping": [row.get("cpu family"), row.get("model"), row.get("stepping")],
@@ -1051,7 +1053,7 @@ def attempt(step, *arguments):
     """The result of one step, or its error, so that the next step still gets its turn."""
     try:
         return step(*arguments)
-    except Exception as e:  # noqa: BLE001, because one surprise must not cost the other steps
+    except Exception as e:
         return {"error": str(e) if isinstance(e, (OSError, Failed)) else repr(e)}
 
 
@@ -1342,7 +1344,7 @@ def measure(storage=None, existing=None, archives=False, thorough=False, size=No
         mine = 0.2 * seconds
         supervise(helper, {"part": "machine", "seconds": mine}, mine + 30, into(profile, "machine"))
         shares = len(places) + archives / 2
-        for (place, only_read), target in zip(places, profile["storage"]):
+        for (_, only_read), target in zip(places, profile["storage"]):
             mine = clock.left() / shares * 0.95
             order = {"part": "storage", "place": target["path"], "existing": only_read, "seconds": mine}
             order |= {"size": size, "thorough": thorough}
@@ -1448,7 +1450,8 @@ def byte_count(value):
     return int(float(found[1]) * 1024 ** " KMGT".index(found[2].upper() or " "))
 
 
-def main(argv=None):
+def main(argv=None, out=None):
+    """The command. `out` is where the profile goes when --out does not say it."""
     parser = argparse.ArgumentParser(prog="machine", description="Measure this machine, its storage and the archives.")
     parser.add_argument("--storage", action="append", metavar="PATH", help="write test files here and read them")
     parser.add_argument(
@@ -1458,7 +1461,7 @@ def main(argv=None):
     parser.add_argument("--thorough", action="store_true", help="14 minutes instead of 2")
     parser.add_argument("--size", type=byte_count, help="test data per place, 2.5G or 7.5G with --thorough")
     parser.add_argument("--budget", type=float, metavar="SECONDS", help="time for everything together")
-    parser.add_argument("--out", metavar="FILE", help="save the profile here, after every step")
+    parser.add_argument("--out", metavar="FILE", default=out, help="save the profile here, after every step")
     parser.add_argument("--cleanup", action="append", metavar="PATH", help="only remove what killed runs left there")
     parser.add_argument("--part", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)

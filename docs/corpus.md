@@ -45,10 +45,11 @@ suite fails when anything is missing.
 
 - Rice streams longer than 256 MB, where a bit position needs all of its 32 bits. Only `damaged_cells` has such
   positions.
-- A pixel that is both the missing value and `RL_ZERO_CODE`. The contract does not say which one wins.
 - Unsigned integer images with missing pixels, and HCOMPRESS images of floats with missing pixels.
-- Files without `ZVAL1`, the block size. The contract says 32, but CFITSIO refuses such a file, so there is no
+- Files without `ZVAL1`, the block size. The standard says 32, but CFITSIO refuses such a file, so there is no
   reference.
+- One `ZSCALE` and `ZZERO` for all tiles, as keywords. The standard allows it, but CFITSIO only looks for columns and
+  takes the integers for the bits of floats. bolide follows the standard.
 - Real files with blocks of 16, with `Q` descriptors, with a gap before the heap, or of more than 4 GB. None was
   found. Synthetic files stand in for them.
 

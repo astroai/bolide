@@ -12,7 +12,8 @@ both.
 1. **Correct first, then simple, then fast.** An answer that differs in one bit is wrong. Between two correct solutions
    within 5% of each other, the shorter one wins.
 2. **Only the gate says that an engine is good.** Do not quote a speed that the gate did not measure.
-3. **Never touch the gate, the probes or the ledger in the same change as an engine.**
+3. **Never touch the gate, the probes or the ledger in the same change as an engine.** After a change to the gate or
+   the probes, run `bolide ledger replay`, which judges every engine again and lists the verdicts that differ.
 4. **Say why in comments, not what.** Name things so that the code reads like the contract. No dead code, no options
    that nothing uses, no log of past attempts.
 5. **Files from archives are untrusted input.** Check every offset and length before use. In Rust, `unsafe` lives only

@@ -46,7 +46,7 @@ def serve(name, descriptor, size):
 
     try:
         engine = load(name)
-    except BaseException as error:  # noqa: BLE001, an engine can raise anything
+    except BaseException as error:
         return reply(**complaint(error))
     reply(prepares=hasattr(engine, "prepare"))
     for line in sys.stdin:
@@ -62,7 +62,7 @@ def serve(name, descriptor, size):
                 out = memory[question["out"] :][: 4 * n * height * width].view(np.float32).reshape(n, height, width)
                 image.cutouts(corners, height, width, out)
                 reply()
-        except BaseException as error:  # noqa: BLE001
+        except BaseException as error:
             reply(**complaint(error))
 
 

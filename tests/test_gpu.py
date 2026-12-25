@@ -18,11 +18,11 @@ import pytest
 GPU = Path(__file__).resolve().parent.parent / "gpu"
 sys.path.insert(0, str(GPU))
 
-import cells  # noqa: E402
-import cuda  # noqa: E402
-import pack  # noqa: E402
-import run as experiment  # noqa: E402
-import toolchain  # noqa: E402
+import cells
+import cuda
+import pack
+import run as experiment
+import toolchain
 
 FIELD = {1: 3, 2: 4, 4: 5}  # bits in front of every block
 RAW = {1: 6, 2: 14, 4: 25}  # the number of low bits that stands for raw pixels

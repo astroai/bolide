@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 import numpy as np
+
 from bolide.batches import PADDING, CellBatch
 
 FIELD_BITS = {1: 3, 2: 4, 4: 5}  # width of the number that starts each block

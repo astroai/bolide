@@ -5,9 +5,13 @@ speed of a disk. An engine that is faster than a law did not do the work. One th
 looked at, and then either it or the estimate is wrong.
 """
 
+import functools
 from dataclasses import dataclass
 
 import numpy as np
+
+from bolide import core
+from bolide.batches import CellBatch, ScaleBatch
 
 PAGE = 4096
 
@@ -83,3 +87,39 @@ def reads(storage, requests, total):
         for k in (0, 1)
     )
     return latency, max(latency, requests * each)
+
+
+def of_problems(profile, registry):
+    """The limit of each problem that the gate times: a function of its kind and its batch, in seconds or None.
+
+    A kernel has a law. A reader has an estimate from the best kernels in the ledger for this machine. There is none as
+    long as these are missing, and for images that the core cannot plan.
+    """
+    machine, rates = profile["processor"]["name"], {}
+    for operation in "rice_cells", "to_float32":
+        if entry := registry.get((operation, machine)):
+            kinds = entry["steps"]["speed"]["kinds"]
+            rates[operation] = {kind: 1 / of["seconds"] for kind, of in kinds.items()}
+
+    @functools.cache
+    def image(path, hdu):
+        try:
+            return core.open(path, hdu)
+        except (ValueError, OSError):
+            return None
+
+    def limit(kind, batch):
+        if isinstance(batch, CellBatch):
+            compressed = (batch.end_bit.astype("i8") - batch.bit).sum() / 8
+            return kernel(profile, batch.pixels.size, compressed).seconds
+        if isinstance(batch, ScaleBatch):
+            loaded = batch.stored.nbytes + (0 if batch.dither is None else batch.dither.nbytes)
+            return kernel(profile, batch.stored.size, loaded).seconds
+        if len(rates) < 2 or not (found := image(batch.path, batch.hdu)):
+            return None
+        cost, wanted = found.explain(batch.corners, batch.height, batch.width), len(batch.corners) * batch.height
+        plan = Plan(wanted * batch.width, cost["decoded_per_wanted"] * wanted * batch.width, cost["bytes"])
+        decode = rates["rice_cells"].get(kind) or max(rates["rice_cells"].values())
+        return cutouts(profile, plan, decode, max(rates["to_float32"].values())).seconds
+
+    return limit

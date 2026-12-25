@@ -218,7 +218,7 @@ class Program:
     """
 
     def __init__(self, program, shown, *, descriptors=(), environment=(), seconds=60, most=math.inf, **limits):
-        self._printed = tempfile.TemporaryFile()  # noqa: SIM115, it is closed with the program
+        self._printed = tempfile.TemporaryFile()
         about, tell = os.pipe()
         command = _command(program, shown, **limits)
         command[1:1] = ["--info-fd", str(tell)]

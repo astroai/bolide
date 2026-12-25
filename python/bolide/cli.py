@@ -1,10 +1,13 @@
 """The `bolide` command. Exit codes: 0 for yes, 1 for no, 2 when there is no answer."""
 
 import argparse
-import importlib
+import functools
 import json
+import re
 import sys
 import traceback
+
+from bolide import sandbox
 
 UNITS = {"pixel": (1e9, "ns per pixel"), "cutout": (1e6, "us per cutout")}
 
@@ -17,6 +20,7 @@ def _parser():
     gate.add_argument("folder", help="the folder with its engine.toml")
     gate.add_argument("--json", action="store_true", help="print the whole verdict as JSON")
     gate.add_argument("--seed", type=int, help="pose the problems of an old verdict again, and do not keep the new one")
+    gate.add_argument("--against", metavar="FOLDER", help="race against this engine, and do not keep the verdict")
     gate.set_defaults(run=_gate)
 
     ledger = commands.add_parser("ledger", help="look at old verdicts", description="Every verdict, in a chain.")
@@ -33,34 +37,61 @@ def _parser():
     board = commands.add_parser("scoreboard", help="show how far the best engines are from the limit")
     board.set_defaults(run=_scoreboard)
     commands.add_parser("corpus", help="fetch and check the real files behind the probes", add_help=False)
-    commands.add_parser("machine", help="measure this machine", add_help=False)
+    commands.add_parser("machine", help="measure this machine, for its limits", add_help=False)
     return parser
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] in ("corpus", "machine"):  # modules with a command line of their own
-        return importlib.import_module(f"bolide.{argv[0]}").main(argv[1:])
+    if argv[:1] == ["corpus"]:  # both have a command line of their own
+        from bolide import corpus
+
+        return corpus.main(argv[1:])
+    if argv[:1] == ["machine"]:
+        from bolide import machine
+
+        _profile().parent.mkdir(parents=True, exist_ok=True)
+        return machine.main(argv[1:], out=_profile())
     options = _parser().parse_args(argv)
     try:
         return options.run(options)
-    except Exception as why:  # noqa: BLE001, a fault of the gate must not look like a verdict
+    except Exception as why:
         if not type(why).__module__.startswith("bolide."):
             traceback.print_exc()
         print(f"no answer: {why}", file=sys.stderr)
         return 2
 
 
+def _profile():
+    """Where the profile of this machine lies."""
+    from bolide import ledger, machine
+
+    return ledger.folder() / "machines" / f"{re.sub(r'[^A-Za-z0-9]+', '-', machine.processor()['name'])}.json"
+
+
+def _limit():
+    """The limits of this machine as a function for the gate, or None when nobody has measured it."""
+    from bolide import ledger, limits
+
+    if not _profile().exists():
+        print("without limits, because `bolide machine` has not run here", file=sys.stderr)
+        return None
+    return limits.of_problems(json.loads(_profile().read_text()), ledger.registry())
+
+
 def _gate(options):
+    if not sandbox.INCLUDE.exists():
+        raise sandbox.Unavailable("the gate only works in a copy of the repository, where the engines are")
     from bolide import gate, ledger  # they take a second to load, which the other commands do not need
 
-    verdict = gate.judge(options.folder, options.seed)
-    while options.seed is None:
+    ask = functools.partial(gate.judge, options.folder, options.seed, limit=_limit(), against=options.against)
+    verdict = ask()
+    while options.seed is None and options.against is None:
         try:
             verdict = ledger.append(verdict)
             break
         except ledger.Outdated:
-            verdict = gate.judge(options.folder)
+            verdict = ask()
     if options.json:
         print(json.dumps(verdict, indent=1))
     else:

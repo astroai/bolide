@@ -36,7 +36,7 @@ import fitsio
 import numpy as np
 from astropy.io import fits
 
-from bolide import ledger, sandbox
+from bolide import ledger, machine, sandbox
 from bolide.batches import PADDING, CellBatch, CutoutBatch, ScaleBatch, same_bits
 from bolide.sandbox import MB, PAGE, Ended, Program, Shared
 
@@ -97,6 +97,11 @@ class Engine:
     def operation(self):
         return self.about["operation"]
 
+    @property
+    def packages(self):
+        """What a reader works with that is not among its sources: {package: version}."""
+        return {name: _version(name) for name in self.about.get("packages", ())}
+
 
 WORD, PLAIN = r"[A-Za-z_]\w{0,99}", r"[^\0]{1,4000}"  # what the fields of engine.toml can hold
 FIELDS = {"operation": WORD, "name": r"[a-z0-9][a-z0-9._-]{0,60}", "about": PLAIN, "language": r"[\w .+#-]{1,60}"}
@@ -155,7 +160,7 @@ def read_engine(folder, work):
         raise Rejected(f"engine.toml names the operation `{about['operation']}`, which the contract does not know")
     if is_reader and about["module"] not in os.listdir(copy):
         raise Rejected(f"there is no {about['module']}, which engine.toml names as the module")
-    lacks = [str(flag) for flag in about["needs"] if flag not in _processor_flags()]
+    lacks = [str(flag) for flag in about["needs"] if flag not in machine.processor()["flags"]]
     if lacks:
         raise NotJudged(f"{about['name']} needs {', '.join(lacks)}, which this processor does not have")
     return Engine(about, source, copy, work)
@@ -187,7 +192,7 @@ PROBLEM = np.dtype([("in", "u8"), ("out", "u8"), ("to", "u8"), ("n", "i8"), ("ro
                     ("block", "i4"), ("n_px", "i4"), ("how", SCALING)], align=True)  # fmt: skip
 REPORT = np.dtype([("signal", "i4"), ("system_call", "i4"), ("address", "u8")])
 RESULT = np.dtype([("started", "i4"), ("returned", "i4")])
-UNFINISHED = -99
+UNFINISHED, CHANGED = -99, -98  # in place of what a kernel returned
 WARM = MB // 2  # bytes of answers that are written before the next ones go to the same places. They fit into the cache
 
 
@@ -393,7 +398,11 @@ class Kernel:
         except Ended as end:
             stuck = np.flatnonzero((results["started"] == 1) & (results["returned"] == UNFINISHED))
             raise Rejected(self._explain(end), question[stuck[0] if len(stuck) else 0]) from None
-        return said, seconds, results["returned"].tolist()
+        returned = results["returned"].tolist()
+        if CHANGED in returned:
+            changed = "leaves the processor in another state: how it rounds, or how it treats the smallest numbers"
+            raise Rejected(changed, question[returned.index(CHANGED)])
+        return said, seconds, returned
 
     def _written(self, place):
         return self.writes.memory.bytes[place.range]
@@ -735,13 +744,9 @@ def _site(names):
     """The packages that a reader imports, with everything that they depend on: {place in the sandbox: path here}."""
     shown, owners, todo, seen = {}, importlib.metadata.packages_distributions(), [], set()
     for name in ("numpy", *names):
-        if name in owners:
-            todo += owners[name]
-        elif found := importlib.util.find_spec(name):  # not installed, but on the path
-            place = found.submodule_search_locations[0] if found.submodule_search_locations else found.origin
-            shown[f"/site/{Path(place).name}"] = place
-        else:
-            raise NotJudged(f"the package {name} is not installed here")
+        todo += owners.get(name, [])
+        place = _place_of(name)
+        shown[f"/site/{place.name}"] = place
     while todo:
         name = todo.pop()
         if name in seen:
@@ -755,6 +760,35 @@ def _site(names):
             shown[f"/site/{top}"] = package.locate_file(top)
         todo += [re.match(r"[\w.-]+", need)[0] for need in package.requires or () if "extra ==" not in need]
     return shown
+
+
+def _place_of(name):
+    """The folder of a package, or the file of a module."""
+    found = importlib.util.find_spec(name)
+    if not found:
+        raise NotJudged(f"the package {name} is not installed here")
+    return Path(found.submodule_search_locations[0] if found.submodule_search_locations else found.origin)
+
+
+@functools.cache
+def _version(name):
+    """The version of a package. One that can change without a new version, such as bolide in its repository, has the
+    hash of its files in place of it.
+    """
+    place = _place_of(name)
+    for owner in importlib.metadata.packages_distributions().get(name, ()):
+        package = importlib.metadata.distribution(owner)
+        if place.is_relative_to(package.locate_file("")) and package.files:
+            return package.version
+    files = (
+        sorted(p for p in place.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+        if place.is_dir()
+        else [place]
+    )
+    digest = hashlib.sha256()
+    for file in files:
+        digest.update(f"{file.relative_to(place.parent)}\0".encode() + file.read_bytes())
+    return f"files {digest.hexdigest()[:16]}"
 
 
 # ---- questions for a contest -----------------------------------------------------------------------------------------
@@ -1027,7 +1061,7 @@ class Trial:
 
     def __init__(self, engine, work, probes, limit):
         self.engine, self.work, self.probes, self.limit, self.seed = engine, work, probes, limit, None
-        self.steps, self.notes, self.survey, self.files = {}, [], {}, {}
+        self.steps, self.notes, self.survey, self.files, self.puts = {}, [], {}, {}, 0
         self.asked, self.sample = hashlib.sha256(), []
         self.is_kernel = OPERATIONS[engine.operation] is Kernel
 
@@ -1063,8 +1097,10 @@ class Trial:
     def put(self, problems, how="ask", at_once=1, **options):
         """Put problems to a new process of the engine. Returns what comes back for each question."""
         questions = [problems[i : i + at_once] for i in range(0, len(problems), at_once)]
+        self.puts += 1  # what lies around the problems is never the same twice
         try:
-            session = OPERATIONS[self.engine.operation](self.engine, questions, self.rng("noise"), **options)
+            noise = self.rng(f"noise {self.puts}")
+            session = OPERATIONS[self.engine.operation](self.engine, questions, noise, **options)
             with contextlib.closing(session.program):
                 return [getattr(session, how)(question) for question in questions]
         except Rejected as why:
@@ -1149,7 +1185,7 @@ class Trial:
             times, repeats = contest(engines, copies, self.rng("contest"), sessions)
             step |= {"unit": unit, "sessions": len(repeats), "kinds": {}}
             for k, (kind, question) in enumerate(copies.items()):
-                limits = [self.limit(batch) for _, batch in question] if self.limit else [None]
+                limits = [self.limit(kind, batch) for _, batch in question] if self.limit else [None]
                 limit = None if None in limits else sum(limits) / _units(question)
                 step["kinds"][kind] = of = {"seconds": np.median(times[0, :, k]), "limit": limit}
                 if best:
@@ -1259,22 +1295,11 @@ def save(problem, place):
 # ---- the verdict -----------------------------------------------------------------------------------------------------
 
 
-def _processor():
-    lines = Path("/proc/cpuinfo").read_text().split("\n\n")[0].splitlines()
-    return {name.strip(): value.strip() for name, _, value in (line.partition(":") for line in lines)}
-
-
-def _processor_flags():
-    return (_processor().get("flags") or _processor().get("Features", "")).split()
-
-
 @functools.cache
 def this_machine():
     """What a verdict depends on besides the engine and the gate. The registry goes by the name."""
-    about = _processor()
-    parts = ("model name", "cpu family", "model", "stepping", "CPU implementer", "CPU part")
     return {
-        "name": " ".join([platform.machine(), *(about[part] for part in parts if part in about)]),
+        "name": machine.processor()["name"],
         "cores": os.cpu_count(),
         "system": platform.platform(),
         "compiler": sandbox.output_of("cc", "--version").partition("\n")[0],
@@ -1294,25 +1319,25 @@ def own_hash():
 def judge(folder, seed=None, *, probes=None, limit=None, against=None, home=None):
     """Judge the engine in a folder. Returns the verdict, which ledger.append() keeps.
 
-    With the `seed` of an old verdict the same problems come again. `limit` is a function that takes a batch and returns
-    the seconds that a perfect engine would need, or None. `against` is the folder of the engine to beat, by default the
-    best one in the ledger. `home` is the folder of the ledger. Raises NotJudged when there can be no verdict.
+    With the `seed` of an old verdict the same problems come again. `limit` is a function that takes the kind of a timed
+    question and one of its batches, and returns the seconds that a perfect engine would need, or None. `against` is the
+    folder of the engine to beat, by default the best one in the ledger. `home` is the folder of the ledger. Raises
+    NotJudged when there can be no verdict.
     """
     if not Path(folder).is_dir():
         raise NotJudged(f"{folder} is not a folder")
     sandbox.check()
     if probes is None:
         from bolide import probes
-    machine = this_machine()
     verdict = {"verdict": "", "accepted": False, "promoted": False, "problem": None, "engine": None, "against": None}
-    verdict |= {"contract": CONTRACT, "gate": own_hash(), "machine": machine, "seed": seed, "notes": []}
+    verdict |= {"contract": CONTRACT, "gate": own_hash(), "machine": this_machine(), "seed": seed, "notes": []}
     with tempfile.TemporaryDirectory(prefix="bolide-gate-") as work:
         work, trial = Path(work), None
         work.chmod(0o755)
         try:
             engine = read_engine(folder, work / "engine")
             about = {name: engine.about[name] for name in ("name", "operation", "language")}
-            verdict["engine"] = {**about, "source": engine.source}
+            verdict["engine"] = {**about, "source": engine.source, "packages": engine.packages}
             ledger.keep(engine.folder, engine.source, home)
             trial = Trial(engine, work, probes, limit)
             verdict |= {"steps": trial.steps, "notes": trial.notes, "files": trial.files}
@@ -1328,7 +1353,7 @@ def judge(folder, seed=None, *, probes=None, limit=None, against=None, home=None
                 trial.damage()
             best = _best(engine, against, work, home)
             if best:
-                verdict["against"] = {"name": best.about["name"], "source": best.source}
+                verdict["against"] = {"name": best.about["name"], "source": best.source, "packages": best.packages}
             with trial.step("copies"):
                 questions = trial.questions()
             # The best engine loses its place when it fails twice. Once can be the fault of the machine.

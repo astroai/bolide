@@ -146,7 +146,7 @@ def test_nobody_takes_the_first_place_without_a_race_against_who_is_there(monkey
     from bolide import gate
 
     verdicts = [late, verdict("two")]
-    monkeypatch.setattr(gate, "judge", lambda *_: verdicts.pop(0))
+    monkeypatch.setattr(gate, "judge", lambda *_, **options: verdicts.pop(0))
     assert cli.main(["gate", "two"]) == 0
     assert not verdicts and ledger.entries()[-1]["against"]["name"] == "one"
     assert best() == "one"
@@ -225,11 +225,8 @@ def test_a_replay_lists_every_verdict_that_differs(monkeypatch, capsys):
     assert cli.main(["ledger", "replay"]) == 0
 
 
-def test_other_modules_get_their_part_of_the_command_line(monkeypatch):
-    class Corpus:
-        @staticmethod
-        def main(argv):
-            return argv
-
-    monkeypatch.setitem(sys.modules, "bolide.corpus", Corpus)
+def test_other_modules_get_their_part_of_the_command_line(monkeypatch, home):
+    monkeypatch.setattr("bolide.corpus.main", lambda argv: argv)
+    monkeypatch.setattr("bolide.machine.main", lambda argv, out: (argv, out.parent))
     assert cli.main(["corpus", "fetch", "PS1"]) == ["fetch", "PS1"]
+    assert cli.main(["machine", "--thorough"]) == (["--thorough"], home / "machines")

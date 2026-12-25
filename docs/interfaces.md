@@ -13,13 +13,14 @@ python/bolide/
   gate.py                  poses the problems, measures the time, gives the verdict
   ledger.py                keeps every verdict in a chain, and derives the registry and the scoreboard
   machine.py, machine.c    measures the machine: memory, storage, network, processor
+  machine.x86_64           machine.c compiled, for machines without a compiler
   limits.py                the time that a perfect engine would need
   cli.py                   the `bolide` command
 engines/<operation>/<name> engines, each with an engine.toml
 planted/<name>             engines with a known bug, which the gate must reject
 gpu/                       the same cells on a GPU
 census/                    which codecs the public archives use
-ledger/ledger.jsonl        the verdicts
+ledger/                    the verdicts, the engines they were about, the problems that failed, and machine profiles
 ```
 
 ## Engines
@@ -46,31 +47,45 @@ packages = ["fitsio"]             # Python packages that the module imports
 `{include}` is the folder of `bolide.h`, and `{out}` the library to write. `checked` is a second build with a memory
 checker, for languages that have one.
 
+A folder holds text files only, at most 1 MB in all. A reader imports its packages at the top of its module, because
+the memory that they take is free only until the first `open`.
+
 ## Python interfaces
 
 ```python
 import bolide
 
-image = bolide.open(path, hdu=None, index=None, cell_px=128)  # hdu None: the first compressed image
+image = bolide.open(path, hdu=None, index=None, cell_px=128, readers=0, gap=65536)  # hdu None: the first image
 image.shape, image.tile, image.bytepix, image.block             # (height, width), (height, width), 1|2|4, 16|32
 image.cutouts(corners, height, width, out=None, threads=1)      # float32 [n, height, width]
-image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded per wanted pixel
+image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back
+image.use(operation, path, symbol)                              # take a function of another library as the kernel
 image.cell_batch(tiles, cells)                                  # CellBatch of these cells, with their answers
 
 from bolide import probes                                     # every generator yields (label, batch)
 probes.rice_cells(rng, n)                                       # CellBatch: survey cells and synthetic ones
 probes.to_float32(rng, n)                                       # ScaleBatch
-probes.image_cutouts(rng, n)                                    # CutoutBatch, answers from CFITSIO
+probes.image_cutouts(rng, n, folder=None)                       # CutoutBatch, answers from CFITSIO
 probes.damaged_cells(rng, n)                                    # CellBatch without answers
 probes.damaged_files(rng, n, folder)                            # CutoutBatch without answers
+probes.ENOUGH[name]                                             # a draw of so many batches leaves no case out
 
 from bolide import gate, ledger, limits, machine
-profile = machine.measure(storage=None)                         # dict, saved as JSON by the command line
-verdict = gate.judge(folder, seed=None)                         # builds, probes, damages, times, audits
+profile = machine.measure(storage=None)                         # dict, which `bolide machine` saves in the ledger
+limit = limits.of_problems(profile, ledger.registry())          # function of a kind and a batch, in seconds or None
+verdict = gate.judge(folder, seed=None, limit=limit, against=None)  # builds, probes, damages, times, audits
 ledger.append(verdict)
 ledger.best(operation, machine)                                 # the accepted engine that is fastest there
 ```
 
 The same `rng` seed always gives the same problems. The gate draws a new seed for every verdict and writes it to the
 ledger, so a verdict can be repeated but not foreseen.
+
+A label says in words what is special about a problem. For a real file it starts with its name and HDU, as in
+`PS1 HDU 1: ...`, because the gate times engines on copies of these files.
+
+`readers=0` keeps the compressed image in memory. With a higher number it stays on disk, every thread of a request reads
+with so many requests at once, and ranges closer than `gap` bytes are read as one.
+
+The command line ends with 0 for yes, 1 for no, and 2 when there is no answer.

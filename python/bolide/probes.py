@@ -26,11 +26,12 @@ from pathlib import Path
 import fitsio
 import numpy as np
 from astropy.io import fits
+
 from bolide import corpus
 from bolide.batches import PADDING, CellBatch, CutoutBatch, ScaleBatch
 
 # Batches in a draw that is good for a verdict: every case at least once
-ENOUGH = {"rice_cells": 100, "to_float32": 120, "image_cutouts": 210, "damaged_cells": 90, "damaged_files": 150}
+ENOUGH = {"rice_cells": 120, "to_float32": 120, "image_cutouts": 210, "damaged_cells": 90, "damaged_files": 150}
 
 HAS_BLANK, EXACT_ZERO, ZERO_CODE = 1, 2, -2147483646  # RL_... in include/bolide.h
 NULL_CODE = -2147483647  # what CFITSIO stores for a missing pixel of a quantised image
@@ -180,6 +181,7 @@ def _cells(streams, tile, first_block, n_px):
 ODD_STREAMS = (
     "every number of low bits",
     "long runs of zero bits",
+    "codes that fill a word to its last bits",
     "raw blocks of small differences",
     "values at the ends of the range",
     "blocks that repeat one pixel",
@@ -187,6 +189,7 @@ ODD_STREAMS = (
 SHORT_CELLS = {16: (1, 2, 15, 17, 33, 100, 255), 32: (1, 2, 31, 33, 48, 100, 255)}  # no multiples of the block
 RUNS = (7, 8, 9, 31, 32, 33, 55, 56, 57, 63, 64, 65, 127, 128, 300)  # zeros around the sizes of registers
 LONGEST_RUN = 1 << 18
+WORDS = (24, 32, 52, 57, 64)  # bits that a kernel has at once: 57 after a load from any byte, 52 behind a field
 
 
 def _odd_streams(rng, kind, bytepix, block, tiles, size):
@@ -208,7 +211,9 @@ def _odd_streams(rng, kind, bytepix, block, tiles, size):
         of_pixel = np.repeat(field, block, axis=1)[:, :size]
         low = np.clip(of_pixel - 1, 0, raw - 2)
         run = rng.geometric(0.5, (tiles, size)) - 1
-        if kind == "long runs of zero bits":
+        if kind == "codes that fill a word to its last bits":
+            run = _runs_that_fill_words(rng, low)
+        elif kind == "long runs of zero bits":
             longest = np.minimum(top >> low, LONGEST_RUN)
             run = np.where(rng.random(run.shape) < 0.1, np.minimum(rng.choice(RUNS, run.shape), longest), run)
             run[np.arange(tiles), rng.integers((blocks - 1) * block, size, tiles)] = longest[:, -1]
@@ -217,6 +222,23 @@ def _odd_streams(rng, kind, bytepix, block, tiles, size):
         folded[of_pixel == 0] = 0
     folded[:, 0] = 0  # the first pixel has been stored raw already
     return _encode(rng, _unfold(folded, first, bytepix), bytepix, block, field)
+
+
+def _runs_that_fill_words(rng, low):
+    """Zeros in front of codes with these low bits, so that groups of codes are as long as a word, or nearly.
+
+    A fast kernel reads groups of codes, and has to notice when one is longer than the bits it has. In half of the
+    groups one code takes nearly all of the word, and in the others all codes take the same part of it.
+    """
+    group = int(rng.choice([1, 2, 3, 4, 6, 8]))
+    many = low.shape[1] // group
+    taken = low[:, : many * group].reshape(-1, many, group).sum(axis=2) + group
+    zeros = np.maximum(rng.choice(WORDS, taken.shape) + rng.integers(-2, 3, taken.shape) - taken, 0)
+    uneven, even = (rng.dirichlet(np.full(group, alike), taken.shape) for alike in (0.02, 20))
+    shares = np.where(rng.random(taken.shape)[..., None] < 0.5, uneven, even)
+    run = np.zeros(low.shape, "i8")
+    run[:, : many * group] = rng.multinomial(zeros, shares).reshape(len(low), -1)
+    return run
 
 
 def _odd_cells(kind, bytepix, block, short):
@@ -360,7 +382,7 @@ def _scale_case(about, scale, zero, dithered, flags):
 
     def make(rng, turn):
         n = LENGTHS[turn % len(LENGTHS)]
-        blank = int(rng.choice([NULL_CODE, -2147483648, 32767, -32768, 0, 255]))
+        blank = int(rng.choice([NULL_CODE, ZERO_CODE, -2147483648, 32767, -32768, 0, 255]))
         centre = -zero / scale if scale and math.isfinite(zero / scale) and abs(zero / scale) < 2**31 else 0
         near = np.round(centre + rng.integers(-3, 4, n))
         wide = rng.integers(-(1 << 31), 1 << 31, n) >> rng.integers(0, 31, n)
@@ -783,10 +805,6 @@ def _blank_column(table, header, columns, rng):
     columns["ZBLANK"] = np.full(len(table.rows), header.pop("ZBLANK"), ">i4")
 
 
-def _scale_keywords(table, header, columns, rng):
-    header.update({"ZSCALE": float(columns.pop("ZSCALE")[0]), "ZZERO": float(columns.pop("ZZERO")[0])})
-
-
 def _scale_on_top(table, header, columns, rng):
     header.update({"BSCALE": 2.5, "BZERO": -7.25})
 
@@ -811,7 +829,6 @@ LAYOUTS = (  # words, what to change, and the image to change it in
     ("no ZQUANTIZ, which means no dithering", _no_method, {"method": METHODS[0]}),
     ("no ZDITHER0, which means 1", _no_seed, {"method": METHODS[1]}),
     ("a column ZBLANK in place of the keyword", _blank_column, {"method": METHODS[0]}),
-    ("one ZSCALE and ZZERO for all tiles, as keywords", _scale_keywords, {"method": METHODS[1]}),
     ("BSCALE and BZERO on top of the scale of each tile", _scale_on_top, {"method": METHODS[2]}),
     ("tiles in a column UNCOMPRESSED_DATA", _uncompressed, {"method": METHODS[1], "special": "GZIP tiles"}),
     ("a file of more than 4 GB, most of which is a hole", _far_apart, {"method": METHODS[2]}),

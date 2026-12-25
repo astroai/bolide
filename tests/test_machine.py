@@ -17,7 +17,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
-from bolide import limits, machine
+from bolide import core, limits, machine
+from bolide.batches import CellBatch, CutoutBatch, ScaleBatch
 
 PROGRAM = ROOT / "python/bolide/machine.py"
 MB = 1 << 20
@@ -365,3 +366,40 @@ def test_a_read_longer_than_the_table_is_cut():
     first, last = limits.reads(STORAGE, 1, 30 * MB)
     assert first == pytest.approx(300e-6)
     assert last == pytest.approx(30 * MB / 3000e6, rel=0.2)
+
+
+def test_the_limits_of_a_verdict_rest_on_the_best_kernels(monkeypatch):
+    n, nothing = 1000, np.zeros(2, "i8")
+    cells = CellBatch(4, 32, n, None, nothing, nothing, nothing, None, np.zeros((2, n), "i4"), nothing + 8000, None)
+    numbers = ScaleBatch(np.zeros(n, "i4"), 1.0, 0.0, np.zeros(n, "f4"), 0, 0, None)
+    cutouts = CutoutBatch("image", 1, np.zeros((10, 2), "i8"), 10, 10, None)
+
+    class Image:
+        def explain(self, corners, height, width):
+            return {"bytes": 3000, "decoded_per_wanted": 3.0}
+
+    def open(path, hdu):
+        if path == "image":
+            return Image()
+        raise ValueError("it has another codec")
+
+    monkeypatch.setattr(core, "open", open)
+    profile = {**PROFILE, "processor": {"name": "here"}}
+    limit = limits.of_problems(profile, {})
+    assert limit("PS1 HDU 1", cells) == pytest.approx(4 * 2 * n / 250e9), "every pixel is stored once"
+    assert limit("long pieces", numbers) == pytest.approx(max(8 * n / 450e9, 4 * n / 250e9))
+    assert limit("PS1 HDU 1", cutouts) is None, "nobody has shown how fast a kernel can be"
+
+    def best(kinds):
+        return {"steps": {"speed": {"kinds": {kind: {"seconds": s} for kind, s in kinds.items()}}}}
+
+    registry = {("rice_cells", "here"): best({"PS1 HDU 1": 1e-9, "DES HDU 1": 0.5e-9})}
+    registry |= {
+        ("to_float32", "here"): best({"short": 0.4e-9, "long": 0.2e-9}),
+        ("to_float32", "there"): best({"long": 0}),
+    }
+    limit = limits.of_problems(profile, registry)
+    assert limit("PS1 HDU 1", cutouts) == pytest.approx(3000 * 1e-9 + 1000 * 0.2e-9)
+    assert limit("CFHT HDU 3", cutouts) == pytest.approx(3000 * 0.5e-9 + 1000 * 0.2e-9), "a new image has the best rate"
+    cutouts.path = "elsewhere"
+    assert limit("PS1 HDU 1", cutouts) is None

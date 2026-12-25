@@ -287,9 +287,12 @@ typedef struct {
     } of[];
 } report;
 
+#define CHANGED -98 /* in place of what a kernel returned, when it left the processor in another state */
+
 static long page;
 static void *kernel;
 static int is_rice;
+static uint64_t usual;
 static atomic_llong next;
 static long long last_problem;
 static pthread_barrier_t turn;
@@ -316,6 +319,21 @@ static void on_signal(int number, siginfo_t *about, void *context) {
     _exit(1);
 }
 
+/* How this thread rounds, and whether the smallest numbers count as zero. The caller's own arithmetic depends on it. */
+static uint64_t arithmetic(void) {
+#ifdef __x86_64__
+    uint32_t vectors;
+    uint16_t scalars;
+    __asm__("stmxcsr %0" : "=m"(vectors));
+    __asm__("fnstcw %0" : "=m"(scalars));
+    return (uint64_t)(vectors & 0xffc0) << 16 | scalars; /* without the flags that arithmetic itself sets */
+#else
+    uint64_t control;
+    __asm__("mrs %0, fpcr" : "=r"(control));
+    return control;
+#endif
+}
+
 static int32_t solve(const problem *p) {
     if (is_rice)
         return ((rl_rice_cells)kernel)(p->in, p->n, p->bytepix, p->block, p->n_px, p->out, p->to);
@@ -333,7 +351,8 @@ static void answer(void) {
     report *result = (void *)(ANSWERS + page);
     for (int64_t i; (i = atomic_fetch_add(&next, 1)) < last_problem;) {
         result->of[i].started = 1;
-        result->of[i].returned = solve(&problems[i]);
+        const int32_t returned = solve(&problems[i]);
+        result->of[i].returned = arithmetic() == usual ? returned : CHANGED;
     }
 }
 
@@ -374,10 +393,15 @@ static void serve(char **about) {
             sigaction(faults[i], &action, NULL);
         protect_the_questions();
     }
+    usual = arithmetic();
     void *library = dlopen(about[0], RTLD_NOW | RTLD_LOCAL);
     kernel = library ? dlsym(library, about[1]) : NULL;
     if (!kernel) {
         fprintf(stderr, "%s\n", dlerror());
+        exit(3);
+    }
+    if (arithmetic() != usual) {
+        fprintf(stderr, "it changes how the processor rounds or treats the smallest numbers, as -ffast-math does\n");
         exit(3);
     }
     if (strict)

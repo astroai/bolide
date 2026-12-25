@@ -1,6 +1,7 @@
 """Problems for the kernels, with answers that no kernel of ours computed. Every function gives a list of batches."""
 
 import numpy as np
+
 from bolide.batches import PADDING, CellBatch, ScaleBatch
 
 from .encoder import encode

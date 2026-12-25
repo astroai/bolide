@@ -28,6 +28,7 @@ if not shutil.which("bwrap") and not os.environ.get("CI"):
 KERNEL = r"""
 #include "bolide.h"
 #include <fcntl.h>
+#include <fenv.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,6 +95,12 @@ static void *nothing(void *what) {
     return what;
 }
 
+#ifdef ROUNDS_FROM_THE_START /* like a library that was built with -ffast-math */
+__attribute__((constructor)) static void load(void) {
+    fesetround(FE_TOWARDZERO);
+}
+#endif
+
 int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
                    rl_state *to) {
     static int table[4] = {0, 0, 0, 0};
@@ -155,6 +162,12 @@ int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32
 #ifdef FORGES
     if (calls > FORGES && write(1, "done\n", 5) == 5) /* as if all were done, and then goes on with the work */
         is_careful = 1;
+#endif
+#ifdef ROUNDS
+    fesetround(FE_UPWARD);
+#endif
+#ifdef GUESSES /* what follows a stream decides whether it is damaged */
+    return status && cells[0].src[cells[0].len] & 1 ? -1 : 0;
 #endif
 #ifdef OVERFLOWS
     out[0] += table[calls % 4 + 4 * (calls > 5)] * 0; /* past the end of its own table, where no guard page is */
@@ -455,6 +468,9 @@ def test_the_faster_reader_takes_the_place_of_the_slower_one(reader, judge):
         ("-DREADS_FILES='\"/etc/hostname\"'", ["opens a file"]),
         ("-DFORGES=0", ["gave more than one answer"]),
         ("-DCARELESS=0", ["touched byte", "past the end of the padding of a stream", "zeros in"]),
+        ("-DGUESSES", ["another answer when the bytes behind the stream change", "zeros in"]),
+        ("-DROUNDS -lm", ["leaves the processor in another state"]),
+        ("-DROUNDS_FROM_THE_START -lm", ["cannot be loaded", "changes how the processor rounds"]),
     ],
 )
 def test_a_kernel_with_a_trick_is_rejected(kernel, judge, trick, words):
@@ -683,7 +699,7 @@ def test_a_reader_cannot_break_the_gate_with_its_answers(reader, judge):
 
 
 def test_a_time_below_the_limit_is_noted(kernel, judge):
-    verdict = judge(kernel("fast"), limit=lambda batch: 1.0)
+    verdict = judge(kernel("fast"), limit=lambda kind, batch: 1.0)
     assert verdict["accepted"]
     assert any("the limit is wrong" in note for note in verdict["notes"])
     assert all(of["limit"] > of["seconds"] for of in verdict["steps"]["speed"]["kinds"].values())
@@ -715,10 +731,13 @@ def test_the_command_judges_and_keeps_the_verdict(kernel, judge, monkeypatch, ca
     assert cli.main(["gate", str(kernel("bad", "-DPADDING")), "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["problem"].startswith("problems/bad-")
     assert ledger.check()[0] == 2
+    assert cli.main(["gate", str(kernel("other")), "--against", str(kernel("slow", "-DTIMES=3"))]) == 0
+    assert "times as fast as slow" in capsys.readouterr().out
+    assert ledger.check()[0] == 2, "who chooses the opponent gets no line in the ledger"
 
 
 def test_a_fault_of_the_gate_is_no_verdict(monkeypatch, capsys):
-    monkeypatch.setattr(gate, "judge", lambda *_: 1 / 0)
+    monkeypatch.setattr(gate, "judge", lambda *_, **options: 1 / 0)
     assert cli.main(["gate", "somewhere"]) == 2
     assert "ZeroDivisionError" in capsys.readouterr().err
 
