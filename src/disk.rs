@@ -21,8 +21,8 @@ const SHORTEST_READ: u64 = 1 << 16;
 
 /// Where bytes come from, and how they are read best from there.
 struct Source {
-    /// A read that takes longer than this many microseconds, and one of these nanoseconds for every byte, came from
-    /// farther away.
+    /// Reads that take longer than this many microseconds each, and so many nanoseconds for every byte, came from farther
+    /// away.
     wait_us: u64,
     byte_ns: u64,
     /// Reads at the same time.
@@ -56,12 +56,22 @@ const SOURCES: [Source; 3] = [
     },
 ];
 
-impl Source {
-    /// The place in [`SOURCES`] of the one that a read of so many bytes came from.
-    fn of(time: Duration, bytes: usize) -> usize {
+/// What some reads have taken together. One of them alone says little when there are many, because the system can
+/// interrupt any of them for longer than a disk needs.
+#[derive(Default)]
+struct Effort {
+    reads: u32,
+    bytes: u64,
+    time: Duration,
+}
+
+impl Effort {
+    /// The place in [`SOURCES`] of the one that these reads came from, on average.
+    fn source(&self) -> usize {
         let is_near = |source: &Source| {
-            let transfer = Duration::from_nanos(source.byte_ns * bytes as u64);
-            time.saturating_sub(transfer) <= Duration::from_micros(source.wait_us)
+            let transfer = Duration::from_nanos(source.byte_ns * self.bytes);
+            let wait = Duration::from_micros(source.wait_us).saturating_mul(self.reads);
+            self.time <= wait.saturating_add(transfer)
         };
         SOURCES.iter().position(is_near).unwrap_or(SOURCES.len() - 1)
     }
@@ -82,7 +92,7 @@ pub struct Disk {
     reading: Reading,
     /// What [`Disk::read`] read last, as long as somebody may still need it.
     window: Mutex<Option<Piece>>,
-    /// Where the slowest of the last reads came from.
+    /// Where the last reads came from.
     source: AtomicUsize,
 }
 
@@ -119,12 +129,13 @@ impl Disk {
                 return Err(std::io::Error::other("not a file"));
             }
             let file = File::open(path)?;
+            let (reads, bytes, time) = (1, 0, start.elapsed());
             Ok(Disk {
                 size: file.metadata()?.len(),
                 file,
                 reading,
                 window: Mutex::default(),
-                source: AtomicUsize::new(Source::of(start.elapsed(), 0)),
+                source: AtomicUsize::new(Effort { reads, bytes, time }.source()),
             })
         };
         open().map_err(|error| file_error!("{error}"))
@@ -143,7 +154,7 @@ impl Disk {
     /// Whether the page cache has this byte, if it had all of the last ones.
     pub fn is_near(&self, at: u64) -> Result<bool> {
         if self.source.load(Relaxed) == 0 {
-            self.source.store(self.read_exact(at, &mut [0])?, Relaxed);
+            self.read_one(at, &mut [0])?;
         }
         Ok(self.source.load(Relaxed) == 0)
     }
@@ -164,7 +175,7 @@ impl Disk {
         let least = SHORTEST_READ.max(SOURCES[self.source.load(Relaxed)].gap);
         let end = range.end.max(range.start.saturating_add(least).min(self.size));
         let mut data = vec![0; (end - range.start) as usize];
-        self.source.store(self.read_exact(range.start, &mut data)?, Relaxed);
+        self.read_one(range.start, &mut data)?;
         let all = window.insert(Piece {
             part: 0..data.len(),
             data: Arc::new(data),
@@ -196,23 +207,24 @@ impl Disk {
                 return Ok(());
             }
             let readers = self.reading.readers.unwrap_or(SOURCES[source].readers);
-            let (slowest, is_done) = (AtomicUsize::new(0), AtomicBool::new(true));
+            let (effort, found, is_done) = (Mutex::default(), AtomicUsize::new(0), AtomicBool::new(true));
             in_parallel(readers, jobs, |(at, bytes)| {
-                if slowest.load(Relaxed) > source {
+                if found.load(Relaxed) > source {
                     is_done.store(false, Relaxed);
-                } else {
-                    slowest.fetch_max(self.read_exact(at, bytes)?, Relaxed);
+                    return Ok(());
                 }
+                self.read_exact(at, bytes, &effort)?;
+                found.store(effort.lock().unwrap().source(), Relaxed);
                 Ok(())
             })?;
-            let slowest = slowest.into_inner();
-            self.source.store(slowest, Relaxed);
+            let found = found.into_inner();
+            self.source.store(found, Relaxed);
             if is_done.into_inner() {
                 return Ok(());
             }
             // The bytes come from farther away than those before. That takes a new plan, with fewer or more reads.
             // What was read already is in the page cache now.
-            source = slowest;
+            source = found;
         }
     }
 
@@ -260,13 +272,25 @@ impl Disk {
         Ok((range.end - range.start) as usize)
     }
 
-    /// Fill `bytes`, and say which of the [`SOURCES`] they came from.
-    fn read_exact(&self, at: u64, bytes: &mut [u8]) -> Result<usize> {
+    /// Fill `bytes`, and remember where they came from.
+    fn read_one(&self, at: u64, bytes: &mut [u8]) -> Result<()> {
+        let effort = Mutex::default();
+        self.read_exact(at, bytes, &effort)?;
+        self.source.store(effort.into_inner().unwrap().source(), Relaxed);
+        Ok(())
+    }
+
+    /// Fill `bytes`, and count what it took.
+    fn read_exact(&self, at: u64, bytes: &mut [u8], effort: &Mutex<Effort>) -> Result<()> {
         let start = Instant::now();
         let read = self.file.read_exact_at(bytes, at);
-        let source = Source::of(start.elapsed(), bytes.len());
+        let time = start.elapsed();
         read.map_err(|error| file_error!("reading byte {at}: {error}"))?;
-        Ok(source)
+        let mut effort = effort.lock().unwrap();
+        effort.reads += 1;
+        effort.bytes += bytes.len() as u64;
+        effort.time += time;
+        Ok(())
     }
 }
 
@@ -435,6 +459,17 @@ mod tests {
             assert_eq!(all.get(100..900), [7; 800]);
         }
         count
+    }
+
+    #[test]
+    fn one_slow_read_among_many_says_nothing() {
+        let source = |reads: u32, each_us: u64, slowest_ms: u64| {
+            let time = Duration::from_micros(each_us) * reads + Duration::from_millis(slowest_ms);
+            let bytes = u64::from(reads) * 200;
+            Effort { reads, bytes, time }.source()
+        };
+        assert_eq!([source(1, 5, 0), source(1, 80, 0), source(1, 0, 30)], [0, 1, 2]);
+        assert_eq!([source(1000, 1, 4), source(1000, 80, 0), source(10, 1, 30)], [0, 1, 2]);
     }
 
     #[test]
