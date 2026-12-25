@@ -106,36 +106,35 @@ cells, so that all states together stay below 48 MB.
 
 ## What it costs
 
-With a saved index, `open` takes two reads in a row, one of the index and one of the image. The first cutout takes two
-more, for its states and for its pixels, and a third one when its tile is not among the first 8,184. Without an index,
-`open` reads the headers up to the image and its table, and the first cutout takes one read.
+**Reads in a row.** On shared storage each one is a round trip, and most of the time goes there. So a request reads all
+its ranges at once, and what will be needed next comes along:
 
-These times were measured by hand and not by the gate, on a busy machine with an Intel Xeon processor, on one thread,
-with 64 x 64 pixels at random positions. Each one is the best of at least 3 runs that took turns with the others, and a
-run gives a median.
+| | `open` | one cutout | 64 in a call |
+| --- | --- | --- | --- |
+| with a saved index | 2 | 1 | 1 |
+| without one | 1 or 2, and 1 for every HDU before the image | 1 | 1 |
 
-**One cutout from a file that is not open**, with opening and closing. The second number is for files that the page
-cache had to drop first, on a local disk.
+With an index, the first read takes the whole index, up to 4 MB, and the start of the image. On a disk it takes only the
+directory, and a tile that is touched for the first time needs one more read for its states. When a file turns out to be
+slower than `open` found it, the request plans again, which costs one more read for each of the two files. This was
+counted with reads that wait for 30 ms, and `tests/test_core.py` counts it too.
 
-| ms | PS1 | CFHT | LS10 | DES |
+**Times** were measured by hand and not by the gate, on a busy machine with an Intel Xeon processor, on one thread, with
+64 x 64 pixels at random positions. Each one is the best of at least 4 medians. The second number in the first table is
+for files that the page cache had to drop before, on a local disk.
+
+| One cutout from a file that is not open, ms | PS1 | CFHT | LS10 | DES |
 | --- | --- | --- | --- | --- |
-| with a saved index | 0.22 / 1.17 | 0.14 / 0.43 | 0.09 / 0.51 | 0.33 / 1.64 |
-| without one | 1.37 / 1.55 | 0.44 / 0.91 | 0.22 / 0.27 | 1.81 / 2.87 |
-| version 1, with a saved index | 22.5 / 44.1 | 2.00 / 6.10 | 2.79 / 10.4 | 33.6 / 63.1 |
-| torchfits 1.4.1 | 2.04 / 2.42 | 0.87 / 1.42 | 0.21 / 0.55 | 2.88 / 3.51 |
-| fitsio 1.4.2 | 9.17 / 7.85 | 9.63 / 19.2 | 0.90 / 1.22 | 11.4 / 12.2 |
+| with a saved index | 0.25 / 0.95 | 0.16 / 0.35 | 0.08 / 0.32 | 0.39 / 0.97 |
+| without one | 0.41 / 0.73 | 0.20 / 0.53 | 0.13 / 0.25 | 0.54 / 0.99 |
+| torchfits 1.4.1 | 1.87 / 2.19 | 0.79 / 1.08 | 0.20 / 0.42 | 2.85 / 3.23 |
+| fitsio 1.4.2 | 7.19 / 7.45 | 9.33 / 11.1 | 0.67 / 0.99 | 11.2 / 11.9 |
 
-**Cutouts from an open image**, with a saved index. The first number is for version 1 of the index, which was read as a
-whole by `open`. The kernels are the built-in ones, or those with AVX-512 from `engines/`, loaded with `image.use`.
-
-| µs | PS1 | CFHT | LS10 | DES |
+| With a saved index, µs | PS1 | CFHT | LS10 | DES |
 | --- | --- | --- | --- | --- |
-| `open` | 21,700 → 136 | 2,030 → 83 | 3,910 → 39 | 34,300 → 191 |
-| the first cutout | 86 → 113 | 74 → 58 | 100 → 54 | 89 → 127 |
-| a later one | 41 → 38 | 49 → 32 | 46 → 43 | 58 → 36 |
-| one of 16 in a call | 48 → 37 | 39 → 28 | 36 → 34 | 46 → 33 |
-| one of 2,000 in a call | 33 → 28 | 15 → 14 | 20 → 21 | 36 → 27 |
-| a later one, AVX-512 kernels | 19 | 14 | 16 | 18 |
-| one of 2,000, AVX-512 kernels | 9 | 5 | 8 | 10 |
-| a later one, torchfits | 1,880 | 538 | 239 | 3,000 |
-| a later one, fitsio | 8,640 | 2,730 | 493 | 10,800 |
+| `open` | 147 | 113 | 46 | 247 |
+| the first cutout | 101 | 51 | 34 | 109 |
+| a later one, when the image is in memory | 17 | 13 | 16 | 17 |
+| one of 2,000 in a call | 9 | 5 | 8 | 10 |
+| a later one, torchfits | 1,710 | 506 | 92 | 2,750 |
+| a later one, fitsio | 6,750 | 1,970 | 400 | 10,600 |
