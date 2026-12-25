@@ -39,7 +39,7 @@ def serve(name, descriptor, size):
     os.dup2(2, 1)  # what the reader prints is not an answer
     # All pages of the shared memory are touched now, so that they count neither as time nor as memory of the reader.
     shared = mmap.mmap(descriptor, size, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE)
-    memory, image = np.frombuffer(shared, np.uint8), None
+    memory, images = np.frombuffer(shared, np.uint8), []
 
     def reply(**answer):
         answers.write(json.dumps(answer) + "\n")
@@ -53,14 +53,14 @@ def serve(name, descriptor, size):
         question = json.loads(line)
         try:
             if "path" in question:
-                image = None  # the memory of the last image is free before the next one is opened
-                image = engine.open(question["path"], question["hdu"], *question["sidecar"])
-                reply(shape=[int(n) for n in image.shape])
+                del images[question["kept"] :]  # their memory is free before the next one is opened
+                images.append(engine.open(question["path"], question["hdu"], *question["sidecar"]))
+                reply(shape=[int(n) for n in images[-1].shape])
             else:
                 n, height, width = question["shape"]
                 corners = memory[question["corners"] :][: 16 * n].view(np.int64).reshape(n, 2).copy()
                 out = memory[question["out"] :][: 4 * n * height * width].view(np.float32).reshape(n, height, width)
-                image.cutouts(corners, height, width, out)
+                images[question["image"]].cutouts(corners, height, width, out)
                 reply()
         except BaseException as error:
             reply(**complaint(error))

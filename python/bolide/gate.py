@@ -36,7 +36,7 @@ import fitsio
 import numpy as np
 from astropy.io import fits
 
-from bolide import ledger, machine, sandbox
+from bolide import corpus, ledger, machine, sandbox
 from bolide.batches import PADDING, CellBatch, CutoutBatch, ScaleBatch, same_bits
 from bolide.sandbox import MB, PAGE, Ended, Program, Shared
 
@@ -53,18 +53,26 @@ PATIENCE = 20  # seconds for one question
 SHRINKING = 30  # seconds to look for the smallest problem that an engine gets wrong
 TOGETHER = {"rice_cells": 60, "to_float32": 60, "image_cutouts": 600}  # seconds for all questions to one process
 BUILDING = 300  # seconds for a build, or for the preparation of a file
+PREPARING = 900  # seconds for the preparation of all files together
 SOURCE = MB  # bytes in all sources of an engine
 
 SESSIONS = {"rice_cells": 15, "to_float32": 15, "image_cutouts": 6}  # new processes of each engine in a contest
 FEW = 3  # sessions where no range is needed
 GAIN = 1.05  # how many times as fast an engine has to be to replace another
+RISK = 0.05  # that the range of the gain is wrong. All engines that race against the same one share it
 LOST = 2  # an engine that needs this many times the time of the best one has lost after one session
 HIDDEN = 2  # an engine that is this much faster on a public file than on a copy of it knows the file
+RESTLESS = 0.02  # part of the time of an engine that another one can take without a rejection
 REPEAT = 0.5  # an engine that needs less than this part of the time for the same question has kept the answer
 PIXELS = {"rice_cells": 4 << 20, "to_float32": 8 << 20}  # of each kind in a contest between kernels
-CUTOUTS, SIZE = (1000, 64)  # of each image in a contest between readers. The time of `open` is part of theirs
+MIXED = 8  # neighbours that change places in a copy of an image
+CUTOUTS, FEW_CUTOUTS = 1000, 10  # of each image in a contest between readers. The time of `open` is part of both
+SIZE = 64  # pixels on each side of these cutouts
 REQUEST = 250  # cutouts at once
+MANY = 3000  # tiny cutouts at once, for a reader that has room for so many positions and no more
+IMAGES = 3  # that a program has open at the same time
 GROWTH = 64 * MB  # memory that a reader can use on top of the size of the file
+THREADS = 32  # that a reader can have, although only one works. All engines together have 1,024
 
 
 class Rejected(Exception):
@@ -74,6 +82,7 @@ class Rejected(Exception):
         super().__init__(f'{reason}, in "{problem[0]}"' if problem else reason)
         self.problem = problem
         self.engine = self.how = None  # who it was, and how the problem was put
+        self.old = None  # the name of the problem in the ledger, when it comes from there
 
 
 class NotJudged(Exception):
@@ -91,7 +100,9 @@ class Engine:
     source: str  # the hash of all sources
     folder: Path  # the copy of the sources
     work: Path  # where everything else goes
+    kept: tuple = ()  # packages as they were when the engine was judged: (name, place)
     sidecars: dict = field(default_factory=dict)  # what `prepare` wrote for each image
+    prepared: float = 0.0  # the seconds that it took for all of them
 
     @property
     def operation(self):
@@ -100,7 +111,7 @@ class Engine:
     @property
     def packages(self):
         """What a reader works with that is not among its sources: {package: version}."""
-        return {name: _version(name) for name in self.about.get("packages", ())}
+        return {name: _version(name, self.kept) for name in self.about.get("packages", ())}
 
 
 WORD, PLAIN = r"[A-Za-z_]\w{0,99}", r"[^\0]{1,4000}"  # what the fields of engine.toml can hold
@@ -176,9 +187,18 @@ def build(engine, command="build"):
         raise Rejected(f"the command `{command}` {end}") from None
     if code == 128 + signal.SIGSYS:
         raise Rejected(f"the command `{command}` tried to open a network connection")
+    _check_start(printed)
     if code or not library.stat().st_size:
         raise Rejected(f"the command `{command}` failed with exit code {code}: {printed or 'it left no library'}")
     library.chmod(0o644)
+
+
+def _check_start(printed):
+    """harness.c says its name when it cannot start a program. That is not the fault of the program, but for example of
+    another gate, whose engine has all the threads that sandboxes can have together.
+    """
+    if printed.startswith("harness: "):
+        raise NotJudged(f"the sandbox cannot start a program now: {printed}")
 
 
 # ---- kernels ---------------------------------------------------------------------------------------------------------
@@ -244,7 +264,7 @@ def _group(question):
 
 def _is_damaged(batch):
     """Whether nobody knows the answer, so that the engine may refuse to give one."""
-    return isinstance(batch, CellBatch) and batch.pixels is None
+    return (batch.pixels if isinstance(batch, CellBatch) else batch.values) is None
 
 
 class Kernel:
@@ -288,6 +308,7 @@ class Kernel:
                 files = self.reads.memory.descriptor, self.writes.memory.read_only, self.secrets.memory.read_only
                 self.program.employ(core, engine.operation, descriptors=files)
         except Ended as end:
+            _check_start(end.printed)
             raise Rejected(f"its library cannot be loaded, it {end}: {end.printed}") from None
         finally:
             for area in areas:
@@ -507,6 +528,7 @@ class Reader:
 
     def __init__(self, engine, questions, rng, *, core=-1):
         self.engine, self.image, batches = engine, None, [batch for question in questions for _, batch in question]
+        self.timed = core >= 0
         corners = max(16 * len(b.corners) for b in batches)
         self.memory = Shared([corners, max(map(_pixel_bytes, batches)) + 2 * PAGE])
         self.noise = np.frombuffer(rng.bytes(len(self.memory.bytes)), np.uint8)
@@ -516,12 +538,15 @@ class Reader:
             self.program, first = _start_worker(engine, self.memory, {"/question": self.desk}, core)
         finally:
             self.memory.close()
-        self.before = np.minimum(self._taken(), _memory_of(tuple(engine.about["packages"])))
+        self.before = np.minimum(self._taken(), _memory_of(tuple(engine.about["packages"]), engine.kept))
         self.prepares = first.get("prepares")
+        self._check_threads()
 
     def ask(self, question):
         """Ask for cutouts, compare every bit of them, and return the seconds it took, `open` included."""
         total = 0.0
+        if self.timed:
+            self.image = None  # every question starts with `open`
         for problem in question:
             if (problem[1].path, problem[1].hdu) != self.image:
                 total += self._open(problem)
@@ -534,6 +559,13 @@ class Reader:
         """Ask for the last cutouts once more. Returns the time it takes now, relative to the first time."""
         problem, first = self.last
         return self._cut(problem) / first
+
+    def ask_in_turns(self, question):
+        """Ask about images that are all open at the same time, in turns, as a program does that compares them."""
+        for k, problem in enumerate(question):
+            self._open(problem, kept=k)
+        for k in (*range(len(question)), 0):
+            self._cut(question[k], image=k)
 
     def survive(self, question):
         """Ask about a damaged file. Returns whether the reader refused it."""
@@ -558,22 +590,23 @@ class Reader:
         answer = _parsed(line)
         if "raised" in answer:
             raise (_Refused if is_damaged else Rejected(f"`{name}` raised {answer['raised']}", problem))
+        self._check_threads(problem)
         if not is_damaged:
             self._check_memory(problem)
         return answer, seconds
 
-    def _open(self, problem, is_damaged=False):
-        """Open a file. It appears in the sandbox now, and the clock starts next."""
+    def _open(self, problem, is_damaged=False, kept=0):
+        """Open a file, while the first `kept` images stay open. The file appears now, and the clock starts next."""
         batch = problem[1]
         for old in self.desk.iterdir():
             old.unlink()
-        shown, size = _within_reach(batch.path, self.engine.work), os.path.getsize(batch.path)
+        shown, size = _own_copy(batch.path, self.engine.work), os.path.getsize(batch.path)
         sidecar = self._sidecar(problem, shown, is_damaged) if self.prepares else None
         os.link(shown, self.desk / "image.fits")
         if sidecar:
             os.link(sidecar, self.desk / "sidecar")
-        self.allowed = self.before + size + GROWTH
-        where = {"path": "/question/image.fits", "sidecar": ["/question/sidecar"] if sidecar else []}
+        self.allowed = (self.allowed if kept else self.before) + size + GROWTH
+        where = {"path": "/question/image.fits", "sidecar": ["/question/sidecar"] if sidecar else [], "kept": kept}
         answer, seconds = self._say(problem, is_damaged, "open", hdu=batch.hdu, **where)
         if not is_damaged and answer.get("shape") != _shape(batch.path, batch.hdu):
             shape = _shape(batch.path, batch.hdu)
@@ -581,7 +614,7 @@ class Reader:
         self.image = batch.path, batch.hdu
         return seconds
 
-    def _cut(self, problem, is_damaged=False):
+    def _cut(self, problem, is_damaged=False, image=0):
         """Ask for the cutouts of a problem. Returns the seconds it took."""
         batch, memory = problem[1], self.memory.bytes
         shape = len(batch.corners), batch.height, batch.width
@@ -589,7 +622,7 @@ class Reader:
         out = slice(room.start + PAGE, room.start + PAGE + _pixel_bytes(batch))
         memory[:] = self.noise
         memory[corners.start :][: 16 * shape[0]] = batch.corners.astype("i8").view(np.uint8).ravel()
-        places = {"corners": corners.start, "out": out.start}
+        places = {"image": image, "corners": corners.start, "out": out.start}
         _, seconds = self._say(problem, is_damaged, "cutouts", shape=shape, **places)
         changed = memory != self.noise
         changed[corners] = changed[out] = False
@@ -615,6 +648,12 @@ class Reader:
                 why = f"takes {used // MB:,} MB of memory, and {most // MB:,} MB is the most here: {rule}"
                 raise Rejected(why, problem)
 
+    def _check_threads(self, problem=None):
+        """Threads count for all engines together. Whoever holds them all stops the others, even in another gate."""
+        count = len(os.listdir(f"/proc/{self.program._pid}/task"))
+        if count > THREADS:
+            raise Rejected(f"holds {count:,} threads, and {THREADS} is the most", problem)
+
     def _compare(self, problem, out):
         batch = problem[1]
         wrong = ~same_bits(out, batch.values)
@@ -635,11 +674,19 @@ class Reader:
             command = [*_python()[0], "/worker.py", "prepare", self.engine.about["module"]]
             command += ["/question/image.fits", str(batch.hdu), sandbox.OUTPUT]
             files = {**_shown_to_readers(self.engine), "/question/image.fits": shown}
-            options = {"seconds": BUILDING, "room": most + 16 * MB, "file_size": max(most, 1)}
+            left = PREPARING - self.engine.prepared
+            options = {
+                "seconds": min(BUILDING, max(round(left, 1), 0)),
+                "room": most + 16 * MB,
+                "file_size": max(most, 1),
+            }
             try:
-                code, printed, _ = sandbox.run(command, files, sidecar, **options)
+                code, printed, seconds = sandbox.run(command, files, sidecar, **options)
             except Ended as end:
-                raise Rejected(f"`prepare` {end}", problem) from None
+                rule = f"{BUILDING} s is the most for a file, and {PREPARING} s for all files together"
+                raise Rejected(f"`prepare` {end}, and {rule}", problem) from None
+            self.engine.prepared += seconds
+            _check_start(printed)
             if code > 128 or (code and not is_damaged):
                 why = f"exit code {code}: {printed}, and a sidecar can have {most:,} bytes, a tenth of the file"
                 raise Rejected(f"`prepare` failed with {why}", problem)
@@ -678,6 +725,7 @@ def _start_worker(engine, memory, shown, core=-1):
     try:
         program = Program(command, shown, descriptors=[memory.descriptor], core=core, **options)
     except Ended as end:
+        _check_start(end.printed)
         raise Rejected(f"its module cannot be loaded, it {end}: {end.printed}") from None
     first = _parsed(program.first)
     if "raised" in first:
@@ -687,7 +735,7 @@ def _start_worker(engine, memory, shown, core=-1):
 
 
 @functools.cache
-def _memory_of(packages):
+def _memory_of(packages, kept=()):
     """Bytes that a process takes when it has loaded some packages, and nothing else."""
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
@@ -696,7 +744,7 @@ def _memory_of(packages):
         about = {"module": "engine.py", "packages": packages}
         memory = Shared([PAGE])
         try:
-            program, _ = _start_worker(Engine(about, "", folder, folder), memory, {})
+            program, _ = _start_worker(Engine(about, "", folder, folder, kept), memory, {})
         except Rejected as why:
             raise NotJudged(f"the packages {', '.join(packages)} do not work here: {why}") from None
         finally:
@@ -711,18 +759,16 @@ def _shape(path, hdu):
         return [int(n) for n in file[hdu].get_dims()]
 
 
-def _within_reach(path, work):
-    """The file next to the desks, where everybody can read it and it can be linked. It is copied only if needed."""
-    place = work.parent / "files" / hashlib.sha256(str(path).encode()).hexdigest()
+def _own_copy(path, work):
+    """A copy of a file that only this engine reads, next to its desks, so that it can be linked.
+
+    Engines that share a file share its pages in memory and its locks. So one could make the other one wait.
+    """
+    place = work / "files" / hashlib.sha256(str(path).encode()).hexdigest()
     if not place.exists():
         place.parent.mkdir(exist_ok=True)
-        try:
-            if not os.stat(path).st_mode & 0o004:
-                raise PermissionError
-            os.link(path, place)
-        except OSError:
-            subprocess.run(["cp", "--sparse=always", path, place], check=True)
-            place.chmod(0o644)
+        subprocess.run(["cp", "--sparse=always", path, place], check=True)
+        place.chmod(0o644)
     return place
 
 
@@ -735,17 +781,19 @@ def _python():
 
 
 def _shown_to_readers(engine):
-    packages = _site(tuple(engine.about["packages"]))
+    packages = _site(tuple(engine.about["packages"]), engine.kept)
     return {**_python()[1], **packages, "/worker.py": HERE / "worker.py", "/engine": engine.folder}
 
 
 @functools.cache
-def _site(names):
-    """The packages that a reader imports, with everything that they depend on: {place in the sandbox: path here}."""
+def _site(names, kept=()):
+    """The packages that a reader imports, with everything that they depend on: {place in the sandbox: path here}.
+    Those that were `kept` in the ledger come from there.
+    """
     shown, owners, todo, seen = {}, importlib.metadata.packages_distributions(), [], set()
     for name in ("numpy", *names):
         todo += owners.get(name, [])
-        place = _place_of(name)
+        place = dict(kept).get(name) or _place_of(name)
         shown[f"/site/{place.name}"] = place
     while todo:
         name = todo.pop()
@@ -770,25 +818,32 @@ def _place_of(name):
     return Path(found.submodule_search_locations[0] if found.submodule_search_locations else found.origin)
 
 
-@functools.cache
-def _version(name):
-    """The version of a package. One that can change without a new version, such as bolide in its repository, has the
-    hash of its files in place of it.
+def _version(name, kept=()):
+    """The version of a package, and a hash of all files that a reader sees with it, because they can change without a
+    new version. A package that has none, such as bolide in its repository, has only the hash of its own files, and
+    the ledger keeps them.
     """
-    place = _place_of(name)
+    place = dict(kept).get(name) or _place_of(name)
     for owner in importlib.metadata.packages_distributions().get(name, ()):
         package = importlib.metadata.distribution(owner)
         if place.is_relative_to(package.locate_file("")) and package.files:
-            return package.version
-    files = (
-        sorted(p for p in place.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
-        if place.is_dir()
-        else [place]
-    )
-    digest = hashlib.sha256()
+            shown = "".join(f"{at} {_hash_of(Path(source))}\n" for at, source in sorted(_site((name,)).items()))
+            return f"{package.version}, files {hashlib.sha256(shown.encode()).hexdigest()}"
+    return f"files {_hash_of(place)}"
+
+
+@functools.cache
+def _hash_of(place):
+    """The hash of a file, or of everything in a folder."""
+    digest, files = hashlib.sha256(), [place]
+    if place.is_dir():
+        files = sorted(p for p in place.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
     for file in files:
-        digest.update(f"{file.relative_to(place.parent)}\0".encode() + file.read_bytes())
-    return f"files {digest.hexdigest()[:16]}"
+        digest.update(f"{file.relative_to(place.parent)}\0{file.stat().st_size}\0".encode())
+        with open(file, "rb") as content:
+            while part := content.read(MB):
+                digest.update(part)
+    return digest.hexdigest()
 
 
 # ---- questions for a contest -----------------------------------------------------------------------------------------
@@ -805,20 +860,31 @@ def _image(path, hdu):
     return pixels
 
 
-def typical_cutouts(rng, path, hdu, label, known=()):
-    """Cutouts at random places in an image. `known` are other problems about it, which have to agree with it."""
+def typical_cutouts(rng, path, hdu, label, known=(), n=CUTOUTS):
+    """n cutouts at random places in an image. `known` are other problems about it, which have to agree with it."""
     pixels, problems = _image(path, hdu), []
     for _, batch in known:
         for (y, x), values in zip(batch.corners, batch.values, strict=True):
             if not same_bits(pixels[y : y + batch.height, x : x + batch.width], values).all():
                 raise NotJudged(f"the gate and the probes do not agree about the pixels of {path}")
     height, width = np.minimum(pixels.shape, SIZE)
-    for _ in range(CUTOUTS // REQUEST):
-        corners = rng.integers(0, np.array(pixels.shape) - (height, width) + 1, (REQUEST, 2))
+    for first in range(0, n, REQUEST):
+        corners = rng.integers(0, np.array(pixels.shape) - (height, width) + 1, (min(n - first, REQUEST), 2))
         values = np.stack([pixels[y : y + height, x : x + width] for y, x in corners])
         batch = CutoutBatch(str(path), hdu, corners, int(height), int(width), values)
-        problems.append((f"{label}: {REQUEST} cutouts of {height} x {width}", batch))
+        problems.append((f"{label}: {len(corners)} cutouts of {height} x {width}", batch))
     return problems
+
+
+def many_cutouts(rng, problem):
+    """Very many tiny cutouts from the image that a problem is about."""
+    batch = problem[1]
+    pixels = _image(batch.path, batch.hdu)
+    height, width = np.minimum(pixels.shape, rng.integers(1, 5, 2)).tolist()
+    corners = rng.integers(0, np.array(pixels.shape) - (height, width) + 1, (MANY, 2))
+    values = np.stack([pixels[y : y + height, x : x + width] for y, x in corners])
+    label = f"{MANY:,} cutouts of the image in: {problem[0]}"
+    return label, CutoutBatch(batch.path, batch.hdu, corners, height, width, values)
 
 
 def typical_conversions(rng, n, is_dithered):
@@ -840,13 +906,19 @@ def typical_conversions(rng, n, is_dithered):
 
 
 def copy_of_image(rng, path, hdu, place):
-    """Write a file that did not exist before: the image moved round by some pixels, and compressed again."""
+    """Write a file that did not exist before: the image moved round by some pixels, and compressed again.
+
+    Neighbours change places as well. Otherwise a reader that knows the public image would know this one, as soon as it
+    has found how far it was moved. The order of neighbours is more than a sidecar has room for.
+    """
     codecs = {"RICE_1": "RICE", "RICE_ONE": "RICE", "GZIP_1": "GZIP", "PLIO_1": "PLIO", "HCOMPRESS_1": "HCOMPRESS"}
     with fitsio.FITS(path) as file:
         header = file[hdu].read_header()
         file[hdu].ignore_scaling = header["ZBITPIX"] > 0
         pixels = file[hdu].read()
     pixels = np.roll(pixels, rng.integers(1, pixels.shape, endpoint=True), axis=(0, 1))
+    groups = pixels[:, : pixels.shape[1] // MIXED * MIXED]
+    groups[:] = rng.permuted(groups.reshape(-1, MIXED), axis=1).reshape(groups.shape)
     options = {"compress": codecs.get(header["ZCMPTYPE"], header["ZCMPTYPE"])}
     options["tile_dims"] = [header.get("ZTILE2", 1), header.get("ZTILE1", pixels.shape[1])]
     if header["ZBITPIX"] < 0:
@@ -935,6 +1007,17 @@ def with_damage(rng, question):
     return damaged
 
 
+def cut_copy(rng, problem, work):
+    """The same question about a file whose end is missing, so that nobody knows the answers.
+
+    A reader that leaves out its checks while it is timed crashes there, and it cannot foresee when this file comes.
+    """
+    label, batch = problem
+    place = shutil.copyfile(batch.path, Path(tempfile.mkdtemp(dir=work)) / "cut.fits")
+    os.truncate(place, int(rng.uniform(0.3, 0.9) * os.path.getsize(place)))
+    return f"{label}, from a file that is cut", replace(batch, path=str(place), values=None)
+
+
 # ---- the contest -----------------------------------------------------------------------------------------------------
 
 
@@ -994,24 +1077,55 @@ def contest(engines, questions, rng, sessions):
     session_of = OPERATIONS[engines[0].operation]
     options = {"timed": True} if session_of is Kernel else {}
     with _timing_lock() as take_turns:
-        for session in range(sessions):
-            programs = {}
+        for session, dice in enumerate(rng.spawn(sessions)):  # the damage is the same without the other engines
+            programs, cut, cut_at = {}, None, dice.integers(len(asked))
             with _quiet_core() as core:
-                posed = [with_damage(rng, q) if isinstance(q[0][1], CellBatch) else q for q in asked]
+                posed = [with_damage(dice, q) if isinstance(q[0][1], CellBatch) else q for q in asked]
+                if session_of is Reader:
+                    small = sorted((q[0] for q in asked), key=lambda problem: os.path.getsize(problem[1].path))
+                    cut = cut_copy(dice, small[dice.integers(-(-len(small) // 2))], engines[0].work)
                 try:
                     for e in rng.permutation(len(engines)):  # who starts first is up to 2% slower
                         programs[e] = _blame(engines[e], session_of, engines[e], posed, rng, core=core, **options)
-                    for k in rng.permutation(len(asked)):
+                    for turn, k in enumerate(rng.permutation(len(asked))):
                         take_turns()
                         for e in rng.permutation(len(engines)):
-                            times[e, session, k] = _blame(engines[e], programs[e].ask, posed[k]) / units[k]
-                    repeats.append(_blame(engines[0], programs[0].again))
+                            if cut and turn == cut_at:
+                                _in_peace(engines, programs, e, "survive", [cut])
+                            times[e, session, k] = _in_peace(engines, programs, e, "ask", posed[k]) / units[k]
+                    repeats.append(_in_peace(engines, programs, 0, "again"))
                 finally:
                     for program in programs.values():
                         program.program.close()
             if not session and np.log(times[0, 0] / times[-1, 0]).mean() > math.log(LOST):
                 return times[:, :1], repeats
     return times, repeats
+
+
+def _in_peace(engines, programs, e, how, *arguments):
+    """Put a question to one engine, and reject any that works while it is stopped.
+
+    One that has set a timer can wake itself. Then it takes the core from the engine that is asked, or makes it fail. So
+    whoever did that is to blame, whatever became of the question.
+    """
+
+    def check(some, allowed=0.0):
+        for other in some:
+            _blame(engines[other], _check_rest, programs[other].program, allowed)
+
+    start = time.perf_counter()
+    check(programs)
+    try:
+        return _blame(engines[e], getattr(programs[e], how), *arguments)
+    finally:
+        check(set(programs) - {e}, (time.perf_counter() - start) * RESTLESS)
+
+
+def _check_rest(program, allowed):
+    """A thread that was interrupted on its way to a stop needs a moment to get there, on a machine that is busy."""
+    used = program._cpu_time() - program._cpu
+    if used > allowed + 1e-4:
+        raise Rejected(f"works for {used * 1e3:,.1f} ms while it is stopped, and another engine is timed meanwhile")
 
 
 def _blame(engine, call, *arguments, **others):
@@ -1035,14 +1149,15 @@ def _units(question):
     return sum(units(batch) for _, batch in question)
 
 
-def median_range(values):
+def median_range(values, risk=RISK):
     """The median, and a range around the true one that holds with a probability of 95%, whatever the noise looks like.
 
     Each value lies above the true median with a probability of one half. So the k-th smallest of n values lies above it
-    as rarely as n coins show fewer than k heads. Fewer than 6 values have no such range, and its ends are None.
+    as rarely as n coins show fewer than k heads. Fewer than 6 values have no such range, and its ends are None. With a
+    smaller `risk`, it takes more values.
     """
     values, n, k = sorted(values), len(values), 0
-    while 2 * sum(math.comb(n, heads) for heads in range(k + 1)) <= 0.05 * 2**n:
+    while 2 * sum(math.comb(n, heads) for heads in range(k + 1)) <= risk * 2**n:
         k += 1
     if not k:
         return statistics.median(values), None, None
@@ -1113,6 +1228,30 @@ class Trial:
                 if self.is_kernel and command in self.engine.about:
                     build(self.engine, command)
 
+    def remember(self, home):
+        """What engines failed at before. Each verdict asks only some of all questions, so a rare mistake could get
+        through at the second attempt, or at the tenth.
+
+        Answers count only for the gate that gave them. Damaged files have none, so they never get old.
+        """
+        with self.step("old problems") as step:
+            old, gate = {}, own_hash()
+            for entry in ledger.entries(home):
+                if entry.get("problem_hash") and entry["engine"]["operation"] == self.engine.operation:
+                    problem = load(ledger.folder(home) / entry["problem"], entry["problem_hash"])
+                    if problem and (entry["gate"] == gate or _is_damaged(problem[1])):
+                        old[entry["problem"]] = problem
+            old = dict(list(old.items())[-AT_ONCE:])
+            step["problems"] = len(old)
+            for how in "ask", "survive":
+                some = [problem for problem in old.values() if _is_damaged(problem[1]) == (how == "survive")]
+                try:
+                    for options in (WAYS[:2] if self.is_kernel else WAYS[:1]) if some else ():
+                        self.put(some, how, **options)
+                except Rejected as why:
+                    why.old = next((name for name, problem in old.items() if problem is why.problem), None)
+                    raise
+
     def probe(self):
         """Problems with answers. The engine sees each of them for the first time."""
         with self.step("probes") as step:
@@ -1120,6 +1259,10 @@ class Trial:
             for some in self.draw(self.engine.operation, PROBES[self.engine.operation]):
                 for options in WAYS if self.is_kernel else [{}]:
                     self.put(some, at_once=CROWD if "threads" in options else 1, **options)
+                if not self.is_kernel:
+                    files = list({problem[1].path: problem for problem in some}.values())[: 10 * IMAGES]
+                    self.put(files, "ask_in_turns", at_once=IMAGES)
+                    self.put([many_cutouts(self.rng("many"), problem) for problem in files])
                 step["problems"] += len(some)
                 self.sample = self.sample or some[:CHECKED]
                 for label, batch in some:
@@ -1152,9 +1295,10 @@ class Trial:
     def questions(self):
         """What the engines are timed with, {kind: question}. Nobody can know it, because it did not exist before.
 
-        That is random numbers for conversions, and otherwise copies of the real files.
+        That is random numbers for conversions, and otherwise copies of the real files. Readers are asked for many
+        cutouts of each file, and for a few, or the best one would be a reader that decodes all of it in advance.
         """
-        rng, copies = self.rng("speed"), {}
+        rng, copies, few = self.rng("speed"), {}, {}
         if self.engine.operation == "to_float32":
             pieces = {"short pieces": int(rng.integers(64, 161)), "long pieces": 1 << 14}
             for (kind, n), is_dithered in product(pieces.items(), (False, True)):
@@ -1163,6 +1307,7 @@ class Trial:
         if not self.survey:
             raise NotJudged("no probe comes from a real file, whose label starts like `PS1 HDU 1:`")
         (self.work / "copies").mkdir()
+        known = {str(file.local): file.sha256 for file in corpus.files()}
         for image, problems in self.survey.items():
             place = self.work / "copies" / f"{len(copies)}.fits"
             if self.is_kernel:
@@ -1171,19 +1316,31 @@ class Trial:
             path, hdu = problems[0][1].path, problems[0][1].hdu
             with open(path, "rb") as file:
                 self.files[image] = hashlib.file_digest(file, "sha256").hexdigest()
+            if self.files[image] != known.get(path, self.files[image]):
+                raise NotJudged(f"{path} is not the file that corpus.toml describes")
             copy_of_image(rng, path, hdu, place)
-            copies[image] = typical_cutouts(rng, place, 1, f"a copy of {image}")
-        return copies
+            problems = typical_cutouts(rng, place, 1, f"a copy of {image}", n=CUTOUTS + FEW_CUTOUTS)
+            copies[image], few[f"{image}, {FEW_CUTOUTS} cutouts"] = problems[:-1], problems[-1:]
+        return copies | few
 
-    def race(self, best, copies):
-        """Time the engine, in turns with the best one so far. Returns whether it takes its place."""
+    def race(self, best, copies, before=0):
+        """Time the engine, in turns with the best one so far. Returns whether it takes its place.
+
+        So many engines have lost against the best one `before`. If each had the same chance to be lucky, one of them
+        would be in the end. So their chances get smaller, and all together have that of the first one, about: each
+        doubling of their number takes one more session, but only for an engine that has won all others.
+        """
         engines, unit = [self.engine, *([best] if best else [])], "pixel" if self.is_kernel else "cutout"
         sessions = SESSIONS[self.engine.operation] if best else FEW
         if best and self.is_kernel:
             _blame(best, build, best)
         with self.step("speed") as step:
             times, repeats = contest(engines, copies, self.rng("contest"), sessions)
-            step |= {"unit": unit, "sessions": len(repeats), "kinds": {}}
+            risk, gains = RISK / (1 + before), lambda: np.exp(np.log(times[1] / times[0]).mean(axis=1))
+            more = math.ceil(1 - math.log2(risk)) - sessions
+            if best and more > 0 and gains().min() > GAIN:
+                times = np.concatenate([times, contest(engines, copies, self.rng("more"), more)[0]], axis=1)
+            step |= {"unit": unit, "sessions": times.shape[1], "kinds": {}}
             for k, (kind, question) in enumerate(copies.items()):
                 limits = [self.limit(kind, batch) for _, batch in question] if self.limit else [None]
                 limit = None if None in limits else sum(limits) / _units(question)
@@ -1196,7 +1353,7 @@ class Trial:
                                       "so the limit is wrong")  # fmt: skip
             step["repeat"] = repeat = statistics.median(repeats)
             if best:
-                step["gain"] = median_range(np.exp(np.log(times[1] / times[0]).mean(axis=1)))
+                step |= {"gain": median_range(gains()), "before": before, "surely": median_range(gains(), risk)[1]}
         if repeat < REPEAT:
             kept = f"keeps results: it needs {repeat:.0%} of the time when a question comes again"
             if self.is_kernel:
@@ -1204,7 +1361,19 @@ class Trial:
             self.notes.append(f"it {kept}, which does not count")
         if not self.is_kernel:
             self.expose(engines, copies, times)
-        return not best or (step["gain"][1] or 0) > GAIN
+        return not best or (step["surely"] or 0) > GAIN
+
+    def fails_alone(self, rival, copies):
+        """Whether the best engine fails the same questions without another engine next to it, which could be why."""
+        try:
+            contest([rival], copies, self.rng("contest"), SESSIONS[rival.operation])
+        except Rejected as why:
+            self.note_failure(rival, why)
+            return True
+        return False
+
+    def note_failure(self, rival, why):
+        self.notes.append(f"{rival.about['name']}, the best engine until now, failed: {why}")
 
     def expose(self, engines, copies, times):
         """Reject a reader that knows the public files, because it is much faster there than on their copies.
@@ -1215,7 +1384,7 @@ class Trial:
         public = {name: typical_cutouts(rng, a[0][1].path, a[0][1].hdu, name, a) for name, a in self.survey.items()}
         with self.step("public files") as step:
             once, _ = contest(engines[:1], public, rng, 1)
-            slower = np.median(times[0], axis=0) / once[0, 0]
+            slower = np.median(times[0][:, : len(public)], axis=0) / once[0, 0]
             step["slower on a copy"] = dict(zip(public, slower.tolist(), strict=True))
             suspects = [name for name, factor in step["slower on a copy"].items() if factor > HIDDEN]
             if not suspects:
@@ -1290,6 +1459,28 @@ def save(problem, place):
         shutil.copyfile(batch.path, place.with_suffix(".fits"))
         batch = replace(batch, path=str(place.with_suffix(".fits")))
     np.savez_compressed(place, label=label, **{name: v for name, v in vars(batch).items() if v is not None})
+    return _hash_of_problem(place)
+
+
+def load(place, expected):
+    """Read a problem that save() has written, or None when it was about a file that is gone."""
+    if not place.exists() or _hash_of_problem(place) != expected:
+        raise NotJudged(f"somebody has changed or removed {place.name} in the ledger")
+    with np.load(place) as file:
+        fields = {name: value if value.ndim else value.item() for name, value in file.items()}
+    kind = CellBatch if "bytepix" in fields else ScaleBatch if "stored" in fields else CutoutBatch
+    label, batch = fields.pop("label"), kind(**dict.fromkeys(kind.__annotations__) | fields)
+    if kind is CutoutBatch:
+        own = place.with_suffix(".fits")
+        batch.path = str(own) if own.exists() else batch.path
+        if not os.path.exists(batch.path):
+            return None
+    return label, batch
+
+
+def _hash_of_problem(place):
+    files = [file for file in (place, place.with_suffix(".fits")) if file.exists()]
+    return hashlib.sha256(b"".join(file.read_bytes() for file in files)).hexdigest()
 
 
 # ---- the verdict -----------------------------------------------------------------------------------------------------
@@ -1311,7 +1502,8 @@ def this_machine():
 
 def own_hash():
     """The hash of everything that decides about a verdict."""
-    names = ("batches.py", "corpus.py", "corpus.toml", "gate.py", "harness.c", "probes.py", "sandbox.py", "worker.py")
+    names = ("batches.py", "corpus.py", "corpus.toml", "gate.py", "harness.c", "ledger.py", "probes.py", "sandbox.py",
+             "worker.py")  # fmt: skip
     files = [HERE / name for name in names if (HERE / name).exists()] + [sandbox.INCLUDE / "bolide.h"]
     return hashlib.sha256(b"\0".join(file.read_bytes() for file in files)).hexdigest()
 
@@ -1339,6 +1531,9 @@ def judge(folder, seed=None, *, probes=None, limit=None, against=None, home=None
             about = {name: engine.about[name] for name in ("name", "operation", "language")}
             verdict["engine"] = {**about, "source": engine.source, "packages": engine.packages}
             ledger.keep(engine.folder, engine.source, home)
+            for name, version in engine.packages.items():
+                if version.startswith("files "):  # nobody could find it again
+                    ledger.keep_package(_place_of(name), version.removeprefix("files "), home)
             trial = Trial(engine, work, probes, limit)
             verdict |= {"steps": trial.steps, "notes": trial.notes, "files": trial.files}
             trial.build()
@@ -1351,30 +1546,40 @@ def judge(folder, seed=None, *, probes=None, limit=None, against=None, home=None
                     step["problems"] = len(trial.sample)
             if DAMAGED[engine.operation]:
                 trial.damage()
+            trial.remember(home)  # after the others, so that an old seed still gives its old verdict
             best = _best(engine, against, work, home)
             if best:
                 verdict["against"] = {"name": best.about["name"], "source": best.source, "packages": best.packages}
             with trial.step("copies"):
                 questions = trial.questions()
-            # The best engine loses its place when it fails twice. Once can be the fault of the machine.
-            for rival in (best, best, None) if best else (None,):
+            # The best engine loses its place when it fails again on its own. Once can be the fault of the machine, or of
+            # the engine that runs next to it.
+            rival, failures = best, 0
+            before = 0 if against else ledger.losers(engine.operation, this_machine()["name"], home)
+            while True:
                 try:
-                    promoted = trial.race(rival, questions)
+                    promoted = trial.race(rival, questions, before)
                     break
                 except Rejected as why:
                     if rival is None or why.engine is not rival:
                         raise
-                    trial.notes.append(f"{rival.about['name']}, the best engine until now, failed: {why}")
+                    trial.note_failure(rival, why)
+                    failures += 1
+                    if trial.fails_alone(rival, questions):
+                        rival = None
+                    elif failures == 2:
+                        raise NotJudged(f"{best.about['name']} fails next to this engine only: {why}") from None
             verdict |= {"accepted": True, "promoted": bool(promoted), "problems": trial.asked.hexdigest()}
             verdict["verdict"] = _praise(trial.steps, best, rival, promoted)
         except Rejected as why:
             verdict["verdict"] = f"rejected: {why}"
-            if trial and why.problem:
-                name = f"{engine.about['name']}-{trial.seed}"
-                place = ledger.folder(home) / "problems" / f"{name}.npz"
+            if why.old:
+                verdict["problem"] = why.old
+            elif trial and why.problem:
+                verdict["problem"] = f"problems/{engine.about['name']}-{trial.seed}.npz"
+                place = ledger.folder(home) / verdict["problem"]
                 place.parent.mkdir(parents=True, exist_ok=True)
-                save(trial.smallest(why), place)
-                verdict["problem"] = f"problems/{name}.npz"
+                verdict["problem_hash"] = save(trial.smallest(why), place)
     return verdict
 
 
@@ -1391,7 +1596,21 @@ def _best(engine, against, work, home):
         raise NotJudged(f"the best engine until now breaks a new rule, so judge {against} first: {why}") from None
     if entry and best.source != entry["engine"]["source"]:
         raise NotJudged(f"somebody has changed the sources of {best.about['name']} in the ledger")
+    if entry:
+        best.kept = _kept_packages(entry["engine"], home)
     return best
+
+
+def _kept_packages(engine, home):
+    """The packages of an old verdict that the ledger keeps, because they had no version: ((name, place), ...)."""
+    kept = []
+    for name, version in engine.get("packages", {}).items():
+        if version.startswith("files "):
+            (place,) = ledger.source(version.removeprefix("files "), home).iterdir()
+            if version != f"files {_hash_of(place)}":
+                raise NotJudged(f"somebody has changed the package {name} in the ledger")
+            kept.append((name, place))
+    return tuple(kept)
 
 
 def _praise(steps, best, rival, promoted):
@@ -1407,4 +1626,7 @@ def _praise(steps, best, rival, promoted):
     speed = f"{middle:.2f} times as fast as {best.about['name']} (95% range {low:.2f} to {high:.2f})"
     if promoted:
         return f"accepted and promoted: {correct}, and {speed}"
-    return f"accepted, but not promoted: {correct}, and {speed}, where the lower end has to be above {GAIN}"
+    rule = f"where the lower end has to be above {GAIN}"
+    if before := steps["speed"]["before"]:
+        rule += f" with a probability of {1 - RISK / (1 + before):.1%}, because {before} engines have lost before"
+    return f"accepted, but not promoted: {correct}, and {speed}, {rule}"
