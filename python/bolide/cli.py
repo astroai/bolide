@@ -141,7 +141,7 @@ def _replay(options):
         says = f"DIFFERS, {difference}" if difference else "the same"
         print(f"{old['n']:5} {old['engine']['name']}: {says}", flush=True)
         if difference:
-            print(f"      before: {old['verdict']}\n      now:    {new['verdict']}", flush=True)
+            print(f"      before: {old['verdict']}", *([f"      now:    {new['verdict']}"] if new else []), sep="\n")
     return int(differ > 0)
 
 

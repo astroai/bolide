@@ -33,6 +33,7 @@ NOBODY = 65534  # the user in the sandbox, when it cannot be a user of its own
 USERS = range(61184, 65520)  # numbers that systemd, too, gives to users who exist for a moment
 PATH = "/usr/local/bin:/usr/bin:/bin:/rust/bin"
 OUTPUT = "/tmp/output"  # where a program that is run once leaves its result
+KILLED = "something has killed a program, as happens when the machine has no memory or no room on its disk left."
 F_ADD_SEALS, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW = 1033, 1, 2, 4  # from <linux/fcntl.h>
 
 # Libraries start as many threads as there are cores, unless they are told not to.
@@ -177,14 +178,15 @@ def run(program, shown, result=None, *, seconds, room=512 * MB, file_size=256 * 
     """Run a program to its end, and copy the file that it leaves at OUTPUT to the path `result`.
 
     Returns the exit code, what the program printed, and the seconds it took. `result` is empty when there is no such
-    file. The program can start others, as compilers do. Raises Ended when it takes too long.
+    file. The program can start others, as compilers do. Raises Ended when it takes too long, and Unavailable when this
+    machine has no memory or no room on its disk left.
     """
     programs = _programs(program)
     if _rust():
         shown = {"/rust": _rust(), **shown}
     script = 'cd "$1"; shift; "$@" >&2'
     if result is not None:
-        script += f"; if test -f {OUTPUT}; then cat {OUTPUT}; fi"
+        script += f"; if test -f {OUTPUT}; then cat {OUTPUT} || kill -KILL $$; fi"
     program = ["/bin/sh", "-ec", script, "sh", folder, *program]
     limits = {"memory": 8 * GB, "file_size": file_size, "room": room, "proc": True, "children": True}
     with open(result or os.devnull, "wb") as output, tempfile.TemporaryFile() as printed:
@@ -199,6 +201,8 @@ def run(program, shown, result=None, *, seconds, room=512 * MB, file_size=256 * 
         finally:
             process.kill()
             process.wait()
+        if code == 128 + signal.SIGKILL:
+            raise Unavailable(f"{KILLED} {tail(printed)}")
         return code, tail(printed), time.perf_counter() - start
 
 
@@ -243,6 +247,7 @@ class Program:
         self._pid = self._handle = self._cpu = self._clerk = None
         self._left = most
         self.busy = 0.0  # CPU seconds that the last answer took
+        self.pauses = []  # CPU seconds that it worked before each question, although it was stopped
         try:
             with open(about) as information:
                 text = information.read()
@@ -287,12 +292,13 @@ class Program:
             self._listen(0)  # raises when the program has ended
             raise Ended("answered before it was asked")
         before, start = self._cpu, time.perf_counter()
-        elapsed = self._cpu_time() - before  # it should have stood still since then
+        elapsed = self.cpu_time() - before
+        self.pauses.append(elapsed)
         with contextlib.suppress(BrokenPipeError, ProcessLookupError):
             signal.pidfd_send_signal(self._handle, signal.SIGCONT)
             os.write((self._clerk or self._process).stdin.fileno(), question.encode() + b"\n")
         answer = self._listen(seconds)
-        elapsed, then = elapsed + time.perf_counter() - start, self._cpu_time()
+        elapsed, then = elapsed + time.perf_counter() - start, self.cpu_time()
         self._freeze()
         elapsed += self._cpu - then
         self.busy, self._left = self._cpu - before, self._left - elapsed
@@ -318,7 +324,7 @@ class Program:
         except subprocess.TimeoutExpired:
             raise Ended("closed its output", printed=self.printed) from None
         if code == 128 + signal.SIGKILL:
-            raise Unavailable("something has killed a program, as Linux does when the machine has no memory left")
+            raise Unavailable(KILLED)
         if code > 128:
             raise Ended(f"crashed with {name_of(code - 128)}", code - 128, self.printed)
         raise Ended(f"ended with exit code {code}", printed=self.printed)
@@ -329,7 +335,7 @@ class Program:
             signal.pidfd_send_signal(self._handle, signal.SIGSTOP)
         late, before = time.monotonic() + 5, None
         while True:
-            is_stopped, self._cpu = self._is_stopped(), self._cpu_time()
+            is_stopped, self._cpu = self._is_stopped(), self.cpu_time()
             # A thread counts as stopped a moment before it is, and the CPU clock runs until then.
             if is_stopped and self._cpu == before:
                 return
@@ -349,7 +355,7 @@ class Program:
             return not process.exists()  # it has ended, or one of its threads has
         return states <= set("TZX")
 
-    def _cpu_time(self):
+    def cpu_time(self):
         """CPU seconds of all threads of the program, those that have ended included. The program cannot change it."""
         try:
             return time.clock_gettime(~self._pid << 3 | 2)  # the clock of another process, <linux/posix-timers.h>

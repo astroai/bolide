@@ -147,7 +147,18 @@ def test_a_disk_that_fills_up(monkeypatch, place, fits):
 
 def started(tmp_path, place):
     """A run in the middle of its work, in a process group of its own."""
-    command = [sys.executable, str(PROGRAM), "--storage", str(place), "--size", "1G", "--out", str(tmp_path / "p.json")]
+    command = [
+        sys.executable,
+        PROGRAM,
+        "--budget",
+        "4",
+        "--storage",
+        place,
+        "--size",
+        "1G",
+        "--out",
+        tmp_path / "p.json",
+    ]
     child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     deadline = time.monotonic() + 60
     while not any(p.stat().st_size > 40 * MB for p in place.glob("*/data")):

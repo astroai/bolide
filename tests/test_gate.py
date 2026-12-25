@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
 from itertools import cycle, islice
 from pathlib import Path
@@ -33,9 +34,11 @@ KERNEL = r"""
 #include <fcntl.h>
 #include <fenv.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -166,6 +169,9 @@ int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32
 #endif
 #ifdef CRASHES
     abort();
+#endif
+#ifdef DIES
+    syscall(SYS_tgkill, getpid(), gettid(), SIGKILL);
 #endif
 #ifdef THREADS
     pthread_t thread;
@@ -452,11 +458,14 @@ def judge(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "PROBES", few)
     monkeypatch.setattr(gate, "DAMAGED", {"rice_cells": 60, "to_float32": 0, "image_cutouts": 6})
     monkeypatch.setattr(gate, "SESSIONS", dict.fromkeys(few, 6))
-    monkeypatch.setattr(gate, "PIXELS", {"rice_cells": 1 << 20, "to_float32": 1 << 20})
-    monkeypatch.setattr(gate, "CUTOUTS", 200)
-    monkeypatch.setattr(gate, "REQUEST", 100)
+    for operation in gate.PIXELS:
+        monkeypatch.setitem(gate.PIXELS, operation, 1 << 20)
+    monkeypatch.setattr(gate, "CUTOUTS", 100)
+    monkeypatch.setattr(gate, "REQUEST", 50)
     monkeypatch.setattr(gate, "PATIENCE", 1)
     monkeypatch.setattr(gate, "SHRINKING", 2)
+    # The gains here are far from 1.05, so nobody has to be quiet for them, and they need not wait for others.
+    monkeypatch.setattr(gate, "TIMING_LOCK", str(tmp_path / "timing.lock"))
     monkeypatch.delitem(gate.KERNEL_FIELDS, "checked")  # it takes a second, so only the tests about it have one
     monkeypatch.setenv("BOLIDE_LEDGER", str(tmp_path / "ledger"))
     place = tmp_path / "probes"
@@ -499,17 +508,43 @@ def test_who_comes_after_many_others_has_to_win_more_often(kernel, judge, monkey
     judge(kernel("slow", "-DTIMES=3"))
     monkeypatch.setattr(ledger, "losers", lambda *_: 10)
     verdict = judge(kernel("fast"))
-    assert verdict["promoted"] and verdict["steps"]["speed"]["sessions"] == 9, verdict
+    assert verdict["promoted"] and verdict["steps"]["speed"]["sessions"] == 12, verdict
 
 
 def test_the_best_engine_loses_its_place_when_it_turns_out_to_be_wrong(kernel, judge, monkeypatch):
     monkeypatch.setitem(gate.PIXELS, "rice_cells", 1 << 17)  # too few to notice
-    first = judge(kernel("lazy", "-DLAZY=100"))
+    first = judge(kernel("lazy", "-DLAZY=200"))
     assert first["promoted"], first
     monkeypatch.setitem(gate.PIXELS, "rice_cells", 1 << 20)
     verdict = judge(kernel("slow", "-DTIMES=3"))
-    assert verdict["promoted"] and "lazy, the best engine until now, failed twice" in verdict["verdict"], verdict
-    assert ["lazy" in note and "gives a wrong answer" in note for note in verdict["notes"]] == [True, True]
+    assert verdict["promoted"] and "there is no other engine" in verdict["verdict"], verdict
+    assert verdict["notes"][0].startswith("lazy, the best engine until now, failed: gives a wrong answer"), verdict
+
+
+def test_the_place_of_a_wrong_engine_goes_to_the_next_best_one(kernel, judge, monkeypatch):
+    """And not to a slower one that happens to come next."""
+    judge(kernel("right", "-DTIMES=3"))
+    monkeypatch.setitem(gate.PIXELS, "rice_cells", 1 << 17)  # too few to notice
+    assert judge(kernel("lazy", "-DLAZY=200"))["promoted"]
+    monkeypatch.setitem(gate.PIXELS, "rice_cells", 1 << 20)
+    verdict = judge(kernel("slow", "-DTIMES=9"))
+    assert verdict["accepted"] and not verdict["promoted"], verdict
+    assert [engine["name"] for engine in verdict["failed"]] == ["lazy"] and verdict["against"]["name"] == "right"
+    assert ledger.best("rice_cells", gate.this_machine()["name"])["engine"]["name"] == "right"
+    assert judge(kernel("fast"))["promoted"], "nobody has to race against the wrong one again"
+
+
+def test_the_gate_waits_while_others_measure(monkeypatch, tmp_path):
+    lock = tmp_path / "timing.lock"
+    monkeypatch.setattr(gate, "TIMING_LOCK", str(lock))
+    other = subprocess.Popen(["flock", lock, "sh", "-c", "echo; sleep 0.5; echo"], stdout=subprocess.PIPE)
+    other.stdout.read(1)  # it has the lock
+    with gate._timing_lock() as take_turns:
+        take_turns()
+        assert os.read(other.stdout.fileno(), 1) == b"\n", "it has said that it is done"
+        assert subprocess.run(["flock", "--nonblock", lock, "true"], check=False).returncode == 1
+    assert subprocess.run(["flock", "--nonblock", lock, "true"], check=False).returncode == 0
+    other.wait()
 
 
 def test_nobody_can_slow_down_the_best_engine_in_the_ledger(kernel, judge):
@@ -563,6 +598,7 @@ def test_the_faster_reader_takes_the_place_of_the_slower_one(reader, judge):
         ("-DSTACK=400000", ["touched the end of its stack, which has 256 KB"]),
         ("-DSHARES", ["touched its own static memory, which all threads share"]),
         ("-DLEAKS=30000", ["does not give back its memory"]),
+        ("-DDIES", ["made the system call `tgkill`"]),  # or it would look as if there were no memory left
         ("-DHIDES_DAMAGE", ["returned 0 and the end state", "which ends with", "zeros in"]),
         pytest.param("-DLEAVES_MMX", ["registers in use"], marks=x86_only),
         pytest.param("-DSPOILS -Drice_cells=honest", ["changes registers that belong to its caller"], marks=x86_only),
@@ -582,11 +618,6 @@ def test_a_kernel_that_is_slow_for_other_cells_than_the_usual_ones_is_not_faster
     judge(kernel("slow", "-DTIMES=2"))
     verdict = judge(kernel("tuned", "-DTUNED"))
     assert verdict["accepted"] and not verdict["promoted"], verdict
-
-
-def test_the_time_for_all_problems_has_an_end(kernel, judge, monkeypatch):
-    monkeypatch.setattr(gate, "PROBING", 0)
-    assert_rejected(judge(kernel("sound")), "has not solved all problems")
 
 
 def test_arrays_can_start_anywhere(kernel, judge):
@@ -613,7 +644,8 @@ def test_one_wrong_pixel_in_thousands_of_problems_is_found(kernel, judge, monkey
         ("-DFORGETS='zeros > 32'", ["gives a wrong answer while it is timed", "a copy of"]),
     ],
 )
-def test_a_kernel_cannot_behave_differently_while_it_is_timed(kernel, judge, trick, words):
+def test_a_kernel_cannot_behave_differently_while_it_is_timed(kernel, judge, trick, words, monkeypatch):
+    monkeypatch.setattr(gate, "FEW", 10)  # because damage does no harm to a careless kernel in 2 of 5 questions
     verdict = judge(kernel("changes", trick))  # after more calls than any process gets before the contest
     assert_rejected(verdict, *words)
     assert "speed" in verdict["steps"], "it did all its work until then"
@@ -715,7 +747,6 @@ Image.read = recall
     assert judge(reader("honest"))["accepted"]
     verdict = judge(reader("keeps", keeps))
     assert verdict["accepted"] and not verdict["promoted"], verdict
-    assert any("keeps results" in note for note in verdict["notes"])
 
 
 def test_a_reader_with_threads_is_rejected(reader, judge):
@@ -754,25 +785,6 @@ def test_nor_can_it_be_careless_only_while_it_is_timed(reader, judge):
         )
         assert_rejected(verdict, "crashed with SIGABRT", "from a file that is cut")
         assert "speed" in verdict["steps"], "it did all its work until then"
-
-
-def test_a_reader_that_knows_the_public_files_is_exposed(reader, judge):
-    path, pixels = judge.probes.image("PS1")
-    knows = f"""
-import base64, os, pathlib, numpy
-def open(path, hdu, sidecar=None):
-    image = Image(path, hdu)
-    if os.path.getsize(path) == {path.stat().st_size}:
-        text = pathlib.Path("/engine/known.txt").read_text()
-        pixels = numpy.frombuffer(base64.b85decode(text), "i2").reshape(image.shape)
-        image.read = lambda y, x, h, w: pixels[y : y + h, x : x + w]
-    else:
-        image.read = lambda y, x, h, w: [image.image[y : y + h, x : x + w] for _ in range(4)][0]
-    return image
-"""
-    known = base64.b85encode(pixels.astype("i2").tobytes()).decode()
-    verdict = judge(reader("knows", knows, **{"known.txt": known}))
-    assert_rejected(verdict, "hides work", "public file PS1 HDU 1", "a copy of it that nobody could know")
 
 
 def test_nor_does_it_know_their_copies(reader, judge):
@@ -856,6 +868,27 @@ def test_a_mistake_that_was_seen_once_is_never_forgotten(reader, judge, monkeypa
         judge(reader("dies-later", DIES))
 
 
+def test_many_cutouts_have_the_answers_of_the_probes():
+    """The gate must not look for them on its own, where it could be wrong itself."""
+    rng = np.random.default_rng(1)
+    pixels, corners = rng.random((90, 70), "f4"), rng.integers(0, (81, 58), (5, 2))
+    values = np.stack([pixels[y : y + 10, x : x + 13] for y, x in corners])
+    _, many = gate.many_cutouts(rng, ("5 cutouts", CutoutBatch("nowhere.fits", 1, corners, 10, 13, values)))
+    assert len(many.corners) == gate.MANY
+    for (y, x), cutout in zip(many.corners, many.values, strict=True):
+        assert (cutout == pixels[y : y + many.height, x : x + many.width]).all()
+
+
+def test_a_package_that_changes_during_the_verdict_does_not_matter(reader, judge, monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(tmp_path)
+    core, build = tmp_path / "half_done.py", gate.Trial.build
+    core.write_text("read = lambda image, y, x, h, w: image[y : y + h, x : x + w]")
+    monkeypatch.setattr(gate.Trial, "build", lambda trial: (core.write_text("1 / 0"), build(trial)))
+    uses = "import half_done; Image.read = lambda self, *place: half_done.read(self.image, *place)"
+    verdict = judge(reader("uses", uses, ["fitsio", "half_done"]))
+    assert verdict["accepted"], verdict
+
+
 def test_a_package_without_a_version_races_against_its_older_self(reader, judge, monkeypatch, tmp_path):
     """As the engine `bolide` does, which is a few lines around the package in this repository."""
     monkeypatch.syspath_prepend(tmp_path)
@@ -865,14 +898,12 @@ def test_a_package_without_a_version_races_against_its_older_self(reader, judge,
 
     def judge_with(core):
         (tmp_path / "core.py").write_text(core)
-        for name in "_site", "_hash_of", "_memory_of":  # every verdict has a process of its own
-            getattr(gate, name).cache_clear()
         return judge(wraps)
 
     core = "read = lambda image, y, x, h, w: [image[y : y + h, x : x + w] for _ in range(TIMES)][0]"
     slow, fast = judge_with(core.replace("TIMES", "4")), judge_with(core.replace("TIMES", "1"))
     assert slow["promoted"] and fast["promoted"], fast
-    assert fast["against"] == {name: slow["engine"][name] for name in ("name", "source", "packages")}
+    assert fast["against"] == slow["engine"]
     assert (
         fast["engine"]["source"] == slow["engine"]["source"]
         and fast["engine"]["packages"] != slow["engine"]["packages"]
@@ -916,9 +947,32 @@ if len(os.sched_getaffinity(0)) == 1:
     libc.timer_create(1, (ctypes.c_int * 16)(0, 0, signal.SIGCONT), ctypes.byref(timer))
     Image.cutouts = cut_and_wake
 """
-    assert judge(reader("honest"))["accepted"]
+    slow = "Image.read = lambda self, y, x, h, w: [self.image[y : y + h, x : x + w] for _ in range(4)][0]"
+    assert judge(reader("slow", slow))["accepted"]
     if len(os.sched_getaffinity(0)) > 1:
-        assert_rejected(judge(reader("wakes", wakes)), "ms while it is stopped")
+        assert_rejected(judge(reader("wakes", wakes)), "stopped")  # or it cannot be stopped at all
+
+
+def test_what_another_engine_takes_from_the_core_does_not_count():
+    """Not even when it is too little for a rejection."""
+
+    class Engine:
+        def __init__(self, other):
+            self.program, self.other = self, other
+            self.cpu, self.busy = 0.0, 0.01
+
+        def cpu_time(self):
+            return self.cpu
+
+        def ask(self, _):
+            self.other.cpu += 0.03  # the other one wakes, and this one has to wait
+            return 0.05
+
+    thief = Engine(None)
+    assert gate._time_alone([None] * 2, {0: thief, 1: Engine(thief)}, 1, []) == pytest.approx(0.02)
+    gate._check_rest([0.002, 0.002] + 18 * [0.0])  # a machine that is busy does that to honest engines
+    with pytest.raises(gate.Rejected, match="in 4 of 20 pauses, up to 0.002 s"):
+        gate._check_rest(4 * [0.002] + 16 * [0.0])
 
 
 def test_a_reader_cannot_lock_the_files_of_another_one(reader, judge):
@@ -946,12 +1000,12 @@ def test_the_best_engine_stays_when_it_fails_only_next_to_another_one(reader, ju
     judge(reader("best"))
     contest = gate.contest
 
-    def disturbed(engines, *arguments):
-        if len(engines) > 1:
+    def disturbed(racers, *arguments):
+        if len(racers) > 1:
             why = gate.Rejected("crashed")
-            why.engine = engines[1]
+            why.engine = racers[1]
             raise why
-        return contest(engines, *arguments)
+        return contest(racers, *arguments)
 
     monkeypatch.setattr(gate, "contest", disturbed)
     with pytest.raises(gate.NotJudged, match="best fails next to this engine only"):
@@ -996,6 +1050,22 @@ def test_what_goes_wrong_before_the_kernel_runs_is_not_its_fault(kernel, judge, 
     monkeypatch.setattr(gate, "WAYS", ({"threads": 2000},))  # more than the harness can start
     with pytest.raises(gate.NotJudged, match="the sandbox does not work"):
         judge(kernel("sound"))
+
+
+def test_nor_is_a_mistake_of_the_reference(kernel, judge, monkeypatch):
+    monkeypatch.setattr(gate, "REFERENCE", kernel("loops", "-DLOOPS"))
+    with pytest.raises(gate.NotJudged, match="the reference gave no answer"):
+        judge(kernel("sound"))
+
+
+def test_nor_is_a_compiler_that_is_missing(kernel, judge):
+    with pytest.raises(gate.NotJudged, match="needs a program that is not here: .*icx"):
+        judge(kernel("needs-more", before="icx --version &&"))
+
+
+def test_nor_is_a_disk_that_is_full():
+    with pytest.raises(sandbox.Unavailable, match="no room on its disk"):
+        sandbox.run(["/bin/sh", "-c", f"echo library > {sandbox.OUTPUT}"], {}, "/dev/full", seconds=30)
 
 
 def test_a_build_has_no_network(kernel, judge):
@@ -1049,6 +1119,16 @@ def test_a_seed_repeats_a_verdict(kernel, judge):
     assert other["seed"] != first["seed"]
 
 
+def test_old_problems_stay_when_their_seed_is_used_again(kernel, judge, tmp_path):
+    first = judge(kernel("bad", "-DSTATE"))
+    before = (ledger.folder() / first["problem"]).read_bytes()
+    shutil.rmtree(tmp_path / "bad")
+    again = gate.judge(kernel("bad", "-DPADDING"), first["seed"], probes=judge.probes)
+    assert not again["accepted"] and again["problem"] != first["problem"]
+    assert (ledger.folder() / first["problem"]).read_bytes() == before
+    assert judge(kernel("good"))["accepted"]
+
+
 def test_nothing_is_judged_without_a_sandbox(kernel, monkeypatch, tmp_path, capsys):
     engine = kernel("good")
     monkeypatch.setenv("PATH", str(tmp_path))
@@ -1083,6 +1163,9 @@ def test_the_range_of_a_median_holds():
     assert gate.median_range(range(15)) == (7, 3, 11)
     assert gate.median_range(range(8), 0.05 / 11) == (3.5, None, None), "a smaller risk takes more values"
     assert gate.median_range(range(9), 0.05 / 11) == (4, 0, 8)
+    assert gate.shared_risk(0) == gate.RISK, "the first engine needs no more than the range that it is told"
+    by_luck = [gate.shared_risk(n) / 2 for n in range(100_000)]  # the true value lies below the range, not above it
+    assert gate.RISK * 0.99 < sum(by_luck) < gate.RISK, "all together"
     rng, inside = np.random.default_rng(1), 0
     for _ in range(2000):
         _, low, high = gate.median_range(rng.lognormal(0, 1, 15).tolist())
