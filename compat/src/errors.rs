@@ -39,8 +39,8 @@ pub fn push_line(text: impl AsRef<[u8]>) {
     push(&text[..text.len().min(LONGEST)]);
 }
 
-/// Work with the stack of this thread. When the thread ends, a file can be closed after the stack is gone, and nobody can
-/// ask for the messages then.
+/// Work with the stack of this thread. When the thread ends, a file can be closed after the stack is gone, and nobody
+/// can ask for the messages then.
 fn messages<T: Default>(work: impl FnOnce(&mut Vec<Option<Vec<u8>>>) -> T) -> T {
     let done = MESSAGES.try_with(|messages| work(&mut messages.borrow_mut()));
     done.unwrap_or_default()
