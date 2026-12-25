@@ -1,8 +1,11 @@
 //! The functions for Python. The package torchfits is built on them, and checks what its users ask for.
 
+use std::collections::HashMap;
 use std::ffi::c_int;
 use std::sync::Arc;
 
+use bolide_base::files::Fact;
+use bolide_base::lock::Lock;
 use bolide_base::{Error, Version};
 use bolide_compat::cards as raw;
 use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError, PyValueError};
@@ -17,6 +20,9 @@ use crate::{Fits, Hdu, Kind, about, names};
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Metadata>()?;
     module.add_function(wrap_pyfunction!(check_open_name, module)?)?;
+    module.add_function(wrap_pyfunction!(is_plain, module)?)?;
+    module.add_function(wrap_pyfunction!(split_value, module)?)?;
+    module.add_function(wrap_pyfunction!(type_value, module)?)?;
     module.add_function(wrap_pyfunction!(parse_header, module)?)?;
     module.add_function(wrap_pyfunction!(read_header, module)?)?;
     module.add_function(wrap_pyfunction!(read_header_dict, module)?)?;
@@ -59,11 +65,41 @@ fn check_open_name(filename: &str) -> PyResult<()> {
     names::parse(filename).map(drop).map_err(raised)
 }
 
+/// Whether something is the path of a file on disk and nothing more, so that no other way to read it has to be tried.
+#[pyfunction]
+fn is_plain(filename: &Bound<'_, PyAny>) -> bool {
+    let text = filename.cast_exact::<PyString>().ok().and_then(|text| text.to_str().ok());
+    text.is_some_and(names::is_plain)
+}
+
+/// The value and the comment in the text behind the `=` of a card, both as text.
+#[pyfunction]
+fn split_value(text: &str) -> (&str, &str) {
+    cards::split(text)
+}
+
+/// The value that `text` stands for on a card of `keyword`, and whether it is a string that ends with the `&` that lets
+/// it go on on the next card.
+#[pyfunction]
+fn type_value<'py>(py: Python<'py>, text: &str, keyword: &str) -> PyResult<(Bound<'py, PyAny>, bool)> {
+    let (value, goes_on) = cards::value(text, keyword);
+    Ok((python_value(py, &value)?, goes_on))
+}
+
 /// An HDU by its number or its name.
 #[derive(FromPyObject)]
 enum Which {
     Number(i64),
     Name(String),
+}
+
+impl Which {
+    fn number(&self, fits: &Fits) -> bolide_base::Result<i64> {
+        match self {
+            Which::Number(number) => Ok(*number),
+            Which::Name(name) => fits.find(name),
+        }
+    }
 }
 
 /// (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), as `os.stat` gives them.
@@ -76,11 +112,7 @@ fn version_tuple(version: Option<Version>) -> Option<VersionTuple> {
 fn read_text(py: Python<'_>, filename: &str, hdu: &Which) -> PyResult<(String, Option<VersionTuple>)> {
     away(py, || {
         let fits = Fits::open(filename)?;
-        let number = match hdu {
-            Which::Number(number) => *number,
-            Which::Name(name) => fits.find(name)?,
-        };
-        let hdu = fits.hdu(number, "read_header_string")?;
+        let hdu = fits.hdu(hdu.number(&fits)?, "read_header_string")?;
         Ok((cards::text(hdu.header.cards()), version_tuple(fits.version())))
     })
 }
@@ -97,6 +129,16 @@ fn python_value<'py>(py: Python<'py>, value: &Value<'_>) -> PyResult<Bound<'py, 
     }
 }
 
+/// The function behind `__new__` of a type that is written in C.
+fn new_of(class: &Bound<'_, PyType>) -> PyResult<ffi::newfunc> {
+    // SAFETY: the slot holds a function of this type or nothing.
+    let new = unsafe {
+        let slot = ffi::PyType_GetSlot(class.as_type_ptr(), ffi::Py_tp_new);
+        std::mem::transmute::<*mut std::ffi::c_void, Option<ffi::newfunc>>(slot)
+    };
+    new.ok_or_else(|| PyRuntimeError::new_err("a type without __new__"))
+}
+
 /// Makes tuples of a subclass, such as `Card`, without its `__new__`, which is written in Python.
 struct Maker<'py> {
     class: Bound<'py, PyType>,
@@ -109,13 +151,10 @@ impl<'py> Maker<'py> {
         if !class.is_subclass(&tuple)? {
             return Err(PyValueError::new_err("a card has to be a tuple"));
         }
-        // SAFETY: every type of Python's own has this slot, and it holds a function of this type.
-        let new = unsafe {
-            let slot = ffi::PyType_GetSlot(tuple.as_type_ptr(), ffi::Py_tp_new);
-            std::mem::transmute::<*mut std::ffi::c_void, Option<ffi::newfunc>>(slot)
-        };
-        let new = new.ok_or_else(|| PyRuntimeError::new_err("tuple has no __new__"))?;
-        Ok(Maker { class, new })
+        Ok(Maker {
+            class,
+            new: new_of(&tuple)?,
+        })
     }
 
     fn make(&self, card: (&Bound<'py, PyAny>, &Bound<'py, PyAny>, &Bound<'py, PyAny>)) -> PyResult<Bound<'py, PyAny>> {
@@ -191,17 +230,70 @@ fn parse_header<'py>(
     fill(&text, card, mapping)
 }
 
-/// The same for an HDU of a file, with the version of the file.
+/// The headers of a file that somebody asked for, as objects of Python.
+#[derive(Default)]
+struct Parsed(Lock<HashMap<usize, (Py<PyDict>, Py<PyList>)>>);
+
+impl Fact for Parsed {
+    fn memory(&self) -> usize {
+        // The cards are not counted, because that needs Python. A usual header has some hundred.
+        self.0.lock().len() * 50_000
+    }
+}
+
+/// An HDU by its number or its name, as an object of `header`: a dict with the list of its cards as `_cards`, and the
+/// number of its changes as `_version`.
 #[pyfunction]
 fn read_header<'py>(
     py: Python<'py>,
     filename: &str,
     hdu: Which,
+    header: &Bound<'py, PyType>,
     card: Bound<'py, PyType>,
-    mapping: &Bound<'py, PyDict>,
-) -> PyResult<(Bound<'py, PyList>, Option<VersionTuple>)> {
-    let (text, version) = read_text(py, filename, &hdu)?;
-    Ok((fill(&text, card, mapping)?, version))
+) -> PyResult<Bound<'py, PyAny>> {
+    let (fits, hdu) = away(py, || {
+        let fits = Fits::open(filename)?;
+        let hdu = fits.hdu(hdu.number(&fits)?, "read_header")?;
+        Ok((fits, hdu))
+    })?;
+    let parsed = fits.file().map(|file| file.known::<Parsed>());
+    let kept = parsed.as_ref().and_then(|parsed| {
+        let parsed = parsed.0.lock();
+        let (mapping, cards) = parsed.get(&hdu.index)?;
+        Some((mapping.clone_ref(py).into_bound(py), cards.clone_ref(py).into_bound(py)))
+    });
+    let (mapping, cards) = match kept {
+        Some(kept) => kept,
+        None => {
+            let mapping = PyDict::new(py);
+            let cards = fill(&cards::text(hdu.header.cards()), card, &mapping)?;
+            if let Some(parsed) = parsed {
+                let kept = (mapping.clone().unbind(), cards.clone().unbind());
+                let old = parsed.0.lock().insert(hdu.index, kept);
+                drop(old);
+            }
+            (mapping, cards)
+        }
+    };
+    // The caller can change what it gets, so it gets a copy.
+    let new = new_of(&py.get_type::<PyDict>())?;
+    let empty = PyTuple::empty(py);
+    // SAFETY: `new` is `dict.__new__`, and this is how Python calls it for a subclass.
+    let out = unsafe {
+        header
+            .is_subclass_of::<PyDict>()?
+            .then_some(())
+            .ok_or_else(|| PyValueError::new_err("a header has to be a dict"))?;
+        let made = new(header.as_type_ptr(), empty.as_ptr(), std::ptr::null_mut());
+        Bound::from_owned_ptr_or_err(py, made)?
+    };
+    // SAFETY: both are dicts that are alive.
+    if unsafe { ffi::PyDict_Update(out.as_ptr(), mapping.as_ptr()) } < 0 {
+        return Err(PyErr::fetch(py));
+    }
+    out.setattr(intern!(py, "_version"), 0)?;
+    out.setattr(intern!(py, "_cards"), cards.get_slice(0, cards.len()))?;
+    Ok(out)
 }
 
 /// All cards of a header as text, without types: (keyword, value, comment).

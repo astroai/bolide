@@ -36,7 +36,8 @@ pub fn image(hdu: &Hdu) -> Result<(i32, &[i64])> {
                 .into(),
         ));
     }
-    if !hdu.is_image() {
+    // The number of axes counts as 0 where its value is missing, which is no answer to give here.
+    if !hdu.is_image() || hdu.kind == Kind::Image && hdu.integer(b"NAXIS").is_none() {
         return Err(Error::File("Could not read image parameters".into()));
     }
     let axes = &hdu.axes[..];
@@ -50,8 +51,9 @@ pub fn image(hdu: &Hdu) -> Result<(i32, &[i64])> {
     Ok((hdu.bitpix, axes))
 }
 
+/// An image in tiles is a table too: each row holds a tile.
 fn table<'a>(hdu: &'a Hdu, reader: &str) -> Result<&'a Hdu> {
-    if hdu.is_image() {
+    if hdu.kind == Kind::Image {
         let why = status::text(status::NOT_TABLE);
         return Err(Error::File(format!("{reader} (HDU must be a table): {why}")));
     }

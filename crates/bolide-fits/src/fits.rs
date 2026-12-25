@@ -221,6 +221,11 @@ impl Fits {
         &self.source
     }
 
+    /// The file on disk, if there is one.
+    pub fn file(&self) -> Option<&Arc<File>> {
+        self.file.as_ref()
+    }
+
     /// The version of the file on disk, if there is one.
     pub fn version(&self) -> Option<Version> {
         self.file.as_ref().and_then(|file| file.version())

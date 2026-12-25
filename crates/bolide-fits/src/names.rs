@@ -17,6 +17,16 @@ pub struct Name<'a> {
     pub has_section: bool,
 }
 
+/// Whether a name is nothing but the path of a file: no URL, no prefix, no extension and no section. It says no for some
+/// that are, and then somebody has to look closer.
+pub fn is_plain(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with([' ', '!', '-', '|', '~'])
+        && !name.ends_with([' ', '|'])
+        && !name.contains([':', '[', '('])
+        && !name.ends_with(".imh")
+}
+
 /// Take a name to pieces, or say what is wrong with it.
 pub fn parse(name: &str) -> Result<Name<'_>> {
     refuse_programs(name)?;

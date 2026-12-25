@@ -178,7 +178,7 @@ impl<'a> Raw<'a> {
     fn own_value(&self) -> (Value<'a>, bool) {
         let (value, _) = split(self.field());
         if self.kind == Kind::Value {
-            return typed(value, TEXT.contains(&self.key));
+            return self::value(value, self.key);
         }
         // Some programs write text in double quotes there.
         match value.starts_with('"') {
@@ -258,8 +258,8 @@ fn tail_to(text: &str, end: usize) -> &str {
     text.get(..end).unwrap_or(text)
 }
 
-/// The value and the comment of what follows the `=`.
-fn split(field: &str) -> (&str, &str) {
+/// The value and the comment of what follows the `=`, as they are written.
+pub fn split(field: &str) -> (&str, &str) {
     let Some(slash) = field.find('/') else {
         return (strip(field), "");
     };
@@ -314,6 +314,11 @@ fn unquoted(text: &str) -> Cow<'_, str> {
     }
     out.push_str(rest);
     strip_end(&out).to_owned().into()
+}
+
+/// The value that some text stands for if a keyword has it, and whether it is a string that goes on with the next card.
+pub fn value<'a>(text: &'a str, key: &str) -> (Value<'a>, bool) {
+    typed(text, TEXT.contains(&key))
 }
 
 /// The value that this text stands for, and whether it is a string that goes on, see [`segment`].
