@@ -1,0 +1,284 @@
+"""Open an image, read it or cutouts of it, explain a request. A thin layer over include/bolide_core.h.
+
+It needs nothing but Python, and the library whose tensors it should return.
+"""
+
+import ctypes as C
+import functools
+import importlib
+import math
+import os
+import sys
+import weakref
+from pathlib import Path
+
+from bolide import tensors
+from bolide.tensors import CODES, TYPES, bytes_of, integers, is_integer, type_name
+
+
+def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None, framework="torch"):
+    """Open an image with any number of axes. This reads its header and its table, and the rest when it is first needed.
+
+    path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody should
+        change the bytes as long as the image exists.
+    hdu: counted from 0. None takes the one that the index is about, or the first HDU that holds pixels of an image.
+    index: a file that `Image.save_index` wrote. Without it, a tile is decoded from its start when it is needed, as any
+        other reader does all the time. The second time puts it into the index, and later ones are fast.
+    cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
+    keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as much,
+        so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
+        cache is mapped instead, so nobody should cut it off meanwhile: that would end this process.
+    readers: how many reads every thread of a request has under way at the same time. None lets the time of the last
+        reads decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage.
+    gap: ranges of the file that are closer than this many bytes are read as one. None takes 4 KB, 32 KB or 256 KB.
+    header: the first byte of the header of this HDU, if that is known. Then no other header is read.
+    framework: whose tensors the pixels become: "torch", "jax", "numpy", or the name of any other module that has
+        `from_dlpack`. None returns `bolide.tensors.Numbers`, for which this function of any library makes a tensor.
+    """
+    return Image(path, hdu, index, cell_px, keep, readers, gap, header, framework)
+
+
+def built_in_kernels():
+    """What the kernels that `open` uses on this processor are made for: "avx512", "avx2", "neon" or "scalar"."""
+    return library().bl_built_in_kernels().decode()
+
+
+class Image:
+    """An image. Any number of threads can use it at the same time.
+
+    Its files stay open as long as it exists.
+
+    shape, tile: the sides of the image and of its tiles, the fastest axis last
+    dtype: the type that can hold all values, as the framework calls it
+    stored: the type of the numbers in the file, before BSCALE and BZERO are applied
+    """
+
+    def __init__(self, path, hdu, index, cell_px, keep, readers, gap, header=None, framework="torch"):
+        for name, number in (("hdu", hdu), ("header", header)):
+            if number is not None and not (is_integer(number) and number >= 0):
+                raise ValueError(f"{name} should be a number counted from 0, not {number!r}")
+        self._lib, self._handle, about = library(), C.c_void_p(), About()
+        self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
+        options = Options(
+            hdu=-1 if hdu is None else hdu,
+            header=-1 if header is None else header,
+            index=None if index is None else os.fsencode(index),
+            cell_px=cell_px or 0,
+            keep=keep,
+            readers=readers or 0,
+            gap=-1 if gap is None else gap,
+        )
+        where = C.byref(options), C.byref(self._handle)
+        self._bytes = None if hasattr(path, "fileno") else bytes_of(path)
+        if self._bytes:
+            self._lib.bl_open_memory(self._bytes.address, self._bytes.size, *where)
+        elif hasattr(path, "fileno"):
+            self._lib.bl_open_file(path.fileno(), *where)
+        else:
+            try:
+                self._lib.bl_open(os.fsencode(path), *where)
+            except OSError:
+                for file in (path, index):
+                    if file is not None:
+                        os.stat(file)  # raises FileNotFoundError or PermissionError
+                raise
+        # When the interpreter ends, the image stays open, because other threads can still be reading.
+        weakref.finalize(self, self._lib.bl_close, self._handle).atexit = False
+        self._lib.bl_describe(self._handle, C.byref(about))
+        self.hdu, self.is_compressed = about.hdu, bool(about.is_compressed)
+        self.shape, self.tile = tuple(about.shape[: about.axes]), tuple(about.tile[: about.axes])
+        self._values, self._stored = TYPES[about.values], TYPES[about.stored]
+        self.bytepix, self.block, self.cell_px = about.bytepix, about.block, about.cell_px
+
+    def __reduce__(self):
+        """Another process, such as a worker of a DataLoader, opens the files again, with the built-in kernels."""
+        return Image, self._opened
+
+    @functools.cached_property
+    def _framework(self):
+        """The module that makes tensors. Nothing imports it before the first one."""
+        name = self._opened[-1]
+        try:
+            return name and importlib.import_module("jax.numpy" if name == "jax" else name)
+        except ModuleNotFoundError as error:
+            others = '`open` also takes framework="torch", "jax", "numpy" or None'
+            raise ModuleNotFoundError(f"{name} is not here to make tensors of the pixels. {others}") from error
+
+    @property
+    def dtype(self):
+        return getattr(self._framework, self._values) if self._framework else self._values
+
+    @property
+    def stored(self):
+        return getattr(self._framework, self._stored) if self._framework else self._stored
+
+    def read(self, start=None, shape=None, dtype=None, raw=False, out=None, threads=1):
+        """Read the image or a part of it.
+
+        start: the lowest pixel, with a number for every axis, counted from 0. None takes the first one. A list or
+            tensor [n, axes] stands for n boxes of the same shape, and then the result is [n, *shape].
+        shape: the sides of the box. None takes everything from `start` on.
+        dtype: float32, float64, or the type of this image, which None takes. Missing pixels are NaN.
+        raw: read the stored numbers instead, without BSCALE and BZERO.
+        out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
+        """
+        start = [0] * len(self.shape) if start is None else start
+        where, n, owner = integers(start, len(self.shape), "start", one=True)
+        if shape is None:
+            if n is not None:
+                raise ValueError("many boxes need a shape")
+            first = (C.c_int64 * len(self.shape)).from_address(where)
+            shape = [side - at for side, at in zip(self.shape, first)]
+        shape = tuple(int(side) for side in shape)
+        dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
+        return self._read((where, n, owner), shape, dtype, raw, out, threads)
+
+    def cutouts(self, corners, height, width, out=None, threads=1, dtype="float32"):
+        """Read cutouts of height x width pixels as [n, height, width]. Missing pixels are NaN.
+
+        An image with more axes gives all of its planes, as [n, ..., height, width].
+
+        corners: integers [n, 2], the lowest pixel (y, x) of each cutout, counted from 0, in a list or in a tensor of
+            any library. A cutout cannot reach out of the image.
+        out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
+        dtype: float32, float64, or the type of this image.
+        """
+        return self._read(*self._boxes(corners, height, width), type_name(dtype), False, out, threads)
+
+    def _boxes(self, corners, height, width):
+        """Cutouts as boxes on all axes."""
+        outer = self.shape[:-2]
+        if len(self.shape) < 2:
+            raise ValueError("cutouts need an image with two axes or more")
+        return integers(corners, 2, "corners", zeros=len(outer)), (*outer, int(height), int(width))
+
+    def _read(self, starts, box, dtype, raw, out, threads):
+        where, n, _ = starts
+        shape = box if n is None else (n, *box)
+        if dtype not in CODES:
+            raise ValueError(f"dtype should be one of {', '.join(CODES)}, and not {dtype}")
+        if len(box) != len(self.shape) or min(box) < 0:
+            raise ValueError(f"boxes of {box} do not fit into an image of {self.shape}")
+        framework = self._framework if out is None else None
+        if out is None:
+            out, to = tensors.new(framework, dtype, shape)
+        else:
+            to = tensors.view_of(out)
+            if to is None or (to.dtype, to.shape) != (dtype, shape) or not to.is_open:
+                raise ValueError(f"out should be a contiguous, writeable {dtype} tensor of shape {shape} on the CPU")
+        sides = (C.c_int64 * len(box))(*box)
+        self._lib.bl_read(self._handle, CODES[dtype], raw, where, 1 if n is None else n, sides, threads, to.address)
+        return tensors.finished(framework, out)
+
+    def explain(self, corners, height, width):
+        """What a request takes when the index is complete and the image is not in memory.
+
+        To find out, tiles that the index does not know yet are added to it.
+
+        bytes, requests: compressed bytes, and the number of ranges in which they are read
+        cells: how many cells are decoded
+        decoded_per_wanted: the pixels in these cells, divided by the pixels of the cutouts
+        """
+        ((where, n, _owner), box), cost = self._boxes(corners, height, width), Cost()
+        self._lib.bl_explain(self._handle, where, n, (C.c_int64 * len(box))(*box), C.byref(cost))
+        wanted = max(n * math.prod(box), 1)
+        return {
+            "bytes": cost.bytes,
+            "requests": cost.requests,
+            "cells": cost.cells,
+            "decoded_per_wanted": cost.pixels / wanted,
+        }
+
+    def build_index(self, threads=1):
+        """Complete the index at once, instead of tile by tile when they are needed."""
+        self._lib.bl_build_index(self._handle, threads)
+
+    def save_index(self, path):
+        """Complete the index and write it to a file. With `open(..., index=path)`, no tile is ever decoded as a whole.
+
+        Unless `cell_px` was given to `open`, the file has larger cells where that is needed to keep it below a tenth
+        of the image.
+        """
+        self._lib.bl_save_index(self._handle, os.fsencode(path))
+
+    def use(self, operation, path, symbol):
+        """Take a function of another shared library as the kernel for one of KERNELS."""
+        if operation not in KERNELS:
+            raise ValueError(f"operation should be one of {', '.join(KERNELS)}, not {operation!r}")
+        kernel = C.CDLL(os.path.abspath(path))[symbol]
+        self._lib[f"bl_use_{operation}"](self._handle, C.cast(kernel, C.c_void_p))
+
+
+# The structs of include/bolide_core.h, and bl_cell of include/bolide.h.
+class Options(C.Structure):
+    _fields_ = [
+        ("hdu", C.c_int64),
+        ("header", C.c_int64),
+        ("index", C.c_char_p),
+        ("cell_px", C.c_int64),
+        ("keep", C.c_int32),
+        ("readers", C.c_int32),
+        ("gap", C.c_int64),
+        ("checked", C.c_int32),
+    ]
+
+
+class About(C.Structure):
+    _fields_ = [
+        ("hdu", C.c_int64),
+        *((name, C.c_int32) for name in ("bitpix", "stored", "values", "is_compressed", "bytepix", "block")),
+        *((name, C.c_int64) for name in ("cell_px", "tiles", "axes")),
+        ("shape", C.c_int64 * 9),
+        ("tile", C.c_int64 * 9),
+    ]
+
+
+class Cost(C.Structure):
+    _fields_ = [(name, C.c_int64) for name in ("bytes", "requests", "cells", "pixels")]
+
+
+class Tile(C.Structure):
+    names = "pixels", "bytes", "cells"
+    _fields_ = [*((name, C.c_int64) for name in names), ("states", C.POINTER(C.c_uint32))]
+
+
+# The operations whose kernel can be replaced.
+KERNELS = "rice_cells", "to_float32", "hcompress_boxes"
+
+
+@functools.cache
+def library():
+    """The compiled core: installed next to this file, or built by cargo in a source checkout. The latest one counts."""
+    here = Path(__file__).resolve().parent
+    suffix = "dylib" if sys.platform == "darwin" else "so"
+    built = here.parents[1] / "target" / "release" / f"libbolide.{suffix}"
+    found = [*here.glob("_core*.so"), *built.parent.glob(built.name)]
+    if not found:
+        raise ImportError(f"there is no {built}. Run `cargo build --release` first.")
+    lib = C.CDLL(str(max(found, key=os.path.getmtime)))
+    image, array, long, int_ = C.c_void_p, C.c_void_p, C.c_int64, C.c_int32
+
+    def check(code, function, arguments):
+        if code != 0:
+            error = {1: ValueError, 2: OSError}.get(code, RuntimeError)  # BL_ARGUMENT, BL_FILE, BL_INTERNAL
+            raise error(lib.bl_error().decode(errors="replace"))
+
+    for function, *arguments in (
+        (lib.bl_open, C.c_char_p, C.POINTER(Options), C.POINTER(image)),
+        (lib.bl_open_file, int_, C.POINTER(Options), C.POINTER(image)),
+        (lib.bl_open_memory, array, long, C.POINTER(Options), C.POINTER(image)),
+        (lib.bl_build_index, image, int_),
+        (lib.bl_save_index, image, C.c_char_p),
+        (lib.bl_read, image, int_, int_, array, long, C.POINTER(long), int_, array),
+        (lib.bl_explain, image, array, long, C.POINTER(long), C.POINTER(Cost)),
+        *((getattr(lib, f"bl_use_{operation}"), image, C.c_void_p) for operation in KERNELS),
+        (lib.bl_describe_tile, image, long, C.POINTER(Tile)),
+        (lib.bl_read_tile, image, long, array),
+        (lib.bl_rice_cells_scalar, array, long, int_, int_, int_, array, array),
+    ):
+        function.argtypes, function.errcheck = arguments, check
+    for text in lib.bl_error, lib.bl_built_in_kernels:
+        text.argtypes, text.restype = [], C.c_char_p
+    lib.bl_describe.argtypes, lib.bl_describe.restype = [image, C.POINTER(About)], None
+    lib.bl_close.argtypes, lib.bl_close.restype = [image], None
+    return lib

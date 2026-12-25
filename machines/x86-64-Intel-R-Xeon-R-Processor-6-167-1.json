@@ -1,7 +1,7 @@
 {
  "version": 1,
  "status": "complete",
- "made": "2026-12-25T04:25:52Z",
+ "made": "2026-12-25T19:35:43Z",
  "settings": {
   "thorough": false,
   "bytes_per_place": 2684354560,
@@ -148,7 +148,7 @@
    "quota": null,
    "usable": 4
   },
-  "threads_allowed": 31320,
+  "threads_allowed": 31319,
   "caches": [
    {
     "level": 1,
@@ -169,9 +169,9 @@
  },
  "memory": {
   "bytes": {
-   "machine": 16868503552,
-   "allowed": 14338224128,
-   "usable_now": 9126748160
+   "machine": 16868495360,
+   "allowed": 14338220032,
+   "usable_now": 10788569088
   },
   "huge_pages": {
    "transparent": {
@@ -190,7 +190,7 @@
      2,
      3
     ],
-    "bytes": 16868503552,
+    "bytes": 16868495360,
     "distance": [
      10
     ]
@@ -200,39 +200,39 @@
   "larger_than_last_cache": true,
   "one_core": {
    "L1": {
-    "read": 450800000000,
-    "write": 247200000000,
-    "copy": 246700000000
+    "read": 453800000000,
+    "write": 247600000000,
+    "copy": 246800000000
    },
    "L2": {
-    "read": 193100000000,
-    "write": 62440000000,
-    "copy": 50640000000
+    "read": 191900000000,
+    "write": 59190000000,
+    "copy": 50610000000
    },
    "L3": {
-    "read": 29790000000,
-    "write": 29720000000,
-    "copy": 14760000000
+    "read": 30060000000,
+    "write": 30030000000,
+    "copy": 15090000000
    },
    "memory": {
-    "read": 16230000000,
-    "write": 23850000000,
-    "copy": 14340000000
+    "read": 17170000000,
+    "write": 25350000000,
+    "copy": 13080000000
    }
   },
   "all_cores": {
    "memory": {
-    "read": 60360000000,
-    "write": 93880000000,
-    "copy": 46530000000
+    "read": 65340000000,
+    "write": 94300000000,
+    "copy": 47440000000
    }
   },
   "latency_ns": {
    "L1": 1.282,
-   "L2": 5.302,
-   "L3": 119.0,
-   "memory": 198.6,
-   "memory, huge pages": 150.4
+   "L2": 5.325,
+   "L3": 126.7,
+   "memory": 203.2,
+   "memory, huge pages": 153.6
   }
  },
  "gpus": {
@@ -243,35 +243,35 @@
  "network": {},
  "load_before": {
   "load_average": [
-   0.15673828125,
-   0.5966796875,
-   0.8671875
+   0.88818359375,
+   1.15576171875,
+   1.5244140625
   ],
-  "busy": 0.182,
+  "busy": 0.206,
   "waiting_for_storage": 0.0,
   "stolen": 0.0,
   "pressure_percent": {
-   "cpu": 0.06,
-   "io": 0.04,
+   "cpu": 0.0,
+   "io": 0.0,
    "memory": 0.0
   },
   "times_throttled": 0
  },
  "load_after": {
   "load_average": [
-   0.224609375,
-   0.603515625,
-   0.8681640625
+   0.8974609375,
+   1.15283203125,
+   1.521484375
   ],
   "busy": 0.0,
   "waiting_for_storage": 0.0,
   "stolen": 0.0,
   "pressure_percent": {
-   "cpu": 0.51,
-   "io": 0.02,
+   "cpu": 0.18,
+   "io": 0.0,
    "memory": 0.0
   },
   "times_throttled": 0
  },
- "took_seconds": 6.628
+ "took_seconds": 6.456
 }
