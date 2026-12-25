@@ -408,8 +408,11 @@ impl Worker<'_> {
             }
             return Ok(());
         }
-        if self.image.index.states(tile).is_none() {
+        let Some(states) = self.image.index.states(tile) else {
             return self.decode_from_start(tile, segments);
+        };
+        for segment in &*segments {
+            prefetch(&states[segment.pixel / self.image.index.cell_px..][..1]);
         }
         let tile_px = layout.grid.pixels(tile);
         if tile_px > MOST_PIXELS {

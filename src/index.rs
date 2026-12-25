@@ -49,33 +49,27 @@ impl Index {
     /// An index that has no states yet. A saved one says how large its cells are.
     pub fn new(layout: &Layout, cell_px: Option<usize>, saved: Option<Saved>) -> Result<Index> {
         let block = layout.rice.block as usize;
-        if let Some(cell_px) = cell_px.filter(|&px| px == 0 || px > LARGEST_CELL || !px.is_multiple_of(block)) {
-            return Err(Error::Argument(format!(
-                "cell_px = {cell_px} is not a multiple of {block} between {block} and {LARGEST_CELL}"
-            )));
-        }
+        let is_fixed = cell_px.is_some();
         let saved = saved.filter(|saved| saved.head.cell_px > 0);
+        let cell_px = saved.as_ref().map(|saved| saved.head.cell_px).or(cell_px);
+        if let Some(cell_px) = cell_px.filter(|&px| px == 0 || px > LARGEST_CELL || !px.is_multiple_of(block)) {
+            let text = format!("cell_px = {cell_px} is not a multiple of {block} between {block} and {LARGEST_CELL}");
+            return Err(saved.map_or(Error::Argument(text.clone()), |saved| saved.error(&text)));
+        }
         let automatic = || {
-            let states = |cell_px| layout.grid.height * layout.grid.width / cell_px * size_of::<State>();
-            let mut sizes = std::iter::successors(Some(SMALLEST_CELL), |px| Some(2 * px));
-            sizes
-                .find(|&px| px == LARGEST_CELL || states(px) <= MOST_MEMORY)
-                .unwrap()
+            let bytes = layout.grid.height * layout.grid.width * size_of::<State>();
+            let mut cell_px = SMALLEST_CELL;
+            while bytes / cell_px > MOST_MEMORY && cell_px < LARGEST_CELL {
+                cell_px *= 2;
+            }
+            cell_px
         };
+        let rice = layout.tiles.iter().filter(|tile| tile.coding == Coding::Rice);
         Ok(Index {
-            cell_px: saved
-                .as_ref()
-                .map(|saved| saved.head.cell_px)
-                .or(cell_px)
-                .unwrap_or_else(automatic),
-            is_fixed: cell_px.is_some(),
+            cell_px: cell_px.unwrap_or_else(automatic),
+            is_fixed,
             tiles: std::iter::repeat_with(OnceLock::new).take(layout.tiles.len()).collect(),
-            missing: layout
-                .tiles
-                .iter()
-                .filter(|tile| tile.coding == Coding::Rice)
-                .count()
-                .into(),
+            missing: AtomicUsize::new(rice.count()),
             visited: std::iter::repeat_with(AtomicBool::default)
                 .take(layout.tiles.len())
                 .collect(),

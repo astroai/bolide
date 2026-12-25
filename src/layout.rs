@@ -70,13 +70,6 @@ impl Grid {
         let (rows, columns) = self.tile(tile);
         rows.len() * columns.len()
     }
-
-    /// The pixels in each tile, faster than one by one.
-    fn sizes(&self) -> impl Iterator<Item = usize> {
-        let sides = |size: usize, side: usize| (0..size).step_by(side).map(move |start| side.min(size - start));
-        let (width, tile_width) = (self.width, self.tile_width);
-        sides(self.height, self.tile_height).flat_map(move |rows| sides(width, tile_width).map(move |n| rows * n))
-    }
 }
 
 /// How the pixels of a tile are stored.
@@ -183,8 +176,8 @@ impl Layout {
         let heap = start.saturating_add(header.size("THEAP", Some(table_size))?);
         let columns = Columns::new(header, rice, heap)?;
         let mut tiles = Vec::with_capacity(rows as usize);
-        for (i, (row, pixels)) in table.chunks_exact(row_size as usize).zip(grid.sizes()).enumerate() {
-            let tile = columns.tile(row, pixels as u64, disk.size);
+        for (i, row) in table.chunks_exact(row_size as usize).enumerate() {
+            let tile = columns.tile(row, grid.pixels(i) as u64, disk.size);
             tiles.push(tile.map_err(|error| file_error!("tile {i}: {error}"))?);
         }
         // If tiles could share bytes, a small file could claim any number of pixels.
