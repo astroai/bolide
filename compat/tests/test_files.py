@@ -417,8 +417,8 @@ def test_odd_files(tmp_path, name, mode):
 @pytest.mark.parametrize("mode", [READONLY, READWRITE])
 @pytest.mark.parametrize("name", EXTENSIONS)
 def test_odd_extensions(tmp_path, name, mode):
-    if name == "huge" and mode == READWRITE:
-        return  # CFITSIO would fill the disk
+    if mode == READWRITE and name in {"huge", "heap before the data"}:
+        return  # CFITSIO fills the disk, and clears bytes of the HDU before
     with Both(tmp_path, image(3) + EXTENSIONS[name] + image(4, primary=False), mode) as both:
         visit(both)
 
@@ -538,7 +538,6 @@ def header_text(both, i, without_comments, names):
 def test_where_the_bytes_of_a_file_are(tmp_path):
     """fits_get_diskfile_fd and fits_get_memory, which CFITSIO does not have."""
     content, ours = image(300, 20), libraries()[1].functions
-    ours.fits_get_memory.restype = c_void_p
     (tmp_path / "image.fits").write_bytes(content)
     (tmp_path / "image.fits.gz").write_bytes(gzip.compress(content))
     for name, is_on_disk in ("image.fits", True), ("image.fits.gz", False):

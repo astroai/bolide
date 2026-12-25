@@ -10,6 +10,7 @@ from ctypes import POINTER, byref, c_int, c_longlong, c_void_p
 
 import pytest
 from both import READONLY, READWRITE, Both, File, Out, Text, libraries, members
+from test_broken_tables import binary
 from test_files import FILE, card, header, look, padded
 
 
@@ -117,6 +118,19 @@ def test_a_header_that_cannot_grow_loses_nothing(tmp_path, room):
     after = visit()
     assert after[2880:] == before[2880:]
     assert after.count(b"KEY") == answers.count(0)
+
+
+def test_rows_that_find_no_room_leave_nothing_behind(tmp_path):
+    path = tmp_path / "file.fits"
+    path.write_bytes(binary(80, heap=0))
+    file = Ours(path)
+    assert file.ffmahd(2, None) == 0
+    assert file.ffflsh(0) == 0
+    before = path.read_bytes()
+    with no_file_longer_than(100_000):
+        assert file.ffirow(80, 10_000) == 106
+    assert file.ffclos() == 0
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("size", [100, 5000, 100_000])

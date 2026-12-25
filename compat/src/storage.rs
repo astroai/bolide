@@ -447,8 +447,8 @@ impl Storage {
     pub fn truncate(&mut self, size: u64) -> io::Result<()> {
         match &mut self.place {
             Place::Memory(bytes) => bytes.truncate(size as usize),
-            Place::Disk(file) if size < self.stored => file.set_len(size)?,
-            Place::Disk(_) => {}
+            // After a write that failed, the file can be longer than anybody knows.
+            Place::Disk(file) => file.set_len(size.min(self.stored))?,
         }
         self.stored = self.stored.min(size);
         self.size = self.size.min(size);

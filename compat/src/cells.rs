@@ -178,11 +178,14 @@ fn locate(file: &File, column: &Column, run: &mut Run, row: i64, count: i64) -> 
         end.checked_add(RECORD)?;
         let cell = file.layout.datastart + (row - 1) * run.row;
         let is_inside = column.tbcol >= 0 && run.repeat.checked_mul(run.size)? <= run.row - column.tbcol;
-        is_inside.then_some((cell + column.tbcol, last_row))
+        is_inside.then(|| (cell + column.tbcol, last_row))
     };
     let Some((cell, last_row)) = place() else {
         return fail(status::BAD_ROW_NUM, "these elements cannot be in a file");
     };
+    if run.size > LONGEST_FIELD {
+        return fail(status::COL_TOO_WIDE, "ASCII string column is too wide");
+    }
     run.cell = cell;
     Ok(last_row)
 }
@@ -433,7 +436,7 @@ pub fn write_logicals(
 
 /// Write bits (`ffpclx`). The other ones in the same bytes stay.
 pub fn write_bits(file: &mut File, number: c_int, row: i64, first: i64, bits: &[u8]) -> Done {
-    let skipped = (first.wrapping_sub(1) % 8) as usize;
+    let skipped = first.saturating_sub(1).rem_euclid(8) as usize;
     let count = (skipped + bits.len()).div_ceil(8);
     let first_byte = first.saturating_sub(1).div_euclid(8) + 1;
     let column = check(file, number, row, first_byte)?;
@@ -487,9 +490,6 @@ pub fn write_texts(file: &mut File, number: c_int, row: i64, first: i64, texts: 
         return file.write_at(run.cell as u64, text);
     }
     let run = elements(file, &column, first, false);
-    if run.size > LONGEST_FIELD {
-        return fail(status::COL_TOO_WIDE, "ASCII string column is too wide");
-    }
     let run = find_room(file, &column, run, row, texts.len() as i64)?;
     let size = run.size as usize;
     run.each(file, texts.len(), false, |bytes, stride, range| {

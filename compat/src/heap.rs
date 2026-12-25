@@ -168,9 +168,10 @@ pub fn place(file: &mut File, column: &Column, row: i64, length: i64, size: i64)
             && old >= size
             && offset >= 0
             && offset.checked_add(old).is_some_and(|end| end <= file.layout.heapsize)
+            && let Some(at) = (file.layout.datastart + file.layout.heapstart).checked_add(offset)
         {
             found.write(file, row, Descriptor { length, offset })?;
-            return Ok(file.layout.datastart + file.layout.heapstart + offset);
+            return Ok(at);
         }
     } else {
         let more = row - file.layout.numrows;

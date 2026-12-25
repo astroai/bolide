@@ -123,6 +123,59 @@ def test_numbers_without_a_value(tmp_path, name, change):
         getattr(both, change[0])(*change[1:])
 
 
+class Changed:
+    """The table in a file, open for writing in this library alone. CFITSIO does not survive what is done here."""
+
+    def __init__(self, path, content):
+        path.write_bytes(content)
+        self.path, self.functions, self.handle = path, libraries()[1].functions, c_void_p()
+        self.functions.ffdkopn(byref(self.handle), str(path).encode(), READWRITE, byref(c_int()))
+        assert self.ffmahd(2, None) == 0
+
+    def __getattr__(self, name):
+        def call(*arguments):
+            status = c_int()
+            getattr(self.functions, name)(self.handle, *arguments, byref(status))
+            libraries()[1].messages()
+            return status.value
+
+        return call
+
+    def close(self):
+        assert self.ffclos() == 0
+        return self.path.read_bytes()
+
+
+def test_sizes_that_nothing_can_have(tmp_path):
+    """Columns so wide that no number can count their bytes."""
+    for content, format in [
+        (binary(0, b"", 0), "9223372036854775807J"),
+        (image(3) + ascii_table(0), "A9223372036854775807"),
+    ]:
+        table = Changed(tmp_path / "file.fits", content)
+        assert table.fficol(9, b"new", format.encode()) == 241
+        assert table.close() == content
+
+
+def test_a_number_in_a_field_of_a_terabyte(tmp_path):
+    content = text(NAXIS1=2**41, TBCOL2=9, TFORM2="'F2000000000000.2'", NAXIS2=1)
+    table = Changed(tmp_path / "file.fits", content)
+    assert table.ffpcl(82, 2, 1, 1, 1, byref(c_double(1.5))) == 236
+
+
+def test_rows_without_bytes_have_no_end(tmp_path):
+    """Closing a table looks at every row for its longest array."""
+    content = binary(10**18, b" ", 2880, NAXIS1=0, TFIELDS=1, TFORM1="'0PE'")
+    assert len(Changed(tmp_path / "file.fits", content).close()) == len(content)
+
+
+@pytest.mark.parametrize("start", [100, 1, -200])
+def test_a_wrong_start_of_the_heap_costs_no_rows(tmp_path, start):
+    """The record behind the data is filled up when a table is closed. CFITSIO begins where THEAP says."""
+    content = binary(40, heap=0, THEAP=start)
+    assert Changed(tmp_path / "file.fits", content).close() == content
+
+
 NUMBERS = (0, 1, 2, 7, 100, -1, 2**20, 2**31 - 1, 2**31, 2**40, 2**62, 2**63 - 1)
 
 

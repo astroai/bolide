@@ -147,7 +147,6 @@ fn copy_image(from: &mut File, to: &mut File, section: &[u8]) -> Done {
         ranges.push(range);
     }
     to.redefine()?;
-    to.make_room_for_data()?;
     let done = match bitpix.abs() {
         8 => copy_pixels::<1>(from, to, &axes, &ranges),
         16 => copy_pixels::<2>(from, to, &axes, &ranges),

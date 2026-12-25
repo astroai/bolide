@@ -130,7 +130,8 @@ pub fn ascii(tform: &[u8]) -> Done<Ascii> {
     };
     Ok(Ascii {
         code,
-        width,
+        // A blank has to fit behind the column.
+        width: width.min(i64::MAX - 1),
         decimals: decimals as i32,
     })
 }

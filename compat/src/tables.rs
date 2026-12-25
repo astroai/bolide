@@ -95,7 +95,7 @@ fn begin_ascii(file: &mut File, rows: i64, columns: &[New]) -> Done {
     let mut starts = Vec::new();
     let mut width: i64 = 0;
     for column in columns {
-        starts.push(width + 1);
+        starts.push(width.saturating_add(1));
         width = width.saturating_add(formats::ascii(column.format)?.width + 1);
     }
     width = (width - 1).max(0);
@@ -366,7 +366,7 @@ pub fn write_bytes(file: &mut File, row: i64, first: i64, bytes: &[u8]) -> Done 
 /// Give a table at least so many rows, because something is about to be written into the last of them.
 pub fn grow(file: &mut File, rows: i64) -> Done {
     let layout = &mut file.layout;
-    let more = rows - layout.numrows;
+    let more = rows.saturating_sub(layout.numrows);
     if more <= 0 {
         return Ok(());
     }
@@ -521,13 +521,11 @@ pub fn insert_column(file: &mut File, number: c_int, name: &[u8], format: &[u8])
     if !(0..=row).contains(&at) {
         return Err(Fail(status::BAD_TBCOL));
     }
-    let new_row = row.saturating_add(width);
-    let end = new_row
-        .checked_mul(layout.numrows)
-        .and_then(|end| end.checked_add(layout.datastart));
-    if end.is_none() {
+    let new_row = row.checked_add(width);
+    let end = new_row.and_then(|row| row.checked_mul(layout.numrows)?.checked_add(layout.datastart));
+    let (Some(new_row), Some(_)) = (new_row, end) else {
         return Err(Fail(status::BAD_ROW_WIDTH));
-    }
+    };
     let bytes = width * layout.numrows;
 
     make_room(file, bytes)?;
@@ -579,13 +577,13 @@ pub fn delete_column(file: &mut File, number: c_int) -> Done {
         width = next.map_or(layout.rowlength, |next| next.tbcol) - at;
     } else if let Some(next) = next {
         // The blank between two columns goes away with the first of them, or with the last one of the table.
-        width += i64::from(next.tbcol - at > width);
+        width += i64::from(next.tbcol.saturating_sub(at) > width);
     } else if let Some(last) = index.checked_sub(1).map(|index| &file.columns[index])
-        && at - last.tbcol > last.twidth
+        && at.saturating_sub(last.tbcol) > last.twidth
     {
         (at, width) = (at - 1, width + 1);
     }
-    if at < 0 || at + width > layout.rowlength {
+    if at < 0 || at.saturating_add(width) > layout.rowlength {
         return Err(Fail(status::BAD_ROW_WIDTH));
     }
     let bytes = width * layout.numrows;

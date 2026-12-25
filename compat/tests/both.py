@@ -151,13 +151,13 @@ def prototypes():
     """The functions of fitsio.h: the type that each returns, and the types and names of its arguments."""
     text = re.sub(r"/\*.*?\*/", "", (HERE.parent / "include" / "fitsio.h").read_text(), flags=re.S)
     found = {}
-    for kind, name, arguments in re.findall(r"^(\w+) (\w+)\(([^;]*?)\);", text, re.M | re.S):
+    for kind, star, name, arguments in re.findall(r"^(?:const )?([\w ]+?) (\*?)(\w+)\(([^;]*?)\);", text, re.M | re.S):
         types = []
         for argument in arguments.replace("const ", "").split(","):
             kind_of, stars, its_name = re.fullmatch(r"\s*(.*?)\s*(\**)(\w*)\s*", argument, re.S).groups()
             if arguments != "void":
                 types.append((c_void_p if stars else NUMBERS[kind_of], its_name))
-        found[name] = (NUMBERS[kind], types)
+        found[name] = (c_void_p if star else NUMBERS[kind], types)
     return found
 
 

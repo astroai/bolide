@@ -419,7 +419,13 @@ impl File {
     /// Say in TFORM how long the longest array of each column with variable length is (`ffuptf`).
     fn update_formats(&mut self) -> Done {
         let layout = &self.layout;
-        let (rows, row, start) = (layout.numrows, layout.rowlength, layout.datastart);
+        let (row, start) = (layout.rowlength, layout.datastart);
+        // Rows without bytes are all the same, and there can be any number of them.
+        let rows = if row == 0 {
+            layout.numrows.min(1)
+        } else {
+            layout.numrows
+        };
         let mut found = Vec::new();
         self.header.next = 1;
         for (index, column) in self.columns.iter().enumerate() {
@@ -539,7 +545,7 @@ impl File {
         while self.move_to(self.curhdu + 2).is_ok() {}
         self.finish()?;
         let start = self.starts[self.maxhdu as usize + 1];
-        self.make_whole(start as u64, start as u64 + 1)?;
+        self.begin_write(start as u64, 1)?;
         self.encoding = None;
         self.maxhdu += 1;
         self.curhdu = self.maxhdu;
@@ -561,6 +567,7 @@ impl File {
         if count <= 0 {
             return Ok(());
         }
+        self.define()?;
         let (at, fill) = match place {
             Insert::Header => (self.layout.datastart, b' '),
             Insert::Data => (whole_records(self.end_of_data()), self.fill()),
@@ -572,7 +579,12 @@ impl File {
             self.storage.reserve(size).map_err(|_| self.unwritable())?;
             self.move_bytes(at, end - at, bytes)?;
         }
-        self.put_fill(at, bytes, fill)?;
+        let done = self.put_fill(at, bytes, fill);
+        if done.is_err() && end <= at {
+            // The disk is full. What it took of the blocks belongs to nothing.
+            let _ = self.storage.truncate(at as u64);
+        }
+        done?;
         if place == Insert::Header {
             self.layout.datastart += bytes;
         }
@@ -662,15 +674,6 @@ impl File {
         Ok(())
     }
 
-    /// Make sure that there is room for the whole current HDU, before anything is written into it.
-    pub fn make_room_for_data(&mut self) -> Done {
-        let end = self.next_start() as u64;
-        self.storage.reserve(end).map_err(|_| {
-            push("there is no room for all data of this HDU");
-            Fail(status::MEMORY_ALLOCATION)
-        })
-    }
-
     // ---- bytes ----
 
     /// Fill `out` with the bytes of the file from `at` on. Large arrays do not take a detour.
@@ -747,11 +750,12 @@ impl File {
         start != DATA_UNDEFINED && (start..self.end_of_data()).contains(&self.size())
     }
 
-    /// Where the data of the current HDU end, with their heap.
+    /// Where the data of the current HDU end, with their heap. THEAP can be wrong, but rows are never behind the end.
     fn end_of_data(&self) -> i64 {
         let layout = &self.layout;
-        let end = layout.datastart.saturating_add(layout.heapstart);
-        end.saturating_add(layout.heapsize)
+        let end = layout.heapstart.saturating_add(layout.heapsize);
+        let rows = layout.rowlength.saturating_mul(layout.numrows);
+        layout.datastart.saturating_add(end.max(rows))
     }
 
     /// Write bytes anywhere, also behind the end of the file.

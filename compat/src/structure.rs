@@ -173,9 +173,15 @@ pub struct Cards<'a> {
     pub more: &'a mut dyn FnMut(&mut Vec<Card>) -> Done,
 }
 
+/// Longer headers are none. Without a limit, a file without the card END would become cards up to its last byte.
+const MOST_CARDS: usize = 1 << 20;
+
 impl Cards<'_> {
     /// One card, counted from 0.
     fn card(&mut self, index: usize) -> Done<&Card> {
+        if index >= MOST_CARDS {
+            return Err(Fail(status::END_OF_FILE));
+        }
         while index >= self.found.len() {
             (self.more)(&mut self.found)?;
         }
@@ -996,5 +1002,30 @@ pub fn find_column(columns: &[Column], name: &[u8], sees_case: bool) -> (c_int, 
             let message = [b"ffgcnn could not find column: ", name].concat();
             (0, fail_line(status::COL_NOT_FOUND, message))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_without_an_end_is_not_read_forever() {
+        let mut cards: Vec<Card> = Vec::new();
+        for (name, value) in [("SIMPLE", "T"), ("BITPIX", "8"), ("NAXIS", "0")] {
+            cards.push(cards::legal(&cards::make(name.as_bytes(), value.as_bytes(), b"").unwrap()).unwrap());
+        }
+        let mut blocks = 0;
+        let mut more = |found: &mut Vec<Card>| {
+            blocks += 1;
+            assert!(blocks < 100_000, "300 MB for one header");
+            found.extend([[b' '; 80]; 36]);
+            Ok(())
+        };
+        let cards = Cards {
+            found: cards,
+            more: &mut more,
+        };
+        assert_eq!(read(cards, 0, 0).err(), Some(Fail(status::END_OF_FILE)));
     }
 }

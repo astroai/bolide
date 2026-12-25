@@ -38,15 +38,18 @@ function goes away.
   networks, no shared memory, no pipes (status 124).
 - A file that is open for reading can be opened for writing as well, which CFITSIO refuses (104). Writing to a file that
   is open for reading fails at once (112), and not when it is closed.
-- When a header has to grow and the disk is full, the file stays as it was. CFITSIO has overwritten data by then.
+- When a header or a table has to grow and the disk is full, the file stays as it was. CFITSIO has overwritten data by
+  then.
 - In a damaged file, the next HDU always starts behind the header of this one, where CFITSIO can go in circles. A header
   that is cut has no END, and that is an error every time. CFITSIO accepts some of them once, without their last card.
+  The search for END gives up after 2^20 cards.
 - Pixels are written with `fits_write_pixels`, which takes a number of threads. A compressed image gets its pixels once,
   right after it was created: all at once, or whole rows of tiles, one band behind the other. CFITSIO can also change
   parts of tiles, for which it has to unpack and pack them again.
 - What cannot be compressed fails when the image is created, before anything is written.
 - Tables: a table whose rows are cut off, or whose heap starts within its rows, gets no new rows and columns, and loses
-  none (an error comes before any change). In the heap, a new array takes the place of the old one only when both are
+  none (an error comes before any change). CFITSIO clears bytes of such a heap's rows whenever it closes the table, as if
+  the data ended with the heap. In the heap, a new array takes the place of the old one only when both are
   inside of the heap, and arrays that share bytes stay as they are. When a row is appended to a table whose heap is
   empty, THEAP follows.
 - Columns with the codes S, U and V (signed bytes, and unsigned numbers of 16 and 32 bits) can be written. CFITSIO knows

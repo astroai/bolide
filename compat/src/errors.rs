@@ -39,9 +39,16 @@ pub fn push_line(text: impl AsRef<[u8]>) {
     push(&text[..text.len().min(LONGEST)]);
 }
 
+/// Work with the stack of this thread. When the thread ends, a file can be closed after the stack is gone, and nobody can
+/// ask for the messages then.
+fn messages<T: Default>(work: impl FnOnce(&mut Vec<Option<Vec<u8>>>) -> T) -> T {
+    let done = MESSAGES.try_with(|messages| work(&mut messages.borrow_mut()));
+    done.unwrap_or_default()
+}
+
 /// Add a message to the stack.
 pub fn push(text: impl AsRef<[u8]>) {
-    MESSAGES.with_borrow_mut(|messages| {
+    messages(|messages| {
         for part in text.as_ref().chunks(LONGEST) {
             add(messages, Some(part.to_vec()));
         }
@@ -50,7 +57,7 @@ pub fn push(text: impl AsRef<[u8]>) {
 
 /// Set a mark. [`clear_to_mark`] removes it with everything that came after it.
 pub fn mark() {
-    MESSAGES.with_borrow_mut(|messages| add(messages, None));
+    messages(|messages| add(messages, None));
 }
 
 fn add(messages: &mut Vec<Option<Vec<u8>>>, message: Option<Vec<u8>>) {
@@ -61,16 +68,16 @@ fn add(messages: &mut Vec<Option<Vec<u8>>>, message: Option<Vec<u8>>) {
 }
 
 pub fn clear_to_mark() {
-    MESSAGES.with_borrow_mut(|messages| while let Some(Some(_)) = messages.pop() {});
+    messages(|messages| while let Some(Some(_)) = messages.pop() {});
 }
 
 pub fn clear() {
-    MESSAGES.with_borrow_mut(Vec::clear);
+    messages(Vec::clear);
 }
 
 /// Take the oldest message off the stack.
 pub fn pop() -> Option<Vec<u8>> {
-    MESSAGES.with_borrow_mut(|messages| {
+    messages(|messages| {
         while !messages.is_empty() {
             if let Some(text) = messages.remove(0) {
                 return Some(text);
@@ -78,4 +85,28 @@ pub fn pop() -> Option<Vec<u8>> {
         }
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// torchfits keeps handles for each thread, and closes them when the thread ends.
+    #[test]
+    fn messages_can_come_when_the_thread_ends() {
+        struct Late;
+        impl Drop for Late {
+            fn drop(&mut self) {
+                push("nobody hears this");
+                assert_eq!(pop(), None);
+            }
+        }
+        thread_local!(static LATE: Late = const { Late });
+        let thread = std::thread::spawn(|| {
+            LATE.with(|_| ());
+            push("heard");
+            assert!(pop().is_some());
+        });
+        thread.join().unwrap();
+    }
 }
