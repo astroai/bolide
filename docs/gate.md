@@ -11,32 +11,32 @@ measure on the same machine.
 
 ## How a verdict comes about
 
-1. **Copy.** The gate copies the folder, and those packages of a reader that have no version. Later changes do not count.
+1. **Copy.** The gate copies the folder, and those packages of a reader that have no version.
 2. **Build.** The commands of `engine.toml` run in a sandbox without network, which shows the engine, `bolide.h` and
    the compilers of the machine. Two builds have to give the same library, whose hash is in the ledger.
 3. **Seed.** Only now the gate draws the seed of all problems, so nobody can know them while an engine is written.
 4. **Probes.** A kernel gets 3,000 problems and a reader 500, and every bit of the answers is compared. A kernel gets
    each problem three times: with a closed page behind every array, with one in front of it, and from four threads at
-   once, with arrays that start anywhere and with its static memory closed after the first call. The padding is random.
-   After each call, the registers of the caller and the state of the processor have to be what they were. 300 problems
-   go to the `checked` build. A reader also gets three images that are open at once, and 3,000 tiny cutouts in one call.
+   once, with arrays that start anywhere and with its static memory closed after the first call. After each call, the
+   registers of the caller and the state of the processor have to be what they were. 300 problems go to the `checked`
+   build. A reader also gets three images that are open at once, and 3,000 tiny cutouts in one call.
 5. **Damage.** 1,000 damaged streams or 200 damaged files. The engine may refuse them, but it has to come back within
-   its bounds, and the padding may not change what it says. A kernel that does not refuse a stream has to give the end
-   states of the reference.
+   its bounds, and the bytes behind a stream may not change what it says. A kernel that does not refuse a stream has to
+   give the end states of the reference.
 6. **Old problems.** What an engine has failed at comes back for every later one, so nobody gets through by trying again
    until the seed is kind. Problems with answers count only for the gate that gave them, and damaged ones always.
 7. **Contest.** The engine and the best one so far work on the same questions in turns.
 8. **Verdict.** An engine that gets here is accepted. It is promoted, and so becomes the engine to beat, when it is more
    than 1.05 times as fast, or when there is no other.
 
-When the best engine fails in the contest, it is asked again on its own. When it fails there too, it loses its place, and
-the next best one races instead. When it fails twice, but only next to the new one, there is no answer.
+When the best engine fails in the contest, it is asked again on its own. When it fails there too, it loses its place,
+and the next best one races instead. When it fails twice, but only next to the new one, there is no answer.
 
 ## How the time is measured
 
 **On the clock or not at all.** A process is stopped between two questions. The clock starts before the question is
-visible, and ends when the answer is there. CPU time at any other moment is added. When an engine wakes itself, the time
-that it takes from the other one does not count for that one, and doing it often is a reason for a rejection.
+visible, and ends when the answer is there. CPU time at any other moment is added. When an engine wakes itself, what it
+takes from the other one does not count for that one, and doing it often is a reason for a rejection.
 
 **With checks.** Each session is a new process on one core, and each engine has its own copy of every file. The answers
 of readers are compared as in the probes. Kernels answer to a clerk, a second process on the same core. It hands out a
@@ -46,69 +46,69 @@ less than half the time when a question comes again keeps results, and is reject
 
 **With questions that nobody knows.** Kernels get random numbers to convert, or cells of real images in which the
 differences between neighbours were shuffled. A few hold what is rare: raw blocks, very long codes, missing pixels.
-Readers get copies of the real files, compressed again a moment ago. In them the image is moved round and neighbours have
-changed places, because the masks of the corpus fit into 250 KB of text, and a reader could know them by heart. They are
-asked for 1,000 cutouts of each image and for 10, and both include `open`, so it does not pay to decode all of it in
-advance. A time below the limit of the machine means that the limit is wrong, and the verdict says so.
+Readers get copies of the real files, in which the image is moved round and neighbours have changed places, because a
+reader could know the masks of the corpus by heart. They are asked for 1,000 cutouts of each image and for 10, and both
+include `open`, so it does not pay to decode everything in advance. A time below the limit of the machine means that the
+limit is wrong, and the verdict says so.
 
 **With a range that assumes nothing about the noise.** The gain of a session is the geometric mean over all questions.
 The range comes from the order of the gains, as in a sign test. Its lower end is above 1.05 when a kernel wins 12 of 15
-sessions with more than that, or a reader 6 of 6. The contest ends as soon as this is out of reach.
+sessions by more than that, or a reader 6 of 6. The contest ends as soon as this is out of reach.
 
 **With one risk for all.** Engines come day and night, and one of them would be lucky in the end. So all that race
 against the same best one share a risk of 5%. The first gets half of it, the next a sixth, then a twelfth, and so on.
-After 10 that have lost, a reader has to win 12 of 12, and each doubling of their number adds two sessions. When the gains
+After 10 that have lost, a reader has to win 12 of 12, and each doubling of their number adds two sessions. When gains
 scatter by 2.2%, as with three other agents at work, an engine that is 8% faster is promoted in 95% (kernel) or 53%
 (reader) of all cases, after 10 others in 20% or 28%, and one that is 15% faster always.
 
 ## How to write an engine that passes
 
-- **Start from an accepted engine**, and read [the contract](contract.md). [interfaces.md](interfaces.md) describes
-  `engine.toml`. An engine consists of text files, at most 1 MB in all.
-- **A kernel can use memory and nothing else.** A file, a thread, a signal handler or a socket ends it. It has 2 GB,
-  256 KB of stack, and 0.25 s for what it does while it is loaded. Scratch memory is `_Thread_local` or on the stack.
-- **A kernel needs a `checked` build**, made from the same code. It finds mistakes inside your own arrays, where no
-  closed page lies. The gate brings GCC's library for `-fsanitize=address`, which also serves Rust.
+- **Start from an accepted engine**, and read [the contract](contract.md) and what [interfaces.md](interfaces.md) says
+  about `engine.toml`.
+- **A kernel can use memory and nothing else**, at most 2 GB. A file, a thread, a signal handler or a socket ends it.
+  Its `checked` build finds mistakes inside its own arrays, where no closed page lies. The gate brings GCC's library for
+  that, which also serves Rust.
 - **A reader can use one thread, 2 GB, and the packages that it names.** It cannot start processes or write files, and
   `mmap` without a file has to be private. Libraries may keep up to 32 threads that do nothing.
 - **`prepare` has 5 minutes for a file, and 15 for all files together.** It is called for a few hundred files, each time
   in a new process, so what it imports counts as well.
-- **After a rejection**, the verdict names the smallest problem that shows it. `numpy.load` reads it. `label` says what
-  it was, and the other names are those of the classes in `batches.py`. `bolide gate FOLDER --seed 208512` poses the
-  same problems again. That verdict is not kept, because its problems were known.
+- **After a rejection**, the verdict names the smallest problem that shows it, which `numpy.load` reads. Its names are
+  those of the classes in `batches.py`. `bolide gate FOLDER --seed 208512` poses the same problems again. That verdict
+  is not kept, because its problems were known.
 
 ## The ledger
 
-`ledger/` holds `ledger.jsonl` with one verdict per line, the problems that engines failed at, and by their hash the
-sources of every engine and the packages without a version. So a new core of bolide races against the old one, although
-the engine around both is the same. `$BOLIDE_LEDGER` moves the folder.
+`ledger/`, or `$BOLIDE_LEDGER`, holds `ledger.jsonl` with one verdict per line, the problems that engines failed at,
+and by their hash the sources of every engine and the packages without a version. So a new core of bolide races
+against the old one, although the engine around both is the same.
 
 - `bolide ledger check` finds every change in the past, because each line holds the hash of the line before. It cannot
   see that lines are missing at the end. So write the last hash down somewhere else, for example in a commit message,
   and pass it to the next `bolide ledger check HASH`.
 - `bolide ledger show` prints all verdicts in short, and `show 17` the whole line 17.
-- `bolide ledger replay` judges every engine again, with its old seed and its old rival, and lists the verdicts that
-  differ. Run it after each change to the gate or the probes. New probes give new problems for the same seed.
+- `bolide ledger replay` judges every engine again, with its old seed and rival, and lists the verdicts that differ.
+  Run it after each change to the gate or the probes. New probes give new problems for the same seed.
 - `bolide scoreboard` shows the limit divided by the time for the best engines, with the widest gap first.
 
-## What it needs, and what it cannot see
+## What it needs
 
-The gate runs on Linux, on x86-64 or 64-bit ARM, with bubblewrap and a C compiler, as an ordinary user or as root in a
-container that may make namespaces. Ubuntu 24.04 forbids ordinary users to make them, until
+Linux on x86-64 or 64-bit ARM, bubblewrap, a C compiler, and an ordinary user, or root in a container that may make
+namespaces. Ubuntu 24.04 forbids ordinary users to make them, until
 `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`. Where the sandbox has a hole, the gate judges nothing.
 
-- **An engine that behaves while it is judged** and does something else afterwards, a `checked` build from other code,
-  or a build that rarely gives another library. Compare the hash of the library that you use with `steps.build.library`.
-- **A rare mistake, at first.** With twelve seeds, three readers that are right otherwise crashed in 2, 8 and 9 verdicts.
-  Once a crash is found, it is found in every later engine.
+## What it cannot see
+
+- **An engine that behaves while it is judged** and not afterwards, a `checked` build from other code, or a build that
+  rarely gives another library. Compare the hash of the library that you use with `steps.build.library`.
+- **A rare mistake, at first.** With twelve seeds, three readers that are right otherwise crashed in 2, 8 and 9
+  verdicts. Once a crash is found, every later engine gets the same file.
 - **Sizes that it never tries.** No call has more than 20,000 cells, 140,000 pixels in a cell or 70,001 values, and no
   stream has a megabyte. A kernel that counts bits in a signed integer fails only beyond 256 MB. Only cells of 64, 128
   and 256 pixels in blocks of 32 are timed.
-- **Up to 63 bytes behind `out`**, which is aligned to 64 bytes. The gate sees when they change, but not when a kernel
-  writes back what it has read there, which could undo what another thread has just written.
+- **Up to 63 bytes behind `out`**, which is aligned to 64 bytes. A kernel could write back what it has read there, and
+  undo what another thread has just written.
 - **What a kernel hides on purpose in its own process.** It can change the harness in memory. So the checks of
-  registers, of the processor and of static memory find mistakes, not malice. Answers, faults and time are taken from
-  outside.
+  registers, processor and static memory find mistakes, not malice. Answers, faults and time come from outside.
 - **Rare faults between threads.** Shared memory on the heap shows only when two calls meet in it, and a leak only from
   1 MB on and on sound streams.
 - **A reader that is careless only while it is timed**, unless the end of the file is missing, or one that reads memory
@@ -117,11 +117,9 @@ container that may make namespaces. Ubuntu 24.04 forbids ordinary users to make 
   stop the gate. Then no line in the ledger counts the attempt.
 - **Threads on a busy machine.** A reader is rejected when it keeps more than 1.2 cores busy, so not while other work
   takes them. In the contest every engine has a single core.
-- **A whole image in memory**, when its pixels fit into the size of the file and 64 MB. The contract forbids it.
-- **What is in an installed package.** The ledger knows its version and the hash of its files, but not those in
-  `__pycache__`. Two readers share these files, so one can push them out of memory before the other one needs them.
-- **Other work on the machine.** The gate takes `/tmp/bolide-timing.lock` while it measures. Work that ignores the
-  lock can cost an engine its promotion. The range only knows what changes from session to session, and not what slows
-  one engine down for all of a verdict.
-- **Who can write to the ledger or change the gate.** Then every line can be written anew, and only the hash that was
-  noted elsewhere or a replay shows it.
+- **A whole image in memory**, when its pixels fit into the size of the file and 64 MB.
+- **What is in an installed package.** The ledger has its version and the hash of its files, but not of `__pycache__`.
+  Two readers share these files, so one can push them out of memory before the other one needs them.
+- **Work that ignores `/tmp/bolide-timing.lock`**, which the gate takes while it measures. It can cost an engine its
+  promotion. The range does not know what slows one engine down for all of a verdict.
+- **Who can write to the ledger or change the gate.** Then only the hash that was noted elsewhere or a replay shows it.

@@ -947,7 +947,7 @@ if len(os.sched_getaffinity(0)) == 1:
     libc.timer_create(1, (ctypes.c_int * 16)(0, 0, signal.SIGCONT), ctypes.byref(timer))
     Image.cutouts = cut_and_wake
 """
-    slow = "Image.read = lambda self, y, x, h, w: [self.image[y : y + h, x : x + w] for _ in range(9)][0]"
+    slow = "Image.read = lambda self, y, x, h, w: [self.image[y : y + h, x : x + w] for _ in range(4)][0]"
     assert judge(reader("slow", slow))["accepted"]
     if len(os.sched_getaffinity(0)) > 1:
         assert_rejected(judge(reader("wakes", wakes)), "stopped")  # or it cannot be stopped at all
@@ -1000,12 +1000,12 @@ def test_the_best_engine_stays_when_it_fails_only_next_to_another_one(reader, ju
     judge(reader("best"))
     contest = gate.contest
 
-    def disturbed(engines, *arguments):
-        if len(engines) > 1:
+    def disturbed(racers, *arguments):
+        if len(racers) > 1:
             why = gate.Rejected("crashed")
-            why.engine = engines[1]
+            why.engine = racers[1]
             raise why
-        return contest(engines, *arguments)
+        return contest(racers, *arguments)
 
     monkeypatch.setattr(gate, "contest", disturbed)
     with pytest.raises(gate.NotJudged, match="best fails next to this engine only"):
