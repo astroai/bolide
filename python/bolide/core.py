@@ -62,7 +62,7 @@ class Image:
         self.bytepix, self.block, self.cell_px = layout.bytepix, layout.block, layout.cell_px
 
     def __reduce__(self):
-        """Another process, such as a worker of a PyTorch DataLoader, opens the files again, with the built-in kernels."""
+        """Another process, such as a worker of a DataLoader, opens the files again, with the built-in kernels."""
         return Image, self._opened
 
     def cutouts(self, corners, height, width, out=None, threads=1):

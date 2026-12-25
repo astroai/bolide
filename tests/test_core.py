@@ -1,6 +1,7 @@
 """The core against CFITSIO: survey images, random synthetic files, saved indexes, and kernels from other libraries."""
 
 import functools
+import gzip
 import os
 import pickle
 import shutil
@@ -468,6 +469,9 @@ def test_mistakes_have_clear_errors(path, tmp_path):
     (tmp_path / "other.fits").write_bytes(path.read_bytes().replace(b"RICE_1  ", b"BZIP2_1 "))
     with pytest.raises(OSError, match="BZIP2_1"):
         bolide.open(tmp_path / "other.fits")
+    (tmp_path / "other.fits.gz").write_bytes(gzip.compress(path.read_bytes()))
+    with pytest.raises(OSError, match="unpack it"):
+        bolide.open(tmp_path / "other.fits.gz")
 
 
 def test_cell_batch(path):

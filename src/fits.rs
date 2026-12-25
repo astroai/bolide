@@ -30,6 +30,9 @@ impl Header {
             let at = start + header.size;
             let block = disk.read(at..at + BLOCK)?;
             if header.size == 0 && !block.starts_with(b"SIMPLE  =") && !block.starts_with(b"XTENSION=") {
+                if block.starts_with(b"\x1f\x8b") {
+                    return Err(file_error!("gzip has packed the whole file, so unpack it first"));
+                }
                 return Err(file_error!("there is no FITS header at byte {at}"));
             }
             header.size += BLOCK;
