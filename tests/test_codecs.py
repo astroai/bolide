@@ -325,6 +325,7 @@ def survive(folder, seeds):
     print(f"{read} of {len(seeds)} damaged files could be read")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="it finds out its memory from /proc")
 def test_damage_is_survived(tmp_path):
     n = 0
     for write, codecs in WRITERS.items():
