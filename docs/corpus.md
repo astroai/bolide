@@ -9,10 +9,10 @@ says where they come from, what they leave out, and how to add a file.
 what a careless reader gets wrong there. None of them needs a login.
 
 ```
-bolide corpus list            what there is, and what is on this machine
-bolide corpus fetch           all of it, about 470 MB
-bolide corpus fetch PS1 HMI   only these
-bolide corpus check           compare every file with its SHA-256
+bolide corpus list              what there is, and what is on this machine
+bolide corpus fetch             all of it, about 470 MB
+bolide corpus fetch PS1 HMI     only these
+bolide corpus check             compare every file with its SHA-256
 ```
 
 The files go to `$BOLIDE_DATA`, by default `~/.cache/bolide/data`. An interrupted download goes on where it stopped,

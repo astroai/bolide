@@ -35,7 +35,7 @@ from bolide.batches import PADDING, BoxBatch, CellBatch, CutoutBatch, ScaleBatch
 ENOUGH = {"rice_cells": 120, "to_float32": 120, "hcompress_boxes": 120, "image_cutouts": 270, "damaged_cells": 90,
           "damaged_boxes": 90, "damaged_files": 150}  # fmt: skip
 
-HAS_BLANK, EXACT_ZERO, ZERO_CODE = 1, 2, -2147483646  # RL_... in include/bolide.h
+HAS_BLANK, EXACT_ZERO, ZERO_CODE = 1, 2, -2147483646  # BL_... in include/bolide.h
 SMOOTH, WIDE = 1, 2  # the same for hcompress_boxes
 NULL_CODE = -2147483647  # what CFITSIO stores for a missing pixel of a quantised image
 

@@ -13,7 +13,7 @@ import os
 import struct
 import sys
 
-# rl_type. PyTorch, JAX and NumPy have the same names.
+# bl_type. PyTorch, JAX and NumPy have the same names.
 TYPES = {
     1: "uint8",
     2: "int8",

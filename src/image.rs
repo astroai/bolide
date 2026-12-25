@@ -62,7 +62,7 @@ pub struct Options<'a> {
     pub reading: Reading,
 }
 
-/// `rl_cost`: what a request takes when the index is complete and the image is not in memory.
+/// `bl_cost`: what a request takes when the index is complete and the image is not in memory.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cost {

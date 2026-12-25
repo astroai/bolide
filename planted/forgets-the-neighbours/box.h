@@ -112,7 +112,7 @@ static int NAME(level)(const num *a, int rows, int cols, int k, num limit, rect 
 }
 
 // All coefficients of a tile. Returns -1 if the stream is damaged.
-static int NAME(coefficients)(const rl_box *b, num *a, uint8_t *code, num *scale) {
+static int NAME(coefficients)(const bl_box *b, num *a, uint8_t *code, num *scale) {
     stream s = {b->src, 0, (uint64_t)b->len * 8};
     if (b->len < HEADER || take(&s, 16) != 0xdd99)
         return -1;
@@ -150,9 +150,9 @@ static int NAME(coefficients)(const rl_box *b, num *a, uint8_t *code, num *scale
     return s.at <= s.end ? 0 : -1;
 }
 
-static int NAME(box)(const rl_box *b, int smooth) {
+static int NAME(box)(const bl_box *b, int smooth) {
     const int64_t pixels = (int64_t)b->rows * b->cols;
-    if (b->rows < 2 || b->cols < 2 || b->rows > RL_TILE_ROWS || pixels > RL_TILE_PIXELS)
+    if (b->rows < 2 || b->cols < 2 || b->rows > BL_TILE_ROWS || pixels > BL_TILE_PIXELS)
         return -1;
     num *a = calloc((size_t)pixels, sizeof(num)), *out = malloc((size_t)b->height * (size_t)b->width * sizeof(num));
     uint8_t *code = malloc((size_t)shrink(b->rows, 1) * (size_t)shrink(b->cols, 1));

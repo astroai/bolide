@@ -2,9 +2,9 @@
 
 mod common;
 
-use common::{Random, encode, filled, same};
 use bolide::kernels::{Kernels, Scaling};
 use bolide::rice::{Rice, State, decode};
+use common::{Random, encode, filled, same};
 
 /// Compress pixels, decode them cell by cell, and compare every pixel and the last state.
 #[test]

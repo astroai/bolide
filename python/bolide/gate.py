@@ -49,7 +49,7 @@ from bolide.problems import (
 from bolide.sessions import OPERATIONS, STATE, Kernel, Reader
 
 HERE = Path(__file__).resolve().parent
-CONTRACT = int(re.search(r"#define RL_CONTRACT (\d+)", (sandbox.INCLUDE / "bolide.h").read_text())[1])
+CONTRACT = int(re.search(r"#define BL_CONTRACT (\d+)", (sandbox.INCLUDE / "bolide.h").read_text())[1])
 TIMING_LOCK = "/tmp/bolide-timing.lock"  # AGENTS.md names it
 ENGINES = sandbox.INCLUDE.parent / "engines"
 REFERENCES = {name: ENGINES / name / "reference" for name in ("rice_cells", "hcompress_boxes")}  # for damaged streams

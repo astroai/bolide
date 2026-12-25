@@ -32,7 +32,7 @@ thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
 }
 
-/// `rl_options`
+/// `bl_options`
 #[repr(C)]
 pub struct RawOptions {
     hdu: i64,
@@ -45,7 +45,7 @@ pub struct RawOptions {
     checked: i32,
 }
 
-/// `rl_about`
+/// `bl_about`
 #[repr(C)]
 pub struct About {
     hdu: i64,
@@ -62,7 +62,7 @@ pub struct About {
     tile: [i64; MOST_AXES],
 }
 
-/// `rl_tile`
+/// `bl_tile`
 #[repr(C)]
 pub struct RawTile {
     pixels: i64,
@@ -126,7 +126,7 @@ unsafe fn boxes<'a>(image: &Image, starts: *const i64, n: i64, shape: *const i64
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_error() -> *const c_char {
+pub extern "C" fn bl_error() -> *const c_char {
     ERROR.with_borrow(|text| text.as_ptr())
 }
 
@@ -185,7 +185,7 @@ unsafe fn open(
 /// # Safety
 /// `file` and `index` are null or C strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_open(
+pub unsafe extern "C" fn bl_open(
     file: *const c_char,
     options: Option<&RawOptions>,
     image: &mut MaybeUninit<*mut Image>,
@@ -202,7 +202,7 @@ pub unsafe extern "C" fn rl_open(
 /// # Safety
 /// `file` is an open descriptor, and `index` is null or a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_open_file(
+pub unsafe extern "C" fn bl_open_file(
     file: RawFd,
     options: Option<&RawOptions>,
     image: &mut MaybeUninit<*mut Image>,
@@ -233,7 +233,7 @@ impl AsRef<[u8]> for Foreign {
 /// `bytes` points to `n` of them, which nobody changes or frees before the image is closed, and `index` is null or a C
 /// string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_open_memory(
+pub unsafe extern "C" fn bl_open_memory(
     bytes: *const u8,
     n: i64,
     options: Option<&RawOptions>,
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn rl_open_memory(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_close(image: Option<Box<Image>>) {
+pub extern "C" fn bl_close(image: Option<Box<Image>>) {
     run(|| {
         drop(image);
         Ok(())
@@ -261,31 +261,31 @@ pub extern "C" fn rl_close(image: Option<Box<Image>>) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_descriptor(image: &Image) -> RawFd {
+pub extern "C" fn bl_descriptor(image: &Image) -> RawFd {
     image.file().map_or(-1, AsRawFd::as_raw_fd)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_memory(image: &Image) -> i64 {
+pub extern "C" fn bl_memory(image: &Image) -> i64 {
     image.memory() as i64
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_build_index(image: &Image, threads: i32) -> i32 {
+pub extern "C" fn bl_build_index(image: &Image, threads: i32) -> i32 {
     run(|| image.build_index(size("threads", threads.into())?))
 }
 
 /// # Safety
 /// `file` is null or a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_save_index(image: &Image, file: *const c_char) -> i32 {
+pub unsafe extern "C" fn bl_save_index(image: &Image, file: *const c_char) -> i32 {
     // SAFETY: the caller says so.
     let file = unsafe { path(file) };
     run(|| image.save_index(file.ok_or_else(|| Error::Argument("the path is missing".to_string()))?))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_describe(image: &Image, about: &mut MaybeUninit<About>) {
+pub extern "C" fn bl_describe(image: &Image, about: &mut MaybeUninit<About>) {
     let layout = image.layout();
     let sides = |sides: &[usize]| {
         let mut all = [0; MOST_AXES];
@@ -312,7 +312,7 @@ pub extern "C" fn rl_describe(image: &Image, about: &mut MaybeUninit<About>) {
 /// # Safety
 /// `starts` and `shape` are as for `boxes`, and `out` points to room for all pixels that nobody else uses.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_read(
+pub unsafe extern "C" fn bl_read(
     image: &Image,
     to: i32,
     is_raw: i32,
@@ -350,7 +350,7 @@ pub unsafe extern "C" fn rl_read(
 /// # Safety
 /// `starts` and `shape` are as for `boxes`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_explain(
+pub unsafe extern "C" fn bl_explain(
     image: &Image,
     starts: *const i64,
     n: i64,
@@ -366,14 +366,14 @@ pub unsafe extern "C" fn rl_explain(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_built_in_kernels() -> *const c_char {
+pub extern "C" fn bl_built_in_kernels() -> *const c_char {
     Kernels::default().name.as_ptr()
 }
 
 /// # Safety
 /// The kernel keeps every rule of `docs/contract.md`, and stays loaded.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_use_rice_cells(image: &Image, kernel: Option<RiceCells>) -> i32 {
+pub unsafe extern "C" fn bl_use_rice_cells(image: &Image, kernel: Option<RiceCells>) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
         image.set_kernels(|kernels| unsafe { kernels.use_rice_cells(kernel) });
@@ -384,7 +384,7 @@ pub unsafe extern "C" fn rl_use_rice_cells(image: &Image, kernel: Option<RiceCel
 /// # Safety
 /// The kernel keeps every rule of `docs/contract.md`, and stays loaded.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_use_to_float32(image: &Image, kernel: Option<ToFloat32>) -> i32 {
+pub unsafe extern "C" fn bl_use_to_float32(image: &Image, kernel: Option<ToFloat32>) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
         image.set_kernels(|kernels| unsafe { kernels.use_to_float32(kernel) });
@@ -395,7 +395,7 @@ pub unsafe extern "C" fn rl_use_to_float32(image: &Image, kernel: Option<ToFloat
 /// # Safety
 /// The kernel keeps every rule of `docs/contract.md`, and stays loaded.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_use_hcompress_boxes(image: &Image, kernel: Option<HcompressBoxes>) -> i32 {
+pub unsafe extern "C" fn bl_use_hcompress_boxes(image: &Image, kernel: Option<HcompressBoxes>) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
         image.set_kernels(|kernels| unsafe { kernels.use_hcompress_boxes(kernel) });
@@ -410,7 +410,7 @@ fn tile_number(image: &Image, tile: i64) -> Result<usize> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_describe_tile(image: &Image, tile: i64, description: &mut MaybeUninit<RawTile>) -> i32 {
+pub extern "C" fn bl_describe_tile(image: &Image, tile: i64, description: &mut MaybeUninit<RawTile>) -> i32 {
     run(|| {
         let tile = tile_number(image, tile)?;
         let states = image.states(tile)?.unwrap_or_default();
@@ -427,7 +427,7 @@ pub extern "C" fn rl_describe_tile(image: &Image, tile: i64, description: &mut M
 /// # Safety
 /// `stream` has room for all bytes of the tile.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_read_tile(image: &Image, tile: i64, stream: *mut u8) -> i32 {
+pub unsafe extern "C" fn bl_read_tile(image: &Image, tile: i64, stream: *mut u8) -> i32 {
     run(|| {
         let bytes = image.stream(tile_number(image, tile)?)?;
         // SAFETY: the caller says so.
@@ -479,7 +479,7 @@ fn rice_size(bytepix: i32, n: i64) -> Result<usize> {
 /// # Safety
 /// `packed` and `out` point to so many bytes, which do not overlap.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_gunzip(packed: *const u8, n: i64, out: *mut u8, n_out: i64) -> i32 {
+pub unsafe extern "C" fn bl_gunzip(packed: *const u8, n: i64, out: *mut u8, n_out: i64) -> i32 {
     // SAFETY: the caller says so.
     run(|| unsafe { blocks::gunzip(block(packed, n)?, room(out, n_out)?) })
 }
@@ -487,7 +487,7 @@ pub unsafe extern "C" fn rl_gunzip(packed: *const u8, n: i64, out: *mut u8, n_ou
 /// # Safety
 /// `bytes` points to `n` of them, and `packed` to `n_room` other ones.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_gzip(bytes: *const u8, n: i64, packed: *mut u8, n_room: i64, n_packed: &mut i64) -> i32 {
+pub unsafe extern "C" fn bl_gzip(bytes: *const u8, n: i64, packed: *mut u8, n_room: i64, n_packed: &mut i64) -> i32 {
     thread_local! {
         static GZIP: RefCell<Gzip> = RefCell::default();
     }
@@ -503,7 +503,7 @@ pub unsafe extern "C" fn rl_gzip(bytes: *const u8, n: i64, packed: *mut u8, n_ro
 /// # Safety
 /// `stream` and `out` point to so many bytes, which do not overlap.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_rice_decode(stream: *const u8, n: i64, bytepix: i32, out: *mut u8, n_out: i64) -> i32 {
+pub unsafe extern "C" fn bl_rice_decode(stream: *const u8, n: i64, bytepix: i32, out: *mut u8, n_out: i64) -> i32 {
     run(|| {
         let size = rice_size(bytepix, n_out)?;
         // SAFETY: the caller says so.
@@ -514,7 +514,7 @@ pub unsafe extern "C" fn rl_rice_decode(stream: *const u8, n: i64, bytepix: i32,
 /// # Safety
 /// `bytes` points to `n` of them, and `stream` to `n_room` other ones.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_rice_encode(
+pub unsafe extern "C" fn bl_rice_encode(
     bytes: *const u8,
     n: i64,
     bytepix: i32,

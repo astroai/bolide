@@ -6,7 +6,8 @@ pixels come as tensors of PyTorch, or as arrays of JAX or NumPy. They are float3
 equal those of CFITSIO bit for bit.
 
 It is made for programs that read many small pieces: cutouts at the positions of a catalogue, or training data for a
-neural network. It needs nothing but Python and the library whose tensors you want.
+neural network. It needs nothing but Python and the library whose tensors you want. Its name is that of a very bright
+meteor, and in French also of a very fast car.
 
 ## Install
 

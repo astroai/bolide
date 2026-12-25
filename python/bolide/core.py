@@ -40,7 +40,7 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
 
 def built_in_kernels():
     """What the kernels that `open` uses on this processor are made for: "avx512", "avx2", "neon" or "scalar"."""
-    return library().rl_built_in_kernels().decode()
+    return library().bl_built_in_kernels().decode()
 
 
 class Image:
@@ -71,20 +71,20 @@ class Image:
         where = C.byref(options), C.byref(self._handle)
         self._bytes = None if hasattr(path, "fileno") else bytes_of(path)
         if self._bytes:
-            self._lib.rl_open_memory(self._bytes.address, self._bytes.size, *where)
+            self._lib.bl_open_memory(self._bytes.address, self._bytes.size, *where)
         elif hasattr(path, "fileno"):
-            self._lib.rl_open_file(path.fileno(), *where)
+            self._lib.bl_open_file(path.fileno(), *where)
         else:
             try:
-                self._lib.rl_open(os.fsencode(path), *where)
+                self._lib.bl_open(os.fsencode(path), *where)
             except OSError:
                 for file in (path, index):
                     if file is not None:
                         os.stat(file)  # raises FileNotFoundError or PermissionError
                 raise
         # When the interpreter ends, the image stays open, because other threads can still be reading.
-        weakref.finalize(self, self._lib.rl_close, self._handle).atexit = False
-        self._lib.rl_describe(self._handle, C.byref(about))
+        weakref.finalize(self, self._lib.bl_close, self._handle).atexit = False
+        self._lib.bl_describe(self._handle, C.byref(about))
         self.hdu, self.is_compressed = about.hdu, bool(about.is_compressed)
         self.shape, self.tile = tuple(about.shape[: about.axes]), tuple(about.tile[: about.axes])
         self._values, self._stored = TYPES[about.values], TYPES[about.stored]
@@ -167,7 +167,7 @@ class Image:
             if to is None or (to.dtype, to.shape) != (dtype, shape) or not to.is_open:
                 raise ValueError(f"out should be a contiguous, writeable {dtype} tensor of shape {shape} on the CPU")
         sides = (C.c_int64 * len(box))(*box)
-        self._lib.rl_read(self._handle, CODES[dtype], raw, where, 1 if n is None else n, sides, threads, to.address)
+        self._lib.bl_read(self._handle, CODES[dtype], raw, where, 1 if n is None else n, sides, threads, to.address)
         return tensors.finished(framework, out)
 
     def explain(self, corners, height, width):
@@ -180,7 +180,7 @@ class Image:
         decoded_per_wanted: the pixels in these cells, divided by the pixels of the cutouts
         """
         ((where, n, _owner), box), cost = self._boxes(corners, height, width), Cost()
-        self._lib.rl_explain(self._handle, where, n, (C.c_int64 * len(box))(*box), C.byref(cost))
+        self._lib.bl_explain(self._handle, where, n, (C.c_int64 * len(box))(*box), C.byref(cost))
         wanted = max(n * math.prod(box), 1)
         return {
             "bytes": cost.bytes,
@@ -191,7 +191,7 @@ class Image:
 
     def build_index(self, threads=1):
         """Complete the index at once, instead of tile by tile when they are needed."""
-        self._lib.rl_build_index(self._handle, threads)
+        self._lib.bl_build_index(self._handle, threads)
 
     def save_index(self, path):
         """Complete the index and write it to a file. With `open(..., index=path)`, no tile is ever decoded as a whole.
@@ -199,17 +199,17 @@ class Image:
         Unless `cell_px` was given to `open`, the file has larger cells where that is needed to keep it below a tenth
         of the image.
         """
-        self._lib.rl_save_index(self._handle, os.fsencode(path))
+        self._lib.bl_save_index(self._handle, os.fsencode(path))
 
     def use(self, operation, path, symbol):
         """Take a function of another shared library as the kernel for one of KERNELS."""
         if operation not in KERNELS:
             raise ValueError(f"operation should be one of {', '.join(KERNELS)}, not {operation!r}")
         kernel = C.CDLL(os.path.abspath(path))[symbol]
-        self._lib[f"rl_use_{operation}"](self._handle, C.cast(kernel, C.c_void_p))
+        self._lib[f"bl_use_{operation}"](self._handle, C.cast(kernel, C.c_void_p))
 
 
-# The structs of include/bolide_core.h, and rl_cell of include/bolide.h.
+# The structs of include/bolide_core.h, and bl_cell of include/bolide.h.
 class Options(C.Structure):
     _fields_ = [
         ("hdu", C.c_int64),
@@ -260,25 +260,25 @@ def library():
 
     def check(code, function, arguments):
         if code != 0:
-            error = {1: ValueError, 2: OSError}.get(code, RuntimeError)  # RL_ARGUMENT, RL_FILE, RL_INTERNAL
-            raise error(lib.rl_error().decode(errors="replace"))
+            error = {1: ValueError, 2: OSError}.get(code, RuntimeError)  # BL_ARGUMENT, BL_FILE, BL_INTERNAL
+            raise error(lib.bl_error().decode(errors="replace"))
 
     for function, *arguments in (
-        (lib.rl_open, C.c_char_p, C.POINTER(Options), C.POINTER(image)),
-        (lib.rl_open_file, int_, C.POINTER(Options), C.POINTER(image)),
-        (lib.rl_open_memory, array, long, C.POINTER(Options), C.POINTER(image)),
-        (lib.rl_build_index, image, int_),
-        (lib.rl_save_index, image, C.c_char_p),
-        (lib.rl_read, image, int_, int_, array, long, C.POINTER(long), int_, array),
-        (lib.rl_explain, image, array, long, C.POINTER(long), C.POINTER(Cost)),
-        *((getattr(lib, f"rl_use_{operation}"), image, C.c_void_p) for operation in KERNELS),
-        (lib.rl_describe_tile, image, long, C.POINTER(Tile)),
-        (lib.rl_read_tile, image, long, array),
-        (lib.rl_rice_cells_scalar, array, long, int_, int_, int_, array, array),
+        (lib.bl_open, C.c_char_p, C.POINTER(Options), C.POINTER(image)),
+        (lib.bl_open_file, int_, C.POINTER(Options), C.POINTER(image)),
+        (lib.bl_open_memory, array, long, C.POINTER(Options), C.POINTER(image)),
+        (lib.bl_build_index, image, int_),
+        (lib.bl_save_index, image, C.c_char_p),
+        (lib.bl_read, image, int_, int_, array, long, C.POINTER(long), int_, array),
+        (lib.bl_explain, image, array, long, C.POINTER(long), C.POINTER(Cost)),
+        *((getattr(lib, f"bl_use_{operation}"), image, C.c_void_p) for operation in KERNELS),
+        (lib.bl_describe_tile, image, long, C.POINTER(Tile)),
+        (lib.bl_read_tile, image, long, array),
+        (lib.bl_rice_cells_scalar, array, long, int_, int_, int_, array, array),
     ):
         function.argtypes, function.errcheck = arguments, check
-    for text in lib.rl_error, lib.rl_built_in_kernels:
+    for text in lib.bl_error, lib.bl_built_in_kernels:
         text.argtypes, text.restype = [], C.c_char_p
-    lib.rl_describe.argtypes, lib.rl_describe.restype = [image, C.POINTER(About)], None
-    lib.rl_close.argtypes, lib.rl_close.restype = [image], None
+    lib.bl_describe.argtypes, lib.bl_describe.restype = [image, C.POINTER(About)], None
+    lib.bl_close.argtypes, lib.bl_close.restype = [image], None
     return lib

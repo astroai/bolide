@@ -285,12 +285,12 @@ static void enter(char **about) {
 /* One problem, as the gate writes it. A conversion can have several rows of n pixels, each of which is a call. For
  * boxes, n_px is the number of pixels in all of them, and how.flags are their flags. */
 typedef struct {
-    const void *in; /* rl_cell, int32_t or rl_box */
+    const void *in; /* bl_cell, int32_t or bl_box */
     void *out;
-    void *to; /* rl_state, or whether each box is damaged */
+    void *to; /* bl_state, or whether each box is damaged */
     int64_t n, rows;
     int32_t bytepix, block, n_px;
-    rl_scaling how;
+    bl_scaling how;
 } problem;
 
 /* What the first pages of the answers hold: how the process ended, if it did in the mode TELLS, and how each problem
@@ -387,23 +387,23 @@ static int are_kept(const jmp_buf before, const jmp_buf after) {
 /* The arguments of a call have their own place, or a register would have to hold the address of the problem. */
 static __attribute__((noinline)) int32_t solve(const problem *all_rows) {
     static _Thread_local problem p;
-    static _Thread_local const rl_scaling *how;
+    static _Thread_local const bl_scaling *how;
     static _Thread_local jmp_buf before, after;
     p = *all_rows;
     how = &p.how;
     if (setjmp(before))
         return SPOILED;
     volatile int32_t returned = operation == RICE_CELLS
-                                    ? ((rl_rice_cells)kernel)(p.in, p.n, p.bytepix, p.block, p.n_px, p.out, p.to)
-                                : operation == TO_FLOAT32 ? ((rl_to_float32)kernel)(p.in, p.n, how, p.out)
-                                                          : ((rl_hcompress_boxes)kernel)(p.in, p.n, how->flags, p.to);
+                                    ? ((bl_rice_cells)kernel)(p.in, p.n, p.bytepix, p.block, p.n_px, p.out, p.to)
+                                : operation == TO_FLOAT32 ? ((bl_to_float32)kernel)(p.in, p.n, how, p.out)
+                                                          : ((bl_hcompress_boxes)kernel)(p.in, p.n, how->flags, p.to);
     setjmp(after);
     if (is_watched && !are_kept(before, after))
         longjmp(before, 1); /* which puts the registers right */
     int32_t others = 0;     /* the other rows of a conversion */
     for (int64_t row = 1, at = p.n; row < p.rows; row++, at += p.n) {
         p.how.dither = all_rows->how.dither ? all_rows->how.dither + at : NULL;
-        others |= ((rl_to_float32)kernel)((const int32_t *)p.in + at, p.n, &p.how, (float *)p.out + at);
+        others |= ((bl_to_float32)kernel)((const int32_t *)p.in + at, p.n, &p.how, (float *)p.out + at);
     }
     return returned | others;
 }
@@ -573,7 +573,7 @@ static int is_right(const problem *p, const problem *secret, uint64_t *dice) {
         if (memcmp(out, right, 64) && (operation != TO_FLOAT32 || !are_the_same(out, right, 16)))
             return 0;
     }
-    const size_t each = operation == RICE_CELLS ? sizeof(rl_state) : 1; /* or is_damaged */
+    const size_t each = operation == RICE_CELLS ? sizeof(bl_state) : 1; /* or is_damaged */
     return operation == TO_FLOAT32 || !memcmp(p->to, secret->to, each * (size_t)p->n);
 }
 

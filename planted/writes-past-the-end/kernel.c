@@ -45,8 +45,8 @@ static int32_t wrap(uint32_t value, int32_t bytepix) {
     return bytepix == 1 ? (uint8_t)value : bytepix == 2 ? (int16_t)value : (int32_t)value;
 }
 
-int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                   rl_state *to) {
+int32_t rice_cells(const bl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                   bl_state *to) {
     const uint32_t field_bits = bytepix == 1 ? 3 : bytepix == 2 ? 4 : 5;
     const uint32_t raw = bytepix == 1 ? 7 : bytepix == 2 ? 15 : 26;
     int32_t status = 0;
@@ -67,7 +67,7 @@ int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32
                 _mm256_storeu_si256((__m256i *)(out + i * n_px + first + k),
                                     _mm256_loadu_si256((const __m256i *)(pixels + k)));
         }
-        to[i] = (rl_state){(uint32_t)r.at, last};
+        to[i] = (bl_state){(uint32_t)r.at, last};
         if (r.at > r.end)
             status = -1;
     }

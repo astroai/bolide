@@ -121,11 +121,11 @@ static int plane(stream *s, int h, int w, uint8_t *code) {
 #define MAX_PLANES 63
 #include "box.h"
 
-int32_t hcompress_boxes(const rl_box *boxes, int64_t n_boxes, int32_t flags, uint8_t *is_damaged) {
+int32_t hcompress_boxes(const bl_box *boxes, int64_t n_boxes, int32_t flags, uint8_t *is_damaged) {
     int32_t status = 0;
     for (int64_t i = 0; i < n_boxes; i++) {
-        const int smooth = flags & RL_SMOOTH;
-        is_damaged[i] = (flags & RL_WIDE ? box_64(&boxes[i], smooth) : box_32(&boxes[i], smooth)) != 0;
+        const int smooth = flags & BL_SMOOTH;
+        is_damaged[i] = (flags & BL_WIDE ? box_64(&boxes[i], smooth) : box_32(&boxes[i], smooth)) != 0;
         status |= -is_damaged[i];
     }
     return status;

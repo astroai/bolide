@@ -26,6 +26,6 @@ pub mod storage;
 pub mod structure;
 pub mod tables;
 
-pub use errors::{Done, Fail, fail};
-/// Brings its C interface, `rl_open` and so on, into the same library.
+/// Brings its C interface, `bl_open` and so on, into the same library.
 pub use bolide;
+pub use errors::{Done, Fail, fail};

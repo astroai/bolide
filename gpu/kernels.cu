@@ -194,7 +194,7 @@ enum Layout {
 
 template <int BYTEPIX, int BLOCK, Layout LAYOUT>
 INLINE void decode(const uint32_t *__restrict__ data, const gpu_cell *__restrict__ cells, uint32_t n_cells,
-                   int32_t *__restrict__ out, rl_state *__restrict__ to, uint32_t *__restrict__ n_bad) {
+                   int32_t *__restrict__ out, bl_state *__restrict__ to, uint32_t *__restrict__ n_bad) {
     typedef Rice<BYTEPIX> R;
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_cells)
@@ -293,7 +293,7 @@ INLINE void decode(const uint32_t *__restrict__ data, const gpu_cell *__restrict
 // count.
 #define RICE_CELLS(name, bytepix, block, layout)                                                                       \
     extern "C" __global__ __launch_bounds__(128, 12) void name(                                                        \
-        const uint32_t *data, const gpu_cell *cells, uint32_t n_cells, int32_t *out, rl_state *to, uint32_t *n_bad) {  \
+        const uint32_t *data, const gpu_cell *cells, uint32_t n_cells, int32_t *out, bl_state *to, uint32_t *n_bad) {  \
         decode<bytepix, block, layout>(data, cells, n_cells, out, to, n_bad);                                          \
     }
 RICE_CELLS(rice_cells_1_16, 1, 16, ROWS)
@@ -328,9 +328,9 @@ extern "C" __global__ void to_float32(const int32_t *__restrict__ in, const gpu_
         if (run.flags & GPU_DITHER)
             value = value - (double)dither[k] + 0.5;
         float result = (float)(value * run.scale + run.zero);
-        if ((run.flags & RL_EXACT_ZERO) && stored == RL_ZERO_CODE)
+        if ((run.flags & BL_EXACT_ZERO) && stored == BL_ZERO_CODE)
             result = 0;
-        if ((run.flags & RL_HAS_BLANK) && stored == run.blank)
+        if ((run.flags & BL_HAS_BLANK) && stored == run.blank)
             result = nanf("");
         out[k] = result;
     }

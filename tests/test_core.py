@@ -183,17 +183,17 @@ def test_random_files_equal_cfitsio(tmp_path):
 
 # ---- one small file --------------------------------------------------------------------------------------------------
 
-CELL = np.dtype([("src", "u8"), ("len", "u4"), ("bit", "u4"), ("last", "u4")], align=True)  # rl_cell
+CELL = np.dtype([("src", "u8"), ("len", "u4"), ("bit", "u4"), ("last", "u4")], align=True)  # bl_cell
 
 
 def a_tile(image, number):
     """The pixels in a tile, its stream with the padding, and its states as uint32 [cells + 1, (bit, last)]."""
     lib, tile = core.library(), core.Tile()
-    lib.rl_describe_tile(image._handle, number, C.byref(tile))
+    lib.bl_describe_tile(image._handle, number, C.byref(tile))
     if tile.cells == 0:
         raise ValueError(f"tile {number} is not compressed with RICE_1 and has no cells")
     stream = np.zeros(tile.bytes + PADDING, "u1")
-    lib.rl_read_tile(image._handle, number, stream.ctypes.data)
+    lib.bl_read_tile(image._handle, number, stream.ctypes.data)
     return tile.pixels, stream, np.ctypeslib.as_array(tile.states, (tile.cells + 1, 2)).copy()
 
 
@@ -329,7 +329,7 @@ def test_the_index_file_is_what_its_description_says(path, tmp_path):
     image.save_index(tmp_path / "index")
     data, file = (tmp_path / "index").read_bytes(), path.read_bytes()
     name, size, start, end, fingerprint, hdu, cell_px, check = struct.unpack("<8s7Q", data[:64])
-    assert (name, size, hdu, cell_px, check) == (b"RLCELLS\2", len(file), 1, 64, checksum(0, data[:56]))
+    assert (name, size, hdu, cell_px, check) == (b"BLCELLS\2", len(file), 1, 64, checksum(0, data[:56]))
     assert file[start:].startswith(b"XTENSION") and fingerprint == checksum(0, file[start:end])
     first = 0
     for tile, (last, check) in enumerate(struct.iter_unpack("<2I", data[64 : 64 + 8 * 100])):
@@ -568,7 +568,7 @@ def test_the_scalar_kernel_goes_from_state_to_state(path):
     problem["src"], problem["len"] = stream.ctypes.data, len(stream) - PADDING
     problem["bit"], problem["last"] = states[:5].T
     pixels, found = np.empty((5, 64), "i4"), np.empty((5, 2), "u4")
-    lib.rl_rice_cells_scalar(
+    lib.bl_rice_cells_scalar(
         problem.ctypes.data, 5, image.bytepix, image.block, 64, pixels.ctypes.data, found.ctypes.data
     )
     assert n_px == 350 and len(states) == 7 and (found == states[1:6]).all()
@@ -583,23 +583,23 @@ def test_other_kernels(path, tmp_path):
     """A kernel of another library is used, and it is not trusted."""
     (tmp_path / "kernels.c").write_text("""
         #include "bolide_core.h"
-        int32_t good(const rl_cell *cells, int64_t n, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                     rl_state *to) {
-            return (uintptr_t)out % 64 ? -1 : rl_rice_cells_scalar(cells, n, bytepix, block, n_px, out, to);
+        int32_t good(const bl_cell *cells, int64_t n, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                     bl_state *to) {
+            return (uintptr_t)out % 64 ? -1 : bl_rice_cells_scalar(cells, n, bytepix, block, n_px, out, to);
         }
-        int32_t wrong(const rl_cell *cells, int64_t n, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                      rl_state *to) {
-            rl_rice_cells_scalar(cells, n, bytepix, block, n_px, out, to);
+        int32_t wrong(const bl_cell *cells, int64_t n, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                      bl_state *to) {
+            bl_rice_cells_scalar(cells, n, bytepix, block, n_px, out, to);
             to[n - 1].last ^= 1;
             return 0;
         }
-        int32_t idle(const rl_cell *cells, int64_t n, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                     rl_state *to) { return 0; }
-        int32_t one(const int32_t *in, int64_t n, const rl_scaling *how, float *out) {
+        int32_t idle(const bl_cell *cells, int64_t n, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                     bl_state *to) { return 0; }
+        int32_t one(const int32_t *in, int64_t n, const bl_scaling *how, float *out) {
             for (int64_t i = 0; i < n; i++) out[i] = 1;
             return 0;
         }
-        int32_t two(const rl_box *boxes, int64_t n, int32_t flags, uint8_t *is_damaged) {
+        int32_t two(const bl_box *boxes, int64_t n, int32_t flags, uint8_t *is_damaged) {
             is_damaged[0] = 0;
             for (int32_t i = 0; i < boxes->height * boxes->width; i++) boxes->out[i] = 2;
             return 0;

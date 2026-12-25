@@ -5,17 +5,17 @@ use std::{env, fs};
 
 /// The `engine.toml` of each in `engines/`, without `.toml`, and the names that their functions get in the library.
 const X86_64: [(&str, &str); 6] = [
-    ("rice_cells/lockstep-avx512/engine", "rl_rice_cells_avx512"),
-    ("rice_cells/lockstep-avx2/engine", "rl_rice_cells_avx2"),
-    ("to_float32/avx512/engine", "rl_to_float32_avx512"),
-    ("to_float32/avx2/engine", "rl_to_float32_avx2"),
-    ("hcompress_boxes/planes/engine", "rl_hcompress_boxes_avx512"),
-    ("hcompress_boxes/planes/avx2", "rl_hcompress_boxes_avx2"),
+    ("rice_cells/lockstep-avx512/engine", "bl_rice_cells_avx512"),
+    ("rice_cells/lockstep-avx2/engine", "bl_rice_cells_avx2"),
+    ("to_float32/avx512/engine", "bl_to_float32_avx512"),
+    ("to_float32/avx2/engine", "bl_to_float32_avx2"),
+    ("hcompress_boxes/planes/engine", "bl_hcompress_boxes_avx512"),
+    ("hcompress_boxes/planes/avx2", "bl_hcompress_boxes_avx2"),
 ];
 const AARCH64: [(&str, &str); 3] = [
-    ("rice_cells/neon/engine", "rl_rice_cells_neon"),
-    ("to_float32/neon/engine", "rl_to_float32_neon"),
-    ("hcompress_boxes/planes/portable", "rl_hcompress_boxes_portable"),
+    ("rice_cells/neon/engine", "bl_rice_cells_neon"),
+    ("to_float32/neon/engine", "bl_to_float32_neon"),
+    ("hcompress_boxes/planes/portable", "bl_hcompress_boxes_portable"),
 ];
 
 fn main() {

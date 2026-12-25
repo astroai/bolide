@@ -19,7 +19,7 @@ use crate::rice::{State, unzigzag, wrap, zigzag};
 use crate::{Error, Result, file_error, hash};
 
 /// The name of the format and its version.
-const MAGIC: [u8; 8] = *b"RLCELLS\x02";
+const MAGIC: [u8; 8] = *b"BLCELLS\x02";
 const HEAD: usize = 64;
 /// Bytes that the directory has for each tile.
 const ENTRY: usize = 8;

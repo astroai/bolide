@@ -12,7 +12,7 @@ use std::{ptr, slice};
 use crate::hcompress;
 use crate::rice::{self, Rice, State};
 
-/// Bytes after every stream that a kernel may read (`RL_PADDING`).
+/// Bytes after every stream that a kernel may read (`BL_PADDING`).
 pub const PADDING: usize = 8;
 /// How the pixels that `rice_cells` writes are aligned, in pixels.
 pub const ALIGNMENT: usize = 64 / size_of::<i32>();
@@ -24,11 +24,11 @@ pub const ZERO_CODE: i32 = -2147483646;
 
 const SMOOTH: i32 = 1;
 const WIDE: i32 = 2;
-/// Larger tiles are damaged for a kernel (`RL_TILE_ROWS` and `RL_TILE_PIXELS`).
+/// Larger tiles are damaged for a kernel (`BL_TILE_ROWS` and `BL_TILE_PIXELS`).
 const TILE_ROWS: usize = 1 << 22;
 const TILE_PIXELS: usize = 1 << 28;
 
-/// `rl_cell`: a run of pixels that can be decoded on its own.
+/// `bl_cell`: a run of pixels that can be decoded on its own.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Cell<'a> {
@@ -52,7 +52,7 @@ impl<'a> Cell<'a> {
     }
 }
 
-/// `rl_scaling`
+/// `bl_scaling`
 #[repr(C)]
 pub struct RawScaling {
     scale: f64,
@@ -62,7 +62,7 @@ pub struct RawScaling {
     flags: i32,
 }
 
-/// `rl_box`: a rectangle of one compressed tile.
+/// `bl_box`: a rectangle of one compressed tile.
 #[repr(C)]
 pub struct RawBox {
     src: *const u8,
@@ -120,12 +120,12 @@ macro_rules! engines {
 }
 #[cfg(target_arch = "x86_64")]
 engines!(
-    rl_rice_cells_avx512 rl_rice_cells_avx2,
-    rl_to_float32_avx512 rl_to_float32_avx2,
-    rl_hcompress_boxes_avx512 rl_hcompress_boxes_avx2
+    bl_rice_cells_avx512 bl_rice_cells_avx2,
+    bl_to_float32_avx512 bl_to_float32_avx2,
+    bl_hcompress_boxes_avx512 bl_hcompress_boxes_avx2
 );
 #[cfg(target_arch = "aarch64")]
-engines!(rl_rice_cells_neon, rl_to_float32_neon, rl_hcompress_boxes_portable);
+engines!(bl_rice_cells_neon, bl_to_float32_neon, bl_hcompress_boxes_portable);
 
 /// For fewer cells than this in one call, the scalar kernel is faster than those that decode many cells at once.
 const FEW_CELLS: usize = 3;
@@ -147,7 +147,7 @@ impl Default for Kernels {
         let choose = |name, rice_cells, to_float32, hcompress_boxes| Kernels {
             name,
             rice_cells,
-            few_cells: rl_rice_cells_scalar,
+            few_cells: bl_rice_cells_scalar,
             to_float32,
             hcompress_boxes,
         };
@@ -172,28 +172,28 @@ impl Default for Kernels {
             if has_avx2 && has_avx512 {
                 return choose(
                     c"avx512",
-                    rl_rice_cells_avx512,
-                    rl_to_float32_avx512,
-                    rl_hcompress_boxes_avx512,
+                    bl_rice_cells_avx512,
+                    bl_to_float32_avx512,
+                    bl_hcompress_boxes_avx512,
                 );
             }
             if has_avx2 {
-                return choose(c"avx2", rl_rice_cells_avx2, rl_to_float32_avx2, rl_hcompress_boxes_avx2);
+                return choose(c"avx2", bl_rice_cells_avx2, bl_to_float32_avx2, bl_hcompress_boxes_avx2);
             }
         }
         #[cfg(target_arch = "aarch64")]
         return choose(
             c"neon",
-            rl_rice_cells_neon,
-            rl_to_float32_neon,
-            rl_hcompress_boxes_portable,
+            bl_rice_cells_neon,
+            bl_to_float32_neon,
+            bl_hcompress_boxes_portable,
         );
         #[allow(unreachable_code)]
         choose(
             c"scalar",
-            rl_rice_cells_scalar,
-            rl_to_float32_scalar,
-            rl_hcompress_boxes_scalar,
+            bl_rice_cells_scalar,
+            bl_to_float32_scalar,
+            bl_hcompress_boxes_scalar,
         )
     }
 }
@@ -298,7 +298,7 @@ impl Kernels {
         };
         let is_large = shape.0 > TILE_ROWS || shape.0.saturating_mul(shape.1) > TILE_PIXELS;
         let kernel = if is_large {
-            rl_hcompress_boxes_scalar
+            bl_hcompress_boxes_scalar
         } else {
             self.hcompress_boxes
         };
@@ -365,7 +365,7 @@ pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
 /// # Safety
 /// The arguments follow `include/bolide.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_rice_cells_scalar(
+pub unsafe extern "C" fn bl_rice_cells_scalar(
     cells: *const Cell<'_>,
     n_cells: i64,
     bytepix: c_int,
@@ -392,7 +392,7 @@ pub unsafe extern "C" fn rl_rice_cells_scalar(
 /// # Safety
 /// The arguments follow `include/bolide.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_to_float32_scalar(
+pub unsafe extern "C" fn bl_to_float32_scalar(
     stored: *const i32,
     n: i64,
     how: *const RawScaling,
@@ -440,7 +440,7 @@ pub unsafe extern "C" fn rl_to_float32_scalar(
 /// # Safety
 /// The arguments follow `include/bolide.h`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_hcompress_boxes_scalar(
+pub unsafe extern "C" fn bl_hcompress_boxes_scalar(
     boxes: *const RawBox,
     n_boxes: i64,
     flags: c_int,

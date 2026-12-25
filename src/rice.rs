@@ -28,7 +28,7 @@ impl Rice {
     }
 }
 
-/// `rl_state`: a point between two pixels of a compressed tile, from which decoding can start.
+/// `bl_state`: a point between two pixels of a compressed tile, from which decoding can start.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {

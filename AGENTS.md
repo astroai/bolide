@@ -14,8 +14,8 @@ You need Linux, Python 3.11 or later, Rust 1.88 or later, GCC and bubblewrap. In
 
     python3 -m venv .venv && . .venv/bin/activate
     pip install -e '.[gate]' pytest ruff
-    bolide corpus fetch     # 470 MB of real images, which every verdict needs
-    bolide machine          # once, in some seconds. Without it, a verdict does not say how far the limit is
+    bolide corpus fetch       # 470 MB of real images, which every verdict needs
+    bolide machine            # once, in some seconds. Without it, a verdict does not say how far the limit is
 
 After a change in `src/`, or in an engine that `build.rs` lists, run the second line again. The gate judges the core
 that it installed, and not what `cargo build` leaves in `target/`.

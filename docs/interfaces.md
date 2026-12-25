@@ -1,7 +1,7 @@
 # How the parts fit
 
 ```
-include/bolide.h         the kernel contract
+include/bolide.h           the kernel contract
 src/                       the Rust core: tile tables, codecs, cell index, planner, C API
 src/encode/                the other direction: from pixels to the compressed tiles of CFITSIO
 compat/                    the library under torchfits 2.0: files, headers, tables and images, with CFITSIO's functions
@@ -72,7 +72,7 @@ memory that they take is free only until the first `open`.
 import bolide
 
 image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None,
-                      framework="torch")                        # a name, a file that is open, or the bytes of one
+                    framework="torch")                          # a name, a file that is open, or the bytes of one
 image.shape, image.tile                                         # one number per axis, the fastest axis last
 image.dtype, image.stored                                       # the types of the values and of the stored numbers
 image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=1)  # a box, or n boxes for n starts
@@ -81,9 +81,9 @@ image.explain(corners, height, width)                           # dict: bytes, r
 image.build_index(threads=1)                                    # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back
 image.use(operation, path, symbol)                              # take a function of another library as the kernel
-bolide.core.built_in_kernels()                                # "avx512", "avx2", "neon" or "scalar"
+bolide.core.built_in_kernels()                                  # "avx512", "avx2", "neon" or "scalar"
 
-from bolide import probes                                     # every generator yields (label, batch)
+from bolide import probes                                       # every generator yields (label, batch)
 probes.rice_cells(rng, n)                                       # CellBatch: survey cells and synthetic ones
 probes.hcompress_boxes(rng, n)                                  # BoxBatch: survey masks and synthetic tiles
 probes.to_float32(rng, n)                                       # ScaleBatch
@@ -116,7 +116,7 @@ this memory: from `torch.empty` and `numpy.empty`, and for any other library fro
 library then takes over with DLPack. It also finds the memory of tensors that come as `corners`, `out` or `path`. It
 imports none of these libraries, and `framework` names the only one that is needed. The gate works with NumPy.
 
-**Other libraries** call [`bolide_core.h`](../include/bolide_core.h), where one function, `rl_read`, does all of it:
+**Other libraries** call [`bolide_core.h`](../include/bolide_core.h), where one function, `bl_read`, does all of it:
 any type, any boxes, values or stored numbers. They can open an image from a descriptor or from memory, and say where
 its header is. A library with threads of its own reads parts of an image with one thread each. A request that starts
 threads has to wait for all of them, and on a busy machine that can take some milliseconds. For everything but reading

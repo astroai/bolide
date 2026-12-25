@@ -88,7 +88,7 @@ static void answer(int32_t status, bool untouched, const guarded *a, const guard
     need(fflush(stdout) == 0, "cannot write");
 }
 
-static void run_rice_cells(rl_rice_cells kernel, int layout) {
+static void run_rice_cells(bl_rice_cells kernel, int layout) {
     struct {
         int32_t bytepix, block, n_px, n_streams;
         int64_t n_cells;
@@ -99,32 +99,32 @@ static void run_rice_cells(rl_rice_cells kernel, int layout) {
         uint32_t *lengths = calloc(n_streams, sizeof *lengths);
         need(streams && lengths && read_all(lengths, n_streams * sizeof *lengths), "streams");
         for (size_t i = 0; i < n_streams; i++) {
-            streams[i] = place(lengths[i] + RL_PADDING, 1, layout);
+            streams[i] = place(lengths[i] + BL_PADDING, 1, layout);
             need(lengths[i] == 0 || read_all(streams[i].at, lengths[i]), "stream");
             /* padding that differs between the layouts and the streams, and is sometimes all zeros or all ones */
             const uint8_t kind = (uint8_t)((i + (size_t)layout) % 3);
-            for (size_t k = 0; k < RL_PADDING; k++)
+            for (size_t k = 0; k < BL_PADDING; k++)
                 streams[i].at[lengths[i] + k] = kind == 0 ? 0 : kind == 1 ? 0xff : (uint8_t)(37 * (i + k) + 11);
             close_rest(&streams[i], true);
         }
 
-        guarded cells = place(n_cells * sizeof(rl_cell), _Alignof(rl_cell), layout);
+        guarded cells = place(n_cells * sizeof(bl_cell), _Alignof(bl_cell), layout);
         for (size_t i = 0; i < n_cells; i++) {
             struct {
                 int32_t stream;
-                rl_state from;
+                bl_state from;
             } cell;
             need(read_all(&cell, sizeof cell) && cell.stream < call.n_streams, "cell");
-            ((rl_cell *)cells.at)[i] = (rl_cell){streams[cell.stream].at, lengths[cell.stream], cell.from};
+            ((bl_cell *)cells.at)[i] = (bl_cell){streams[cell.stream].at, lengths[cell.stream], cell.from};
         }
         close_rest(&cells, true);
         guarded out = place(n_cells * (size_t)call.n_px * sizeof(int32_t), 64, layout);
-        guarded to = place(n_cells * sizeof(rl_state), _Alignof(rl_state), layout);
+        guarded to = place(n_cells * sizeof(bl_state), _Alignof(bl_state), layout);
         close_rest(&out, false);
         close_rest(&to, false);
 
-        const int32_t status = kernel((const rl_cell *)cells.at, call.n_cells, call.bytepix, call.block, call.n_px,
-                                      (int32_t *)out.at, (rl_state *)to.at);
+        const int32_t status = kernel((const bl_cell *)cells.at, call.n_cells, call.bytepix, call.block, call.n_px,
+                                      (int32_t *)out.at, (bl_state *)to.at);
         const bool out_intact = intact(&out), to_intact = intact(&to);
         answer(status, out_intact && to_intact, &to, &out);
         for (size_t i = 0; i < n_streams; i++)
@@ -137,7 +137,7 @@ static void run_rice_cells(rl_rice_cells kernel, int layout) {
     }
 }
 
-static void run_to_float32(rl_to_float32 kernel, int layout) {
+static void run_to_float32(bl_to_float32 kernel, int layout) {
     struct {
         double scale, zero;
         int64_t n;
@@ -152,7 +152,7 @@ static void run_to_float32(rl_to_float32 kernel, int layout) {
         close_rest(&dither, true);
         guarded out = place(size, sizeof(float), layout);
         close_rest(&out, false);
-        const rl_scaling how = {call.scale, call.zero, call.dithered ? (const float *)dither.at : NULL, call.blank,
+        const bl_scaling how = {call.scale, call.zero, call.dithered ? (const float *)dither.at : NULL, call.blank,
                                 call.flags};
         const int32_t status = kernel((const int32_t *)in.at, call.n, &how, (float *)out.at);
         answer(status, intact(&out), NULL, &out);
@@ -170,8 +170,8 @@ int main(int argc, char **argv) {
     need(symbol != NULL, "no such symbol");
     const int layout = atoi(argv[3]);
     if (strcmp(argv[2], "rice_cells") == 0)
-        run_rice_cells((rl_rice_cells)symbol, layout);
+        run_rice_cells((bl_rice_cells)symbol, layout);
     else
-        run_to_float32((rl_to_float32)symbol, layout);
+        run_to_float32((bl_to_float32)symbol, layout);
     return 0;
 }

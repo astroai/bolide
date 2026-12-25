@@ -702,7 +702,7 @@ static int set_up(workshop *w, int rows, int cols) {
 }
 
 // The blocks of every level that a box needs, level 0 first. Smoothing looks one block further on each side.
-static void plan(const rl_box *b, int levels, int margin, area *blocks) {
+static void plan(const bl_box *b, int levels, int margin, area *blocks) {
     area a = {b->y / 2, (b->y + b->height - 1) / 2, b->x / 2, (b->x + b->width - 1) / 2};
     for (int k = 0; k < levels; k++) {
         const int h = shrink(b->rows, k + 1), w = shrink(b->cols, k + 1);
@@ -715,19 +715,19 @@ static void plan(const rl_box *b, int levels, int margin, area *blocks) {
 }
 
 // Decodes one box. Returns -1 if its stream is damaged.
-static int box(const rl_box *b, int32_t flags, workshop *w) {
+static int box(const bl_box *b, int32_t flags, workshop *w) {
     const uint8_t *src = b->src;
     const u64 len = b->len;
-    if (b->rows < 2 || b->cols < 2 || b->rows > RL_TILE_ROWS || (int64_t)b->rows * b->cols > RL_TILE_PIXELS)
+    if (b->rows < 2 || b->cols < 2 || b->rows > BL_TILE_ROWS || (int64_t)b->rows * b->cols > BL_TILE_PIXELS)
         return -1;
     if (len <= HEADER || src[0] != 0xdd || src[1] != 0x99)
         return -1;
     if (be32(src + 2) != (uint32_t)b->rows || be32(src + 6) != (uint32_t)b->cols)
         return -1;
     const int levels = halvings(max(b->rows, b->cols)), most = max(max(src[22], src[23]), src[24]);
-    const int64_t scale = max((int32_t)be32(src + 10), 1), limit = flags & RL_SMOOTH ? scale / 2 : 0;
+    const int64_t scale = max((int32_t)be32(src + 10), 1), limit = flags & BL_SMOOTH ? scale / 2 : 0;
     const int64_t sum = (int64_t)be64(src + 14);
-    int wide = (flags & RL_WIDE) != 0;
+    int wide = (flags & BL_WIDE) != 0;
     if (most > (wide ? 63 : 31))
         return -1;
     // Most tiles do not need the 64 bits. Without smoothing no number gets larger than the largest sum, plus three of
@@ -784,7 +784,7 @@ static int box(const rl_box *b, int32_t flags, workshop *w) {
     return 0;
 }
 
-int32_t hcompress_boxes(const rl_box *boxes, int64_t n_boxes, int32_t flags, uint8_t *is_damaged) {
+int32_t hcompress_boxes(const bl_box *boxes, int64_t n_boxes, int32_t flags, uint8_t *is_damaged) {
     workshop w = {0};
     int32_t status = 0;
     for (int64_t i = 0; i < n_boxes; i++) {

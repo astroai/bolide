@@ -47,7 +47,7 @@ static int32_t wrap(uint32_t value, int32_t bytepix) {
 }
 
 /* Returns whether the stream was long enough. */
-static bool decode(const rl_cell *cell, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out, rl_state *to) {
+static bool decode(const bl_cell *cell, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out, bl_state *to) {
     const uint32_t field_bits = bytepix == 1 ? 3 : bytepix == 2 ? 4 : 5;
     const uint32_t raw = bytepix == 1 ? 7 : bytepix == 2 ? 15 : 26;
     reader r = {cell->src, cell->from.bit, 8 * (uint64_t)cell->len};
@@ -64,12 +64,12 @@ static bool decode(const rl_cell *cell, int32_t bytepix, int32_t block, int32_t 
         last = wrap((uint32_t)last + difference, bytepix);
         out[i] = last;
     }
-    *to = (rl_state){(uint32_t)r.at, last};
+    *to = (bl_state){(uint32_t)r.at, last};
     return r.at <= r.end;
 }
 
-int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                   rl_state *to) {
+int32_t rice_cells(const bl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                   bl_state *to) {
     int32_t status = 0;
     for (int64_t i = 0; i < n_cells; i++)
         if (!decode(&cells[i], bytepix, block, n_px, out + i * n_px, &to[i]))

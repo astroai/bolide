@@ -27,7 +27,7 @@ INLINE void convert_8(const int32_t *in, const float *dither, const scaling *how
     const __m256i stored = _mm256_loadu_si256((const __m256i *)in);
     const __m128 low = scale_4(in, dither, how), high = scale_4(in + 4, dither ? dither + 4 : NULL, how);
     const __m256i zero =
-        _mm256_and_si256(_mm256_cmpeq_epi32(stored, _mm256_set1_epi32(RL_ZERO_CODE)), how->has_exact_zero);
+        _mm256_and_si256(_mm256_cmpeq_epi32(stored, _mm256_set1_epi32(BL_ZERO_CODE)), how->has_exact_zero);
     const __m256i missing = _mm256_and_si256(_mm256_cmpeq_epi32(stored, how->blank), how->has_blank);
     __m256 value = _mm256_insertf128_ps(_mm256_castps128_ps256(low), high, 1);
     value = _mm256_andnot_ps(_mm256_castsi256_ps(zero), value);
@@ -51,13 +51,13 @@ INLINE void convert(const int32_t *in, const float *dither, int64_t n, const sca
     }
 }
 
-int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *out) {
+int32_t to_float32(const int32_t *in, int64_t n, const bl_scaling *how, float *out) {
     const scaling s = {
         .scale = _mm256_set1_pd(how->scale),
         .zero = _mm256_set1_pd(how->zero),
         .blank = _mm256_set1_epi32(how->blank),
-        .has_blank = _mm256_set1_epi32(how->flags & RL_HAS_BLANK ? -1 : 0),
-        .has_exact_zero = _mm256_set1_epi32(how->flags & RL_EXACT_ZERO ? -1 : 0),
+        .has_blank = _mm256_set1_epi32(how->flags & BL_HAS_BLANK ? -1 : 0),
+        .has_exact_zero = _mm256_set1_epi32(how->flags & BL_EXACT_ZERO ? -1 : 0),
     };
     if (how->dither)
         convert(in, how->dither, n, &s, out);

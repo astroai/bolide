@@ -71,7 +71,7 @@ static uint32_t next_code(reader *r, uint32_t low_bits) {
     return zeros << low_bits | next_number(r, low_bits);
 }
 
-static void decode_slowly(const rl_cell *cell, layout is, int32_t block, int32_t n_px, int32_t *out, rl_state *to) {
+static void decode_slowly(const bl_cell *cell, layout is, int32_t block, int32_t n_px, int32_t *out, bl_state *to) {
     reader r = {cell->src, cell->from.bit, 8 * (uint64_t)cell->len};
     uint32_t last = (uint32_t)cell->from.last, field = 0;
     for (int32_t i = 0; i < n_px; i++) {
@@ -81,7 +81,7 @@ static void decode_slowly(const rl_cell *cell, layout is, int32_t block, int32_t
         last += (folded >> 1) ^ (0 - (folded & 1));
         out[i] = wrap(last, is.bytepix);
     }
-    *to = (rl_state){(uint32_t)r.at, wrap(last, is.bytepix)};
+    *to = (bl_state){(uint32_t)r.at, wrap(last, is.bytepix)};
 }
 
 /* ---- groups of codes -------------------------------------------------------------------------------------------- */
@@ -163,7 +163,7 @@ INLINE int32_t unfold(int32_t last, uint32_t offset, int bytepix, int32_t n, int
 }
 
 /* Returns whether the stream was long enough. */
-INLINE bool decode(const rl_cell *cell, int bytepix, int32_t block, int32_t n_px, int32_t *out, rl_state *to) {
+INLINE bool decode(const bl_cell *cell, int bytepix, int32_t block, int32_t n_px, int32_t *out, bl_state *to) {
     const layout is = layout_of(bytepix);
     window w = start(cell->src, cell->len, cell->from.bit);
     int32_t last = wrap((uint32_t)cell->from.last, bytepix);
@@ -194,12 +194,12 @@ INLINE bool decode(const rl_cell *cell, int bytepix, int32_t block, int32_t n_px
         }
         last = unfold(last, field == is.raw ? 0 : 1u << (field - 1), bytepix, n, out + at);
     }
-    *to = (rl_state){(uint32_t)position(&w), last};
+    *to = (bl_state){(uint32_t)position(&w), last};
     return position(&w) <= 8 * w.len;
 }
 
-int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                   rl_state *to) {
+int32_t rice_cells(const bl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                   bl_state *to) {
     int32_t status = 0;
     for (int64_t i = 0; i < n_cells; i++) {
         int32_t *row = out + i * n_px;

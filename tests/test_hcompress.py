@@ -58,7 +58,7 @@ def reference(tmp_path_factory):
 def decode(request, tmp_path_factory):
     if request.param in ENGINES:
         return kernel(ROOT / f"engines/{request.param}.toml", tmp_path_factory.mktemp("engine"))
-    return caller(library().rl_hcompress_boxes_scalar)
+    return caller(library().bl_hcompress_boxes_scalar)
 
 
 def expected(batch):

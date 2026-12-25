@@ -28,7 +28,7 @@ INLINE void convert_4(const int32_t *in, const float *dither, const scaling *how
     const int32x4_t stored = vld1q_s32(in);
     const float64x2_t low = scale_2(in, dither, how), high = scale_2(in + 2, dither ? dither + 2 : NULL, how);
     float32x4_t value = vcvt_high_f32_f64(vcvt_f32_f64(low), high);
-    const uint32x4_t zero = vandq_u32(vceqq_s32(stored, vdupq_n_s32(RL_ZERO_CODE)), how->has_exact_zero);
+    const uint32x4_t zero = vandq_u32(vceqq_s32(stored, vdupq_n_s32(BL_ZERO_CODE)), how->has_exact_zero);
     const uint32x4_t missing = vandq_u32(vceqq_s32(stored, how->blank), how->has_blank);
     value = vbslq_f32(zero, vdupq_n_f32(0), value);
     value = vbslq_f32(missing, vdupq_n_f32(NAN), value);
@@ -51,13 +51,13 @@ INLINE void convert(const int32_t *in, const float *dither, int64_t n, const sca
     }
 }
 
-int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *out) {
+int32_t to_float32(const int32_t *in, int64_t n, const bl_scaling *how, float *out) {
     const scaling s = {
         .scale = vdupq_n_f64(how->scale),
         .zero = vdupq_n_f64(how->zero),
         .blank = vdupq_n_s32(how->blank),
-        .has_blank = vdupq_n_u32(how->flags & RL_HAS_BLANK ? ~0u : 0),
-        .has_exact_zero = vdupq_n_u32(how->flags & RL_EXACT_ZERO ? ~0u : 0),
+        .has_blank = vdupq_n_u32(how->flags & BL_HAS_BLANK ? ~0u : 0),
+        .has_exact_zero = vdupq_n_u32(how->flags & BL_EXACT_ZERO ? ~0u : 0),
     };
     if (how->dither)
         convert(in, how->dither, n, &s, out);

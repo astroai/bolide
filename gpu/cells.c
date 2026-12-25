@@ -18,11 +18,11 @@ typedef struct {
     const uint8_t *data;                   /* the streams, aligned to 4 bytes, with GPU_GUARD bytes after them */
     const uint64_t *offset;                /* per tile: where its stream starts */
     const uint32_t *length;                /* per tile: the bytes of its stream */
-    const rl_state *states;                /* per tile: one state every INDEX_PX pixels, and the one at its end */
+    const bl_state *states;                /* per tile: one state every INDEX_PX pixels, and the one at its end */
     const double *scale, *zero;            /* per tile */
     int64_t width, height, tile_w, tile_h; /* tiles fill the image exactly */
     int32_t bytepix, blank;
-    int32_t flags;   /* RL_HAS_BLANK, RL_EXACT_ZERO, GPU_DITHER */
+    int32_t flags;   /* BL_HAS_BLANK, BL_EXACT_ZERO, GPU_DITHER */
     int32_t dither0; /* the keyword ZDITHER0, for the first tile of this part */
     int32_t cell_px; /* a multiple of INDEX_PX */
 } image;
@@ -73,7 +73,7 @@ static inline uint64_t load(const uint8_t *p) {
     return __builtin_bswap64(x);
 }
 /* The next 57 bits or more, at the top. Zeros follow after the end of the stream. */
-static inline uint64_t bits_at(const rl_cell *c, uint64_t bit) {
+static inline uint64_t bits_at(const bl_cell *c, uint64_t bit) {
     const uint64_t end = 8 * (uint64_t)c->len;
     if (bit >= end)
         return 0;
@@ -94,7 +94,7 @@ static inline int raw_field(int bytepix) {
 }
 
 /* Any code of a block that has codes, however long it is. */
-static uint32_t any_code(const rl_cell *c, uint64_t *bit, int low_bits, int bytepix) {
+static uint32_t any_code(const bl_cell *c, uint64_t *bit, int low_bits, int bytepix) {
     if (low_bits == raw_field(bytepix)) {
         const uint32_t x = (uint32_t)(bits_at(c, *bit) >> (64 - 8 * bytepix));
         *bit += 8 * (uint32_t)bytepix;
@@ -110,9 +110,9 @@ static uint32_t any_code(const rl_cell *c, uint64_t *bit, int low_bits, int byte
     return (uint32_t)zeros << low_bits | low;
 }
 
-static inline __attribute__((always_inline)) void one_by_one(const rl_cell *cells, int64_t n_cells, int bytepix,
-                                                             int32_t block, int32_t n_px, int32_t *out, rl_state *to) {
-    for (const rl_cell *c = cells; c < cells + n_cells; c++, out += n_px, to++) {
+static inline __attribute__((always_inline)) void one_by_one(const bl_cell *cells, int64_t n_cells, int bytepix,
+                                                             int32_t block, int32_t n_px, int32_t *out, bl_state *to) {
+    for (const bl_cell *c = cells; c < cells + n_cells; c++, out += n_px, to++) {
         uint64_t bit = c->from.bit;
         uint32_t last = (uint32_t)c->from.last;
         for (int32_t k = 0; k < n_px;) {
@@ -142,11 +142,11 @@ static inline __attribute__((always_inline)) void one_by_one(const rl_cell *cell
                     out[k++] = wrapped(last += unfolded(any_code(c, &bit, low_bits, bytepix)), bytepix);
             }
         }
-        *to = (rl_state){(uint32_t)bit, wrapped(last, bytepix)};
+        *to = (bl_state){(uint32_t)bit, wrapped(last, bytepix)};
     }
 }
-static void scalar(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                   rl_state *to) {
+static void scalar(const bl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                   bl_state *to) {
     if (bytepix == 4)
         one_by_one(cells, n_cells, 4, block, n_px, out, to);
     else if (bytepix == 2)
@@ -179,7 +179,7 @@ static inline void refill(lanes *s) {
     s->count = _mm512_or_si512(s->count, _mm512_set1_epi64(56));
 }
 /* The state of eight lanes as numbers, and back. */
-static void get(const lanes *s, const rl_cell *c, uint64_t bit[8], uint64_t last[8]) {
+static void get(const lanes *s, const bl_cell *c, uint64_t bit[8], uint64_t last[8]) {
     uint64_t next[8], count[8];
     _mm512_storeu_si512(next, s->next);
     _mm512_storeu_si512(count, s->count);
@@ -187,7 +187,7 @@ static void get(const lanes *s, const rl_cell *c, uint64_t bit[8], uint64_t last
     for (int j = 0; j < 8; j++)
         bit[j] = 8 * (next[j] - (uint64_t)(uintptr_t)c[j].src) - count[j];
 }
-static void set(lanes *s, const rl_cell *c, const uint64_t bit[8], const uint64_t last[8]) {
+static void set(lanes *s, const bl_cell *c, const uint64_t bit[8], const uint64_t last[8]) {
     uint64_t start[8], end[8], used[8];
     for (int j = 0; j < 8; j++) {
         end[j] = (uint64_t)(uintptr_t)c[j].src + c[j].len;
@@ -222,7 +222,7 @@ static inline void turn(const __m256i r[8], int32_t *const out[8], int at) {
 
 /* All lanes do the same steps, because their block headers fall on the same pixel. A constant block counts as codes
  * without bits, and a raw block as codes that have only low bits. */
-static void lockstep(const rl_cell c[LANES], int bytepix, int n_blocks, int32_t *const out[LANES], rl_state *to) {
+static void lockstep(const bl_cell c[LANES], int bytepix, int n_blocks, int32_t *const out[LANES], bl_state *to) {
     const __m512i one = _mm512_set1_epi64(1), none = _mm512_setzero_si512();
     const int field = field_bits(bytepix), raw = raw_field(bytepix);
     lanes s[VECTORS];
@@ -305,7 +305,7 @@ static void lockstep(const rl_cell c[LANES], int bytepix, int n_blocks, int32_t 
     for (int v = 0; v < VECTORS; v++) {
         get(s + v, c + 8 * v, bit, last);
         for (int j = 0; j < 8; j++)
-            to[8 * v + j] = (rl_state){(uint32_t)bit[j], wrapped((uint32_t)last[j], bytepix)};
+            to[8 * v + j] = (bl_state){(uint32_t)bit[j], wrapped((uint32_t)last[j], bytepix)};
     }
 }
 
@@ -315,11 +315,11 @@ static void lockstep(const rl_cell c[LANES], int bytepix, int n_blocks, int32_t 
 
 /* Decodes all tiles, one after the other, and writes down the states on the way. Returns the number of damaged tiles.
  */
-int64_t index_image(const image *g, rl_state *states, int32_t *pixels) {
+int64_t index_image(const image *g, bl_state *states, int32_t *pixels) {
     const int64_t n_tiles = g->width / g->tile_w * (g->height / g->tile_h);
     int64_t n_bad = 0;
     for (int64_t t = 0; t < n_tiles; t++) {
-        rl_cell c = {g->data + g->offset[t], g->length[t], {8 * (uint32_t)g->bytepix, 0}};
+        bl_cell c = {g->data + g->offset[t], g->length[t], {8 * (uint32_t)g->bytepix, 0}};
         c.from.last = wrapped((uint32_t)(load(c.src) >> (64 - 8 * g->bytepix)), g->bytepix);
         *states++ = c.from;
         for (int64_t left = tile_px(g); left > 0; left -= INDEX_PX) {
@@ -338,8 +338,8 @@ int64_t index_image(const image *g, rl_state *states, int32_t *pixels) {
 /* Adds one cell of a tile to the table. */
 static void add_cell(const image *g, int64_t tile, int64_t cell, tables *t) {
     const int64_t step = g->cell_px / INDEX_PX, n_states = states_per_tile(g);
-    const rl_state *s = g->states + tile * n_states;
-    const rl_state from = s[cell * step], to = s[smaller((cell + 1) * step, n_states - 1)];
+    const bl_state *s = g->states + tile * n_states;
+    const bl_state from = s[cell * step], to = s[smaller((cell + 1) * step, n_states - 1)];
     const uint64_t bit = 8 * g->offset[tile] + from.bit;
     t->cells[t->n_cells] = (gpu_cell){
         .word = (uint32_t)(bit / 32),
@@ -426,18 +426,18 @@ int32_t plan(const image *g, const int64_t *yx, int64_t n, int64_t h, int64_t w,
 /* ---- the CPU route ----------------------------------------------------------------------------------------------- */
 
 /* One cell of the table as the contract describes it. */
-static rl_cell as_cell(const image *g, const gpu_cell *c) {
-    return (rl_cell){g->data + 4 * (uint64_t)c->word, (c->bit + c->n_bits + 7) / 8, {c->bit, c->last}};
+static bl_cell as_cell(const image *g, const gpu_cell *c) {
+    return (bl_cell){g->data + 4 * (uint64_t)c->word, (c->bit + c->n_bits + 7) / 8, {c->bit, c->last}};
 }
-static int is_bad(const gpu_cell *c, rl_state end) {
+static int is_bad(const gpu_cell *c, bl_state end) {
     return end.bit != c->bit + c->n_bits || end.last != c->end;
 }
 
 static int64_t decode_each(const image *g, const gpu_cell *const *cells, int n, int32_t *pixels) {
     int64_t n_bad = 0;
     for (int i = 0; i < n; i++) {
-        const rl_cell c = as_cell(g, cells[i]);
-        rl_state end;
+        const bl_cell c = as_cell(g, cells[i]);
+        bl_state end;
         scalar(&c, 1, g->bytepix, BLOCK, (int32_t)cells[i]->n_px, pixels + cells[i]->out, &end);
         n_bad += is_bad(cells[i], end);
     }
@@ -449,9 +449,9 @@ static int64_t decode_full(const image *g, const gpu_cell *const *cells, int n, 
 #ifdef __AVX512BW__
     static _Thread_local int32_t nowhere[1024];
     if (n >= LANES / 4 && g->bytepix > 1) { /* fewer cells are faster one by one */
-        rl_cell c[LANES];
+        bl_cell c[LANES];
         int32_t *out[LANES];
-        rl_state end[LANES];
+        bl_state end[LANES];
         int64_t n_bad = 0;
         for (int i = 0; i < LANES; i++) { /* lanes without a cell do the last one again */
             c[i] = i < n ? as_cell(g, cells[i]) : c[n - 1];
@@ -496,10 +496,10 @@ static void convert(const int32_t *restrict in, const gpu_run *run, const float 
     else
         for (int32_t i = 0; i < n; i++)
             out[i] = (float)((double)in[i] * scale + zero);
-    if (run->flags & RL_EXACT_ZERO)
+    if (run->flags & BL_EXACT_ZERO)
         for (int32_t i = 0; i < n; i++)
-            out[i] = in[i] == RL_ZERO_CODE ? 0 : out[i];
-    if (run->flags & RL_HAS_BLANK)
+            out[i] = in[i] == BL_ZERO_CODE ? 0 : out[i];
+    if (run->flags & BL_HAS_BLANK)
         for (int32_t i = 0; i < n; i++)
             out[i] = in[i] == blank ? NAN : out[i];
 }

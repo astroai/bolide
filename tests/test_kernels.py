@@ -12,9 +12,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "python"), str(ROOT / "tests")]
 
+from bolide.batches import same_bits
 from kernels import cases, surveys
 from kernels.engines import Crash, Engine
-from bolide.batches import same_bits
 
 RICE = sorted(p.parent for p in ROOT.glob("engines/rice_cells/*/engine.toml"))
 SCALE = sorted(p.parent for p in ROOT.glob("engines/to_float32/*/engine.toml"))

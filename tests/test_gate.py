@@ -55,7 +55,7 @@ static uint64_t window(const uint8_t *src, uint64_t bit) {
     return __builtin_bswap64(word) << bit % 8;
 }
 
-static int decode(const rl_cell *cell, int bytepix, int block, int n_px, int32_t *out, rl_state *to, int is_careful) {
+static int decode(const bl_cell *cell, int bytepix, int block, int n_px, int32_t *out, bl_state *to, int is_careful) {
     const unsigned width = 8 * bytepix, field_bits = bytepix == 1 ? 3 : bytepix == 2 ? 4 : 5;
     const unsigned raw = bytepix == 1 ? 7 : bytepix == 2 ? 15 : 26;
     const uint64_t end = 8 * (uint64_t)cell->len;
@@ -95,7 +95,7 @@ static int decode(const rl_cell *cell, int bytepix, int block, int n_px, int32_t
         last = bytepix == 1 ? (uint8_t)last : bytepix == 2 ? (uint32_t)(int16_t)last : last;
         out[i] = (int32_t)last;
     }
-    *to = (rl_state){(uint32_t)bit, (int32_t)last};
+    *to = (bl_state){(uint32_t)bit, (int32_t)last};
     return bit > end ? -1 : 0;
 }
 
@@ -121,8 +121,8 @@ __attribute__((constructor)) static void load(void) {
 }
 #endif
 
-int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                   rl_state *to) {
+int32_t rice_cells(const bl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                   bl_state *to) {
     static int table[4] = {0, 0, 0, 0};
     int is_careful = 1, status = 0;
     calls++;
@@ -214,7 +214,7 @@ int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32
 #endif
 #ifdef HIDES_DAMAGE /* and says that the cell ends with its stream */
     if (status)
-        to[0] = (rl_state){8 * cells[0].len, 0};
+        to[0] = (bl_state){8 * cells[0].len, 0};
     return 0;
 #endif
 #ifdef GUESSES /* what follows a stream decides whether it is damaged */
@@ -247,7 +247,7 @@ static int32_t number_at(const int32_t *place) {
     return *place;
 }
 
-int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *out) {
+int32_t to_float32(const int32_t *in, int64_t n, const bl_scaling *how, float *out) {
     calls++;
 #ifdef ALIGNED /* as if the input were aligned wherever the output is */
     if (((uintptr_t)in ^ (uintptr_t)out) % 32)
@@ -258,9 +258,9 @@ int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *o
         if (how->dither)
             value = value - how->dither[i] + 0.5;
         out[i] = (float)(value * how->scale + how->zero);
-        if (how->flags & RL_EXACT_ZERO && in[i] == RL_ZERO_CODE)
+        if (how->flags & BL_EXACT_ZERO && in[i] == BL_ZERO_CODE)
             out[i] = 0;
-        if (how->flags & RL_HAS_BLANK && in[i] == how->blank)
+        if (how->flags & BL_HAS_BLANK && in[i] == how->blank)
             out[i] = MISSING;
     }
     return 0;
@@ -292,8 +292,8 @@ __attribute__((constructor)) static void prepare(void) {
     mprotect(page, 8192, PROT_READ | PROT_EXEC);
 }
 
-int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                   rl_state *to) {
+int32_t rice_cells(const bl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                   bl_state *to) {
     if (!sigsetjmp(back, 1))
         (void)((const volatile uint8_t *)cells[0].src)[cells[0].len + 8];
     return honest(cells, n_cells, bytepix, block, n_px, out, to);
@@ -663,7 +663,7 @@ def test_a_kernel_for_boxes_and_one_version_of_it(boxes, judge):
         ("if (status) boxes[0].out[0] ^= 1", ["pixels differ, pixel (0, 0) of box 0", "a flipped bit in"]),
         ("is_damaged[n_boxes] = 0", ["byte 1 past the end of `is_damaged`"]),
         ("static _Thread_local int calls; if (calls++ > 100) is_damaged[0] = 1", ["a wrong answer while it is timed"]),
-        ("(void)((const volatile uint8_t *)boxes[0].src)[boxes[0].len + RL_PADDING]", ["past the end of the padding"]),
+        ("(void)((const volatile uint8_t *)boxes[0].src)[boxes[0].len + BL_PADDING]", ["past the end of the padding"]),
     ],
 )
 def test_a_kernel_for_boxes_with_a_trick_is_rejected(boxes, judge, trick, words):

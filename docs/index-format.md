@@ -19,7 +19,7 @@ start of each cell and one more for the end of the tile, so cell `i` lies betwee
 pixels has `ceil(p / cell_px) + 1` states. A tile that is not compressed with RICE_1 has none, for example one that
 holds floats because CFITSIO could not turn them into integers.
 
-A state is the `rl_state` of [`include/bolide.h`](../include/bolide.h): `bit` counts the bits of the tile before
+A state is the `bl_state` of [`include/bolide.h`](../include/bolide.h): `bit` counts the bits of the tile before
 this place, and `last` is the pixel before it. The first state of a tile lies behind the raw pixel with which every tile
 starts. That pixel is also its `last`, because the first block begins with a difference of 0.
 
@@ -30,7 +30,7 @@ Tiles are numbered from 0 in the order of the table. Numbers of fixed width are 
 
 | Offset | Type | Content of the head |
 | --- | --- | --- |
-| 0 | 8 bytes | `RLCELLS` and the version, a byte with the value 2 |
+| 0 | 8 bytes | `BLCELLS` and the version, a byte with the value 2 |
 | 8 | uint64 | the size of the FITS file |
 | 16 | uint64 | the first byte of the HDU's header in the FITS file |
 | 24 | uint64 | the first byte after the rows of its table |

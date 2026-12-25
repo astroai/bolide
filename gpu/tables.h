@@ -39,7 +39,7 @@ typedef struct {
     uint32_t n;       /* its pixels */
     uint32_t dither;  /* the dither value of its first pixel. The others follow */
     int32_t blank;
-    int32_t flags; /* RL_HAS_BLANK, RL_EXACT_ZERO, GPU_DITHER */
+    int32_t flags; /* BL_HAS_BLANK, BL_EXACT_ZERO, GPU_DITHER */
     int32_t unused[2];
 } gpu_run;
 

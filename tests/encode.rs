@@ -4,10 +4,10 @@ mod common;
 
 use std::io::Read;
 
-use common::Random;
 use bolide::encode::{Codec, Column, Dither, MOST_AXES, Pixels, Quantize, Settings, Tile, image, tile};
 use bolide::rice::{Rice, State};
 use bolide::{Error, dither, hcompress, plio, rice};
+use common::Random;
 
 const CODECS: [Codec; 6] = [
     Codec::Rice,

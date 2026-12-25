@@ -314,10 +314,7 @@ fn check(name: &str, status: c_int) {
         let mut text = Text::<81>::new();
         while unsafe { ffgmsg(text.room()) } != 0 {
             let message = CStr::from_bytes_until_nul(&text.0).unwrap();
-            assert!(
-                !message.to_string_lossy().contains("bug in bolide"),
-                "{name} panicked"
-            );
+            assert!(!message.to_string_lossy().contains("bug in bolide"), "{name} panicked");
         }
     }
     assert!((-200..1000).contains(&status), "{name} has the status {status}");
@@ -923,7 +920,11 @@ fn attack(random: &mut Random, seeds: &[Vec<u8>], path: &Path) -> usize {
 fn nothing_breaks_it() {
     const FILE_SIZE: c_int = 1; // RLIMIT_FSIZE
     const MEMORY: c_int = 9; // RLIMIT_AS
-    const NO_LIMIT: u64 = if cfg!(target_os = "macos") { u64::MAX >> 1 } else { u64::MAX };
+    const NO_LIMIT: u64 = if cfg!(target_os = "macos") {
+        u64::MAX >> 1
+    } else {
+        u64::MAX
+    };
     let cases = env::var("BOLIDE_FUZZ").map_or(3_000, |text| text.parse().unwrap());
     let threads = env::var("BOLIDE_THREADS").map_or(1, |text| text.parse().unwrap());
     let from = env::var("BOLIDE_FROM").map_or(0, |text| text.parse().unwrap());

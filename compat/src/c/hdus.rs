@@ -122,12 +122,7 @@ pub unsafe extern "C" fn bolide_ffhdef(handle: *mut Handle, cards: c_int, status
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffiblk(
-    handle: *mut Handle,
-    blocks: c_long,
-    place: c_int,
-    status: &mut c_int,
-) -> c_int {
+pub unsafe extern "C" fn bolide_ffiblk(handle: *mut Handle, blocks: c_long, place: c_int, status: &mut c_int) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| match place {

@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
-use common::{Example, Random, filled, same};
 use bolide::Result;
 use bolide::disk::{Disk, Keep, Reading};
 use bolide::image::{Image, Options};
 use bolide::numbers::Type;
+use common::{Example, Random, filled, same};
 
 /// Counts the bytes in use, and the highest number so far.
 struct Counting;

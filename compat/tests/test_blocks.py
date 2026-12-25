@@ -20,7 +20,7 @@ def cfitsio():
 @pytest.fixture(scope="module")
 def ours():
     library = ctypes.CDLL(OURS)
-    library.rl_error.restype = ctypes.c_char_p
+    library.bl_error.restype = ctypes.c_char_p
     return library
 
 
@@ -60,8 +60,8 @@ def test_rice(cfitsio, ours, size):
         out = ctypes.create_string_buffer(2 * len(data) + 64)
         length = encode(numbers.tobytes(), n, out, len(out), 32)
         expected = out.raw[:length]
-        assert pack(ours, "rl_rice_encode", data, size) == expected
-        assert unpack(ours, "rl_rice_decode", expected, size, n=len(data)) == data
+        assert pack(ours, "bl_rice_encode", data, size) == expected
+        assert unpack(ours, "bl_rice_decode", expected, size, n=len(data)) == data
 
         # Damage: the same numbers, or an error from both. The exception are codes with 26 low bits or more, which no
         # encoder writes, and of which CFITSIO loses some.
@@ -72,7 +72,7 @@ def test_rice(cfitsio, ours, size):
             damaged[rng.integers(0, len(damaged))] ^= rng.integers(1, 256)
         out = np.zeros(n, f"u{size}")
         failed = decode(bytes(damaged), len(damaged), out.ctypes.data_as(ctypes.c_void_p), n, 32)
-        decoded = unpack(ours, "rl_rice_decode", bytes(damaged), size, n=len(data))
+        decoded = unpack(ours, "bl_rice_decode", bytes(damaged), size, n=len(data))
         assert (size == 4 and not is_cut) or decoded == (2 if failed else out.astype(f">u{size}").tobytes())
 
 
@@ -81,10 +81,10 @@ def test_gzip(ours):
     for n in [0, 1, 100, 5000, 70_000, 3_000_000]:
         for most in (1, 40, 256):
             data = rng.integers(0, most, n, "u1").tobytes()
-            packed = pack(ours, "rl_gzip", data)
+            packed = pack(ours, "bl_gzip", data)
             assert gzip.decompress(packed) == data
             for stream in (packed, gzip.compress(data, 9), zlib.compress(data), packed + b"something else"):
-                assert unpack(ours, "rl_gunzip", stream, n=n) == data
+                assert unpack(ours, "bl_gunzip", stream, n=n) == data
 
 
 def test_errors(ours):
@@ -99,10 +99,10 @@ def test_errors(ours):
             (stream[:-6] + b"??????", 200, "no valid"),
             (b"no gzip at all", 200, "no valid"),
         ]:
-            assert unpack(ours, "rl_gunzip", part, n=n) == 2
-            assert text in ours.rl_error().decode()
-    assert pack(ours, "rl_gzip", data, room=20) == 1
-    assert pack(ours, "rl_rice_encode", data, 4, room=20) == 1
-    assert pack(ours, "rl_rice_encode", data, 3) == 1
-    assert pack(ours, "rl_rice_encode", data[:199], 2) == 1
-    assert unpack(ours, "rl_rice_decode", b"", 4, n=0) == 2
+            assert unpack(ours, "bl_gunzip", part, n=n) == 2
+            assert text in ours.bl_error().decode()
+    assert pack(ours, "bl_gzip", data, room=20) == 1
+    assert pack(ours, "bl_rice_encode", data, 4, room=20) == 1
+    assert pack(ours, "bl_rice_encode", data, 3) == 1
+    assert pack(ours, "bl_rice_encode", data[:199], 2) == 1
+    assert unpack(ours, "bl_rice_decode", b"", 4, n=0) == 2

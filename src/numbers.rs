@@ -42,7 +42,7 @@ impl Kind {
     }
 }
 
-/// `rl_type`: the type of a number in memory.
+/// `bl_type`: the type of a number in memory.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {

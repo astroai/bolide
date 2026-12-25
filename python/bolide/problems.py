@@ -110,7 +110,7 @@ def typical_conversions(rng, n, is_dithered):
         value[stored == blank] = np.nan
         if is_dithered:
             value[stored == zero_code] = 0
-        flags = 3 if is_dithered else 1  # RL_HAS_BLANK and RL_EXACT_ZERO
+        flags = 3 if is_dithered else 1  # BL_HAS_BLANK and BL_EXACT_ZERO
         batch = ScaleBatch(stored, scale, zero, dither, blank, flags, value.astype("f4"))
         problems.append((f"pieces of {n:,} pixels{', dithered' if is_dithered else ''}", batch))
     return problems
@@ -214,7 +214,7 @@ def copy_of_boxes(rng, image, problems, place):
     Each tile is a window at a random place of a real cutout, mirrored at random. So a kernel needs the same time as for
     the real image. A call has the boxes of one cutout, whose size nobody can know, and no tile comes in two calls.
     """
-    wide, tile = problems[0][1].flags & 2, problems[0][1].tile.max(axis=0)  # RL_WIDE
+    wide, tile = problems[0][1].flags & 2, problems[0][1].tile.max(axis=0)  # BL_WIDE
     size = np.minimum(rng.integers(48, 97, 2), tile)
     pictures = []
     for _, batch in problems:

@@ -24,7 +24,7 @@ previous pixel.
    `block`, the cell ends its tile, and its last block is short.
 3. **The end state is exact.** `to[i]` holds the bit position just after the last pixel of the cell, and that pixel. The
    caller compares it with the next entry of the index. This is how damage is noticed.
-4. **A kernel reads inside `src[0 .. len + RL_PADDING)` and nowhere else.** The padding can hold any bytes, and they
+4. **A kernel reads inside `src[0 .. len + BL_PADDING)` and nowhere else.** The padding can hold any bytes, and they
    never change an answer. Bits past `len` count as zero.
 5. **A kernel writes `out[0 .. n_cells * n_px)` and `to[0 .. n_cells)` and nowhere else.** `out` is aligned to 64 bytes.
    `src` has no alignment.
@@ -48,14 +48,14 @@ as CFITSIO writes it, and section 10.4.4 of the FITS standard 4.0 describes it. 
 [hcompress.md](hcompress.md) explains the codec and how to decode it fast.
 
 1. **Integers are exact.** Every pixel equals CFITSIO's, for every `scale`, with and without smoothing. The numbers on
-   the way have 64 bits with `RL_WIDE` and 32 without. All arithmetic wraps around in this width, and a pixel is the
+   the way have 64 bits with `BL_WIDE` and 32 without. All arithmetic wraps around in this width, and a pixel is the
    lowest 32 bits of the result. There is one exception to CFITSIO: where numbers overflow and are smoothed, it can give
    other pixels, and this rule decides.
 2. **Damage is reported, and all engines agree on it.** `is_damaged[i]` becomes 1, and the pixels of box i are
    unspecified, when one of these is true:
    - the stream has fewer than 25 bytes, another magic number than `DD 99`, or another shape than `rows` and `cols`,
-   - the tile has fewer than 2 rows or 2 columns, more than `RL_TILE_ROWS` rows or more than `RL_TILE_PIXELS` pixels,
-   - a quarter has more bit planes than numbers have bits for them, which are 31, or 63 with `RL_WIDE`,
+   - the tile has fewer than 2 rows or 2 columns, more than `BL_TILE_ROWS` rows or more than `BL_TILE_PIXELS` pixels,
+   - a quarter has more bit planes than numbers have bits for them, which are 31, or 63 with `BL_WIDE`,
    - a bit plane is neither a tree nor a bitmap, or has a one outside its quarter,
    - the four bits after the last plane are not zero,
    - the stream ends before the last plane or the last sign does,
@@ -63,7 +63,7 @@ as CFITSIO writes it, and section 10.4.4 of the FITS standard 4.0 describes it. 
 
    Otherwise it becomes 0 and the pixels are those of rule 1, also when somebody has changed the stream. The kernel
    returns -1 when any box is damaged, and 0 when none is. It returns in bounded time for all bytes.
-3. **A kernel reads inside `src[0 .. len + RL_PADDING)` and nowhere else.** The padding can hold any bytes, and they
+3. **A kernel reads inside `src[0 .. len + BL_PADDING)` and nowhere else.** The padding can hold any bytes, and they
    never change an answer. Bits past `len` count as zero. `src` has no alignment.
 4. **A kernel writes the pixels of the boxes and `is_damaged[0 .. n_boxes)` and nowhere else**, so not between the rows
    of a box either. `out` is aligned to 4 bytes. Boxes never overlap in memory, and several can come from one stream.
@@ -79,9 +79,9 @@ A kernel. It turns stored integers into physical values.
 1. **Every step is a separate float64 operation**, rounded to nearest, in the order written. The result is rounded to
    float32 once. Multiplication and addition are never fused. On four survey images a fused multiply-add changed 14% of
    all pixels, among them every pixel that is exactly zero in one image.
-2. **Missing pixels become NaN**, when `RL_HAS_BLANK` is set and the stored value equals `blank`. This comes before the
-   next rule, when `blank` is `RL_ZERO_CODE`.
-3. **`RL_EXACT_ZERO`** makes the stored value `RL_ZERO_CODE` exactly 0. This is how SUBTRACTIVE_DITHER_2 keeps zeros.
+2. **Missing pixels become NaN**, when `BL_HAS_BLANK` is set and the stored value equals `blank`. This comes before the
+   next rule, when `blank` is `BL_ZERO_CODE`.
+3. **`BL_EXACT_ZERO`** makes the stored value `BL_ZERO_CODE` exactly 0. This is how SUBTRACTIVE_DITHER_2 keeps zeros.
 4. `in` and `out` never overlap. They and `dither` are aligned to 4 bytes, and each may start at another distance from a
    multiple of 64. `n` can be any number from 0 up.
 5. **Calls are independent, and a kernel is a guest**, as for `rice_cells`.

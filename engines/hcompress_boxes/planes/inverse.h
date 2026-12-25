@@ -159,7 +159,7 @@ static NOINLINE void NAME(split)(const layout *t, const strip *s) {
 }
 
 // From the top of the pyramid down to the box. `sum` is the sum of all pixels, and `pictures` is memory.
-static void NAME(inverse)(const layout *t, const rl_box *b, const area *blocks, int levels, int64_t sum, int64_t scale,
+static void NAME(inverse)(const layout *t, const bl_box *b, const area *blocks, int levels, int64_t sum, int64_t scale,
                           int64_t limit, num *pictures) {
     num *sums = pictures, *next = pictures + 64;
     ptrdiff_t up = 0;

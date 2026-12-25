@@ -76,7 +76,7 @@ static uint32_t next_code(reader *r, uint32_t low_bits) {
 }
 
 /* Returns whether the stream was long enough. */
-static bool decode_slowly(const rl_cell *cell, layout is, int32_t block, int32_t n_px, int32_t *out, rl_state *to) {
+static bool decode_slowly(const bl_cell *cell, layout is, int32_t block, int32_t n_px, int32_t *out, bl_state *to) {
     reader r = {cell->src, cell->from.bit, 8 * (uint64_t)cell->len};
     uint32_t last = (uint32_t)cell->from.last, field = 0;
     for (int32_t i = 0; i < n_px; i++) {
@@ -86,7 +86,7 @@ static bool decode_slowly(const rl_cell *cell, layout is, int32_t block, int32_t
         last += (folded >> 1) ^ (0 - (folded & 1));
         out[i] = wrap(last, is.bytepix);
     }
-    *to = (rl_state){(uint32_t)r.at, wrap(last, is.bytepix)};
+    *to = (bl_state){(uint32_t)r.at, wrap(last, is.bytepix)};
     return r.at <= r.end;
 }
 
@@ -277,15 +277,15 @@ INLINE void store_rows(const uint32x4_t *step, int bytepix, target t) {
 }
 
 /* Decode n_cells <= 4 * vectors cells. Lanes without a cell repeat the last one. */
-INLINE int32_t decode(const rl_cell *cells, int n_cells, int vectors, layout is, int32_t block, int32_t n_px,
-                      int32_t *out, rl_state *to) {
+INLINE int32_t decode(const bl_cell *cells, int n_cells, int vectors, layout is, int32_t block, int32_t n_px,
+                      int32_t *out, bl_state *to) {
     uint32_t start[MOST_VECTORS][LANES], pos[MOST_VECTORS][LANES], limit[MOST_VECTORS][LANES],
         last[MOST_VECTORS][LANES];
     lanes s[MOST_VECTORS];
     EACH_VECTOR {
         for (int lane = 0; lane < LANES; lane++) {
             const int i = v * LANES + lane;
-            const rl_cell *cell = &cells[i < n_cells ? i : n_cells - 1];
+            const bl_cell *cell = &cells[i < n_cells ? i : n_cells - 1];
             const uint32_t byte = cell->from.bit / 8 < cell->len ? cell->from.bit / 8 : cell->len;
             s[v].src[lane] = cell->src + byte;
             start[v][lane] = byte;
@@ -330,7 +330,7 @@ INLINE int32_t decode(const rl_cell *cells, int n_cells, int vectors, layout is,
     }
     for (int i = 0; i < n_cells; i++) {
         const int v = i / LANES, lane = i % LANES;
-        to[i] = (rl_state){8 * start[v][lane] + pos[v][lane], wrap(last[v][lane], is.bytepix)};
+        to[i] = (bl_state){8 * start[v][lane] + pos[v][lane], wrap(last[v][lane], is.bytepix)};
         /* the padding was read as data, so decode again without it */
         if (pos[v][lane] > 8 * limit[v][lane] &&
             !decode_slowly(&cells[i], is, block, n_px, out + (int64_t)i * n_px, &to[i]))
@@ -339,13 +339,13 @@ INLINE int32_t decode(const rl_cell *cells, int n_cells, int vectors, layout is,
     return status;
 }
 
-int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
-                   rl_state *to) {
+int32_t rice_cells(const bl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                   bl_state *to) {
     const layout is = layout_of(bytepix);
     int32_t status = 0;
     for (int64_t i = 0; i < n_cells;) {
         const int64_t left = n_cells - i, vectors = (left + LANES - 1) / LANES;
-        const rl_cell *c = &cells[i];
+        const bl_cell *c = &cells[i];
         int32_t *rows = out + i * n_px;
         int n = 1;
         if (n_px > LONGEST_CELL) {

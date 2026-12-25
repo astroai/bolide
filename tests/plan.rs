@@ -4,9 +4,9 @@ mod common;
 
 use std::collections::HashSet;
 
-use common::{Random, boxes, filled, pixels_of, tiles_of};
 use bolide::layout::Grid;
 use bolide::plan::{Chunk, Run, places, split, walk};
+use common::{Random, boxes, filled, pixels_of, tiles_of};
 
 /// Here the value of a pixel is the number of its tile and its number in that tile, so the outputs show where each
 /// value came from.

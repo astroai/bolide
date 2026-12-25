@@ -1,6 +1,6 @@
 name = "blank-as-number"
 operation = "to_float32"
-about = "Planted: ignores RL_HAS_BLANK, so missing pixels become numbers instead of NaN."
+about = "Planted: ignores BL_HAS_BLANK, so missing pixels become numbers instead of NaN."
 language = "c"
 needs = []
 

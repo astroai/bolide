@@ -28,7 +28,7 @@ INLINE __m512 convert_16(const int32_t *in, const float *dither, const scaling *
     const __m512i stored = _mm512_loadu_si512(in);
     const __m256 low = scale_8(in, dither, how), high = scale_8(in + 8, dither ? dither + 8 : NULL, how);
     const __m512d both = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_castps_pd(low)), _mm256_castps_pd(high), 1);
-    const __mmask16 zero = _mm512_mask_cmpeq_epi32_mask(how->has_exact_zero, stored, _mm512_set1_epi32(RL_ZERO_CODE));
+    const __mmask16 zero = _mm512_mask_cmpeq_epi32_mask(how->has_exact_zero, stored, _mm512_set1_epi32(BL_ZERO_CODE));
     const __mmask16 missing = _mm512_mask_cmpeq_epi32_mask(how->has_blank, stored, how->blank);
     const __m512 value = _mm512_mask_mov_ps(_mm512_castpd_ps(both), zero, _mm512_setzero_ps());
     return _mm512_mask_mov_ps(value, missing, _mm512_set1_ps(NAN));
@@ -49,13 +49,13 @@ INLINE void convert(const int32_t *in, const float *dither, int64_t n, const sca
     }
 }
 
-int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *out) {
+int32_t to_float32(const int32_t *in, int64_t n, const bl_scaling *how, float *out) {
     const scaling s = {
         .scale = _mm512_set1_pd(how->scale),
         .zero = _mm512_set1_pd(how->zero),
         .blank = _mm512_set1_epi32(how->blank),
-        .has_blank = how->flags & RL_HAS_BLANK ? 0xffff : 0,
-        .has_exact_zero = how->flags & RL_EXACT_ZERO ? 0xffff : 0,
+        .has_blank = how->flags & BL_HAS_BLANK ? 0xffff : 0,
+        .has_exact_zero = how->flags & BL_EXACT_ZERO ? 0xffff : 0,
     };
     if (how->dither)
         convert(in, how->dither, n, &s, out);

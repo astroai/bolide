@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-PADDING = 8  # RL_PADDING in include/bolide.h
+PADDING = 8  # BL_PADDING in include/bolide.h
 
 
 @dataclass
@@ -36,7 +36,7 @@ class BoxBatch:
     damaged.
     """
 
-    flags: int  # RL_SMOOTH, RL_WIDE
+    flags: int  # BL_SMOOTH, BL_WIDE
     data: np.ndarray  # uint8
     start: np.ndarray  # int64 [n]
     length: np.ndarray  # uint32 [n]
@@ -69,7 +69,7 @@ class ScaleBatch:
     zero: float
     dither: np.ndarray | None  # float32 [n]
     blank: int
-    flags: int  # RL_HAS_BLANK, RL_EXACT_ZERO
+    flags: int  # BL_HAS_BLANK, BL_EXACT_ZERO
     values: np.ndarray  # float32 [n]
 
 
