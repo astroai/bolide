@@ -906,6 +906,8 @@ def _blank_column(table, header, columns, rng):
 
 
 def _scale_on_top(table, header, columns, rng):
+    if any(columns.get("GZIP_COMPRESSED_DATA", ())):
+        raise _NoReference  # CFITSIO forgets BSCALE and BZERO for these tiles, see rule 6 of the contract
     header.update({"BSCALE": 2.5, "BZERO": -7.25})
 
 
@@ -935,6 +937,10 @@ LAYOUTS = (  # words, what to change, and the image to change it in
 )
 
 
+class _NoReference(Exception):
+    """CFITSIO does not give the right answer for this file."""
+
+
 def _new_layout(words, change, image):
     """A case: a file from CFITSIO, laid out in another way that the standard allows."""
 
@@ -951,8 +957,11 @@ def _new_layout(words, change, image):
             else table.rows[name]
             for name in table.rows.dtype.names
         }
-        layout = {"tile": table.tile, **(change(table, header, columns, rng) or {})}
         original.unlink()
+        try:
+            layout = {"tile": table.tile, **(change(table, header, columns, rng) or {})}
+        except _NoReference:
+            return make(rng, turn, path)
         _save(path, table.shape, header=header, columns=columns, **layout)
         return f"{label}, with {words}", 1 + len(layout.get("before", ()))
 

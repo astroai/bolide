@@ -2,7 +2,7 @@
 
 ```
 include/bolide.h         the kernel contract
-src/                       the Rust core: tile tables, cell index, planner, C API
+src/                       the Rust core: tile tables, codecs, cell index, planner, C API
 python/bolide/
   __init__.py, core.py     open an image, read cutouts, save an index, explain a request
   batches.py               a problem with its answer, one class per operation
@@ -44,8 +44,8 @@ module = "engine.py"
 packages = ["fitsio"]             # Python packages that the module imports
 ```
 
-`{include}` is the folder of `bolide.h`, and `{out}` the library to write. `checked` is a second build with a memory
-checker, for languages that have one.
+`{include}` is the folder of `bolide.h`, and `{out}` the library to write. `checked` builds the same code with a memory
+checker, `-fsanitize=address`, and every kernel needs it.
 
 A folder holds text files only, at most 1 MB in all. A reader imports its packages at the top of its module, because
 the memory that they take is free only until the first `open`.

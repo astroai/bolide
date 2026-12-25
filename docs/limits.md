@@ -87,7 +87,7 @@ instead of 0.23 ms for 768 KB in the profile. With `O_DIRECT` the long read woul
 - **Data that are not cold.** Every profile says how cold its data were and how it knows. It cannot see into the memory
   of a storage server. A second read of the same ranges shows whether such a memory exists.
 - **A better plan.** A limit belongs to a plan. Reading or decoding less is always allowed, and gives a new limit.
-- **Smaller cells.** A verdict on a reader assumes cells of 128 pixels, but an index may be a tenth as large as the
-  file. With 8 bytes for each cell, that is enough for cells of 48 pixels in Pan-STARRS and 96 in DES. Then a cutout of
-  64 x 64 pixels takes 1.7 instead of 3.0 decoded pixels per wanted one in Pan-STARRS, and 2.5 instead of 3.0 in DES. So
-  a correct reader can be faster than this estimate, in theory by up to 1.7 times.
+- **Smaller cells.** A verdict on a reader assumes the cells of bolide, which have 64 pixels, so a cutout of 64 x 64
+  pixels decodes 2 pixels for each wanted one. Cells of 32 pixels, the smallest that a block of RICE_1 allows, would
+  need 1.5. They fit into a tenth of the file only where images have many bits per pixel. So a correct reader can be
+  faster than this estimate, in theory by up to 1.3 times.

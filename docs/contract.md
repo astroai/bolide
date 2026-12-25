@@ -77,9 +77,10 @@ inside the image.
 3. **Damage raises an exception, or returns.** It never crashes, hangs, or touches memory it does not own. This holds for
    the reference too. CFITSIO 4.6 crashes on some damaged files, so its pixels are the answers, but as an engine it is
    rejected.
-4. **Preparation is declared.** The sidecar holds at most a tenth of the bytes of the file. The time of `open` counts
-   towards the first thousand cutouts. After `open`, the memory of the process has grown by at most the size of the
-   file plus 64 MB. Decoding a whole image in advance breaks this rule.
+4. **Preparation is declared.** The sidecar holds at most a tenth of the bytes of the file. The time of `open` counts,
+   both for a request of a thousand cutouts and for one of ten. After `open`, the memory of the process has grown by at
+   most the size of the file plus 64 MB, which is there for libraries and tables. Decoding a whole image in advance
+   breaks this rule, also when the image is small enough to fit.
 5. **One thread**, unless the request says otherwise.
 6. **Where CFITSIO surprises, astronomers get what the file says:**
    - Floats that are stored as floats keep their value: infinite ones, the smallest ones and minus zero too. When
