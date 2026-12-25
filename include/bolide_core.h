@@ -30,9 +30,9 @@ const char *rl_error(void);
  * cell_px   pixels per cell, a multiple of the block size, or 0 for an automatic choice. A saved index has its own.
  * keep      0 to read from the file always. Otherwise the compressed image is read once and kept in memory, as soon as
  *           the requests have read about as much as that.
- * readers   the number of reads at the same time, for every thread of a request
- * gap       ranges of the file that are closer than this many bytes are read as one. In the page cache it is 4096 at
- *           most.
+ * readers   the number of reads at the same time, for every thread of a request, or 0 to let the time of the last reads
+ *           decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage
+ * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 4 KB, 32 KB or 256 KB
  */
 int32_t rl_open(const char *path, int64_t hdu, const char *index, int64_t cell_px, int32_t keep, int32_t readers,
                 int64_t gap, rl_image **image);

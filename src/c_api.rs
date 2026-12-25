@@ -11,6 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::{ptr, slice};
 
+use crate::disk::Reading;
 use crate::image::{Image, Options};
 use crate::kernels::{Kernels, RiceCells, ToFloat32};
 use crate::rice::State;
@@ -119,13 +120,20 @@ pub unsafe extern "C" fn rl_open(
         let file = file.ok_or_else(|| Error::Argument("the path is missing".to_string()))?;
         let hdu = if hdu == -1 { None } else { Some(size("hdu", hdu)?) };
         let (cell_px, readers) = (size("cell_px", cell_px)?, size("readers", readers.into())?);
+        let reading = Reading {
+            readers: if readers == 0 { None } else { Some(readers) },
+            gap: if gap == -1 {
+                None
+            } else {
+                Some(size("gap", gap)? as u64)
+            },
+        };
         let options = Options {
             hdu,
             index,
             cell_px: if cell_px == 0 { None } else { Some(cell_px) },
             keep: keep != 0,
-            readers,
-            gap: size("gap", gap)? as u64,
+            reading,
         };
         image.write(Box::into_raw(Box::new(Image::open(file, &options)?)));
         Ok(())

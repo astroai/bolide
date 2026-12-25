@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::disk::{Bytes, Disk, Store, in_parallel, merge};
+use crate::disk::{Bytes, Disk, Reading, Store, in_parallel, merge};
 use crate::index::{Index, Saved, Visit, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout};
@@ -39,10 +39,7 @@ pub struct Options<'a> {
     pub cell_px: Option<usize>,
     /// Whether the compressed image may stay in memory, once that has paid off.
     pub keep: bool,
-    /// The number of reads at the same time, for every thread of a request.
-    pub readers: usize,
-    /// Ranges of the file that are closer than this many bytes are read as one.
-    pub gap: u64,
+    pub reading: Reading,
 }
 
 /// What a request takes when the index is complete and the image is not in memory.
@@ -75,8 +72,11 @@ impl Image {
     /// Read the header and the table. Everything else is read when it is first needed.
     pub fn open(path: &Path, options: &Options) -> Result<Image> {
         let open = || {
-            let disk = Disk::open(path)?;
-            let saved = options.index.map(Saved::open).transpose()?;
+            let disk = Disk::open(path, options.reading)?;
+            let saved = options
+                .index
+                .map(|path| Saved::open(path, options.reading))
+                .transpose()?;
             let layout = match &saved {
                 None => Layout::read(&disk, options.hdu, 0, 0)?,
                 Some(saved) => {
@@ -87,7 +87,7 @@ impl Image {
             let index = Index::new(&layout, options.cell_px, saved)?;
             let tiles = layout.tiles.iter().map(|tile| tile.range());
             let tiles = tiles.reduce(|all, tile| all.start.min(tile.start)..all.end.max(tile.end));
-            let store = Store::new(disk, tiles.unwrap_or(0..0), options.keep, options.readers, options.gap);
+            let store = Store::new(disk, tiles.unwrap_or(0..0), options.keep);
             let (kernels, spare) = Default::default();
             Ok(Image {
                 layout,
@@ -131,14 +131,14 @@ impl Image {
 
     /// Give these tiles, which are in the order of the image, the states that they do not have yet.
     fn complete(&self, tiles: &[usize], threads: usize) -> Result<()> {
-        self.index.load(&self.layout, tiles, &self.store)?;
+        self.index.load(&self.layout, tiles)?;
         let tiles = self.index.missing(&self.layout, tiles.iter().copied());
         if tiles.is_empty() {
             return Ok(());
         }
         let ranges = |tiles: &[usize]| {
             let ranges = tiles.iter().map(|&tile| self.layout.tiles[tile].range());
-            merge(ranges.collect(), self.store.gap)
+            merge(ranges.collect(), self.store.disk().gap())
         };
         let all = ranges(&tiles);
         let bytes: u64 = all.iter().map(|range| range.end - range.start).sum();
@@ -150,7 +150,7 @@ impl Image {
                 let bytes = match held {
                     Some(held) => held,
                     None => {
-                        self.store.read(&ranges(tiles), bytes)?;
+                        self.store.read(ranges(tiles), bytes)?;
                         bytes
                     }
                 };
@@ -184,12 +184,11 @@ impl Image {
     /// The compressed bytes of a tile.
     pub fn stream(&self, tile: usize) -> Result<Vec<u8>> {
         let range = self.layout.tiles[tile].range();
-        let ranges = std::slice::from_ref(&range);
-        if let Some(held) = self.store.pay(ranges.iter()) {
+        if let Some(held) = self.store.pay(std::iter::once(&range)) {
             return Ok(held.get(range).to_vec());
         }
         let mut bytes = Bytes::default();
-        self.store.read(ranges, &mut bytes)?;
+        self.store.read(vec![range.clone()], &mut bytes)?;
         Ok(bytes.get(range).to_vec())
     }
 
@@ -210,6 +209,8 @@ impl Image {
         }
         let mut parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
         if self.store.all().is_none() {
+            // A thread reads one part after the other. When every read is a round trip, it should have only one.
+            parts = if self.store.disk().is_far() { threads } else { parts };
             parts = parts.max(size_of_val(out).div_ceil(LARGEST_PART));
         }
         let mut jobs: Vec<_> = places.into_iter().zip(out.chunks_exact_mut(height * width)).collect();
@@ -223,14 +224,14 @@ impl Image {
             for (places, _) in &parts {
                 tiles.extend(self.touched(places, width)?);
             }
-            self.index.load(&self.layout, &tiles, &self.store)?;
+            self.index.load(&self.layout, &tiles)?;
         }
         // The whole request is planned before anything is read, to know what all of its reads would cost.
         let mut held = self.store.all();
         let mut ranges = vec![Vec::new(); parts.len()];
         if held.is_none() {
             for (ranges, (places, _)) in ranges.iter_mut().zip(&parts) {
-                *ranges = self.ranges(places, width, self.store.gap_now())?;
+                *ranges = self.ranges(places, width, self.store.disk().gap())?;
             }
             held = self.store.pay(ranges.iter().flatten());
         }
@@ -242,7 +243,7 @@ impl Image {
                     let bytes = match held {
                         Some(held) => held,
                         None => {
-                            self.store.read(&ranges, bytes)?;
+                            self.store.read(ranges, bytes)?;
                             bytes
                         }
                     };
@@ -271,7 +272,7 @@ impl Image {
         let mut places = self.places(corners, height, width)?;
         places.sort_unstable_by_key(|place| place.y);
         self.complete(&self.touched(&places, width)?, 1)?;
-        let ranges = self.ranges(&places, width, self.store.gap)?;
+        let ranges = self.ranges(&places, width, self.store.disk().gap())?;
         let mut cost = Cost {
             bytes: ranges.iter().map(|range| range.end - range.start).sum(),
             requests: ranges.len(),

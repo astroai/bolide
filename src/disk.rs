@@ -1,11 +1,12 @@
 //! Bytes of a file. At first every request reads the ranges that it needs, and when that was done often enough, all
-//! tiles are read once and stay in memory.
+//! tiles are read once and stay in memory. How many reads there are at the same time, and how large they are, depends on
+//! how fast the storage answers.
 
 use std::fs::File;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,16 +18,75 @@ use crate::{Result, file_error};
 const LONGEST_READ: usize = 1 << 20;
 /// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter, and so are most tables.
 const SHORTEST_READ: u64 = 1 << 16;
-/// Bytes that the page cache delivers while it answers one more read.
-const CACHED_GAP: u64 = 1 << 12;
+
+/// Where bytes come from, and how they are read best from there.
+struct Source {
+    /// A read that takes longer than this many microseconds, and one of these nanoseconds for every byte, came from
+    /// farther away.
+    wait_us: u64,
+    byte_ns: u64,
+    /// Reads at the same time.
+    readers: usize,
+    /// One more read costs as much as so many bytes. Ranges that are closer than this are read as one.
+    gap: u64,
+}
+
+/// The nearest one first.
+const SOURCES: [Source; 3] = [
+    // The page cache. No disk answers in 25 microseconds.
+    Source {
+        wait_us: 25,
+        byte_ns: 1,
+        readers: 1,
+        gap: 1 << 12,
+    },
+    // A disk without moving parts.
+    Source {
+        wait_us: 1000,
+        byte_ns: 10,
+        readers: 8,
+        gap: 1 << 15,
+    },
+    // Storage at the other end of a network, which answers slowly, but many reads at once.
+    Source {
+        wait_us: u64::MAX,
+        byte_ns: 0,
+        readers: 64,
+        gap: 1 << 18,
+    },
+];
+
+impl Source {
+    /// The place in [`SOURCES`] of the one that a read of so many bytes came from.
+    fn of(time: Duration, bytes: usize) -> usize {
+        let is_near = |source: &Source| {
+            let most = source
+                .wait_us
+                .saturating_mul(1000)
+                .saturating_add(source.byte_ns * bytes as u64);
+            time <= Duration::from_nanos(most)
+        };
+        SOURCES.iter().position(is_near).unwrap_or(SOURCES.len() - 1)
+    }
+}
+
+/// What the caller decides about reads. Everything else depends on the storage.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reading {
+    /// The number of reads at the same time, for every thread of a request.
+    pub readers: Option<usize>,
+    /// Ranges of the file that are closer than this many bytes are read as one.
+    pub gap: Option<u64>,
+}
 
 pub struct Disk {
     file: File,
     pub size: u64,
+    reading: Reading,
     /// What [`Disk::read`] read last.
     window: Mutex<Piece>,
-    /// Whether the last read was so fast that its bytes must have been in the page cache.
-    is_cached: AtomicBool,
+    /// Where the slowest of the last reads came from.
+    source: AtomicUsize,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -54,8 +114,9 @@ impl Deref for Piece {
 }
 
 impl Disk {
-    pub fn open(path: &Path) -> Result<Disk> {
+    pub fn open(path: &Path, reading: Reading) -> Result<Disk> {
         let open = || {
+            let start = Instant::now();
             // Opening a pipe would wait for its other end.
             if !std::fs::metadata(path)?.is_file() {
                 return Err(std::io::Error::other("not a file"));
@@ -64,11 +125,23 @@ impl Disk {
             Ok(Disk {
                 size: file.metadata()?.len(),
                 file,
+                reading,
                 window: Mutex::default(),
-                is_cached: AtomicBool::new(false),
+                source: AtomicUsize::new(Source::of(start.elapsed(), 0)),
             })
         };
         open().map_err(|error| file_error!("{error}"))
+    }
+
+    /// Ranges should be read as one when they are closer than this, because one more read costs as much as so many
+    /// bytes.
+    pub fn gap(&self) -> u64 {
+        self.reading.gap.unwrap_or(SOURCES[self.source.load(Relaxed)].gap)
+    }
+
+    /// Whether a read is a round trip through a network.
+    pub fn is_far(&self) -> bool {
+        self.source.load(Relaxed) == SOURCES.len() - 1
     }
 
     /// Read a range of a header or a table. What follows it is read as well, so that the next call may not have to:
@@ -79,9 +152,10 @@ impl Disk {
         if let Some(piece) = window.part(&range) {
             return Ok(piece);
         }
-        let end = range.end.max(range.start.saturating_add(SHORTEST_READ).min(self.size));
+        let least = SHORTEST_READ.max(SOURCES[self.source.load(Relaxed)].gap);
+        let end = range.end.max(range.start.saturating_add(least).min(self.size));
         let mut data = vec![0; (end - range.start) as usize];
-        self.read_exact(range.start, &mut data)?;
+        self.source.store(self.read_exact(range.start, &mut data)?, Relaxed);
         *window = Piece {
             part: 0..data.len(),
             data: Arc::new(data),
@@ -90,9 +164,8 @@ impl Disk {
         Ok(window.part(&range).expect("it was just read"))
     }
 
-    /// Read ranges that do not overlap and are in the order of the file, with up to `readers` reads at the same time.
-    /// They replace what is in `bytes`.
-    pub fn read_many(&self, ranges: &[Range<u64>], readers: usize, bytes: &mut Bytes) -> Result<()> {
+    /// Read ranges that do not overlap and are in the order of the file. They replace what is in `bytes`.
+    pub fn read_many(&self, ranges: &[Range<u64>], bytes: &mut Bytes) -> Result<()> {
         bytes.parts.clear();
         let mut size = 0;
         for range in ranges {
@@ -106,13 +179,35 @@ impl Disk {
         if bytes.data.len() < size + PADDING {
             bytes.data = vec![0; size + PADDING];
         }
+        let window = self.window.lock().unwrap().clone();
         let (mut jobs, mut rest) = (Vec::with_capacity(ranges.len()), &mut bytes.data[..size]);
         for range in ranges {
             let (part, after) = rest.split_at_mut((range.end - range.start) as usize);
-            jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ)));
             rest = after;
+            match window.part(range) {
+                Some(piece) => part.copy_from_slice(&piece),
+                None => jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ))),
+            }
         }
-        in_parallel(readers, jobs, |(at, bytes)| self.read_exact(at, bytes))
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let readers = SOURCES[self.source.load(Relaxed)].readers;
+        let slowest = AtomicUsize::new(0);
+        in_parallel(self.reading.readers.unwrap_or(readers), jobs, |(at, bytes)| {
+            slowest.fetch_max(self.read_exact(at, bytes)?, Relaxed);
+            Ok(())
+        })?;
+        self.source.store(slowest.into_inner(), Relaxed);
+        Ok(())
+    }
+
+    /// The bytes that [`Disk::read`] kept for the next call are not needed any more.
+    pub fn forget(&self) {
+        let mut window = self.window.lock().unwrap();
+        if !window.data.is_empty() {
+            *window = Piece::default();
+        }
     }
 
     /// The length of a range. It is compared with the size of the file before any memory is set aside.
@@ -127,13 +222,13 @@ impl Disk {
         Ok((range.end - range.start) as usize)
     }
 
-    fn read_exact(&self, at: u64, bytes: &mut [u8]) -> Result<()> {
+    /// Fill `bytes`, and say which of the [`SOURCES`] they came from.
+    fn read_exact(&self, at: u64, bytes: &mut [u8]) -> Result<usize> {
         let start = Instant::now();
         let read = self.file.read_exact_at(bytes, at);
-        // No disk answers in 25 microseconds, and the page cache delivers more than a gigabyte per second.
-        let limit = Duration::from_nanos(25_000 + bytes.len() as u64);
-        self.is_cached.store(start.elapsed() < limit, Relaxed);
-        read.map_err(|error| file_error!("reading byte {at}: {error}"))
+        let source = Source::of(start.elapsed(), bytes.len());
+        read.map_err(|error| file_error!("reading byte {at}: {error}"))?;
+        Ok(source)
     }
 }
 
@@ -183,10 +278,6 @@ pub struct Store {
     tiles: Range<u64>,
     /// Whether to buy at all.
     keep: bool,
-    /// The number of reads at the same time. Shared storage answers each small read slowly, but many at once.
-    pub readers: usize,
-    /// Ranges that are closer than this many bytes are read as one, unless the page cache has them.
-    pub gap: u64,
     /// What the requests so far have cost.
     spent: AtomicU64,
     all: OnceLock<Bytes>,
@@ -194,25 +285,16 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn new(disk: Disk, tiles: Range<u64>, keep: bool, readers: usize, gap: u64) -> Store {
+    pub fn new(disk: Disk, tiles: Range<u64>, keep: bool) -> Store {
         let (spent, all, buying) = Default::default();
         Store {
             disk,
             tiles,
             keep,
-            readers,
-            gap,
             spent,
             all,
             buying,
         }
-    }
-
-    /// Ranges should be read as one when they are closer than this, because a read costs as much as so many bytes. That
-    /// depends on where the bytes are, and the last read shows it.
-    pub fn gap_now(&self) -> u64 {
-        let is_cached = self.disk.is_cached.load(Relaxed);
-        self.gap.min(if is_cached { CACHED_GAP } else { u64::MAX })
     }
 
     /// All tiles, if they are in memory.
@@ -225,7 +307,7 @@ impl Store {
         if self.all().is_some() || !self.keep {
             return self.all();
         }
-        let gap = self.gap_now();
+        let gap = self.disk.gap();
         let cost = |range: &Range<u64>| (range.end - range.start).saturating_add(gap);
         let costs = ranges.map(cost).fold(0, u64::saturating_add);
         let before = self.spent.fetch_add(costs, Relaxed);
@@ -239,24 +321,22 @@ impl Store {
             // This can fail because of tiles that nobody wants. Then it is tried again when it has paid off once more.
             self.spent.store(0, Relaxed);
             let tiles = std::slice::from_ref(&self.tiles);
-            self.disk.read_many(tiles, self.readers, &mut all).ok()?;
+            self.disk.read_many(tiles, &mut all).ok()?;
             self.all.set(all).ok();
         }
         self.all()
     }
 
     /// Read ranges that are merged already.
-    pub fn read(&self, ranges: &[Range<u64>], bytes: &mut Bytes) -> Result<()> {
-        if ranges.len() > 1 && self.gap_now() < self.gap {
+    pub fn read(&self, mut ranges: Vec<Range<u64>>, bytes: &mut Bytes) -> Result<()> {
+        if ranges.len() > 1 && self.disk.source.load(Relaxed) == 0 {
             // So far the page cache had everything. If it does not have the first range, there are too many of them.
-            self.disk.read_many(&ranges[..1], 1, bytes)?;
-            if self.gap_now() == self.gap {
-                return self
-                    .disk
-                    .read_many(&merge(ranges.to_vec(), self.gap), self.readers, bytes);
-            }
+            self.disk.read_many(&ranges[..1], bytes)?;
         }
-        self.disk.read_many(ranges, self.readers, bytes)
+        ranges = merge(ranges, self.disk.gap());
+        self.disk.read_many(&ranges, bytes)?;
+        self.disk.forget();
+        Ok(())
     }
 
     /// The header of the image, or anything else that is not a tile.
@@ -308,7 +388,11 @@ mod tests {
     fn reads_until_bought(keep: bool, gap: u64) -> usize {
         let path = std::env::temp_dir().join(format!("bolide-store-{}-{keep}-{gap}", std::process::id()));
         std::fs::write(&path, [7; 1000]).unwrap();
-        let store = Store::new(Disk::open(&path).unwrap(), 100..900, keep, 1, gap);
+        let reading = Reading {
+            readers: None,
+            gap: Some(gap),
+        };
+        let store = Store::new(Disk::open(&path, reading).unwrap(), 100..900, keep);
         std::fs::remove_file(&path).unwrap();
         let range = 100..101;
         let count = (0..5000)

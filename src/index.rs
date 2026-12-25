@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-use crate::disk::{Bytes, Disk, Store, merge};
+use crate::disk::{Bytes, Disk, Reading, merge};
 use crate::kernels::{Cell, Kernels, PADDING, aligned, prefetch};
 use crate::layout::{Coding, Layout};
 use crate::rice::{State, unzigzag, wrap, zigzag};
@@ -245,9 +245,9 @@ impl Head {
 }
 
 impl Saved {
-    pub fn open(path: &Path) -> Result<Saved> {
+    pub fn open(path: &Path, reading: Reading) -> Result<Saved> {
         let open = || {
-            let disk = Disk::open(path)?;
+            let disk = Disk::open(path, reading)?;
             // Together with the head, this reads the directory, or its first 8184 entries.
             let start = disk.read(0..disk.size.min(HEAD as u64))?;
             if !start.starts_with(&MAGIC) {
@@ -291,7 +291,7 @@ impl Saved {
 /// The file.
 impl Index {
     /// Load the states of these tiles, which are in the order of the file, unless they are there already.
-    pub fn load(&self, layout: &Layout, tiles: &[usize], store: &Store) -> Result<()> {
+    pub fn load(&self, layout: &Layout, tiles: &[usize]) -> Result<()> {
         let Some(saved) = &self.saved else { return Ok(()) };
         let tiles = self.missing(layout, tiles.iter().copied());
         let (Some(first), Some(last)) = (tiles.first(), tiles.last()) else {
@@ -319,7 +319,7 @@ impl Index {
             let mut bytes = Bytes::default();
             saved
                 .disk
-                .read_many(&merge(ranges.clone(), store.gap), store.readers, &mut bytes)?;
+                .read_many(&merge(ranges.clone(), saved.disk.gap()), &mut bytes)?;
             for (&tile, range) in tiles.iter().zip(ranges) {
                 let packed = bytes.get(range);
                 let is_whole = hash(tile as u64, packed) as u32 == entry(tile)[1];

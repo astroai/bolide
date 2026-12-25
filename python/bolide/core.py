@@ -12,7 +12,7 @@ import numpy as np
 from bolide.batches import PADDING, CellBatch
 
 
-def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=1, gap=65536):
+def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None):
     """Open an image with two axes. This reads its header and its table, and the rest when it is first needed.
 
     hdu: counted from 0. None takes the one that the index is about, or the first image with two axes.
@@ -21,8 +21,9 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=1, gap=655
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
     keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have read about as much,
         so one cutout costs one cutout, and many cost less than twice as much as reading it at once.
-    readers: how many reads every thread of a request has under way at the same time. More help on shared storage.
-    gap: ranges of the file that are closer than this many bytes are read as one, or 4096 when the page cache has them.
+    readers: how many reads every thread of a request has under way at the same time. None lets the time of the last
+        reads decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage.
+    gap: ranges of the file that are closer than this many bytes are read as one. None takes 4 KB, 32 KB or 256 KB.
     """
     return Image(path, hdu, index, cell_px, keep, readers, gap)
 
@@ -44,7 +45,8 @@ class Image:
         files = os.fsencode(path), -1 if hdu is None else hdu, None if index is None else os.fsencode(index)
         self._lib, self._handle, layout = library(), C.c_void_p(), Layout()
         try:
-            self._lib.rl_open(*files, cell_px or 0, keep, readers, gap, C.byref(self._handle))
+            reading = readers or 0, -1 if gap is None else gap
+            self._lib.rl_open(*files, cell_px or 0, keep, *reading, C.byref(self._handle))
         except OSError:
             for file in (path, index):
                 if file is not None:

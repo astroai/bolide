@@ -12,6 +12,7 @@ use std::{env, fs, process, thread};
 
 use common::{Example, Random, same};
 use bolide::Result;
+use bolide::disk::Reading;
 use bolide::image::{Image, Options};
 
 /// Counts the bytes in use, and the highest number so far.
@@ -52,8 +53,10 @@ fn read(random: &mut Random, path: &Path) -> Result<Image> {
         index: None,
         cell_px: random.pick(&[None, None, Some(32), Some(128), Some(1 << 20), Some(48)]),
         keep: random.pick(&[true, false]),
-        readers: random.pick(&[0, 1, 1, 3]),
-        gap: random.pick(&[0, 100, u64::MAX]),
+        reading: Reading {
+            readers: random.pick(&[None, None, Some(1), Some(3)]),
+            gap: random.pick(&[None, Some(0), Some(100), Some(u64::MAX)]),
+        },
     };
     let image = Image::open(path, &options)?;
     let grid = image.layout().grid;
@@ -82,8 +85,7 @@ fn read_all(path: &Path, index: Option<&Path>) -> Result<Vec<f32>> {
         index,
         cell_px: None,
         keep: true,
-        readers: 1,
-        gap: 0,
+        reading: Reading::default(),
     };
     let image = Image::open(path, &options)?;
     let grid = image.layout().grid;
