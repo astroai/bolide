@@ -175,16 +175,16 @@ fn read_block(bits: &mut Bits, size: usize, block: &mut Vec<u32>) -> Option<usiz
     for _ in 0..n_codes {
         let (mut lengths, mut length) = ([0; MOST_SYMBOLS], bits.take(5)?);
         for of_symbol in &mut lengths[..n + 2] {
-            while bits.take(1)? == 1 {
-                length = if bits.take(1)? == 0 {
-                    length + 1
-                } else {
-                    length.checked_sub(1)?
-                };
+            loop {
+                if !(1..=LONGEST as u32).contains(&length) {
+                    return None;
+                }
+                if bits.take(1)? == 0 {
+                    break;
+                }
+                length = if bits.take(1)? == 0 { length + 1 } else { length - 1 };
             }
-            *of_symbol = u8::try_from(length)
-                .ok()
-                .filter(|length| (1..=LONGEST as u8).contains(length))?;
+            *of_symbol = length as u8;
         }
         codes.push(Code::new(&lengths[..n + 2])?);
     }
@@ -262,7 +262,7 @@ fn write_block(block: &[u32], first: usize, most: usize, out: &mut Vec<u8>) -> O
         last = byte;
         out.push(byte);
     }
-    (out.len() <= most).then_some(())
+    (n < 4 && out.len() <= most).then_some(())
 }
 
 /// The checksum of bzip2 is that of gzip with all bits in the other direction.
