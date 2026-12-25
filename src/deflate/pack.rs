@@ -35,8 +35,10 @@ const PARTS: usize = 8;
 const SHORTEST_PART: usize = 1 << 11;
 /// The most bytes in a block without codes.
 const MOST_STORED: usize = u16::MAX as usize;
-/// The table with the last places has so many.
+/// The table with the last places has so many. Few symbols need less.
 const HASH_BITS: u32 = 14;
+/// A window that takes fewer bits is mostly runs.
+const FEW_BITS: u32 = 1 << 12;
 /// Counts of bits have so many parts of a bit, and what single bytes and matches cost so many.
 const PARTS_OF_BIT: u32 = 1 << 10;
 const COST_OF_BIT: i32 = 1 << 4;
@@ -68,13 +70,21 @@ struct Counts {
     distances: [u32; DISTANCE_SYMBOLS],
 }
 
-/// The parts of a window.
-struct Parts {
-    counts: [Counts; PARTS],
-    /// About how many bits each part takes as a block.
-    bits: [u32; PARTS],
-    /// How many matches begin before the end of each part.
-    matches: [usize; PARTS],
+/// The matches of a window, and what that makes of each part.
+#[derive(Default)]
+struct Found {
+    matches: Vec<Match>,
+    /// How many bytes they have together.
+    covered: usize,
+    parts: Vec<Part>,
+}
+
+struct Part {
+    counts: Counts,
+    /// About how many bits it takes as a block.
+    bits: u32,
+    /// How many matches begin before its end.
+    matches: usize,
 }
 
 /// Memory for one input after the other. What was packed before makes no difference.
@@ -84,7 +94,8 @@ pub struct Packer {
     seen: Vec<u32>,
     /// For each 64 bytes of a window, which of them are equal to those one and two numbers before.
     equal: Vec<[u64; 2]>,
-    matches: Vec<Match>,
+    near: Found,
+    far: Found,
 }
 
 /// The symbol for each length from 3 on, without the first 257.
@@ -198,35 +209,40 @@ impl Packer {
     // Loops instead of closures: a closure does not get the wide vectors of the function that it is in.
     #[inline(always)]
     fn window(&mut self, mut window: Window, is_last: bool, out: &mut Writer) -> Option<()> {
-        let covered = self.find_near(&window);
+        self.find_near(&window);
         // Parts with few symbols cannot save the codes of a block either.
-        if window.bytes.len() - window.start - covered + self.matches.len() < SHORTEST_PART / 2 {
+        let symbols = window.bytes.len() - window.start - self.near.covered + self.near.matches.len();
+        if symbols < SHORTEST_PART / 2 {
             window.ends = &window.ends[window.ends.len() - 1..];
         }
-        let mut parts = Parts::new(&window, &self.matches, covered);
-        if self.far_pays(&window, &parts) {
-            let covered = self.find_far(&window, &parts);
-            parts = Parts::new(&window, &self.matches, covered);
-        }
+        self.near.count(&window);
+        let far_pays = self.far_pays(&window) && {
+            self.find_far(&window);
+            self.far.count(&window);
+            self.far.bits() < self.near.bits()
+        };
+        let found = if far_pays { &self.far } else { &self.near };
 
         // Parts that are alike share a block.
         let n = window.ends.len();
         let (mut part, mut from, mut first) = (0, window.start, 0);
         while part < n {
-            let (mut counts, mut bits) = (parts.counts[part], parts.bits[part]);
+            let Part {
+                mut counts, mut bits, ..
+            } = found.parts[part];
             part += 1;
             while part < n {
                 let mut both = counts;
-                both.add(&parts.counts[part]);
+                both.add(&found.parts[part].counts);
                 let bits_of_both = both.bits();
-                if bits_of_both > bits + parts.bits[part] {
+                if bits_of_both > bits + found.parts[part].bits {
                     break;
                 }
                 (counts, bits) = (both, bits_of_both);
                 part += 1;
             }
-            let matches = &self.matches[first..parts.matches[part - 1]];
-            first = parts.matches[part - 1];
+            let matches = &found.matches[first..found.parts[part - 1].matches];
+            first = found.parts[part - 1].matches;
             // The last match can go on after its part.
             let to = matches
                 .last()
@@ -238,14 +254,14 @@ impl Packer {
         Some(())
     }
 
-    /// Take all matches with the number before or the one before that. Returns how many bytes they have.
+    /// Take all matches with the number before or the one before that.
     #[inline(always)]
-    fn find_near(&mut self, window: &Window) -> usize {
+    fn find_near(&mut self, window: &Window) {
         mark_equal(window, &mut self.equal);
         let equal = &self.equal[..];
         let size = window.bytes.len() - window.start;
-        self.matches.resize(size / LEAST_LENGTH + 1, Match::NONE);
-        let matches = &mut self.matches[..];
+        self.near.matches.resize(size / LEAST_LENGTH + 1, Match::NONE);
+        let matches = &mut self.near.matches[..];
         let (mut n, mut at, mut covered) = (0, 0, 0);
         while at < size {
             let (mut one, mut two) = (next_64(equal, 0, at), next_64(equal, 1, at));
@@ -283,13 +299,34 @@ impl Packer {
             // A run can begin with the last two.
             at = at.max(end - 2);
         }
-        self.matches.truncate(n);
-        covered
+        self.near.matches.truncate(n);
+        self.near.covered = covered;
+    }
+
+    /// Whether what follows a match has often been there before, with the same match after it. In small tiles of masks
+    /// each row does what the one before did.
+    #[inline(always)]
+    fn runs_repeat(&self, window: &Window) -> bool {
+        const BITS: u32 = 8;
+        let matches = &self.near.matches[..];
+        let mut seen = [0_u16; 1 << BITS];
+        let mut repeated = 0;
+        for (i, pair) in matches.windows(2).enumerate() {
+            let end = pair[0].bytes(window.start).end;
+            if end + 8 > window.bytes.len() {
+                break;
+            }
+            let place = &mut seen[hash(eight(window.bytes, end), BITS)];
+            let next = matches[usize::from(*place) + 1];
+            repeated += usize::from(i > 0 && (next.length, next.distance) == (pair[1].length, pair[1].distance));
+            *place = i as u16;
+        }
+        4 * repeated > matches.len()
     }
 
     /// Whether matches that are farther away are worth a search: look for some numbers among some of those before them.
     #[inline(always)]
-    fn far_pays(&self, window: &Window, parts: &Parts) -> bool {
+    fn far_pays(&self, window: &Window) -> bool {
         const BITS: u32 = 11;
         let Window {
             bytes,
@@ -297,14 +334,13 @@ impl Packer {
             ends,
             stride,
         } = *window;
-        let bits = parts.bits[..ends.len()].iter().sum::<u32>();
-        // Too few to gain much.
-        if bits < 4096 {
-            return false;
+        let bits = self.near.bits();
+        if bits < FEW_BITS {
+            return bits > FEW_BITS / 8 && self.runs_repeat(window);
         }
         let mut costs = [[0; 256]; PARTS];
-        for (costs, counts) in costs.iter_mut().zip(&parts.counts[..ends.len()]) {
-            *costs = counts.costs();
+        for (costs, part) in costs.iter_mut().zip(&self.near.parts) {
+            *costs = part.counts.costs();
         }
         let mut seen = [0_u16; 1 << BITS];
         let numbers = (bytes.len() - start) / stride;
@@ -350,22 +386,19 @@ impl Packer {
         gained > (numbers as u64 * 5 / 16).min(u64::from(bits / 128).max(1024))
     }
 
-    /// Look for matches at all distances that take fewer bits than their bytes. Returns how many bytes they have.
+    /// Look for matches at all distances that take fewer bits than their bytes.
     #[inline(always)]
-    fn find_far(&mut self, window: &Window, parts: &Parts) -> usize {
+    fn find_far(&mut self, window: &Window) {
         let Window {
-            bytes,
-            start,
-            ends,
-            stride,
+            bytes, start, stride, ..
         } = *window;
         let end = bytes.len();
-        let (mut all, mut near, mut bits) = (0, 0, 0);
-        for part in 0..ends.len() {
-            all += parts.counts[part].symbols.iter().sum::<u32>();
-            near += parts.counts[part].distances.iter().sum::<u32>();
-            bits += parts.bits[part];
+        let (mut all, mut near) = (0, 0);
+        for part in &self.near.parts {
+            all += part.counts.symbols.iter().sum::<u32>();
+            near += part.counts.distances.iter().sum::<u32>();
         }
+        let bits = self.near.bits();
         let cost_near = (log2(all) - log2(near)) as i32 / (PARTS_OF_BIT as i32 / COST_OF_BIT) + COST_OF_BIT;
         let cost_far = |distance: usize| (4 + distance.ilog2() as i32) * COST_OF_BIT;
         // What a byte costs now, and more, as the matches will leave few others to share codes with.
@@ -373,16 +406,17 @@ impl Packer {
 
         // Numbers of 8 bytes can be pairs of shorter ones.
         let step = stride.min(4);
-        self.matches.clear();
+        self.far.matches.clear();
         // Places of the window before are still there.
-        self.seen.resize(1 << HASH_BITS, 0);
+        let hash_bits = if bits < FEW_BITS { 10 } else { HASH_BITS };
+        self.seen.resize(self.seen.len().max(1 << hash_bits), 0);
         let seen = &mut self.seen[..];
         let (mut i, mut done, mut covered, mut misses) = (start.max(stride), start, 0, 0);
         // Images repeat what is one row before.
         let mut repeated = (stride, cost_near);
         while i + 8 <= end {
             let now = eight(bytes, i);
-            let place = &mut seen[hash(now, HASH_BITS)];
+            let place = &mut seen[hash(now, hash_bits)];
             let last = *place;
             *place = last << 16 | u32::from(i as u16);
             // The end of the last match can be worth less than a better one from the start of this number on.
@@ -422,6 +456,10 @@ impl Packer {
                         if gain > best {
                             (best, distance, length) = (gain, other, equal);
                         }
+                        // The first one costs the least.
+                        if equal == MOST_LENGTH && other == stride {
+                            break;
+                        }
                     }
                 }
             }
@@ -432,7 +470,7 @@ impl Packer {
             }
             misses = 0;
             let (mut from, to) = (i, i + length);
-            if let Some(last) = self.matches.last_mut() {
+            if let Some(last) = self.far.matches.last_mut() {
                 last.length -= again as u16;
             }
             if stride > 2 || distance <= 2 * stride {
@@ -441,7 +479,7 @@ impl Packer {
                     from -= 1;
                 }
             }
-            self.matches.push(Match {
+            self.far.matches.push(Match {
                 from: (from - start) as u32,
                 length: (to - from) as u16,
                 distance: distance as u16,
@@ -460,14 +498,14 @@ impl Packer {
                 // Later matches can begin with the next numbers too.
                 let mut inside = i + step;
                 while inside < next.min(i + 8) && inside + 8 <= end {
-                    let place = &mut seen[hash(eight(bytes, inside), HASH_BITS)];
+                    let place = &mut seen[hash(eight(bytes, inside), hash_bits)];
                     *place = *place << 16 | u32::from(inside as u16);
                     inside += step;
                 }
             }
             i = next;
         }
-        covered
+        self.far.covered = covered;
     }
 }
 
@@ -501,23 +539,25 @@ fn same(a: &[u8], b: &[u8], most: usize) -> usize {
     (length + rest.count()).min(most)
 }
 
-/// How far from each other equal bytes are most often, up to 8 bytes, and how many differ from those so far before.
+/// How far from each other equal bytes are most often, up to 8 bytes, and about how many differ from those so far
+/// before.
 #[inline(always)]
 fn find_stride(bytes: &[u8], start: usize) -> (usize, usize) {
-    let (mut best, mut best_others) = (1, 0);
+    /// 8 bits can count so many.
+    const PIECE: usize = 128;
     let from = start.max(8).min(bytes.len());
-    let all = bytes.len() - from;
+    // Half of many is enough.
+    let every = if bytes.len() - from > 1 << 13 { 2 } else { 1 };
+    let (mut best, mut best_others) = (1, 0);
     for stride in [1, 2, 4, 8] {
-        let mut others = 0;
-        // 8 bits can count so many.
-        for (now, before) in bytes[from..]
-            .chunks(128)
-            .zip(bytes[from.saturating_sub(stride)..].chunks(128))
-        {
+        let (mut all, mut others) = (0, 0);
+        for piece in (from..bytes.len()).step_by(PIECE * every) {
+            let now = &bytes[piece..bytes.len().min(piece + PIECE)];
             let mut few = 0_u8;
-            for (a, b) in now.iter().zip(before) {
+            for (a, b) in now.iter().zip(&bytes[piece - stride..]) {
                 few += u8::from(a != b);
             }
+            all += now.len();
             others += usize::from(few);
         }
         // Larger ones have to be clearly better, whether equal bytes are rare or others.
@@ -525,7 +565,7 @@ fn find_stride(bytes: &[u8], start: usize) -> (usize, usize) {
             (best, best_others) = (stride, others);
         }
     }
-    (best, best_others)
+    (best, best_others * every)
 }
 
 /// Mark the bytes that are equal to those one and two numbers before.
@@ -605,22 +645,23 @@ fn three_in_a_row(bits: u64) -> u64 {
     bits & bits >> 1 & bits >> 2
 }
 
-impl Parts {
-    /// Count the symbols of each part. Matches begin in it, but can end in a later one. They have `covered` bytes
-    /// together.
+impl Found {
+    /// About how many bits the window takes.
     #[inline(always)]
-    fn new(window: &Window, matches: &[Match], covered: usize) -> Parts {
+    fn bits(&self) -> u32 {
+        self.parts.iter().map(|part| part.bits).sum()
+    }
+
+    /// Count the symbols of each part. Matches begin in it, but can end in a later one.
+    #[inline(always)]
+    fn count(&mut self, window: &Window) {
         let Window { bytes, start, ends, .. } = *window;
-        let mut parts = Parts {
-            counts: [Counts::NONE; PARTS],
-            bits: [0; PARTS],
-            matches: [0; PARTS],
-        };
         // Take the bytes of matches away from all bytes, or count those between them, whichever are fewer.
-        let few = 2 * covered < bytes.len() - start;
+        let few = 2 * self.covered < bytes.len() - start;
         let (mut from, mut done, mut n) = (start, start, 0);
-        for (part, &to) in ends.iter().enumerate() {
-            let counts = &mut parts.counts[part];
+        self.parts.clear();
+        for &to in ends {
+            let mut counts = Counts::NONE;
             // Two tables, as equal bytes would wait for each other in one.
             let mut some = [[0_u32; 256]; 2];
             if few {
@@ -629,7 +670,7 @@ impl Parts {
                     some[0][usize::from(byte)] += 1;
                 }
             }
-            while let Some(item) = matches.get(n) {
+            while let Some(item) = self.matches.get(n) {
                 let place = item.bytes(start);
                 if place.start >= to {
                     break;
@@ -658,11 +699,13 @@ impl Parts {
                     *count = if few { *count - n } else { *count + n };
                 }
             }
-            parts.bits[part] = counts.bits();
-            parts.matches[part] = n;
+            self.parts.push(Part {
+                bits: counts.bits(),
+                counts,
+                matches: n,
+            });
             from = to;
         }
-        parts
     }
 }
 
@@ -684,7 +727,7 @@ impl Counts {
     /// About how many bits a block with these symbols takes, without the extra bits of matches.
     #[inline(always)]
     fn bits(&self) -> u32 {
-        100 + bits(&self.symbols) + bits(&self.distances)
+        100 + bits(&self.symbols) + bits(&self.distances) + self.extra_bits()
     }
 
     /// The bits of matches beside their symbols.
@@ -850,18 +893,23 @@ type Code = u32;
 /// The codes that follow from their lengths. All of them count, also those that a block does not use.
 #[inline(always)]
 fn codes<const N: usize>(lengths: &[u8; N]) -> [Code; N] {
-    let mut count = [0; 16];
-    lengths.iter().for_each(|&bits| count[usize::from(bits & 15)] += 1);
     let (mut next, mut code) = ([0_u32; 16], 0);
-    for bits in 1..16 {
-        next[bits] = code;
-        code = (code + count[bits]) << 1;
+    for (bits, next) in next.iter_mut().enumerate().skip(1) {
+        *next = code;
+        let mut count = 0_u16;
+        for &length in lengths {
+            count += u16::from(length == bits as u8);
+        }
+        code = (code + u32::from(count)) << 1;
     }
     let mut codes = [0; N];
     for (code, &bits) in codes.iter_mut().zip(lengths) {
-        let next = &mut next[usize::from(bits & 15)];
-        *code = *next;
-        *next += 1;
+        // Most symbols of a small block have none.
+        if bits > 0 {
+            let next = &mut next[usize::from(bits & 15)];
+            *code = *next;
+            *next += 1;
+        }
     }
     for (code, &bits) in codes.iter_mut().zip(lengths) {
         let bits = u32::from(bits & 15);
