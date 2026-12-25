@@ -7,7 +7,8 @@ the times of each version, `old.json` and `new.json`. Every group of measurement
 versions take turns. A run adds its times to those that are there already, so run it several times. At the end there is
 a table with the best time of each version, and without interpreters there is only the table.
 
-The images are those of the corpus that are here. What comes from a cold disk was dropped from the page cache before.
+The images are those of the corpus that are here. What comes from a cold disk was dropped from the page cache before,
+which only Linux can do.
 Everything runs on one thread, unless it says something else, because a busy machine makes several threads wait for each
 other.
 """
@@ -25,6 +26,7 @@ from pathlib import Path
 
 LOCK = "/tmp/bolide-timing.lock"
 SIDE, MANY = 64, 1000
+CAN_DROP = hasattr(os, "posix_fadvise")
 # Files of the corpus that differ in their codec, the type of their numbers, or their tiles.
 SURVEYS = ["LS10", "DES", "CFHT", "PS1", "ZTF", "LCO", "LS10-maskbits", "HMI"]
 CODECS = [None, "RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "BZIP2_1", "PLIO_1"]
@@ -98,7 +100,8 @@ def images(clock, folder):
         use_threads(4)
         clock(f"{name}: whole image on 4 threads, ms", partial(read, path))
         use_threads(1)
-        clock(f"{name}: whole image from a cold disk, ms", read, partial(drop, path))
+        if CAN_DROP:
+            clock(f"{name}: whole image from a cold disk, ms", read, partial(drop, path))
 
 
 def cutouts(clock, folder):
@@ -144,8 +147,9 @@ def cutouts_of(clock, name, path, hdu, shape):
             if time.perf_counter() < end:
                 read(reader, some())
         clock(f"{name}: a later cutout, µs", partial(read, reader), some, MANY)
-    clock(f"{name}: a cutout from a cold disk, ms", visit, partial(places_on_disk, 1))
-    clock(f"{name}: 100 from a cold disk, ms", visit, partial(places_on_disk, 100))
+    if CAN_DROP:
+        clock(f"{name}: a cutout from a cold disk, ms", visit, partial(places_on_disk, 1))
+        clock(f"{name}: 100 from a cold disk, ms", visit, partial(places_on_disk, 100))
 
 
 def small(clock, folder):
