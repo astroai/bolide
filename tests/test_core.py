@@ -341,17 +341,17 @@ import os, sys, time
 import numpy as np
 import bolide
 
-def count(work, slow=True):
-    if slow:
-        os.environ["SLOW"] = "1"
+def count(work):
+    os.environ["SLOW"] = "1"
     start = time.perf_counter()
     result = work()
     trips.append(int((time.perf_counter() - start) / 0.1))
-    os.environ.pop("SLOW", None)
+    del os.environ["SLOW"]
     return result
 
 path, index = sys.argv[1:]
 corners = np.random.default_rng(1).integers(0, (2900, 900), (64, 2))
+expected = bolide.open(path).cutouts(corners, 64, 64)
 for index in None, index:
     for threads in 1, 4:
         trips = []
@@ -359,7 +359,7 @@ for index in None, index:
         count(lambda: image.cutouts(corners[:1], 64, 64, threads=threads))
         count(lambda: image.cutouts(corners, 64, 64, threads=threads))
         image = bolide.open(path, index=index, keep=False)
-        count(lambda: image.cutouts(corners, 64, 64, threads=threads))
+        assert (count(lambda: image.cutouts(corners, 64, 64, threads=threads)) == expected).all()
         print(*trips)
 """
 

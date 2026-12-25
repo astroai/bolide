@@ -60,11 +60,8 @@ impl Source {
     /// The place in [`SOURCES`] of the one that a read of so many bytes came from.
     fn of(time: Duration, bytes: usize) -> usize {
         let is_near = |source: &Source| {
-            let most = source
-                .wait_us
-                .saturating_mul(1000)
-                .saturating_add(source.byte_ns * bytes as u64);
-            time <= Duration::from_nanos(most)
+            let transfer = Duration::from_nanos(source.byte_ns * bytes as u64);
+            time.saturating_sub(transfer) <= Duration::from_micros(source.wait_us)
         };
         SOURCES.iter().position(is_near).unwrap_or(SOURCES.len() - 1)
     }
@@ -83,14 +80,14 @@ pub struct Disk {
     file: File,
     pub size: u64,
     reading: Reading,
-    /// What [`Disk::read`] read last.
-    window: Mutex<Piece>,
+    /// What [`Disk::read`] read last, as long as somebody may still need it.
+    window: Mutex<Option<Piece>>,
     /// Where the slowest of the last reads came from.
     source: AtomicUsize,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Piece {
     data: Arc<Vec<u8>>,
     start: u64,
@@ -161,19 +158,19 @@ impl Disk {
     pub fn read(&self, range: Range<u64>) -> Result<Piece> {
         self.check(&range)?;
         let mut window = self.window.lock().unwrap();
-        if let Some(piece) = window.part(&range) {
+        if let Some(piece) = window.as_ref().and_then(|window| window.part(&range)) {
             return Ok(piece);
         }
         let least = SHORTEST_READ.max(SOURCES[self.source.load(Relaxed)].gap);
         let end = range.end.max(range.start.saturating_add(least).min(self.size));
         let mut data = vec![0; (end - range.start) as usize];
         self.source.store(self.read_exact(range.start, &mut data)?, Relaxed);
-        *window = Piece {
+        let all = window.insert(Piece {
             part: 0..data.len(),
             data: Arc::new(data),
             start: range.start,
-        };
-        Ok(window.part(&range).expect("it was just read"))
+        });
+        Ok(all.part(&range).expect("it was just read"))
     }
 
     /// Do something else. On shared storage, [`Disk::read`] takes the first `n` bytes of the file at the same time.
@@ -194,7 +191,7 @@ impl Disk {
         let mut source = self.source.load(Relaxed);
         loop {
             ranges = merge(ranges, self.gap_of(source));
-            let jobs = self.jobs(&ranges, &window, bytes)?;
+            let jobs = self.jobs(&ranges, window.as_ref(), bytes)?;
             if jobs.is_empty() {
                 return Ok(());
             }
@@ -223,18 +220,18 @@ impl Disk {
     fn jobs<'b>(
         &self,
         ranges: &[Range<u64>],
-        window: &Piece,
+        window: Option<&Piece>,
         bytes: &'b mut Bytes,
     ) -> Result<Vec<(u64, &'b mut [u8])>> {
         bytes.parts.clear();
         let mut size = 0;
         for range in ranges {
-            bytes.parts.push(Part {
-                start: range.start,
-                end: range.end,
-                at: size,
-            });
+            let at = size;
             size += self.check(range)?;
+            bytes.parts.push(Part {
+                range: range.clone(),
+                at,
+            });
         }
         if bytes.data.len() < size + PADDING {
             bytes.data = vec![0; size + PADDING];
@@ -243,20 +240,12 @@ impl Disk {
         for range in ranges {
             let (part, after) = rest.split_at_mut((range.end - range.start) as usize);
             rest = after;
-            match window.part(range) {
+            match window.and_then(|window| window.part(range)) {
                 Some(piece) => part.copy_from_slice(&piece),
                 None => jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ))),
             }
         }
         Ok(jobs)
-    }
-
-    /// The bytes that [`Disk::read`] kept for the next call are not needed any more.
-    pub fn forget(&self) {
-        let mut window = self.window.lock().unwrap();
-        if !window.data.is_empty() {
-            *window = Piece::default();
-        }
     }
 
     /// The length of a range. It is compared with the size of the file before any memory is set aside.
@@ -288,10 +277,9 @@ pub struct Bytes {
     parts: Vec<Part>,
 }
 
-/// Where the bytes of the file from `start` to `end` are.
+/// A range of the file, and where its bytes are.
 struct Part {
-    start: u64,
-    end: u64,
+    range: Range<u64>,
     at: usize,
 }
 
@@ -304,9 +292,9 @@ impl Bytes {
 
     /// The bytes of the file from `start` to `end`, or as many of them as are in memory, followed by the padding.
     pub fn padded(&self, start: u64, end: u64) -> &[u8] {
-        let part = &self.parts[self.parts.partition_point(|part| part.end <= start)];
-        let at = part.at + (start - part.start) as usize;
-        &self.data[at..at + (part.end.min(end) - start) as usize + PADDING]
+        let Part { range, at } = &self.parts[self.parts.partition_point(|part| part.range.end <= start)];
+        let at = at + (start - range.start) as usize;
+        &self.data[at..at + (range.end.min(end) - start) as usize + PADDING]
     }
 
     /// Room for this many bytes is set aside.
@@ -378,7 +366,8 @@ impl Store {
     /// Read ranges, which replace what is in `bytes`.
     pub fn read(&self, ranges: Vec<Range<u64>>, bytes: &mut Bytes) -> Result<()> {
         self.disk.read_many(ranges, bytes)?;
-        self.disk.forget();
+        // Header and table are hardly ever needed again.
+        self.disk.window.lock().unwrap().take();
         Ok(())
     }
 

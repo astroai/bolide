@@ -22,7 +22,8 @@ typedef struct rl_image rl_image;
 /* The text of the last failure in this thread. It is valid until the next failure. */
 const char *rl_error(void);
 
-/* Open an image. This reads the header and the table, and everything else is read when it is first needed.
+/* Open an image. This reads the header and the table, and everything else is read when it is first needed. The files
+ * must not change while the image is open: many changes would go unnoticed, and give wrong pixels.
  *
  * hdu       counted from 0, or -1 for the one that the index is about, or for the first image with two axes
  * index     an index that rl_save_index wrote, or NULL. Then a tile is decoded from its start when it is needed, and

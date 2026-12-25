@@ -146,14 +146,7 @@ impl Image {
         let kernels = *self.kernels.lock().unwrap();
         let groups = (bytes / LARGEST_GROUP) as usize + 1;
         in_parallel(threads, tiles.chunks(tiles.len().div_ceil(groups)).collect(), |tiles| {
-            self.with_scratch(|chunk, bytes| {
-                let bytes = match held {
-                    Some(held) => held,
-                    None => {
-                        self.store.read(ranges(tiles), bytes)?;
-                        bytes
-                    }
-                };
+            self.with_bytes(held, ranges(tiles), |chunk, bytes| {
                 tiles.chunks(self.visits_at_once()).try_for_each(|tiles| {
                     let visit = |&tile: &usize| {
                         let range = self.layout.tiles[tile].range();
@@ -184,12 +177,8 @@ impl Image {
     /// The compressed bytes of a tile.
     pub fn stream(&self, tile: usize) -> Result<Vec<u8>> {
         let range = self.layout.tiles[tile].range();
-        if let Some(held) = self.store.pay(std::iter::once(&range)) {
-            return Ok(held.get(range).to_vec());
-        }
-        let mut bytes = Bytes::default();
-        self.store.read(vec![range.clone()], &mut bytes)?;
-        Ok(bytes.get(range).to_vec())
+        let held = self.store.pay(std::iter::once(&range));
+        self.with_bytes(held, vec![range.clone()], |_, bytes| Ok(bytes.get(range).to_vec()))
     }
 
     /// Fill `out` with cutouts of `height` x `width` pixels. A corner is the lowest pixel (y, x) of a cutout.
@@ -246,14 +235,7 @@ impl Image {
             threads,
             parts.into_iter().zip(ranges).collect(),
             |((places, outputs), ranges)| {
-                self.with_scratch(|chunk, bytes| {
-                    let bytes = match held {
-                        Some(held) => held,
-                        None => {
-                            self.store.read(ranges, bytes)?;
-                            bytes
-                        }
-                    };
+                self.with_bytes(held, ranges, |chunk, bytes| {
                     let mut worker = Worker {
                         image: self,
                         kernels,
@@ -373,14 +355,22 @@ impl Image {
         (Cell::new(stream, from.later(8 * first)), to.later(8 * first))
     }
 
-    /// Do some work with memory that was used before, if there is any.
-    fn with_scratch<T>(&self, work: impl FnOnce(&mut Chunk, &mut Bytes) -> Result<T>) -> Result<T> {
+    /// Do some work with these ranges of the file, unless all tiles are in memory. It gets a chunk that is empty.
+    fn with_bytes<T>(
+        &self,
+        held: Option<&Bytes>,
+        ranges: Vec<Range<u64>>,
+        work: impl FnOnce(&mut Chunk, &Bytes) -> Result<T>,
+    ) -> Result<T> {
         let spare = self.spare.lock().unwrap().pop();
         let mut scratch = spare.unwrap_or_else(|| Scratch {
             chunk: Chunk::new(self.index.cell_px, MOST_PIXELS),
             bytes: Bytes::default(),
         });
-        let result = work(&mut scratch.chunk, &mut scratch.bytes)?;
+        if held.is_none() {
+            self.store.read(ranges, &mut scratch.bytes)?;
+        }
+        let result = work(&mut scratch.chunk, held.unwrap_or(&scratch.bytes))?;
         if scratch.bytes.room() > LARGEST_SPARE {
             scratch.bytes = Bytes::default();
         }

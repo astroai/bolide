@@ -258,20 +258,15 @@ impl Saved {
             if !start.starts_with(&MAGIC) {
                 return Err(file_error!("this is not a cell index of version {}", MAGIC[7]));
             }
-            let head = start.first_chunk().map(|bytes| (bytes, Head::from_bytes(bytes)));
-            match head.filter(|(bytes, head)| head.to_bytes() == **bytes) {
-                Some((_, head)) => Ok((disk, head)),
-                None => Err(file_error!("it is damaged")),
-            }
-        };
-        match open() {
-            Ok((disk, head)) => Ok(Saved {
+            let head = start.first_chunk().map(Head::from_bytes);
+            let head = head.filter(|head| start.starts_with(&head.to_bytes()));
+            Ok(Saved {
                 path: path.to_owned(),
                 disk,
-                head,
-            }),
-            Err(error) => Err(file_error!("the index {}: {error}", path.display())),
-        }
+                head: head.ok_or_else(|| file_error!("it is damaged"))?,
+            })
+        };
+        open().map_err(|error| file_error!("the index {}: {error}", path.display()))
     }
 
     pub fn error(&self, text: &str) -> Error {
