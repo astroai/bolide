@@ -52,7 +52,6 @@ def test_names(tmp_path, name, mode):
     both.start("ffopentest", name, mode)
     if both.status == 0:
         both.ffflnm(Text(1025))
-        both.ffurlt(Text(20))
         look(both)
         both.close()
 
@@ -178,7 +177,6 @@ def test_compress():
 def test_packed_files(tmp_path, kind):
     ending, packed = PACKED[kind]
     with Both(tmp_path, packed, READONLY, name="file.fits" + ending) as both:
-        both.ffurlt(Text(20))
         both.ffflnm(Text(1025))
         walk(both)
     both.open(READWRITE)
@@ -270,7 +268,6 @@ def test_endings_that_a_name_lacks(tmp_path, ending, mode):
             both.open(mode, name)
             if both.status == 0:
                 both.ffflnm(Text(1025))
-                both.ffurlt(Text(20))
                 both.ffghdn(Out(c_int))
                 both.ffgiprll(9, Out(c_int), Out(c_int), Out(c_longlong, 9), only_good=True)
                 both.close()
@@ -312,7 +309,6 @@ def test_new_files(tmp_path, before, name, is_there):
     if both.status == 0:
         both.members()
         both.ffflnm(Text(1025))
-        both.ffurlt(Text(20))
         for i in range(0, 2880, 80):
             text = FILE[i : i + 80].decode()
             if text.strip() != "END":

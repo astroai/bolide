@@ -268,20 +268,6 @@ pub unsafe extern "C" fn bolide_ffflnm(handle: *const Handle, name: *mut c_char,
     *status
 }
 
-/// # Safety
-/// `handle` is open, and `driver` points to room for 20 bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffurlt(handle: *const Handle, driver: *mut c_char, status: &mut c_int) -> c_int {
-    // SAFETY: the caller says so.
-    unsafe {
-        match handle.as_ref() {
-            Some(handle) => give(lock(&handle.file).storage().driver.as_bytes(), driver, 20),
-            None => return answer(status, Err(Fail(status::NULL_INPUT_PTR))),
-        }
-    }
-    *status
-}
-
 /// The descriptor of the file, or -1 if it is only in memory. It still belongs to the file.
 ///
 /// # Safety
@@ -346,10 +332,4 @@ pub unsafe extern "C" fn bolide_ffclos(handle: *mut Handle, status: &mut c_int) 
     let is_fine = *status <= 0;
     let done = caught(|| handle.close(is_fine));
     if is_fine { answer(status, done) } else { *status }
-}
-
-/// There is nothing to prepare.
-#[unsafe(no_mangle)]
-pub extern "C" fn bolide_fits_init_cfitsio() -> c_int {
-    0
 }

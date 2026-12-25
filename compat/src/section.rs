@@ -54,7 +54,9 @@ struct Range {
 /// (`fits_select_image_section`). The section is what stands between the brackets.
 pub fn copy(file: &mut File, section: &[u8], is_alone: bool) -> Done<File> {
     let here = file.current() + 1;
-    let mut copy = File::new(NAME, Storage::memory("mem://", Vec::new()), true);
+    let mut storage = Storage::memory(Vec::new());
+    storage.is_scratch = true;
+    let mut copy = File::new(NAME, storage, true);
     copy.seek(0, true)?;
     if !is_alone {
         for number in 1..here {

@@ -35,8 +35,8 @@ const BYTES_PER_THREAD: usize = 1 << 22;
 const SOURCES: [(u128, u128, usize); 3] = [(25, 1, 1 << 12), (1000, 10, 1 << 15), (u128::MAX / 1000, 0, 1 << 18)];
 
 pub struct Storage {
-    /// What CFITSIO calls the place (`ffurlt`).
-    pub driver: &'static str,
+    /// Whether these bytes are the only ones: a copy of a section, and not a file that is packed.
+    pub is_scratch: bool,
     place: Place,
     /// A file into which the bytes in memory are packed in the end.
     target: Option<File>,
@@ -90,27 +90,27 @@ impl Storage {
     /// A file on disk, and when somebody began to open it.
     pub fn disk(file: File, begin: Instant) -> io::Result<Storage> {
         let size = file.metadata()?.len();
-        let mut storage = Storage::new("file://", Place::Disk(file), size);
+        let mut storage = Storage::new(Place::Disk(file), size);
         storage.adapt(begin, 0);
         Ok(storage)
     }
 
-    pub fn memory(driver: &'static str, bytes: Vec<u8>) -> Storage {
+    pub fn memory(bytes: Vec<u8>) -> Storage {
         let size = bytes.len() as u64;
-        Storage::new(driver, Place::Memory(bytes), size)
+        Storage::new(Place::Memory(bytes), size)
     }
 
     /// Nothing yet, in memory. In the end, it is packed into this file.
     pub fn packed(target: File) -> Storage {
         Storage {
             target: Some(target),
-            ..Storage::memory("compressoutfile://", Vec::new())
+            ..Storage::memory(Vec::new())
         }
     }
 
-    fn new(driver: &'static str, place: Place, size: u64) -> Storage {
+    fn new(place: Place, size: u64) -> Storage {
         Storage {
-            driver,
+            is_scratch: false,
             place,
             target: None,
             stored: size,
@@ -524,7 +524,7 @@ mod tests {
             std::fs::write(&path, &all).unwrap();
             let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
             let mut disk = Storage::disk(file, Instant::now()).unwrap();
-            let mut memory = Storage::memory("mem://", all.clone());
+            let mut memory = Storage::memory(all.clone());
             for step in 0..1000 {
                 let at = next(&mut state, all.len() as u64 + 10_000) as usize;
                 let length = [1, 80, 2880, 5000, 40_000][next(&mut state, 5) as usize];

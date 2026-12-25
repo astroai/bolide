@@ -35,7 +35,7 @@ type Int = *mut c_int;
 type Long = *mut i64;
 
 functions! {
-    ffflus(); ffflsh(c_int); ffclos(); ffflnm(Room); ffurlt(Room);
+    ffflus(); ffflsh(c_int); ffclos(); ffflnm(Room);
     ffthdu(Int); ffghdt(Int); ffmahd(c_int, Int); ffmnhd(c_int, Str, c_int); ffghadll(Long, Long, Long);
     ffrdef(); ffhdef(c_int); ffiblk(i64, c_int); ffmbyt(i64, c_int); ffgbyt(i64, *mut c_void);
     ffpbyt(i64, *const c_void); ffghsp(Int, Int); ffgrec(c_int, Room); ffgkey(Str, Room, Room);
@@ -593,10 +593,7 @@ fn step(random: &mut Random, file: *mut c_void, room: &mut [u64]) -> c_int {
             }
             0
         }
-        72 => {
-            call!(file, ffflnm(Text::<1025>::new().room()));
-            call!(file, ffurlt(Text::<20>::new().room()))
-        }
+        72 => call!(file, ffflnm(Text::<1025>::new().room())),
         73 => {
             let memory = unsafe { fits_get_memory(file, &mut x) };
             assert_eq!(memory.is_null(), x == 0);

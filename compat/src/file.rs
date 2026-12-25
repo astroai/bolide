@@ -216,7 +216,7 @@ impl File {
         self.starts.resize(self.starts.len().max(next + 1), 0);
         self.starts[next] = hdu.next;
         // For a file that is only in memory, CFITSIO makes room for a whole HDU at once.
-        if self.storage.driver == "mem://" && hdu.next <= i64::MAX - RECORD {
+        if self.storage.is_scratch && hdu.next <= i64::MAX - RECORD {
             self.storage.grow(hdu.next as u64);
         }
     }

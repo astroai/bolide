@@ -67,7 +67,7 @@ fn unpack(storage: &Storage) -> Done<Storage> {
         packed::unpack(&bytes)
     };
     match storage.file().map(read) {
-        Some(Ok(bytes)) => Ok(Storage::memory("compress://", bytes)),
+        Some(Ok(bytes)) => Ok(Storage::memory(bytes)),
         _ => fail(
             status::DATA_DECOMPRESSION_ERR,
             "failed to uncompress file into memory (compress_open)",

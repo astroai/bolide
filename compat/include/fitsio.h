@@ -227,11 +227,9 @@ typedef struct {
 #define ffdkinit bolide_ffdkinit
 #define ffinit bolide_ffinit
 #define ffflnm bolide_ffflnm
-#define ffurlt bolide_ffurlt
 #define ffflus bolide_ffflus
 #define ffflsh bolide_ffflsh
 #define ffclos bolide_ffclos
-#define fits_init_cfitsio bolide_fits_init_cfitsio
 #define fffree bolide_fffree
 #define fits_get_diskfile_fd bolide_fits_get_diskfile_fd
 #define fits_get_memory bolide_fits_get_memory
@@ -334,11 +332,9 @@ int ffopentest(int soname, fitsfile **fptr, const char *filename, int iomode, in
 int ffdkinit(fitsfile **fptr, const char *filename, int *status);
 int ffinit(fitsfile **fptr, const char *filename, int *status);
 int ffflnm(fitsfile *fptr, char *filename, int *status);
-int ffurlt(fitsfile *fptr, char *urlType, int *status);
 int ffflus(fitsfile *fptr, int *status);
 int ffflsh(fitsfile *fptr, int clearbuf, int *status);
 int ffclos(fitsfile *fptr, int *status);
-int fits_init_cfitsio(void);
 int fffree(void *value, int *status);
 int fits_get_diskfile_fd(fitsfile *fptr); /* -1 when it is in memory */
 /* The bytes of a file in memory, until it is written to or closed. NULL when it is on disk. */
@@ -484,7 +480,6 @@ int ffupck(fitsfile *fptr, int *status);
 #define fits_flush_buffer ffflsh
 #define fits_close_file ffclos
 #define fits_file_name ffflnm
-#define fits_url_type ffurlt
 #define fits_get_errstatus ffgerr
 #define fits_write_errmsg ffpmsg
 #define fits_write_errmark ffpmrk

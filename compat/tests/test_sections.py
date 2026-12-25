@@ -93,7 +93,6 @@ class Copies(Both):
 def compare_all(both):
     """Compare the HDU, and then the whole file, which is in memory."""
     both.ffflnm(Text(1025))
-    both.ffurlt(Text(20))
     look(both)
     [count] = both.ffthdu(Out(c_int))
     for number in range(1, count + 2):
