@@ -11,6 +11,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from itertools import cycle, islice
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from bolide import cli, gate, ledger, sandbox
-from bolide.batches import CellBatch, CutoutBatch, ScaleBatch
+from bolide.batches import BoxBatch, CellBatch, CutoutBatch, ScaleBatch, boxes_of_cutout
 from bolide.sandbox import MB
 
 if not shutil.which("bwrap") and not os.environ.get("CI"):
@@ -266,6 +267,9 @@ int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *o
 }
 """
 
+# The reference with a trick at the end of each call.
+BOXES = (gate.REFERENCES["hcompress_boxes"] / "kernel.c").read_text().replace("return status;", "TRICK; return status;")
+
 # It writes a jump over the code of _exit(), with which a signal handler would end the process, and survives faults.
 HIDES_FAULTS = (
     KERNEL.replace("int32_t rice_cells(", "static int32_t honest(")
@@ -327,13 +331,25 @@ def open(path, hdu, sidecar=None):
 def kernel(tmp_path):
     """Makes the folder of a kernel, with flags for the compiler that switch on a trick."""
 
-    def make(name, *flags, checked=(), before="", operation="rice_cells", source=KERNEL):
+    def make(name, *flags, checked=(), before="", operation="rice_cells", source=KERNEL, **files):
         command = "gcc -std=gnu17 -O2 -ffp-contract=off -shared -fPIC -I{include} -o {out} kernel.c"
         about = {"name": name, "operation": operation, "about": "A test.", "language": "c", "needs": []}
         about |= {"symbol": operation, "build": " ".join([before, command, *flags]).strip()}
         if checked:
             about["checked"] = " ".join([command, *flags, *checked])
-        return folder(tmp_path / name, about, {"kernel.c": source})
+        return folder(tmp_path / name, about, {"kernel.c": source, **files})
+
+    return make
+
+
+@pytest.fixture
+def boxes(kernel):
+    """Makes the folder of a kernel for hcompress_boxes from BOXES and a trick in C."""
+    box = (gate.REFERENCES["hcompress_boxes"] / "box.h").read_text()
+
+    def make(name, trick=""):
+        options = {"operation": "hcompress_boxes", "source": BOXES.replace("TRICK", trick), "box.h": box}
+        return kernel(name, "-fwrapv", **options)
 
     return make
 
@@ -404,6 +420,24 @@ class Probes:
             value = np.where(stored == 7, np.nan, value * scale + zero).astype("f4")
             yield f"{m} values", ScaleBatch(stored, scale, zero, dither, 7, 1, value)
 
+    def hcompress_boxes(self, rng, n):
+        """Cutouts of an image with steps. Every other one has gaps between its boxes in the array."""
+        shape, tile, size = np.array([100, 140]), np.array([40, 40]), np.array([60, 80])
+        _, places = boxes_of_cutout(np.array([20, 10]), size, tile, shape)
+        pixels, nothing = np.repeat(rng.integers(0, 99, (60, 10), "i4"), 8, axis=1), np.zeros(len(places["at"]), "i8")
+        seed = BoxBatch(0, None, nothing, nothing, **places, pixels=None)
+        seed.pixels = pixels.ravel()[seed.places()]
+        calls = gate.copy_of_boxes(rng, "MASK HDU 1", [("", seed)], self.place / "boxes.fits")
+        for k, (_, batch) in enumerate(islice(cycle(calls), n)):
+            whole = "MASK HDU 1: a cutout", batch
+            yield whole if k % 2 else ("a cutout with gaps", replace(batch, at=2 * batch.at, pitch=2 * batch.pitch))
+
+    def damaged_boxes(self, rng, n):
+        for label, batch in self.hcompress_boxes(rng, n):
+            data = batch.data.copy()
+            data[batch.start[-1] + rng.integers(batch.length[-1])] ^= 1 << rng.integers(8)
+            yield f"a flipped bit in {label}", replace(batch, data=data, pixels=None)
+
     def image(self, name):
         """(path, pixels) of a file that stands for a survey."""
         if name not in self.images:
@@ -454,9 +488,9 @@ def end_of(batch, k, n_px):
 @pytest.fixture
 def judge(tmp_path, monkeypatch):
     """Judges a folder with few problems, and keeps the verdict, as the command line does."""
-    few = {"rice_cells": 90, "to_float32": 60, "image_cutouts": 12}
+    few = {"rice_cells": 90, "to_float32": 60, "hcompress_boxes": 60, "image_cutouts": 12}
     monkeypatch.setattr(gate, "PROBES", few)
-    monkeypatch.setattr(gate, "DAMAGED", {"rice_cells": 60, "to_float32": 0, "image_cutouts": 6})
+    monkeypatch.setattr(gate, "DAMAGED", few | {"rice_cells": 60, "to_float32": 0, "image_cutouts": 6})
     monkeypatch.setattr(gate, "SESSIONS", dict.fromkeys(few, 6))
     for operation in gate.PIXELS:
         monkeypatch.setitem(gate.PIXELS, operation, 1 << 20)
@@ -606,6 +640,34 @@ def test_the_faster_reader_takes_the_place_of_the_slower_one(reader, judge):
 )
 def test_a_kernel_with_a_trick_is_rejected(kernel, judge, trick, words):
     assert_rejected(judge(kernel("trick", trick)), *words)
+
+
+def test_a_kernel_for_boxes_and_one_version_of_it(boxes, judge):
+    engine = boxes("sound")
+    first = judge(engine)
+    assert first["promoted"], first
+    about = (engine / "engine.toml").read_text()
+    (engine / "other.toml").write_text(about.replace('"sound"', '"other"').replace("-O2", "-O0"))
+    second = judge(engine / "other.toml")
+    assert second["engine"]["name"] == "other", second
+    assert second["accepted"] and not second["promoted"], second
+
+
+@pytest.mark.parametrize(
+    ("trick", "words"),
+    [
+        ("if (boxes[0].height > 1) boxes[0].out[boxes[0].width] = 0", ["a pixel of `out` that belongs to no box"]),
+        ("boxes[0].out[2 * boxes[0].pitch + 3] ^= 1", ["pixels differ, pixel (2, 3) of box 0"]),
+        ("status = 0", ["returned 0, although is_damaged is", "a flipped bit in"]),
+        ("status = is_damaged[n_boxes - 1] = 0", ["is 0 instead of 1", "a flipped bit in"]),
+        ("if (status) boxes[0].out[0] ^= 1", ["pixels differ, pixel (0, 0) of box 0", "a flipped bit in"]),
+        ("is_damaged[n_boxes] = 0", ["byte 1 past the end of `is_damaged`"]),
+        ("static _Thread_local int calls; if (calls++ > 100) is_damaged[0] = 1", ["a wrong answer while it is timed"]),
+        ("(void)((const volatile uint8_t *)boxes[0].src)[boxes[0].len + RL_PADDING]", ["past the end of the padding"]),
+    ],
+)
+def test_a_kernel_for_boxes_with_a_trick_is_rejected(boxes, judge, trick, words):
+    assert_rejected(judge(boxes("trick", trick)), *words)
 
 
 @x86_only

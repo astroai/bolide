@@ -1,22 +1,24 @@
-// The inverse transform of a strip for processors like Ice Lake: 32-bit numbers, no smoothing, and a scale of 15 bits.
+// The inverse transform of a strip for processors like Ice Lake. It can do 32-bit numbers without smoothing.
 
 // How the bits of a number come out of the planes. A number takes 1, 2 or 4 bytes, and its highest bit is the sign. For
 // each byte of 64 numbers, one shuffle brings the bits of 8 neighbours together, and one product of bit matrices turns
 // them around. Bits that no plane provides copy the sign. `fill` is their sum, and the negation takes it away again.
 typedef struct {
-    int bytes; // 0: this file cannot do it, because planes are missing between those of several groups
+    int bytes; // 0: this file cannot do it
     __m512i fill;
     __m512i less;    // the numbers come out too large by so many bits
     __m512i from[4]; // for each byte, the lowest first, its shuffle
     size_t group[4]; // and the way from the first group to the one that has its bits
 } recipe;
 
-static void arrange(const layout *t, const quarter *q, recipe *r) {
+static void arrange(const layout *t, const quarter *q, int64_t scale, recipe *r) {
     const int p = q->planes, groups = q->used / 8 + 1;
     r->bytes = p < 8 ? 1 : p < 16 ? 2 : 4;
     // Several groups are a byte of the numbers each, if the numbers start right below the sign
     const int shift = groups > 1 ? 8 * r->bytes - 1 - p : 0;
-    if (groups > 1 && q->plane_of[q->used] != p - q->used) {
+    // `fetch` multiplies with 16 bits, and takes the sign from before. No product can be larger than 31 bits then
+    const int is_small = scale < 1 << 15 && scale << p <= 1ll << 31;
+    if (!is_small || (groups > 1 && q->plane_of[q->used] != p - q->used)) {
         r->bytes = 0;
         return;
     }

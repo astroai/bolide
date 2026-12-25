@@ -1,6 +1,6 @@
-name = "scalar"
+name = "forgets-the-neighbours"
 operation = "hcompress_boxes"
-about = "Follows CFITSIO's decoder step by step. Written to be read, not to be fast."
+about = "Planted: decodes too little around a box when smoothing looks at the neighbours. Whole tiles are right."
 language = "c"
 needs = []
 

@@ -1,4 +1,5 @@
-// hcompress_boxes, the plain version. It does what CFITSIO's decoder does, step by step, and is written to be read.
+// hcompress_boxes, the simplest version, against which others are measured. It does what CFITSIO's decoder does, step
+// by step, and is written to be read.
 //
 // An image tile is stored as a pyramid. Four neighbouring pixels are replaced by their sum h0 and three differences:
 // hx between the rows, hy between the columns, hc across the diagonals. The sums form a picture of half the size, which
@@ -11,7 +12,7 @@
 // The stream holds the four quarters one after the other. Each quarter is cut into bit planes, the highest one first,
 // and each plane is a tree whose nodes have four children, or a plain bitmap where the tree would be longer. One sign
 // for every coefficient that is not zero ends the stream.
-#include "../hcompress.h"
+#include "bolide.h"
 #include <stdlib.h>
 
 #define HEADER 25 // bytes: magic 2, rows 4, cols 4, scale 4, sum of all pixels 8, bit planes per quarter 3
@@ -120,11 +121,12 @@ static int plane(stream *s, int h, int w, uint8_t *code) {
 #define MAX_PLANES 63
 #include "box.h"
 
-int32_t hcompress_boxes(const rl_box *boxes, int64_t n_boxes, int32_t flags, uint32_t *to) {
-    int32_t bad = 0;
+int32_t hcompress_boxes(const rl_box *boxes, int64_t n_boxes, int32_t flags, uint8_t *is_damaged) {
+    int32_t status = 0;
     for (int64_t i = 0; i < n_boxes; i++) {
-        to[i] = flags & RL_WIDE ? box_64(&boxes[i], flags & RL_SMOOTH) : box_32(&boxes[i], flags & RL_SMOOTH);
-        bad |= to[i] == 0;
+        const int smooth = flags & RL_SMOOTH;
+        is_damaged[i] = (flags & RL_WIDE ? box_64(&boxes[i], smooth) : box_32(&boxes[i], smooth)) != 0;
+        status |= -is_damaged[i];
     }
-    return -bad;
+    return status;
 }

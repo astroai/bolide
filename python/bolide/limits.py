@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from bolide import core
-from bolide.batches import CellBatch, ScaleBatch
+from bolide.batches import BoxBatch, CellBatch, ScaleBatch
 
 PAGE = 4096
 
@@ -112,6 +112,9 @@ def of_problems(profile, registry):
         if isinstance(batch, CellBatch):
             compressed = (batch.end_bit.astype("i8") - batch.bit).sum() / 8
             return kernel(profile, batch.pixels.size, compressed).seconds
+        if isinstance(batch, BoxBatch):
+            streams = np.unique(np.stack([batch.start, batch.length], axis=1), axis=0)
+            return kernel(profile, batch.pixels.size, int(streams[:, 1].sum())).seconds
         if isinstance(batch, ScaleBatch):
             loaded = batch.stored.nbytes + (0 if batch.dither is None else batch.dither.nbytes)
             return kernel(profile, batch.stored.size, loaded).seconds

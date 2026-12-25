@@ -8,8 +8,8 @@ batches therefore leaves no case out. Each case draws its own sizes, places and 
 
 Where the answers come from:
 
-- For whole images, and for the integers in a Rice stream, CFITSIO gives them. It is the reference.
-- For streams that CFITSIO never writes, the encoder below knows what it encoded.
+- For whole images, and for the integers in a Rice or HCOMPRESS stream, CFITSIO gives them. It is the reference.
+- For Rice streams that CFITSIO never writes, the encoder below knows what it encoded.
 - For physical values, NumPy computes them in float64, one operation at a time.
 """
 
@@ -18,6 +18,7 @@ import gzip
 import itertools
 import math
 import shutil
+import struct
 import tempfile
 import warnings
 from dataclasses import dataclass, replace
@@ -28,12 +29,14 @@ import numpy as np
 from astropy.io import fits
 
 from bolide import corpus
-from bolide.batches import PADDING, CellBatch, CutoutBatch, ScaleBatch
+from bolide.batches import PADDING, BoxBatch, CellBatch, CutoutBatch, ScaleBatch, boxes_of_cutout
 
 # Batches in a draw that is good for a verdict: every case at least once
-ENOUGH = {"rice_cells": 120, "to_float32": 120, "image_cutouts": 270, "damaged_cells": 90, "damaged_files": 150}
+ENOUGH = {"rice_cells": 120, "to_float32": 120, "hcompress_boxes": 120, "image_cutouts": 270, "damaged_cells": 90,
+          "damaged_boxes": 90, "damaged_files": 150}  # fmt: skip
 
 HAS_BLANK, EXACT_ZERO, ZERO_CODE = 1, 2, -2147483646  # RL_... in include/bolide.h
+SMOOTH, WIDE = 1, 2  # the same for hcompress_boxes
 NULL_CODE = -2147483647  # what CFITSIO stores for a missing pixel of a quantised image
 
 LOW_BITS = {1: 6, 2: 14, 4: 25}  # a Rice block has fewer low bits than this. Its field holds their number plus 1
@@ -998,6 +1001,212 @@ def _file_cases(small=False):
     return cases + [_new_layout(*layout) for layout in LAYOUTS if not (small and layout[1] is _far_apart)]
 
 
+# ---- hcompress_boxes -------------------------------------------------------------------------------------------------
+
+HEADER, PLANES_AT = 25, 22  # bytes in front of the bit planes, and which of them say how many planes there are
+NODE_BITS = np.array([6, 3, 3, 4, 3, 4, 5, 5, 3, 5, 4, 5, 4, 5, 6, 4])  # how long the code of each node of a tree is
+NODE_CODES = np.array([0x3E, 0, 1, 8, 2, 9, 0x1A, 0x1B, 3, 0x1C, 0xA, 0x1D, 0xB, 0x1E, 0x3F, 0xC])
+NUMBERS = (
+    "nothing but one value",
+    "a few differences",
+    "noise",
+    "differences of every size",
+    "numbers that overflow",
+    "nodes that hold no one",
+)
+TILE_SIDES = (2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 33, 63, 64, 65, 100, 127, 128, 129, 130, 200, 257)
+SCALES = (0, 1, 2, 3, 40, 1001)
+
+
+def _nodes(ones):
+    """What the nodes above a level hold, four bits each: the upper left child highest, the lower right one lowest."""
+    rows, columns = ones.shape
+    even = np.zeros((rows + rows % 2, columns + columns % 2), "u1")
+    even[:rows, :columns] = ones
+    return 8 * even[::2, ::2] + 4 * even[::2, 1::2] + 2 * even[1::2, ::2] + even[1::2, 1::2]
+
+
+def _encode_plane(rng, ones, rare):
+    """One bit plane as a tree or a bitmap: values, and their numbers of bits. CFITSIO takes the shorter one.
+
+    With `rare`, trees also have nodes that hold no one, which CFITSIO never writes.
+    """
+    if rng.random() < 0.3:
+        nodes = _nodes(ones).ravel()
+        return np.append(0, nodes), np.full(len(nodes) + 1, 4)
+    levels = []  # from the bottom to the root
+    for _ in range(max((max(ones.shape) - 1).bit_length(), 1)):
+        nodes = _nodes(ones)
+        ones = (nodes > 0) | (rng.random(nodes.shape) < 0.05) if rare else nodes > 0
+        levels.append(nodes[ones][::-1])
+    levels[-1] = nodes.ravel()  # the root is there in any case
+    nodes = np.concatenate(levels[::-1])
+    return np.append(15, NODE_CODES[nodes]), np.append(4, NODE_BITS[nodes])
+
+
+def _encode_tile(rng, numbers, scale, total, rare=False):
+    """An HCOMPRESS_1 stream: the sum of all pixels, and the array of differences, which are multiples of `scale`."""
+    rows, columns = numbers.shape
+    half, middle = -(-rows // 2), -(-columns // 2)
+    quarters = [abs(part) for side in np.split(numbers, [half]) for part in np.split(side, [middle], axis=1)]
+    most = [int(quarter.max()).bit_length() for quarter in quarters]
+    planes = most[0], max(most[1:3]), most[3]
+    codes = [
+        _encode_plane(rng, quarter >> plane & 1, rare)
+        for quarter, count in zip(quarters, (planes[0], planes[1], planes[1], planes[2]), strict=True)
+        for plane in reversed(range(count))
+    ]
+    values, widths = (np.concatenate([*(code[k] for code in codes), [end]]) for k, end in ((0, 0), (1, 4)))
+    ends = np.cumsum(widths)
+    bits = np.zeros(ends[-1], "u1")
+    _put(bits, ends - widths, values, widths)
+    header = struct.pack(">HiiiqBBB", 0xDD99, rows, columns, scale, total, *planes)
+    signs = numbers[numbers != 0] < 0
+    return np.frombuffer(header + np.packbits(bits).tobytes() + np.packbits(signs).tobytes(), "u1")
+
+
+def _odd_tile(rng, kind, shape, wide, scale):
+    """A stream with one of NUMBERS."""
+    bits = 63 if wide else 31
+    room = max(bits - 1 - max(shape).bit_length() * 2 - scale.bit_length(), 1)  # for the sum of all pixels
+    if kind == "numbers that overflow":
+        size = rng.integers(0, 1 << bits, shape) >> rng.integers(0, bits, shape)
+        total = int(rng.integers(-(1 << 63), 1 << 63))
+    else:
+        some = {"a few differences": (0.998, 8), "noise": (0.1, 5)}
+        zeros, top = some.get(kind, (0.5, 1 + rng.integers(min(room, 40))))
+        size = rng.integers(0, 1 << top, shape) >> rng.integers(0, top, shape)
+        size[rng.random(shape) < zeros] = 0
+        total = int(rng.integers(-1 << room, 1 << room))
+    if kind == "nothing but one value":
+        size[:] = 0
+    numbers = np.where(rng.random(shape) < 0.5, -size, size)
+    return _encode_tile(rng, numbers, scale, total, kind == "nodes that hold no one")
+
+
+def _cfitsio_tiles(streams, shape, flags):
+    """What CFITSIO decodes from HCOMPRESS_1 streams, when they are the tiles of one image."""
+    with tempfile.TemporaryDirectory() as folder:
+        header = {"ZCMPTYPE": "HCOMPRESS_1", "ZBITPIX": 32 if flags & WIDE else 16}
+        header |= {"ZNAME1": "SCALE", "ZVAL1": 0, "ZNAME2": "SMOOTH", "ZVAL2": flags & SMOOTH}
+        whole, path = (len(streams) * shape[0], shape[1]), f"{folder}/tiles.fits"
+        _save(path, whole, shape, header, {"COMPRESSED_DATA": streams})
+        pixels = np.empty(whole, "i4")
+        with fitsio.FITS(path) as f:
+            f[1]._FITS.read_image(2, pixels)
+        return pixels.reshape(-1, *shape)
+
+
+def _streams_of(rng, streams):
+    """The first three fields of a BoxBatch: these streams with random bytes between them, where each starts, and its
+    length."""
+    length = np.array([len(stream) for stream in streams])
+    room = length + rng.integers(PADDING, PADDING + 40, len(streams))
+    start = np.cumsum(room) - room
+    data = rng.integers(0, 256, room.sum(), "u1")
+    for at, stream in zip(start, streams, strict=True):
+        data[at : at + len(stream)] = stream
+    return data, start, length.astype("u4")
+
+
+def _boxes(rng, tiles, flags):
+    """A call with a few boxes from each of these tiles, which are pairs (stream, pixels). Some leave gaps in `out`."""
+    data, start, length = _streams_of(rng, [stream for stream, _ in tiles])
+    which = rng.permutation(np.repeat(np.arange(len(tiles)), rng.integers(1, 5, len(tiles))))
+    shape = np.array([pixels.shape for _, pixels in tiles])[which]
+    most = np.select([rng.random(shape.shape) < p for p in (0.3, 0.45, 0.7)], [shape, 1, np.minimum(shape, 9)], shape)
+    size = rng.integers(np.where(rng.random(shape.shape) < 0.3, most, 1), most + 1)
+    corner = rng.integers(0, shape - size + 1)
+    pitch = size[:, 1] + rng.integers(0, 4, len(which)) * rng.integers(0, 9, len(which))
+    taken = (size[:, 0] - 1) * pitch + size[:, 1] + rng.integers(0, 9, len(which))
+    wanted = zip(which, corner, corner + size, strict=True)
+    pixels = np.concatenate([tiles[k][1][y:bottom, x:right].ravel() for k, (y, x), (bottom, right) in wanted])
+    where = shape.astype("i4"), corner.astype("i4"), size.astype("i4"), np.cumsum(taken) - taken, pitch
+    return BoxBatch(flags, data, start[which], length[which], *where, pixels)
+
+
+def _made_boxes(kind, flags):
+    """A case: tiles from the encoder above. Those of one call have different shapes."""
+
+    def make(rng, turn):
+        tiles, scale = [], SCALES[turn % len(SCALES)]
+        for k in range(int(rng.integers(1, 4))):
+            shape = TILE_SIDES[(turn + k) % len(TILE_SIDES)], int(rng.choice(TILE_SIDES))
+            shape = (int(rng.choice([2, 3, 16])), int(rng.integers(1000, 4000))) if rng.random() < 0.05 else shape
+            shape = shape[:: rng.choice([1, -1])]
+            streams = [_odd_tile(rng, kind, shape, flags & WIDE, scale) for _ in range(int(rng.integers(1, 3)))]
+            tiles += zip(streams, _cfitsio_tiles(streams, shape, flags), strict=True)
+        shapes = ", ".join(sorted({"{} x {}".format(*pixels.shape) for _, pixels in tiles}))
+        return f"{_how(flags, scale)} with {kind}: made tiles of {shapes}", _boxes(rng, tiles, flags)
+
+    return make
+
+
+def _how(flags, scale):
+    smooth = "with" if flags & SMOOTH else "without"
+    return f"{64 if flags & WIDE else 32} bits, SCALE {scale} {smooth} smoothing,"
+
+
+def _written_boxes(dtype, flags, scale):
+    """A case: tiles of an image that CFITSIO compressed. It refuses small tiles with more bits per pixel than these."""
+    unused = {"u1": 4, "i2": 6, "i4": 10}[dtype]
+
+    def make(rng, turn):
+        tile = rng.integers(8, 200, 2)
+        image = _picture(rng, tile * rng.integers(1, 4, 2), dtype, "sky") >> unused
+        with tempfile.TemporaryDirectory() as folder:
+            options = {"hcomp_scale": scale, "hcomp_smooth": flags & SMOOTH, "tile_dims": tile.tolist()}
+            fitsio.write(f"{folder}/image.fits", image, compress="HCOMPRESS", **options)
+            table = _tile_table(f"{folder}/image.fits", 1)
+            streams = [table.stream(t) for t in range(len(table.rows))]
+        label = f"{_how(flags, scale)} with a sky: tiles of {tile[0]} x {tile[1]}, compressed by CFITSIO"
+        tiles = zip(streams, _cfitsio_tiles(streams, tuple(tile.tolist()), flags), strict=True)
+        return label, _boxes(rng, list(tiles), flags)
+
+    return make
+
+
+def _survey_boxes(file, hdu, most):
+    """A case: a cutout from a real image, with a box for each tile that it touches. It has up to `most` tiles and a bit
+    on each side."""
+
+    def make(rng, turn):
+        table = _tile_table(file.local, hdu)
+        shape, tile = np.array(table.shape), np.array(table.tile)
+        size = np.minimum(rng.integers(1, most * tile + 1) if turn % 2 else most * tile, shape)
+        corner = rng.integers(0, shape - size + 1)
+        (y, x), (bottom, right) = corner.tolist(), (corner + size).tolist()
+        with fitsio.FITS(file.local) as f:
+            f[hdu].ignore_scaling = True
+            picture = f[hdu][y:bottom, x:right].astype("i4")
+        tiles, places = boxes_of_cutout(corner, size, tile, shape)
+        streams = [table.stream(t) for t in tiles @ (-(-shape[1] // tile[1]), 1)]
+        flags = SMOOTH * bool(table._parameter("SMOOTH", 0)) | WIDE * (table.header["ZBITPIX"] not in (8, 16))
+        batch = BoxBatch(flags, *_streams_of(rng, streams), **places, pixels=None)
+        batch.pixels = picture.ravel()[batch.places()]
+        return f"{file.name} HDU {hdu}: a cutout of {size[0]} x {size[1]} pixels", batch
+
+    return make
+
+
+def _box_cases():
+    flags = 0, SMOOTH, WIDE, SMOOTH | WIDE
+    survey = [
+        (file, hdu, most)
+        for file, hdu in _survey_images()
+        if _tile_table(file.local, hdu).header["ZCMPTYPE"] == "HCOMPRESS_1"
+        for most in (2, 4)
+    ]
+    written = [("u1", 0, 0), ("i2", 0, 0), ("i4", WIDE, 0)]
+    written += [(dtype, wide | smooth, 9) for dtype, wide in (("i2", 0), ("i4", WIDE)) for smooth in (0, SMOOTH)]
+    made = itertools.product(NUMBERS, flags)
+    return (  # where numbers overflow and are smoothed, CFITSIO can give other pixels than the contract
+        [_made_boxes(kind, how) for kind, how in made if kind != "numbers that overflow" or not how & SMOOTH]
+        + [_written_boxes(*case) for case in written]
+        + 2 * [_survey_boxes(*case) for case in survey]
+    )
+
+
 # ---- image_cutouts ---------------------------------------------------------------------------------------------------
 
 
@@ -1123,6 +1332,61 @@ CELL_DAMAGE = (
     "nothing but zeros",
     "nothing but ones",
     "streams of no bytes",
+)
+
+
+def _damage_boxes(rng, batch, kind):
+    """The batch with this kind of damage, without answers."""
+    data, length, tile = batch.data.copy(), batch.length.copy(), batch.tile.copy()
+    k = int(rng.integers(len(length)))
+    start, end = int(batch.start[k]), int(batch.start[k]) + int(length[k])
+    body, header = start + HEADER, data[start : start + HEADER]
+    some = rng.integers(body, end, int(rng.integers(1, 5)))
+    if kind == "flipped bits":
+        data[some] ^= np.uint8(1) << rng.integers(0, 8, len(some), "u1")
+    elif kind == "overwritten bytes":
+        for at in some:
+            data[at : min(at + 8, end)] = rng.integers(0, 256, min(8, end - at), "u1")
+    elif kind == "a stream that is cut":
+        length[k] = rng.integers(0, length[k])
+    elif kind == "a stream that is cut near its end":
+        length[k] -= rng.integers(1, min(4, length[k]))
+    elif kind == "random bytes":
+        data[body:end] = rng.integers(0, 256, end - body, "u1")
+    elif kind == "nothing but zeros":
+        data[int(some[0]) : end] = 0
+    elif kind == "nothing but ones":
+        data[int(some[0]) : end] = 255
+    elif kind == "a wrong number of bit planes":
+        header[PLANES_AT + rng.integers(3)] = rng.choice([0, 1, 5, 30, 31, 32, 62, 63, 64, 255])
+    elif kind == "a wrong scale or sum":
+        header[rng.integers(10, PLANES_AT)] = rng.integers(256)
+    elif kind == "a wrong magic number":
+        header[rng.integers(2)] ^= np.uint8(1) << rng.integers(0, 8, dtype="u1")
+    elif kind == "a tile of another shape":  # that still has room for the box, because the caller sees to this
+        tile[k] = np.maximum(rng.choice([1, 2, 300, (1 << 22) + 1, (1 << 31) - 1], 2), batch.corner[k] + batch.size[k])
+        if (tile[k] < 1000).all() and rng.random() < 0.7:  # the stream says the same
+            header[2:10] = tile[k].astype(">i4").view("u1")
+    elif kind == "a tile that is too large":
+        tile[k] = ((1 << 22) + 1, 2) if rng.random() < 0.5 else (1 << 16, (1 << 12) + 1)
+        batch = replace(batch, corner=np.minimum(batch.corner, 1), size=np.minimum(batch.size, 1))
+        header[2:10] = tile[k].astype(">i4").view("u1")
+    return replace(batch, data=data, length=length, tile=tile, pixels=None)
+
+
+BOX_DAMAGE = (
+    "flipped bits",
+    "overwritten bytes",
+    "a stream that is cut",
+    "a stream that is cut near its end",
+    "random bytes",
+    "nothing but zeros",
+    "nothing but ones",
+    "a wrong number of bit planes",
+    "a wrong scale or sum",
+    "a wrong magic number",
+    "a tile of another shape",
+    "a tile that is too large",
 )
 
 WRONG_VALUES = {  # keywords, and values that a reader has to refuse or survive
@@ -1272,12 +1536,26 @@ def image_cutouts(rng, n, folder=None):
     yield from itertools.islice(batches, n)
 
 
+def hcompress_boxes(rng, n):
+    """Yield n BoxBatches: cutouts from surveys, tiles that CFITSIO wrote, and tiles from the encoder above."""
+    for turn, make in itertools.islice(_in_turn(rng, _box_cases()), n):
+        yield make(rng, turn)
+
+
 def damaged_cells(rng, n):
     """Yield n CellBatches without answers. The first batches show every kind of damage."""
     cases = _rice_cases()
     for turn, kind in itertools.islice(_in_turn(rng, CELL_DAMAGE), n):
         label, batch = _cut_or_not(rng, *cases[rng.integers(len(cases))](rng, turn))
         yield f"{kind} in {label}", _damage_cells(rng, batch, kind)
+
+
+def damaged_boxes(rng, n):
+    """Yield n BoxBatches without answers. The first batches show every kind of damage."""
+    cases = _box_cases()
+    for turn, kind in itertools.islice(_in_turn(rng, BOX_DAMAGE), n):
+        label, batch = cases[rng.integers(len(cases))](rng, turn)
+        yield f"{kind} in {label}", _damage_boxes(rng, batch, kind)
 
 
 def damaged_files(rng, n, folder):

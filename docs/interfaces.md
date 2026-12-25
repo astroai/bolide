@@ -30,7 +30,7 @@ An engine is a folder with an `engine.toml`:
 
 ```toml
 name = "lockstep-avx512"
-operation = "rice_cells"          # or to_float32, image_cutouts
+operation = "rice_cells"          # or hcompress_boxes, to_float32, image_cutouts
 about = "Decodes 32 cells at once in AVX-512 registers."
 language = "c"
 needs = ["avx512f", "avx512bw"]   # processor flags as Linux names them. The gate skips machines without them.
@@ -47,6 +47,10 @@ packages = ["fitsio"]             # Python packages that the module imports
 
 `{include}` is the folder of `bolide.h`, and `{out}` the library to write. `checked` builds the same code with a memory
 checker, `-fsanitize=address`, and every kernel needs it.
+
+A folder can hold several versions of one kernel, which differ in their compiler flags. Each has a `.toml` file of its
+own, and `bolide gate engines/hcompress_boxes/planes/avx2.toml` judges that one. The name of the folder alone means
+its `engine.toml`.
 
 **What ships.** `build.rs` lists the accepted engines that are compiled into the library, with the flags of their `build`
 command. `open` takes the fastest ones that the processor can run, and scalar ones where there are none.
@@ -71,9 +75,11 @@ image.cell_batch(tiles, cells)                                  # CellBatch of t
 
 from bolide import probes                                     # every generator yields (label, batch)
 probes.rice_cells(rng, n)                                       # CellBatch: survey cells and synthetic ones
+probes.hcompress_boxes(rng, n)                                  # BoxBatch: survey masks and synthetic tiles
 probes.to_float32(rng, n)                                       # ScaleBatch
 probes.image_cutouts(rng, n, folder=None)                       # CutoutBatch, answers from CFITSIO
 probes.damaged_cells(rng, n)                                    # CellBatch without answers
+probes.damaged_boxes(rng, n)                                    # BoxBatch without answers
 probes.damaged_files(rng, n, folder)                            # CutoutBatch without answers
 probes.ENOUGH[name]                                             # a draw of so many batches leaves no case out
 

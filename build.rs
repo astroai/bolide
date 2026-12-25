@@ -3,16 +3,19 @@
 
 use std::{env, fs};
 
-/// Folders in `engines/`, and the names that their functions get in the library.
-const X86_64: [(&str, &str); 4] = [
-    ("rice_cells/lockstep-avx512", "rl_rice_cells_avx512"),
-    ("rice_cells/lockstep-avx2", "rl_rice_cells_avx2"),
-    ("to_float32/avx512", "rl_to_float32_avx512"),
-    ("to_float32/avx2", "rl_to_float32_avx2"),
+/// The `engine.toml` of each in `engines/`, without `.toml`, and the names that their functions get in the library.
+const X86_64: [(&str, &str); 6] = [
+    ("rice_cells/lockstep-avx512/engine", "rl_rice_cells_avx512"),
+    ("rice_cells/lockstep-avx2/engine", "rl_rice_cells_avx2"),
+    ("to_float32/avx512/engine", "rl_to_float32_avx512"),
+    ("to_float32/avx2/engine", "rl_to_float32_avx2"),
+    ("hcompress_boxes/planes/engine", "rl_hcompress_boxes_avx512"),
+    ("hcompress_boxes/planes/avx2", "rl_hcompress_boxes_avx2"),
 ];
-const AARCH64: [(&str, &str); 2] = [
-    ("rice_cells/neon", "rl_rice_cells_neon"),
-    ("to_float32/neon", "rl_to_float32_neon"),
+const AARCH64: [(&str, &str); 3] = [
+    ("rice_cells/neon/engine", "rl_rice_cells_neon"),
+    ("to_float32/neon/engine", "rl_to_float32_neon"),
+    ("hcompress_boxes/planes/portable", "rl_hcompress_boxes_portable"),
 ];
 
 fn main() {
@@ -23,14 +26,15 @@ fn main() {
         Ok("aarch64") => &AARCH64[..],
         _ => &[],
     };
-    for (folder, symbol) in engines {
-        let (operation, _) = folder.split_once('/').unwrap();
+    for (engine, symbol) in engines {
+        let (operation, _) = engine.split_once('/').unwrap();
+        let (folder, _) = engine.rsplit_once('/').unwrap();
         let mut build = cc::Build::new();
         build
             .file(format!("engines/{folder}/kernel.c"))
             .include("include")
             .define(operation, *symbol);
-        for flag in flags(&fs::read_to_string(format!("engines/{folder}/engine.toml")).unwrap()) {
+        for flag in flags(&fs::read_to_string(format!("engines/{engine}.toml")).unwrap()) {
             build.flag(flag);
         }
         build.compile(symbol);

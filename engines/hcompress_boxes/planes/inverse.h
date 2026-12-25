@@ -1,6 +1,6 @@
-// The inverse transform for one width of numbers. decode.h includes this file twice: `num` has 32 or 64 bits.
+// The inverse transform for one width of numbers. kernel.c includes this file twice: `num` has 32 or 64 bits.
 //
-// Numbers may overflow in damaged tiles. CFITSIO lets them wrap around, and so does this file. It needs -fwrapv.
+// Numbers may overflow, and wrap around then. So this file needs -fwrapv.
 
 static inline num NAME(least)(num a, num b) {
     return a < b ? a : b;
@@ -167,7 +167,7 @@ static void NAME(inverse)(const layout *t, const rl_box *b, const area *blocks, 
 #ifdef STRIP512
     recipe how[4];
     for (int i = 0; i < 4; i++)
-        arrange(t, &t->q[i], &how[i]);
+        arrange(t, &t->q[i], scale, &how[i]);
 #endif
     for (int k = levels - 1; k >= 0; k--) {
         const area a = blocks[k];
@@ -200,7 +200,7 @@ static void NAME(inverse)(const layout *t, const rl_box *b, const area *blocks, 
             s.scale = scale;
             s.limit = limit;
 #ifdef STRIP512
-            if (!limit && scale < 32768 && how[qx].bytes && how[qy].bytes && how[qc].bytes) {
+            if (!limit && how[qx].bytes && how[qy].bytes && how[qc].bytes) {
                 strip512(t, &s, &how[qx], &how[qy], &how[qc]);
                 continue;
             }

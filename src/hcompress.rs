@@ -29,23 +29,24 @@ const HEADER: usize = 2 + 4 + 4 + 4 + 8 + 3;
 /// Even a tile of equal pixels has the zero that ends the bit planes.
 pub const LEAST_BYTES: u64 = HEADER as u64 + 1;
 
-/// Decode a box, which is a range of rows and one of columns, of a tile with `shape` = (rows, columns). None means that
-/// the stream is damaged.
-pub fn decode(
+/// Decode a box, which is a range of rows and one of columns, of a tile with `shape` = (rows, columns). `out` has a slice
+/// for each row. None means that the stream is damaged.
+pub fn decode<'a>(
     stream: &[u8],
     shape: (usize, usize),
     wanted: (Range<usize>, Range<usize>),
     wide: bool,
     smooth: bool,
-) -> Option<Vec<i32>> {
+    out: impl Iterator<Item = &'a mut [i32]>,
+) -> Option<()> {
     let header = Header::new(stream)?;
     if (header.height, header.width) != shape || shape.0 < 2 || shape.1 < 2 {
         return None;
     }
     if wide && !header.fits_32_bits(smooth) {
-        decode_as::<Wrapping<i64>>(stream, header, wanted, smooth)
+        decode_as::<Wrapping<i64>>(stream, header, wanted, smooth, out)
     } else {
-        decode_as::<Wrapping<i32>>(stream, header, wanted, smooth)
+        decode_as::<Wrapping<i32>>(stream, header, wanted, smooth, out)
     }
 }
 
@@ -143,12 +144,13 @@ fn halvings(height: usize, width: usize) -> usize {
     height.max(width).next_power_of_two().ilog2() as usize
 }
 
-fn decode_as<N: Number>(
+fn decode_as<'a, N: Number>(
     stream: &[u8],
     header: Header,
     (rows, columns): (Range<usize>, Range<usize>),
     smooth: bool,
-) -> Option<Vec<i32>> {
+    out: impl Iterator<Item = &'a mut [i32]>,
+) -> Option<()> {
     let (height, width, levels) = (header.height, header.width, halvings(header.height, header.width));
     let (scale, top) = (N::new(header.scale.into()), N::new(header.sum));
     let top = nearest(top * scale, N::new(2) << levels);
@@ -156,7 +158,7 @@ fn decode_as<N: Number>(
         // All differences are zero, so the sum is only divided. This is common in masks.
         let mut bits = Bits { stream, at: 8 * HEADER };
         let is_intact = bits.take(4) == 0 && !bits.is_past_the_end();
-        return is_intact.then(|| vec![(top >> (levels + 1)).low(); rows.len() * columns.len()]);
+        return is_intact.then(|| out.for_each(|row| row.fill((top >> (levels + 1)).low())));
     }
     let coefficients = read_coefficients(stream, &header)?;
 
@@ -194,15 +196,11 @@ fn decode_as<N: Number>(
         picture = pyramid.expand(&picture, &boxes[k]);
     }
     let Box { rows, columns } = &boxes[0];
-    let mut out = Vec::with_capacity(rows.len() * columns.len());
-    for y in rows.clone() {
-        out.extend(
-            picture.row(y)[columns.start - picture.left..][..columns.len()]
-                .iter()
-                .map(|pixel| pixel.low()),
-        );
+    for (y, row) in rows.clone().zip(out) {
+        let pixels = &picture.row(y)[columns.start - picture.left..];
+        row.iter_mut().zip(pixels).for_each(|(out, pixel)| *out = pixel.low());
     }
-    Some(out)
+    Some(())
 }
 
 // ---- from pyramid to pixels ----------------------------------------------------------------------------------------
