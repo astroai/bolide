@@ -190,7 +190,12 @@ impl File {
 
     /// The whole file in the way of [`File::map`]. The map stays as long as this file is open, so the second look at a
     /// page costs nothing. It takes addresses and no memory, but some systems have few of them left, or none.
+    ///
+    /// Ask for it again before every request: it is an error when the file has become shorter since it was opened. So
+    /// the system can only end this process when another program cuts the file off during a request.
     pub fn mapped(&self) -> Result<&[u8]> {
+        let size = self.file.metadata().map_err(|error| Error::io(&self.path, &error))?.len();
+        check(&(0..self.version.size), size)?;
         if let Some(map) = self.whole.get() {
             return Ok(map);
         }
@@ -347,6 +352,8 @@ mod tests {
         assert_eq!(file.map(5000..5010).unwrap()[..], bytes[5000..5010]);
         assert_eq!(file.mapped().unwrap(), bytes);
         assert!(file.map(7..7).unwrap().is_empty() && file.map(0..10_001).is_err());
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(9_999).unwrap();
+        assert!(file.mapped().is_err());
         std::fs::remove_file(path).unwrap();
     }
 

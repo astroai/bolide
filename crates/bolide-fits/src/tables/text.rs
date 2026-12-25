@@ -169,7 +169,8 @@ impl Field {
             {
                 return Ok((T::MISSING, true));
             }
-            let number = T::read(field, self.decimals, &mut room).ok_or_else(|| why_not(field))?;
+            let number = T::read(field, self.decimals, &mut room).filter(|_| ends(field));
+            let number = number.ok_or_else(|| why_not(field))?;
             Ok::<_, String>((number, matches!(self.null, Null::Number(null) if number.is(null))))
         };
         let fields = cells.bytes.chunks(cells.stride).map(|row| &row[..width]);
@@ -189,6 +190,13 @@ impl Field {
         }
         Ok(())
     }
+}
+
+/// Whether nothing but blanks follows the first zero byte, which ends the text. Anything else there means that the
+/// field is damaged, and that its first digits are not the number.
+fn ends(field: &[u8]) -> bool {
+    let mut rest = field.iter().skip_while(|&&c| c != 0);
+    rest.all(|&c| c == 0 || c == b' ')
 }
 
 fn why_not(field: &[u8]) -> String {
