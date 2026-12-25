@@ -122,8 +122,9 @@ What to expect elsewhere:
   times as long.
 
 The gate described below times whole visits, with `open`, to copies of 15 compressed images, among them small masks, and
-to two without compression, for 10 and for 1,000 cutouts. There bolide was 5.6 times as fast as torchfits (95% range
-5.5 to 5.9), and 17 times as fast as CFITSIO (16.6 to 18.0).
+to two without compression, for 10 and for 1,000 cutouts. There bolide was 19 times as fast as CFITSIO (95% range 18.5
+to 20.1), and 5.8 times as fast as torchfits 1.4.1 (5.5 to 6.2). torchfits 2.0 was 15 times as fast as CFITSIO (14.6 to
+16.0).
 
 ## When to use something else
 

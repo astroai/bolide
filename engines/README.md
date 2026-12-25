@@ -2,7 +2,7 @@
 
 These are verdicts of 25 December 2026, for the machine of the examples in [limits.md](../docs/limits.md), a Xeon with
 AVX-512. Gains are medians with their 95% range, against the best engine before. The whole ledger is in the branch
-`ledger`, and its last line has the hash `9262b88e391f5730d191689aa0bcbf2b5bceee38a9ad59dd904408739498c444`.
+`ledger`, and its last line has the hash `63a89fb102387468adc61c8e5749721956b6be11a9306c6df42fab52da125fc3`.
 
 ## `rice_cells`: cells of RICE_1 to integers
 
@@ -44,12 +44,19 @@ They are timed for whole visits to a file, `open` included, for 10 and for 1,000
 | `torchfits` 1.4.1 | rejected: minus zero becomes 0 where floats are stored without loss |
 | `astropy` 8.0.3 | rejected: it scales 16-bit integers in float32, so last digits differ |
 | `rustfits` 0.2.0 | rejected: it refuses rare streams that are not damaged |
-| `bolide` | accepted, 17.3 times as fast as `cfitsio` (16.6 to 18.0) |
-| `torchfits-2`, torchfits 2.0 | accepted, 0.70 times as fast as `bolide`, which has a saved index |
+| `bolide` | accepted, 17.3 times as fast as `cfitsio` (16.6 to 18.0). The next version was 1.07 times as fast as that one |
+| `torchfits-2`, torchfits 2.0 | accepted, 0.85 times as fast as `bolide`, which has a saved index |
 
-In a race outside of the ledger, `bolide gate engines/image_cutouts/bolide --against engines/image_cutouts/torchfits`,
-bolide was 5.6 times as fast as torchfits 1.4.1 (5.5 to 5.9). The verdict on torchfits 2.0 is from a ledger of its own,
-too. `torchfits` and `torchfits-2` need different environments, because each has its own version of torchfits.
+Races outside of the ledger, such as `bolide gate engines/image_cutouts/bolide --against engines/image_cutouts/cfitsio`,
+compare the newest versions:
+
+| Engine | Against `cfitsio` | Against `torchfits` 1.4.1 |
+| --- | --- | --- |
+| `bolide` | 19.1 times as fast (18.5 to 20.1) | 5.8 times as fast (5.5 to 6.2) |
+| `torchfits-2` | 15.3 times as fast (14.6 to 16.0) | not measured |
+
+The verdict on torchfits 2.0 is from a ledger of its own, too. `torchfits` and `torchfits-2` need different environments,
+because each has its own version of torchfits.
 
 ## Bugs that were planted
 
