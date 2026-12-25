@@ -583,8 +583,11 @@ fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<(u64, u64, u64,
     Ok(places.into_iter().map(place).collect())
 }
 
-/// Create a file, where none is, of pieces: bytes, or `(path, start, end)` for a range of a FITS file, which goes to the
-/// end of it with None.
+/// Create a file, where none is, of pieces.
+///
+/// A piece is bytes, or `(path, start, end)` for a range of a FITS file, which goes to the end of it with None, or
+/// `(count, tables, cells)` for the rows of a table. Those take their cells, `(table, start, size)` each, from the same
+/// rows of others, which are `(path, first byte, bytes of a row)`.
 #[pyfunction]
 fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyResult<()> {
     let piece = |piece: PyResult<Bound<'_, PyAny>>| {
@@ -592,8 +595,14 @@ fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyRes
         if let Ok(bytes) = piece.cast::<PyBytes>() {
             return Ok(Piece::Bytes(bytes.as_bytes().to_vec()));
         }
-        let (path, from, to) = piece.extract()?;
-        PyResult::Ok(Piece::Part { path, from, to })
+        if let Ok((path, from, to)) = piece.extract() {
+            return Ok(Piece::Part { path, from, to });
+        }
+        let (count, tables, cells): (usize, Vec<_>, Vec<_>) = piece.extract()?;
+        let table = |(path, from, size)| splice::Rows { path, from, size };
+        let cell = |(table, start, size)| splice::Cells { table, start, size };
+        let (tables, cells) = (tables.into_iter().map(table).collect(), cells.into_iter().map(cell).collect());
+        PyResult::Ok(Piece::Rows { count, tables, cells })
     };
     let pieces: Vec<Piece> = pieces.try_iter()?.map(piece).collect::<PyResult<_>>()?;
     away(py, || splice::assemble(path, &pieces))
