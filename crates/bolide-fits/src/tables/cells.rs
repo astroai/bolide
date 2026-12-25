@@ -114,7 +114,7 @@ fn each<const N: usize, const M: usize>(
     cells: Cells<'_>,
     out: &mut [u8],
     parts: usize,
-    make: impl Fn([u8; N]) -> [u8; M],
+    make: impl Fn([u8; N]) -> [u8; M] + Copy,
 ) {
     let count = cells.repeat * parts;
     let (size, room) = (count * N, count * M);
@@ -131,11 +131,11 @@ fn each<const N: usize, const M: usize>(
         return;
     }
     assert!(cells.stride > size, "cells lie over each other");
-    // The last row can end with this column.
-    let n = out.len() / room;
-    let (most, last) = cells.bytes.split_at((n - 1) * cells.stride);
-    let (rows, end) = out.split_at_mut((n - 1) * room);
     if count == 1 {
+        // The last row can end with this column.
+        let n = out.len() / room;
+        let (most, last) = cells.bytes.split_at((n - 1) * cells.stride);
+        let (rows, end) = out.split_at_mut((n - 1) * room);
         let one = |from: &[u8], to: &mut [u8; M]| {
             *to = make(*from.first_chunk().expect("a row has the whole cell"));
         };
@@ -145,15 +145,54 @@ fn each<const N: usize, const M: usize>(
         one(last, end.first_chunk_mut().expect("there is room for a cell"));
         return;
     }
-    let some = |from: &[u8], to: &mut [u8]| {
+    // Text of a few letters and vectors of a few numbers are the rule.
+    let done = match M {
+        1 if count <= 64 => short::<N, M, 16>(cells, out, count, &make),
+        2.. if count <= 32 => short::<N, M, 8>(cells, out, count, &make),
+        _ => 0,
+    };
+    let rest = cells.bytes.get(done * cells.stride..).unwrap_or_default();
+    let rest = rest.chunks(cells.stride);
+    for (from, to) in rest.zip(out[done * room..].chunks_exact_mut(room)) {
         for (from, to) in from[..size].as_chunks().0.iter().zip(to.as_chunks_mut().0) {
             *to = make(*from);
         }
-    };
-    for (from, to) in most.chunks_exact(cells.stride).zip(rows.chunks_exact_mut(room)) {
-        some(from, to);
     }
-    some(last, end);
+}
+
+/// Make cells of `count` values in steps of `K` values, which a processor does at once. The last step also writes to the
+/// next cell, whose turn comes later. This leaves out the last cells, where there is no room for that, and returns how
+/// many are done.
+#[inline(always)]
+fn short<const N: usize, const M: usize, const K: usize>(
+    cells: Cells<'_>,
+    out: &mut [u8],
+    count: usize,
+    make: &(impl Fn([u8; N]) -> [u8; M] + Copy),
+) -> usize {
+    let steps = count.div_ceil(K);
+    let (read, written) = (steps * K * N, steps * K * M);
+    let room = count * M;
+    let (Some(from), Some(to)) = (cells.bytes.len().checked_sub(read), out.len().checked_sub(written)) else {
+        return 0;
+    };
+    let n = (from / cells.stride + 1).min(to / room + 1);
+    for row in 0..n {
+        let from = cells.bytes[row * cells.stride..][..read]
+            .as_chunks::<N>()
+            .0
+            .as_chunks::<K>()
+            .0;
+        let to = out[row * room..][..written]
+            .as_chunks_mut::<M>()
+            .0
+            .as_chunks_mut::<K>()
+            .0;
+        for (from, to) in from.iter().zip(to) {
+            *to = from.map(*make);
+        }
+    }
+    n
 }
 
 /// One byte for each bit. The first bit is the highest one of the first byte.

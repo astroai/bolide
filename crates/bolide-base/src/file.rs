@@ -5,7 +5,7 @@ use std::io;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
 
@@ -99,6 +99,7 @@ pub struct File {
     path: PathBuf,
     pub(crate) version: Version,
     pub(crate) known: Known,
+    whole: OnceLock<Map>,
 }
 
 impl File {
@@ -135,6 +136,7 @@ impl File {
             path,
             version,
             known: Known::default(),
+            whole: OnceLock::new(),
         })
     }
 
@@ -184,6 +186,16 @@ impl File {
         // SAFETY: the comment above says what the caller has to know.
         let map = unsafe { MmapOptions::new().offset(range.start).len(size).map(&self.file) };
         Ok(Map(Some(map.map_err(|error| Error::io(&self.path, &error))?)))
+    }
+
+    /// The whole file in the way of [`File::map`]. The map stays as long as this file is open, so the second look at a
+    /// page costs nothing. It takes addresses and no memory, but some systems have few of them left, or none.
+    pub fn mapped(&self) -> Result<&[u8]> {
+        if let Some(map) = self.whole.get() {
+            return Ok(map);
+        }
+        let map = self.map(0..self.version.size)?;
+        Ok(self.whole.get_or_init(|| map))
     }
 }
 
@@ -333,6 +345,7 @@ mod tests {
             assert!(source.read_at(&mut [0; 2], u64::MAX).is_err());
         }
         assert_eq!(file.map(5000..5010).unwrap()[..], bytes[5000..5010]);
+        assert_eq!(file.mapped().unwrap(), bytes);
         assert!(file.map(7..7).unwrap().is_empty() && file.map(0..10_001).is_err());
         std::fs::remove_file(path).unwrap();
     }

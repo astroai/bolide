@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bolide::kernels::{Work, with_wide_vectors};
-use bolide_base::file::Map;
 use bolide_base::rows::Rows;
 use bolide_base::{Array, DType, Error, File, Result, Source, pool};
 
@@ -16,6 +15,8 @@ use super::layout::{Column, Element, Form, Table};
 /// Rows are read in pieces of this size, which fit into the cache of a core together with the values that they become.
 /// Several threads take turns, so a thread on a busy core holds up a small part only.
 const PIECE: usize = 128 << 10;
+/// The same where the rows have to be copied from the file first. Fewer and larger reads are better then.
+const READ_PIECE: usize = 256 << 10;
 /// The most rows of a piece, and the most of them that are not side by side, because each of those is a read of its own.
 const MOST_ROWS: usize = 16 << 10;
 const APART: usize = 256;
@@ -152,13 +153,13 @@ pub(super) struct Near<'a> {
     pub at_once: usize,
     /// The bytes of each row from the first to the last one that is wanted.
     part: Range<usize>,
-    /// The bytes from a place in the file on, if they are in memory.
-    mapped: Option<(Map, u64)>,
+    /// The bytes of the whole file, if a look at them is better than reads.
+    mapped: Option<&'a [u8]>,
     was_slow: AtomicBool,
 }
 
 /// The largest piece that a thread keeps the memory for.
-const ROOM_SIZE: usize = 2 * PIECE;
+const ROOM_SIZE: usize = 2 * READ_PIECE;
 
 thread_local! {
     /// Bytes from the file. The threads stay, and with them the pages of this memory.
@@ -177,7 +178,7 @@ impl<'a> Near<'a> {
             reader,
             choice,
             jobs,
-            at_once: (PIECE / row).clamp(1, MOST_ROWS),
+            at_once: (READ_PIECE / row).clamp(1, MOST_ROWS),
             part: part.unwrap_or(0..0),
             mapped: None,
             was_slow: AtomicBool::new(false),
@@ -191,7 +192,7 @@ impl<'a> Near<'a> {
                 Choice::List(rows) => span / MAPPED_GAP <= rows.len(),
             };
             if pays && span >= LEAST_TO_MAP {
-                near.mapped = Some((file.map(range.clone())?, range.start));
+                near.mapped = file.mapped().ok();
                 let most = (AHEAD as usize / row).clamp(1, MOST_ROWS);
                 near.at_once = (PIECE / wanted.max(1)).clamp(1, most);
             }
@@ -268,7 +269,7 @@ impl<'a> Near<'a> {
                 }))
             };
             let done = match &self.mapped {
-                Some((map, start)) => gather(&map[(range.start - start) as usize..(range.end - start) as usize]),
+                Some(file) => gather(&file[range.start as usize..range.end as usize]),
                 None => with_bytes(self.reader.source, range, gather),
             };
             done.map_err(outside)?

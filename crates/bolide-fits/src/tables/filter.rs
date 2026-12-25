@@ -65,6 +65,9 @@ pub struct Terms {
     pub encoding: Option<Encoding>,
 }
 
+/// Answers that are looked at together, because most tests hold for few rows.
+const BLOCK: usize = 16;
+
 /// The answers, in this order so that `and` is the least of two, and `or` the largest.
 const NO: u8 = 0;
 const UNKNOWN: u8 = 1;
@@ -500,12 +503,23 @@ impl Plan {
                 values: &values,
                 answers: &mut answers,
             });
-            *found = vec![0; rows.len()];
+            *found = vec![0; answers.iter().filter(|&&answer| answer == YES).count() + BLOCK];
             let mut kept = 0;
-            for (at, answer) in rows.zip(answers) {
+            let mut keep = |row: usize, answer: u8| {
                 // Without a branch, which would be a guess for every row.
-                found[kept] = choice.row(at);
+                found[kept] = row;
                 kept += usize::from(answer == YES);
+            };
+            let (blocks, rest) = answers.as_chunks::<BLOCK>();
+            for (block, start) in blocks.iter().zip(rows.clone().step_by(BLOCK)) {
+                if block.contains(&YES) {
+                    for (at, answer) in (start..).zip(block) {
+                        keep(choice.row(at), *answer);
+                    }
+                }
+            }
+            for (at, answer) in (rows.end - rest.len()..).zip(rest) {
+                keep(choice.row(at), *answer);
             }
             found.truncate(kept);
             Ok(())
