@@ -7,7 +7,7 @@ description = "The functions of CFITSIO that torchfits calls, without CFITSIO"
 license = "MIT"
 
 [lib]
-crate-type = ["cdylib", "rlib", "staticlib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bolide = { path = ".." }
