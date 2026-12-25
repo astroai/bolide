@@ -11,7 +11,7 @@ pub const ALIGNED: usize = 64;
 /// From this size on, large pages save time.
 const LARGE: usize = 4 << 20;
 
-/// The types of numbers that every library has.
+/// The types of numbers that libraries have. All have all of them, except for `BFloat16`, which NumPy lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
     /// One byte, which is 0 or 1. Whoever fills an array has to keep that.
@@ -24,6 +24,9 @@ pub enum DType {
     Int32,
     UInt64,
     Int64,
+    Float16,
+    /// The first half of a `Float32`.
+    BFloat16,
     Float32,
     Float64,
     Complex64,
@@ -31,7 +34,7 @@ pub enum DType {
 }
 
 impl DType {
-    pub const ALL: [DType; 13] = [
+    pub const ALL: [DType; 15] = [
         DType::Bool,
         DType::UInt8,
         DType::Int8,
@@ -41,6 +44,8 @@ impl DType {
         DType::Int32,
         DType::UInt64,
         DType::Int64,
+        DType::Float16,
+        DType::BFloat16,
         DType::Float32,
         DType::Float64,
         DType::Complex64,
@@ -59,6 +64,8 @@ impl DType {
             DType::Int32 => "int32",
             DType::UInt64 => "uint64",
             DType::Int64 => "int64",
+            DType::Float16 => "float16",
+            DType::BFloat16 => "bfloat16",
             DType::Float32 => "float32",
             DType::Float64 => "float64",
             DType::Complex64 => "complex64",
@@ -74,7 +81,7 @@ impl DType {
     pub fn size(self) -> usize {
         match self {
             DType::Bool | DType::UInt8 | DType::Int8 => 1,
-            DType::UInt16 | DType::Int16 => 2,
+            DType::UInt16 | DType::Int16 | DType::Float16 | DType::BFloat16 => 2,
             DType::UInt32 | DType::Int32 | DType::Float32 => 4,
             DType::UInt64 | DType::Int64 | DType::Float64 | DType::Complex64 => 8,
             DType::Complex128 => 16,
@@ -90,7 +97,7 @@ impl DType {
     }
 }
 
-/// A type of Rust with the layout of a [`DType`].
+/// A type of Rust with the layout of a [`DType`]. There is none for floats of 16 bits.
 ///
 /// # Safety
 /// Any bytes have to be a valid value of it. Its alignment must not be more than [`ALIGNED`].

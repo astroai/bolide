@@ -105,6 +105,7 @@ impl Array {
         let (dtype, array) = (self.dtype(), Bound::new(py, PyArray::from(self))?);
         match library {
             Library::Nobody | Library::PyTorch => Ok(array.into_any()),
+            Library::NumPy if dtype == DType::BFloat16 => Err(PyTypeError::new_err("NumPy has no bfloat16")),
             Library::NumPy => function(py, &NUMPY, "numpy", "asarray")?.call1((array,)),
             Library::Jax => {
                 let made = function(py, &JAX, "jax.dlpack", "from_dlpack")?.call1((array,))?;
@@ -147,9 +148,9 @@ impl From<Array> for PyArray {
     }
 }
 
-/// What the buffer protocol calls a type.
-fn format(dtype: DType) -> &'static CStr {
-    match dtype {
+/// What the buffer protocol calls a type, if it has a name for it.
+fn format(dtype: DType) -> Option<&'static CStr> {
+    let format = match dtype {
         DType::Bool => c"?",
         DType::UInt8 => c"B",
         DType::Int8 => c"b",
@@ -159,11 +160,14 @@ fn format(dtype: DType) -> &'static CStr {
         DType::Int32 => c"i",
         DType::UInt64 => c"Q",
         DType::Int64 => c"q",
+        DType::Float16 => c"e",
+        DType::BFloat16 => return None,
         DType::Float32 => c"f",
         DType::Float64 => c"d",
         DType::Complex64 => c"Zf",
         DType::Complex128 => c"Zd",
-    }
+    };
+    Some(format)
 }
 
 #[pymethods]
@@ -234,6 +238,8 @@ impl PyArray {
             return Err(PyBufferError::new_err("this array is read-only"));
         }
         let has = |flag: c_int| flags & flag == flag;
+        let format = format(this.array.dtype());
+        let format = format.ok_or_else(|| PyBufferError::new_err("NumPy and the buffer protocol have no bfloat16"))?;
         // SAFETY: the struct is ours to fill. What it points to belongs to the array, to which the struct holds on.
         unsafe {
             (*view).buf = this.array.memory.start().cast::<c_void>();
@@ -241,7 +247,7 @@ impl PyArray {
             (*view).readonly = this.array.is_read_only().into();
             (*view).itemsize = this.array.dtype().size() as ffi::Py_ssize_t;
             (*view).format = if has(ffi::PyBUF_FORMAT) {
-                format(this.array.dtype()).as_ptr().cast_mut()
+                format.as_ptr().cast_mut()
             } else {
                 std::ptr::null_mut()
             };

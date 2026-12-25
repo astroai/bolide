@@ -2,7 +2,7 @@
 
 What every reader of files needs, and nothing about any format of files:
 
-- `Array`: numbers of 13 types in aligned memory. PyTorch, JAX and NumPy take them over without a copy.
+- `Array`: numbers of 15 types in aligned memory. PyTorch, JAX and NumPy take them over without a copy.
 - `python::View`: tensors of the caller, to read from and to write into, for example for `out=`.
 - `pool`: one pool of threads for the whole process. It works after a `fork`.
 - `File`, `Map` and `Bytes`: bytes from a file, from a mapped file or from memory behind one trait, `Source`, and the

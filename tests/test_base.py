@@ -15,12 +15,18 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).parents[1]
-DTYPES = "bool uint8 int8 uint16 int16 uint32 int32 uint64 int64 float32 float64 complex64 complex128".split()
-SIZES = {"bool": 1, "uint8": 1, "int8": 1, "uint16": 2, "int16": 2, "complex64": 8, "complex128": 16}
+DTYPES = (
+    "bool uint8 int8 uint16 int16 uint32 int32 uint64 int64 float16 bfloat16 float32 float64 complex64 complex128"
+).split()
 
 
 def size_of(dtype):
-    return SIZES.get(dtype) or int(dtype.lstrip("uintfloa")) // 8
+    return 1 if dtype == "bool" else int(dtype.lstrip("abcdefilmnopqtux")) // 8
+
+
+def skip_if_missing(dtype, library):
+    if dtype == "bfloat16" and library == "numpy":
+        pytest.skip("NumPy has no bfloat16")
 
 
 @pytest.fixture(scope="session")
@@ -76,6 +82,7 @@ def counted(n, dtype):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_every_type_goes_both_ways_without_a_copy(base, library, module, wide, dtype):
+    skip_if_missing(dtype, library)
     tensor = base.counted((3, 5), dtype, library)
     assert tensor.shape == (3, 5) and str(tensor.dtype).removeprefix("torch.") == dtype
     assert address(tensor) % 64 == 0
@@ -86,6 +93,7 @@ def test_every_type_goes_both_ways_without_a_copy(base, library, module, wide, d
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_any_library_takes_an_array_over_later(base, library, module, wide, dtype):
+    skip_if_missing(dtype, library)
     array = base.counted((4,), dtype)
     assert (array.shape, array.dtype, array.nbytes) == ((4,), dtype, 4 * size_of(dtype))
     one, two = module.from_dlpack(array), module.from_dlpack(array)
@@ -109,6 +117,8 @@ def test_the_buffer_protocol(base):
     assert view.tolist() == [[256 * (2 * i + 1) + 2 * i for i in row] for row in ((0, 1, 2), (3, 4, 5))]
     assert bytes(base.counted((5,), "uint8")) == bytes(range(5))
     assert memoryview(base.counted((), "int32")).shape == ()
+    with pytest.raises(BufferError, match="bfloat16"):
+        memoryview(base.counted((2,), "bfloat16"))
 
 
 def test_read_only_arrays_stay_read_only(base):
@@ -190,7 +200,7 @@ def test_arrays_of_numpy_that_others_do_not_have(base):
     assert base.seen(big) == ("int32", [5], True, big.tobytes())
     assert base.seen(big[::-1])[3] == big[::-1].tobytes()
     assert base.seen(numpy.zeros((2, 2), "F", order="F"))[:2] == ("complex64", [2, 2])
-    for wrong in numpy.zeros(2, "U3"), numpy.zeros(2, "f2"), numpy.zeros(2, "i4,f8"), "text", None:
+    for wrong in numpy.zeros(2, "U3"), numpy.zeros(2, "O"), numpy.zeros(2, "i4,f8"), "text", None:
         with pytest.raises(TypeError):
             base.seen(wrong)
 

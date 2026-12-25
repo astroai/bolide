@@ -64,7 +64,11 @@ impl View {
     pub fn of(object: &Bound<'_, PyAny>) -> PyResult<View> {
         // SAFETY: this only asks for the type of an object.
         if unsafe { ffi::PyObject_CheckBuffer(object.as_ptr()) } == 1 {
-            return View::of_buffer(object);
+            match View::of_buffer(object) {
+                // That protocol has no bfloat16, but JAX has.
+                Err(error) if error.is_instance_of::<PyBufferError>(object.py()) => {}
+                answer => return answer,
+            }
         }
         View::of_dlpack(object)
     }
@@ -330,6 +334,7 @@ fn type_of(format: &[u8], size: usize) -> Option<(DType, bool)> {
         (b"i" | b"l", 4) => DType::Int32,
         (b"Q" | b"L", 8) => DType::UInt64,
         (b"q" | b"l", 8) => DType::Int64,
+        (b"e", 2) => DType::Float16,
         (b"f", 4) => DType::Float32,
         (b"d", 8) => DType::Float64,
         (b"Zf", 8) => DType::Complex64,
