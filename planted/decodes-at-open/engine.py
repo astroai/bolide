@@ -8,11 +8,15 @@ class Image:
     def __init__(self, path, hdu):
         with fitsio.FITS(path) as file:
             image, header = file[hdu], file[hdu].read_header()
-            self._pixels = image.read().astype("f4")
-            blank = header.get("ZBLANK", header.get("BLANK")) if header.get("ZBITPIX", 0) > 0 else None
-            if blank is not None:
-                image.ignore_scaling = True
-                self._pixels[image[:, :] == blank] = np.nan
+            is_integer = header.get("ZBITPIX", header["BITPIX"]) > 0
+            blank = header.get("ZBLANK", header.get("BLANK")) if is_integer else None
+            image.ignore_scaling = blank is not None
+            self._pixels = image.read()
+        if blank is not None:
+            is_missing = self._pixels == blank
+            self._pixels = self._pixels.astype("f8") * float(header.get("BSCALE", 1)) + float(header.get("BZERO", 0))
+            self._pixels[is_missing] = np.nan
+        self._pixels = self._pixels.astype("f4")
         self.shape = self._pixels.shape
 
     def cutouts(self, corners, height, width, out):

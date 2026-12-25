@@ -109,8 +109,8 @@ What to expect elsewhere:
   times as long.
 
 The gate described below times whole visits, with `open`, to copies of 15 compressed images, among them small masks, and
-to two without compression, for 10 and for 1,000 cutouts. There bolide was GAIN times as fast as torchfits (95% range
-RANGE).
+to two without compression, for 10 and for 1,000 cutouts. There bolide was 5.6 times as fast as torchfits (95% range
+5.5 to 5.9), and 17 times as fast as CFITSIO (16.6 to 18.0).
 
 ## When to use something else
 
@@ -127,6 +127,8 @@ whole (`.fits.gz`) has to be unpacked first, and a URL has to be downloaded.
 The inner loops are *engines*, small programs in any language. An engine only gets into bolide when the *gate* accepts
 it: a program that compares every bit of its answers on thousands of real, synthetic and damaged images, and then races
 it against the best one so far. To add a faster engine, start with [AGENTS.md](AGENTS.md).
+
+- [The engines](engines/README.md), and the verdict of the gate on each of them
 
 - [The contract](docs/contract.md): what an engine has to do, and where CFITSIO and bolide differ
 - [The gate](docs/gate.md), [the test images](docs/corpus.md) and [the limits of the machine](docs/limits.md)

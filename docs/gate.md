@@ -84,6 +84,10 @@ scatter by 2.2%, as with three other agents at work, an engine that is 8% faster
 and by their hash the sources of every engine and the packages without a version. So a new core of bolide races
 against the old one, although the engine around both is the same.
 
+The verdicts of this project are in the branch `ledger`, which only the gate writes to. `git worktree add ledger ledger`
+puts them into the folder, and [engines/README.md](../engines/README.md) sums them up. A verdict counts for one kind of
+processor, so on another one you start with an empty registry in any case.
+
 - `bolide ledger check` finds every change in the past, because each line holds the hash of the line before. It cannot
   see that lines are missing at the end. So write the last hash down somewhere else, for example in a commit message,
   and pass it to the next `bolide ledger check HASH`.
