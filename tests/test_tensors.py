@@ -171,21 +171,25 @@ def test_a_file_in_memory(library, path):
             del image  # which keeps `mapped` open
 
 
-def test_workers_of_a_data_loader(path):
+class Cutouts:
+    """A dataset, which workers on macOS look up by its name."""
+
+    def __init__(self, path, corners):
+        self.image, self.corners = bolide.open(path), corners
+
+    def __len__(self):
+        return len(self.corners)
+
+    def __getitems__(self, numbers):
+        return self.image.cutouts(self.corners[numbers], 10, 7)
+
+
+@pytest.mark.parametrize("start", ["fork", "forkserver", "spawn"])
+def test_workers_of_a_data_loader(path, start):
     torch = pytest.importorskip("torch")
-
-    class Cutouts(torch.utils.data.Dataset):
-        def __init__(self):
-            self.image, self.corners = bolide.open(path), torch.tensor([(y, y) for y in range(40)])
-
-        def __len__(self):
-            return len(self.corners)
-
-        def __getitems__(self, numbers):
-            return self.image.cutouts(self.corners[numbers], 10, 7)
-
-    as_it_is = torch.utils.data.default_convert
-    loader = torch.utils.data.DataLoader(Cutouts(), batch_size=16, num_workers=2, collate_fn=as_it_is)
+    cutouts, as_it_is = Cutouts(path, torch.tensor([(y, y) for y in range(40)])), torch.utils.data.default_convert
+    options = {"num_workers": 2, "collate_fn": as_it_is, "multiprocessing_context": start}
+    loader = torch.utils.data.DataLoader(cutouts, batch_size=16, **options)
     assert torch.cat(list(loader)).tolist() == [pixels(y, y, 10, 7) for y in range(40)]
 
 
