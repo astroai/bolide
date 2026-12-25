@@ -294,7 +294,7 @@ def test_enough_is_enough_for_every_case(name):
     cases = {
         "rice_cells": len(probes._rice_cases()),
         "to_float32": len(probes._scale_cases()),
-        "image_cutouts": 4 * len(probes._survey_images()) + 2 * len(probes._file_cases()),
+        "image_cutouts": 4 * len(probes._survey_images()) + 2 * len(probes._file_cases() + probes._plain_cases()),
         "damaged_cells": len(probes.CELL_DAMAGE),
         "damaged_files": len(probes.FILE_DAMAGE),
     }
@@ -380,8 +380,22 @@ def cover_cutouts(rng, folder):
         t = probes._tile_table(b.path, b.hdu)
         h, (rows, columns), tile = t.header, t.shape, t.tile
         seen[f"file: {survey.get(b.path, 'synthetic')}"] += 1
-        codec, bitpix = h["ZCMPTYPE"].replace("RICE_ONE", "RICE_1"), h["ZBITPIX"]
+        is_plain = "ZCMPTYPE" not in h
+        codec = "none" if is_plain else h["ZCMPTYPE"].replace("RICE_ONE", "RICE_1")
+        bitpix = h["BITPIX"] if is_plain else h["ZBITPIX"]
         seen[f"codec: {codec}, BITPIX {bitpix}"] += 1
+        if is_plain:
+            seen["no compression: in HDU 0"] += b.hdu == 0
+            seen["no compression: in an extension"] += b.hdu > 0
+            seen["no compression: scaled integers"] += bitpix > 0 and h.get("BSCALE", 1) != 1
+            seen["no compression: scaled floats"] += bitpix < 0 and "BSCALE" in h
+            seen["no compression: integers that BZERO makes unsigned"] += h.get("BZERO", 0) in (1 << 15, 1 << 31)
+            seen["no compression: minus zero"] += int((np.signbit(b.values) & (b.values == 0)).sum())
+            subnormal = (b.values != 0) & (np.abs(b.values) < np.finfo("f4").tiny)
+            seen["no compression: subnormal floats"] += int(subnormal.sum())
+        if codec == "HCOMPRESS_1":
+            how = f"{'with' if h['ZVAL2'] else 'without'} SMOOTH"
+            seen[f"HCOMPRESS: {'SCALE' if h['ZVAL1'] else 'lossless'}, {how}"] += 1
         if codec == "RICE_1":
             seen[f"Rice: BYTEPIX {t.bytepix}, BLOCKSIZE {t.block}"] += 1
             names = {h.get("ZNAME1"), h.get("ZNAME2")}
@@ -481,6 +495,22 @@ def expected():
                 if (c, n) != ("GZIP_1", 32)}  # fmt: skip
     cutouts |= {"codec: GZIP_1, BITPIX 32", "codec: GZIP_2, BITPIX 16", "codec: GZIP_2, BITPIX -32"}
     cutouts |= {"codec: GZIP_2, BITPIX -64", "codec: PLIO_1, BITPIX 16", "codec: PLIO_1, BITPIX 32"}
+    cutouts |= {f"codec: none, BITPIX {n}" for n in (8, 16, 32, 64, -32, -64)} | {"codec: PLIO_1, BITPIX 8"}
+    cutouts |= {
+        f"no compression: {what}"
+        for what in (
+            "in HDU 0",
+            "in an extension",
+            "scaled integers",
+            "scaled floats",
+            "integers that BZERO makes unsigned",
+            "minus zero",
+            "subnormal floats",
+        )
+    }
+    cutouts |= {
+        f"HCOMPRESS: {how}" for how in ("lossless, without SMOOTH", "SCALE, without SMOOTH", "SCALE, with SMOOTH")
+    }
     cutouts |= {f"Rice: BYTEPIX {bytepix}, BLOCKSIZE {block}" for bytepix in (1, 2, 4) for block in (16, 32)}
     cutouts |= {f"absent: {k}" for k in ("the name BLOCKSIZE", "BYTEPIX", "ZTILE1 and ZTILE2", "ZDITHER0", "ZQUANTIZ")}
     cutouts |= {f"quantised: {method}" for method in probes.METHODS} | {"floats without quantisation"}
