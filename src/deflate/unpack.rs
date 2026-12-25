@@ -2,8 +2,8 @@
 //! libdeflate, by Eric Biggers: all input is there from the start, so nothing has to be kept between calls, and the
 //! fast loop only looks at the ends of the input and of the room once for several symbols.
 //!
-//! Other than there, one entry of the table can stand for two literals. The noise of images makes most of their streams
-//! literals, half of them with short codes.
+//! What libdeflate does not have: one entry of the table can stand for two literals. The noise of images makes most of
+//! their streams literals, half of them with short codes.
 
 use std::ops::Range;
 
@@ -138,7 +138,7 @@ impl<'a> Unpacker<'a> {
 
     /// How many bytes the stream had, once it is done.
     pub fn read(&mut self) -> usize {
-        self.bits.to_byte()
+        self.bits.finish_byte()
     }
 
     #[inline(always)]
@@ -147,7 +147,7 @@ impl<'a> Unpacker<'a> {
         self.is_last = self.bits.take(1)? == 1;
         self.block = match self.bits.take(2)? {
             0 => {
-                let start = self.bits.to_byte();
+                let start = self.bits.finish_byte();
                 let &[a, b, c, d] = self.bits.stream[start..].first_chunk().ok_or(Cut)?;
                 let size = u16::from_le_bytes([a, b]);
                 if size != !u16::from_le_bytes([c, d]) {
@@ -231,8 +231,8 @@ impl<'a> Unpacker<'a> {
         self.build(symbols, distances)
     }
 
-    /// Fill the tables for so many symbols and distances, whose codes have these `lengths`. zlib takes a code that leaves bits without a meaning only when it is
-    /// the only one and has one bit.
+    /// Fill the tables for so many symbols and distances, whose codes have these `lengths`. zlib takes a code that
+    /// leaves bits without a meaning only when it is the only one and has one bit.
     #[inline(always)]
     fn build(&mut self, symbols: usize, distances: usize) -> Result<(), Trouble> {
         let (symbols, distances) = self.lengths[..symbols + distances].split_at(symbols);
@@ -298,7 +298,7 @@ impl Bits<'_> {
     }
 
     /// Go to the start of a byte, and return its place.
-    fn to_byte(&mut self) -> usize {
+    fn finish_byte(&mut self) -> usize {
         self.next -= self.n as usize / 8;
         (self.ahead, self.n) = (0, 0);
         self.next
@@ -635,8 +635,8 @@ impl<'a, 'b> Unpack<'a, 'b> {
         // As `Bits::refill`.
         macro_rules! refill {
             () => {
-                // SAFETY: the loop goes on only when there are `INPUT_AHEAD` bytes. It refills twice, and the first time
-                // takes 7 of them at most.
+                // SAFETY: the loop goes on only when there are `INPUT_AHEAD` bytes. It refills twice, and the first
+                // time takes 7 of them at most.
                 let bytes = unsafe { input.add(next).cast::<[u8; 8]>().read() };
                 ahead |= u64::from_le_bytes(bytes).wrapping_shl(n);
                 next += 7 - (n >> 3 & 7) as usize;
@@ -714,7 +714,7 @@ impl<'a, 'b> Unpack<'a, 'b> {
             unsafe { self.out.add(written).write((entry >> BEFORE) as u8) };
             written += usize::from(entry & TWO != 0);
             // Two entries and a length take 22 + 20 bits at most.
-            let length = with_extra(entry & (LENGTH << VALUE | (1 << VALUE) - 1), ahead);
+            let length = with_extra(entry & ((LENGTH << VALUE) | ((1 << VALUE) - 1)), ahead);
             drop!(entry);
             let mut of_distance = distances[ahead as usize % (1 << DISTANCE_ROOT)];
             refill!();
@@ -791,8 +791,8 @@ unsafe fn copy_match(mut to: *mut u8, distance: usize, length: usize, written: u
     // Most matches fit into the first piece, which is written without a look at the length. A branch that nobody can
     // predict takes longer.
     //
-    // SAFETY: what is read was written before, because no step is longer than the distance. The last piece begins before
-    // the end of the match.
+    // SAFETY: what is read was written before, because no step is longer than the distance. The last piece begins
+    // before the end of the match.
     unsafe {
         let end = to.add(length);
         let copy_word = |to: *mut u8| {
@@ -816,8 +816,8 @@ unsafe fn copy_match(mut to: *mut u8, distance: usize, length: usize, written: u
                 }
             }
         } else if written >= WORD {
-            // Fill a word with the last `distance` bytes, again and again. Such a factor moves them by one, two and more
-            // times their length, and adds that up.
+            // Fill a word with the last `distance` bytes, again and again. Such a factor moves them by one, two and
+            // more times their length, and adds that up.
             const REPEAT: [u64; WORD] = {
                 let mut factors = [0; WORD];
                 let mut i = WORD;

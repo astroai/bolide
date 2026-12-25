@@ -2,7 +2,7 @@
 //!
 //! [`image`] cuts an image into tiles and compresses them on several threads, and [`tile`] does one of them.
 //! [`quantize`] makes integers of floats, with the help of [`noise`]. The codecs [`rice`], [`plio`] and [`hcompress`]
-//! turn integers into bytes. DEFLATE and bzip2 come from other crates.
+//! turn integers into bytes. DEFLATE is in [`crate::deflate`], and bzip2 comes from another crate.
 //!
 //! All bytes and scales are the same as those of CFITSIO 4.7.0, with these exceptions:
 //!
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use bzip2::bufread::BzEncoder;
 
-use crate::blocks::Gzip;
+use crate::deflate::{Packer, Wrapper};
 use crate::disk::in_parallel;
 use crate::kernels::{Work, with_wide_vectors};
 pub use crate::layout::Dither;
@@ -360,7 +360,7 @@ struct Encoder<'a> {
     integers: Vec<i32>,
     bytes: Vec<u8>,
     packed: Vec<u8>,
-    gzip: Option<Gzip>,
+    packer: Packer,
 }
 
 impl<'a> Encoder<'a> {
@@ -371,7 +371,7 @@ impl<'a> Encoder<'a> {
             integers: Vec::new(),
             bytes: Vec::new(),
             packed: Vec::new(),
-            gzip: None,
+            packer: Packer::default(),
         }
     }
 
@@ -485,9 +485,8 @@ impl<'a> Encoder<'a> {
 
     fn gzip<T: Bytes>(&mut self, numbers: &[T], shuffled: bool) -> Result<Vec<u8>> {
         T::write(numbers, shuffled, &mut self.bytes);
-        let gzip = self.gzip.get_or_insert_default();
-        self.packed.resize(Gzip::most(self.bytes.len()), 0);
-        let packed = gzip.pack(&self.bytes, &mut self.packed);
+        self.packed.resize(Packer::most(self.bytes.len()), 0);
+        let packed = self.packer.pack(&self.bytes, Wrapper::Gzip, &mut self.packed);
         let packed = packed.ok_or_else(|| argument("DEFLATE needs more room than it should".into()))?;
         Ok(self.packed[..packed].to_vec())
     }

@@ -1,8 +1,6 @@
 //! Blocks of bytes, as compressed tables hold them: a column of some rows, or one array of variable length. Other than
 //! the tiles of images, they are always wanted as a whole, and as the big-endian bytes that a file has.
 
-use flate2::{Compress, Compression, FlushCompress, Status};
-
 use crate::deflate::{self, Trouble, Wrapper};
 use crate::encode;
 use crate::rice::{self, Rice, State};
@@ -33,45 +31,6 @@ pub fn gunzip(packed: &[u8], out: &mut [u8]) -> Result<()> {
         }
         if !(is_gzip && packed[read..].starts_with(GZIP)) {
             return Err(file_error!("only {written} of {room} bytes came out"));
-        }
-    }
-}
-
-/// Packs one block after the other with gzip, in the same memory.
-pub struct Gzip(Compress);
-
-impl Default for Gzip {
-    fn default() -> Self {
-        // CFITSIO uses level 1 of zlib. That of zlib-rs makes real images 1.5 times as large.
-        Gzip(Compress::new_gzip(Compression::new(2), 15))
-    }
-}
-
-impl Gzip {
-    /// The room that is always enough for a block.
-    pub fn most(bytes: usize) -> usize {
-        bytes + bytes / 7 + 64
-    }
-
-    /// Return how many bytes it takes, or None when the room is too small.
-    pub fn pack(&mut self, bytes: &[u8], out: &mut [u8]) -> Option<usize> {
-        let Gzip(deflate) = self;
-        deflate.reset();
-        loop {
-            let before = (deflate.total_in(), deflate.total_out());
-            let (rest, room) = (&bytes[before.0 as usize..], &mut out[before.1 as usize..]);
-            // The library takes 4 GB at most at a time, and must not finish before the last ones.
-            let (now, flush) = match rest.split_at_checked(u32::MAX as usize) {
-                Some((now, _)) => (now, FlushCompress::None),
-                None => (rest, FlushCompress::Finish),
-            };
-            let status = deflate.compress(now, room, flush).ok()?;
-            let after = (deflate.total_in(), deflate.total_out());
-            match status {
-                Status::StreamEnd => return Some(after.1 as usize),
-                _ if after == before => return None,
-                _ => {}
-            }
         }
     }
 }

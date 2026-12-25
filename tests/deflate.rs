@@ -1,4 +1,4 @@
-//! DEFLATE against zlib-rs: the same bytes, and the same streams that are refused.
+//! DEFLATE against zlib-rs: the same bytes, the same streams that are refused, and streams that are as small.
 //!
 //! `BOLIDE_FUZZ=1000000 cargo test --release --test deflate` tries more cases than usual.
 
@@ -6,7 +6,7 @@ mod common;
 
 use std::env;
 
-use bolide::deflate::{self, Trouble, Wrapper};
+use bolide::deflate::{self, Packer, Trouble, Wrapper};
 use common::Random;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
@@ -106,6 +106,40 @@ fn random_bytes(random: &mut Random, most: usize) -> Vec<u8> {
         }
     }
     bytes.truncate(n);
+    bytes
+}
+
+/// Bytes as images and tables have them: numbers with noise in the last bits, with runs, zeros, or with rows that are
+/// like the one before. The bytes of the numbers can come in planes.
+fn random_numbers(random: &mut Random, n: usize) -> Vec<u8> {
+    let (size, noise) = (random.pick(&[1, 2, 4, 8]), random.below(30));
+    let (row, repeated) = (1 + random.below(5000), random.below(3) == 0);
+    let (runs, rare) = (random.pick(&[1, 1, 1, 10, 2000]), random.pick(&[1, 1, 100, 10_000]));
+    let base = random.next() >> 1;
+    let mut numbers = Vec::new();
+    while numbers.len() < n / size {
+        let number = match numbers.len().checked_sub(row) {
+            Some(before) if repeated && random.below(20) > 0 => numbers[before],
+            _ if random.below(rare) > 0 => 0,
+            _ => base + (random.next() & ((1 << noise) - 1)),
+        };
+        let run = 1 + random.below(runs);
+        numbers.extend((0..run).map(|_| number));
+    }
+    numbers.truncate(n / size);
+    let shuffled = random.below(2) == 0;
+    let byte = |number: u64, i: usize| number.to_be_bytes()[8 - size + i];
+    let mut bytes: Vec<u8> = if shuffled {
+        (0..size)
+            .flat_map(|i| numbers.iter().map(move |&number| byte(number, i)))
+            .collect()
+    } else {
+        numbers
+            .iter()
+            .flat_map(|&number| (0..size).map(move |i| byte(number, i)))
+            .collect()
+    };
+    bytes.resize(n, 1);
     bytes
 }
 
@@ -211,7 +245,7 @@ fn random_stream(random: &mut Random) -> Vec<u8> {
                     random_code(random, n_distances.max(2), None),
                 );
                 let n_distances = distances.len();
-                bits.push(n - 257 | (n_distances - 1) << 5 | 15 << 10, 14);
+                bits.push(n - 257 + ((n_distances - 1) << 5) + (15 << 10), 14);
                 // 13 codes with 4 bits and 6 with 5 of them, in the order that DEFLATE has for them.
                 const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
                 let code: Vec<u8> = (0..19).map(|i| if i < 13 { 4 } else { 5 }).collect();
@@ -402,4 +436,142 @@ fn reads_every_header_of_gzip() {
         ));
     }
     assert!(right > 0);
+}
+
+/// Pack some bytes, and check that zlib-rs and we get them back. Returns how many the stream has.
+fn check_packed(packer: &mut Packer, bytes: &[u8], wrapper: Wrapper, about: &str) -> usize {
+    let mut stream = vec![0; Packer::most(bytes.len())];
+    let size = packer.pack(bytes, wrapper, &mut stream).expect(about);
+    let (out, result) = expected(&stream[..size], wrapper, bytes.len());
+    assert!(result == Ok(size) && out == bytes, "{about}: {result:?}");
+    assert!(compare(&stream[..size], wrapper, bytes.len(), about));
+    size
+}
+
+#[test]
+fn packs_what_zlib_unpacks() {
+    let mut random = Random(5);
+    let mut packer = Packer::default();
+    for case in 0..cases(1000) {
+        let most = random.pick(&[10, 300, 5000, 70_000, 400_000]);
+        let bytes = if random.below(3) == 0 {
+            random_bytes(&mut random, most)
+        } else {
+            let n = random.below(most + 1);
+            random_numbers(&mut random, n)
+        };
+        let wrapper = random.pick(&WRAPPERS);
+        let about = format!("case {case}, {wrapper:?}, {} bytes", bytes.len());
+        let size = check_packed(&mut packer, &bytes, wrapper, &about);
+
+        // What was packed before makes no difference, and neither does the room, if it is enough.
+        let mut again = vec![0; size];
+        let mut fresh = Packer::default();
+        assert_eq!(fresh.pack(&bytes, wrapper, &mut again), Some(size), "{about}");
+        let mut stream = vec![0; Packer::most(bytes.len())];
+        assert_eq!(packer.pack(&bytes, wrapper, &mut stream), Some(size), "{about}");
+        assert!(stream[..size] == again, "{about}");
+        let less = random.below(size);
+        assert_eq!(packer.pack(&bytes, wrapper, &mut again[..less]), None, "{about}");
+        assert_eq!(packer.pack(&bytes, wrapper, &mut again[..size - 1]), None, "{about}");
+    }
+}
+
+#[test]
+fn packs_every_size() {
+    let mut random = Random(6);
+    let mut packer = Packer::default();
+    let window = 1 << 16;
+    let borders = [1 << 11, 1 << 12, window, 2 * window, 3 * window, 4 * window, 8 * window];
+    let around = borders.into_iter().flat_map(|border| border - 3..border + 4);
+    for n in (0..600).chain(around) {
+        for wrapper in WRAPPERS {
+            let bytes = random_numbers(&mut random, n);
+            check_packed(&mut packer, &bytes, wrapper, &format!("{n} numbers, {wrapper:?}"));
+            // One symbol, few of them, and all.
+            check_packed(
+                &mut packer,
+                &vec![200; n],
+                wrapper,
+                &format!("{n} equal bytes, {wrapper:?}"),
+            );
+            let bytes: Vec<u8> = (0..n).map(|_| random.pick(&[0, 144, 255])).collect();
+            check_packed(&mut packer, &bytes, wrapper, &format!("{n} of three, {wrapper:?}"));
+            check_packed(
+                &mut packer,
+                &random.bytes(n),
+                wrapper,
+                &format!("{n} bytes, {wrapper:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn packs_files_part_by_part() {
+    let mut random = Random(7);
+    let mut packer = Packer::default();
+    let part = 1 << 20;
+    for n in [0, 1, 5000, part - 1, part, part + 1, 3 * part, 5 * part + 77] {
+        for wrapper in WRAPPERS {
+            let bytes = random_numbers(&mut random, n);
+            let mut stream = Vec::new();
+            packer.pack_into(&bytes, wrapper, &mut stream).unwrap();
+            let (out, result) = expected(&stream, wrapper, n);
+            assert!(
+                result == Ok(stream.len()) && out == bytes,
+                "{n} bytes, {wrapper:?}: {result:?}"
+            );
+        }
+    }
+    let error = packer
+        .pack_into(&[1; 100], Wrapper::Gzip, &mut [0; 20][..])
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+}
+
+#[test]
+fn packs_as_small_as_zlib() {
+    let mut random = Random(8);
+    let mut packer = Packer::default();
+    let mut check = |bytes: Vec<u8>, about: &str| {
+        let size = check_packed(&mut packer, &bytes, Wrapper::Zlib, about);
+        let theirs = packed(&bytes, 2, Wrapper::Zlib).len();
+        // Some of this noise takes a little more. That of images does not.
+        assert!(
+            size <= theirs + theirs / 25 + 8,
+            "{about}: {size} bytes and not {theirs}"
+        );
+    };
+    let shuffle = |numbers: &[u8], size: usize| -> Vec<u8> {
+        (0..size)
+            .flat_map(|i| numbers.iter().skip(i).step_by(size).copied())
+            .collect()
+    };
+    for n in [2048, 100_000] {
+        for noise in [3, 6, 9] {
+            // The sum of two is not as flat as one.
+            let mut pixels = || 1000 + random.below(1 << noise) as u32 + random.below(1 << noise) as u32;
+            let shorts: Vec<u8> = (0..n).flat_map(|_| (pixels() as u16).to_be_bytes()).collect();
+            check(shuffle(&shorts, 2), &format!("{n} shuffled shorts, {noise} bits"));
+            check(shorts, &format!("{n} shorts, {noise} bits"));
+            let integers: Vec<u8> = (0..n).flat_map(|_| pixels().to_be_bytes()).collect();
+            check(shuffle(&integers, 4), &format!("{n} shuffled integers, {noise} bits"));
+            check(integers, &format!("{n} integers, {noise} bits"));
+        }
+        let mask: Vec<u8> = (0..n)
+            .map(|i| if i % 1000 < 300 || i % 331 < 5 { 128 } else { 0 })
+            .collect();
+        check(mask, &format!("a mask of {n} bytes"));
+        check(vec![0; n], &format!("{n} zeros"));
+    }
+    // Few different numbers, so that far matches pay.
+    let some: Vec<u32> = (0..500).map(|_| random.next() as u32).collect();
+    let floats: Vec<u8> = (0..50_000).flat_map(|_| random.pick(&some).to_be_bytes()).collect();
+    check(floats, "few different floats");
+    // The farthest distance, and one more.
+    for distance in [1 << 15, (1 << 15) + 1] {
+        let noise = random.bytes(distance);
+        check([&noise[..], &noise].concat(), &format!("noise again after {distance}"));
+    }
 }

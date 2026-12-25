@@ -5,12 +5,10 @@
 //! what comes out, and never because of a size that somebody wrote into the file.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read};
 
-use bolide::deflate::{self, Trouble, Wrapper};
+use bolide::deflate::{self, Packer, Trouble, Wrapper};
 use bzip2::bufread::BzDecoder;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 
 const GZIP: &[u8] = &[0x1f, 0x8b];
 const BZIP2: &[u8] = b"BZ";
@@ -129,8 +127,5 @@ fn unpack_codes(packed: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
 
 /// Pack everything into a new file, as fast as it goes.
 pub fn pack(bytes: &[u8], file: &File) -> io::Result<()> {
-    let mut packer = GzEncoder::new(file, Compression::fast());
-    packer.write_all(bytes)?;
-    packer.finish()?;
-    Ok(())
+    Packer::default().pack_into(bytes, Wrapper::Gzip, file)
 }
