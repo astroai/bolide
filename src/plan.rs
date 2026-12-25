@@ -116,9 +116,8 @@ pub struct Run {
 }
 
 impl Chunk {
-    /// The largest tile has `tile_px` pixels. The chunk is full when its cells have at least `most_px` pixels.
-    pub fn new(cell_px: usize, tile_px: usize, most_px: usize) -> Chunk {
-        let listed = vec![NONE; tile_px.div_ceil(cell_px)];
+    /// The chunk is full when its cells have at least `most_px` pixels.
+    pub fn new(cell_px: usize, most_px: usize) -> Chunk {
         Chunk {
             cells: Vec::new(),
             n_px: 0,
@@ -126,7 +125,7 @@ impl Chunk {
             pixels: Vec::new(),
             cell_px,
             most_px,
-            listed,
+            listed: Vec::new(),
         }
     }
 
@@ -139,7 +138,10 @@ impl Chunk {
     /// Add what is wanted from a tile of `tile_px` pixels, and return the segments for which there was no room. Each
     /// cell is listed once, however many of these segments need it.
     pub fn add<'s>(&mut self, tile: usize, tile_px: usize, mut segments: &'s [Segment]) -> &'s [Segment] {
-        let first = self.cells.len();
+        let (first, count) = (self.cells.len(), tile_px.div_ceil(self.cell_px));
+        if self.listed.len() < count {
+            self.listed.resize(count, NONE);
+        }
         while let [segment, rest @ ..] = segments {
             // A full chunk still takes what needs no other cells. Otherwise the next one would decode these again.
             if self.n_px >= self.most_px && self.cells_of(segment).any(|cell| self.listed[cell] == NONE) {

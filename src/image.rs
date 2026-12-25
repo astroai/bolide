@@ -23,7 +23,7 @@ const MOST_PIXELS: usize = 1 << 20;
 const LARGEST_PART: usize = 1 << 26;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
-/// So many tiles without states are decoded side by side.
+/// So many tiles without states are decoded side by side, unless their cells are large.
 const VISITS_AT_ONCE: usize = 64;
 /// Whole tiles are decoded in groups of about this many bytes.
 const LARGEST_GROUP: u64 = 1 << 20;
@@ -155,7 +155,7 @@ impl Image {
                         bytes
                     }
                 };
-                tiles.chunks(VISITS_AT_ONCE).try_for_each(|tiles| {
+                tiles.chunks(self.visits_at_once()).try_for_each(|tiles| {
                     let visit = |&tile: &usize| {
                         let range = self.layout.tiles[tile].range();
                         Visit {
@@ -170,6 +170,11 @@ impl Image {
                 })
             })
         })
+    }
+
+    /// One cell of each of these tiles is in memory at a time.
+    fn visits_at_once(&self) -> usize {
+        VISITS_AT_ONCE.min(MOST_PIXELS / self.index.cell_px)
     }
 
     /// Change the kernels for all requests that start later.
@@ -275,7 +280,7 @@ impl Image {
             pixels: 0,
         };
         let grid = &self.layout.grid;
-        let mut chunk = Chunk::new(self.index.cell_px, grid.pixels(0), usize::MAX);
+        let mut chunk = Chunk::new(self.index.cell_px, usize::MAX);
         walk(grid, &places, width, |tile, segments| {
             if self.layout.tiles[tile].coding != Coding::Rice {
                 cost.cells += 1;
@@ -361,7 +366,7 @@ impl Image {
     fn with_scratch<T>(&self, work: impl FnOnce(&mut Chunk, &mut Bytes) -> Result<T>) -> Result<T> {
         let spare = self.spare.lock().unwrap().pop();
         let mut scratch = spare.unwrap_or_else(|| Scratch {
-            chunk: Chunk::new(self.index.cell_px, self.layout.grid.pixels(0), MOST_PIXELS),
+            chunk: Chunk::new(self.index.cell_px, MOST_PIXELS),
             bytes: Bytes::default(),
         });
         let result = work(&mut scratch.chunk, &mut scratch.bytes)?;
@@ -431,7 +436,7 @@ impl Worker<'_> {
             let stream = self.bytes.padded(range.start, range.end);
             self.visits.push(Visit { tile, stream, n_px });
             self.wanted.push(segments.to_vec());
-            return if self.visits.len() < VISITS_AT_ONCE {
+            return if self.visits.len() < self.image.visits_at_once() {
                 Ok(())
             } else {
                 self.visit()

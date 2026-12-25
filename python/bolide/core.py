@@ -144,7 +144,7 @@ class Image:
         tile = Tile()
         self._lib.rl_describe_tile(self._handle, number, C.byref(tile))
         if tile.cells == 0:
-            raise ValueError(f"tile {number} holds floats and has no cells")
+            raise ValueError(f"tile {number} is not compressed with RICE_1 and has no cells")
         stream = np.zeros(tile.bytes + PADDING, np.uint8)
         self._lib.rl_read_tile(self._handle, number, stream.ctypes.data)
         return tile.pixels, stream, np.ctypeslib.as_array(tile.states, (tile.cells + 1, 2)).copy()

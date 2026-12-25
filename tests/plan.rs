@@ -43,7 +43,7 @@ fn every_wanted_pixel_comes_from_the_smallest_set_of_cells() {
         let mut listed = Vec::new();
         for part in split(&grid, jobs, columns, random.pick(&[1, 2, 5, usize::MAX])) {
             let (places, mut outputs): (Vec<_>, Vec<_>) = part.into_iter().unzip();
-            let mut chunk = Chunk::new(cell_px, grid.pixels(0), most_px);
+            let mut chunk = Chunk::new(cell_px, most_px);
             walk(&grid, &places, columns, |tile, segments| {
                 let mut rest = &*segments;
                 while !rest.is_empty() {

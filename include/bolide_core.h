@@ -87,7 +87,7 @@ int32_t rl_to_float32_scalar(const int32_t *in, int64_t n, const rl_scaling *how
 typedef struct {
     int64_t pixels;
     int64_t bytes;
-    int64_t cells;          /* 0 for a tile that holds floats, and then there are no states either */
+    int64_t cells;          /* 0 for a tile that is not compressed with RICE_1. It has no states either */
     const rl_state *states; /* cells + 1 of them, valid until the image is closed */
 } rl_tile;
 

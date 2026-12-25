@@ -352,7 +352,8 @@ impl Index {
             (layout.head.end - layout.head.start + tiles) / IMAGE_PER_FILE - HEAD as u64
         };
         let mut found = (0, Vec::new());
-        for step in (0..).map(|i| 1 << i) {
+        let has_cells = layout.tiles.iter().any(|tile| tile.coding == Coding::Rice);
+        for step in (0..).map(|i| 1 << i).take_while(|_| has_cells) {
             let cell_px = self.cell_px * step;
             let body = self.pack(layout, step);
             if let Some(body) = body.filter(|body| body.len() as u64 <= most) {
