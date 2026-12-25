@@ -6,7 +6,7 @@ use std::fs::File;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -207,24 +207,22 @@ impl Disk {
                 return Ok(());
             }
             let readers = self.reading.readers.unwrap_or(SOURCES[source].readers);
-            let (effort, found, is_done) = (Mutex::default(), AtomicUsize::new(0), AtomicBool::new(true));
+            let (wanted, effort) = (jobs.len(), Mutex::<Effort>::default());
             in_parallel(readers, jobs, |(at, bytes)| {
-                if found.load(Relaxed) > source {
-                    is_done.store(false, Relaxed);
+                let is_farther = effort.lock().unwrap().source() > source;
+                if is_farther {
                     return Ok(());
                 }
-                self.read_exact(at, bytes, &effort)?;
-                found.store(effort.lock().unwrap().source(), Relaxed);
-                Ok(())
+                self.read_exact(at, bytes, &effort)
             })?;
-            let found = found.into_inner();
-            self.source.store(found, Relaxed);
-            if is_done.into_inner() {
+            let effort = effort.into_inner().unwrap();
+            self.source.store(effort.source(), Relaxed);
+            if effort.reads as usize == wanted {
                 return Ok(());
             }
             // The bytes come from farther away than those before. That takes a new plan, with fewer or more reads.
             // What was read already is in the page cache now.
-            source = found;
+            source = effort.source();
         }
     }
 
