@@ -55,9 +55,14 @@ def append(verdict, home=None):
         entry = {"n": last[0]["n"] + 1 if last else 1, "time": now, **json.loads(json.dumps(verdict))}
         entry["previous"] = last[0]["hash"] if last else START
         entry["hash"] = _hash(entry)
-        file.write(json.dumps(entry) + "\n")
-        file.flush()
-        os.fsync(file.fileno())
+        size = file.seek(0, os.SEEK_END)
+        try:
+            file.write(json.dumps(entry) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        except OSError:  # half a line, for example on a full disk, would break the ledger for everybody
+            os.ftruncate(file.fileno(), size)
+            raise
     return entry
 
 
@@ -105,11 +110,26 @@ def check(expected=None, home=None):
 def keep(sources, name, home=None):
     """Keep a copy of the sources of an engine."""
     place = source(name, home)
-    if not place.exists():
-        place.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=place.parent) as part:
-            shutil.copytree(sources, Path(part) / "copy")
+    if place.exists():
+        return
+    place.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=place.parent) as part:
+        shutil.copytree(sources, Path(part) / "copy")
+        try:
             os.rename(Path(part) / "copy", place)
+        except OSError:
+            if not place.exists():  # or another gate has kept it in the meantime
+                raise
+
+
+def keep_package(package, name, home=None):
+    """Keep a copy of a package, which needs a folder around it, because it has a name."""
+    with tempfile.TemporaryDirectory() as folder:
+        if package.is_dir():
+            shutil.copytree(package, Path(folder) / package.name, ignore=shutil.ignore_patterns("__pycache__"))
+        else:
+            shutil.copyfile(package, Path(folder) / package.name)
+        keep(folder, name, home)
 
 
 def source(name, home=None):
@@ -122,7 +142,7 @@ def source(name, home=None):
 def registry(home=None):
     """The best engine for each operation and machine: {(operation, machine): line}.
 
-    It is the last one that was promoted there, unless the same sources were rejected later.
+    It is the last one that was promoted there, unless the same engine was rejected later.
     """
     return _registry(entries(home))
 
@@ -136,13 +156,30 @@ def _registry(lines):
         if entry["promoted"]:
             line.append(entry)
         elif not entry["accepted"]:
-            line[:] = [other for other in line if other["engine"]["source"] != entry["engine"]["source"]]
+            line[:] = [other for other in line if _identity(other["engine"]) != _identity(entry["engine"])]
     return {key: line[-1] for key, line in promoted.items() if line}
+
+
+def _identity(engine):
+    """An engine is its sources, with those packages that the ledger keeps because they have no version."""
+    return engine["source"], [v for v in engine.get("packages", {}).values() if v.startswith("files ")]
 
 
 def best(operation, machine, home=None):
     """The line of the best engine for an operation on the machine of this name, or None."""
     return registry(home).get((operation, machine))
+
+
+def losers(operation, machine, home=None):
+    """How many engines have raced against the best one and lost, since it was promoted."""
+    first = (best(operation, machine, home) or {"n": 0})["n"]
+    return sum(
+        entry["n"] > first
+        and entry["machine"]["name"] == machine
+        and (entry["engine"] or {}).get("operation") == operation
+        and "gain" in entry["steps"].get("speed", {})
+        for entry in entries(home)
+    )
 
 
 def scoreboard(home=None):
@@ -160,7 +197,7 @@ def scoreboard(home=None):
 def replay(judge, machine, home=None):
     """Judge every engine of this machine again, with the seed and the opponent that it had.
 
-    Yields the old line and the new verdict. The ledger stays as it is.
+    Yields the old line, the new verdict, and how they differ, or None. The ledger stays as it is.
     """
     latest = {}
     for entry in entries(home):
@@ -168,4 +205,17 @@ def replay(judge, machine, home=None):
             latest[entry["engine"]["source"]] = entry
     for name, entry in latest.items():
         against = source(entry["against"]["source"], home) if entry["against"] else ""
-        yield (entry, judge(source(name, home), entry["seed"], against=against, home=home))
+        verdict = judge(source(name, home), entry["seed"], against=against, home=home)
+        yield entry, verdict, _difference(entry, verdict)
+
+
+def _difference(old, new):
+    """What a verdict says that the old one does not, in words. The gain differs when the ranges have nothing in common."""
+    if new["engine"] and new["engine"]["source"] != old["engine"]["source"]:
+        return "the sources in the ledger are not those that were judged"
+    if new["accepted"] != old["accepted"]:
+        return "it is accepted now" if new["accepted"] else "it is rejected now"
+    before, now = ((verdict["steps"].get("speed", {}).get("gain") or (None,) * 3)[1:] for verdict in (old, new))
+    if None not in (*before, *now) and (before[0] > now[1] or before[1] < now[0]):
+        return "it is slower now" if before[0] > now[1] else "it is faster now"
+    return None

@@ -96,6 +96,19 @@ def test_nothing_is_added_to_a_broken_ledger(home):
     assert (home / "ledger.jsonl").read_text() == "{}\n"
 
 
+def test_half_a_line_does_not_stay(home, monkeypatch):
+    add("one")
+    before = (home / "ledger.jsonl").read_text()
+
+    def disk_is_full(_):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(ledger.os, "fsync", disk_is_full)
+    with pytest.raises(OSError, match="No space"):
+        add("two")
+    assert (home / "ledger.jsonl").read_text() == before
+
+
 def test_gates_that_run_at_the_same_time_make_one_chain():
     code = f"import sys; sys.path.insert(0, {str(ROOT / 'python')!r}); from bolide import ledger\n"
     code += "for _ in range(20): ledger.append({'promoted': False})"
@@ -134,6 +147,37 @@ def test_the_registry_holds_the_last_engine_that_was_promoted():
     assert best() == "one"
 
 
+def test_an_engine_with_another_package_is_another_engine():
+    """A new core that is wrong does not cost the old one its place, although the engine around both is the same."""
+
+    def with_core(files, **about):
+        found = verdict("one", **about)
+        return {
+            **found,
+            "engine": {**found["engine"], "packages": {"numpy": "2.5.5, files 12", "core": f"files {files}"}},
+        }
+
+    ledger.append(with_core("ab", promoted=True))
+    ledger.append(with_core("cd", accepted=False))
+    assert best() == "one"
+    ledger.append(with_core("ab", accepted=False))
+    assert best() is None
+
+
+def test_the_ledger_counts_who_has_lost_against_the_best_engine():
+    def race(name, **about):
+        found = verdict(name, **about)
+        found["steps"].setdefault("speed", {})["gain"] = [1.0, 0.9, 1.1]
+        return ledger.append(found)
+
+    assert ledger.losers("rice_cells", "here") == 0
+    race("one", promoted=True), race("two"), race("three"), race("other", operation="to_float32")
+    add("wrong", accepted=False), race("elsewhere", machine="elsewhere")
+    assert ledger.losers("rice_cells", "here") == 2
+    race("four", promoted=True)
+    assert ledger.losers("rice_cells", "here") == 0
+
+
 def test_nobody_takes_the_first_place_without_a_race_against_who_is_there(monkeypatch, capsys):
     """Two gates run at the same time, and the other one is done first."""
     late = verdict("two", promoted=True)
@@ -169,11 +213,11 @@ def test_a_replay_repeats_the_last_verdict_of_each_engine(home):
 
     def judge(folder, seed, *, against, home):
         asked.append((folder.name, seed, against))
-        return {"accepted": True, "verdict": "accepted"}
+        return verdict(folder.name.removeprefix("source of "))
 
     before = (home / "ledger.jsonl").read_text()
-    pairs = [(old["n"], old["accepted"], new["accepted"]) for old, new in ledger.replay(judge, "here")]
-    assert pairs == [(3, False, True), (2, True, True)]
+    found = [(old["n"], new["accepted"], difference) for old, new, difference in ledger.replay(judge, "here")]
+    assert found == [(3, True, "it is accepted now"), (2, True, None)]
     rival = ledger.source("source of one")  # the best one at the time of both verdicts
     assert asked == [("source of one", 7, rival), ("source of two", 7, rival)]
     assert (home / "ledger.jsonl").read_text() == before
@@ -206,22 +250,40 @@ def test_the_commands_answer_with_their_exit_codes(home, capsys):
         assert run(*command)[0] == 2, "a broken ledger answers nothing"
 
 
+def test_an_engine_cannot_write_lines_of_its_own(capsys):
+    """What an engine says when it fails is a part of the verdict."""
+    ledger.append({**verdict("one", accepted=False), "verdict": "rejected: `open` raised\n    2 2026 two accepted"})
+    assert cli.main(["ledger", "show"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.endswith("one                      rejected: `open` raised /     2 2026 two accepted")
+
+
 def test_a_replay_lists_every_verdict_that_differs(monkeypatch, capsys):
     from bolide import gate
 
+    def gain(*of_a_race, **about):
+        found = verdict("two", **about)
+        found["steps"].setdefault("speed", {})["gain"] = of_a_race
+        return found
+
     add("one", promoted=True)
-    add("two")
-    verdicts = {"source of one": True, "source of two": False}
-
-    def judge(folder, seed, **_):
-        return {"accepted": verdicts[folder.name], "verdict": "rejected: it was wrong all the time"}
-
-    monkeypatch.setattr(gate, "judge", judge)
+    ledger.append(gain(1.4, 1.3, 1.5, promoted=True))
+    now = {"source of one": verdict("one"), "source of two": None}
+    monkeypatch.setattr(gate, "judge", lambda folder, seed, **_: now[folder.name])
     monkeypatch.setattr(gate, "this_machine", lambda: {"name": "here"})
-    assert cli.main(["ledger", "replay"]) == 1
-    printed = capsys.readouterr().out
-    assert "one: the same" in printed and "two: DIFFERS" in printed and "wrong all the time" in printed
-    verdicts["source of two"] = True
+
+    other = {**verdict("two"), "engine": {**verdict("two")["engine"], "source": "somebody has changed it"}}
+    for new, words in (
+        (verdict("two", accepted=False), "it is rejected now"),
+        (gain(1.0, 0.9, 1.1), "it is slower now"),  # so it was promoted by luck, or by whoever wrote the line
+        (gain(2.0, 1.9, 2.1), "it is faster now"),
+        (other, "the sources in the ledger are not those that were judged"),
+    ):
+        now["source of two"] = new
+        assert cli.main(["ledger", "replay"]) == 1
+        printed = capsys.readouterr().out
+        assert "one: the same" in printed and f"two: DIFFERS, {words}" in printed, printed
+    now["source of two"] = gain(1.3, 1.2, 1.4)
     assert cli.main(["ledger", "replay"]) == 0
 
 
