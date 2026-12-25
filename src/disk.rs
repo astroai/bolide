@@ -1,10 +1,12 @@
-//! Bytes of a file. Either the part that matters is in memory, or every request reads the ranges that it needs.
+//! Bytes of a file. At first every request reads the ranges that it needs, and when that was done often enough, all
+//! tiles are read once and stay in memory.
 
 use std::fs::File;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use crate::kernels::PADDING;
@@ -12,10 +14,38 @@ use crate::{Result, file_error};
 
 /// Longer ranges are read in parts of this size, so that all readers have work.
 const LONGEST_READ: usize = 1 << 20;
+/// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter.
+const SHORTEST_READ: u64 = 1 << 15;
 
 pub struct Disk {
     file: File,
     pub size: u64,
+    /// What [`Disk::read`] read last.
+    window: Mutex<Piece>,
+}
+
+/// Bytes of a file from `start` on. Pieces of the same read share their memory.
+#[derive(Clone, Default)]
+pub struct Piece {
+    data: Arc<Vec<u8>>,
+    start: u64,
+    part: Range<usize>,
+}
+
+impl Piece {
+    fn part(&self, range: &Range<u64>) -> Option<Piece> {
+        let place = |at: u64| usize::try_from(at.checked_sub(self.start)?).ok();
+        let part = place(range.start)?..place(range.end)?;
+        (part.end <= self.data.len()).then(|| Piece { part, ..self.clone() })
+    }
+}
+
+impl Deref for Piece {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data[self.part.clone()]
+    }
 }
 
 impl Disk {
@@ -29,41 +59,57 @@ impl Disk {
             Ok(Disk {
                 size: file.metadata()?.len(),
                 file,
+                window: Mutex::default(),
             })
         };
         open().map_err(|error| file_error!("{error}"))
     }
 
-    /// Read a range. It is compared with the size of the file before any memory is set aside.
-    pub fn read(&self, range: Range<u64>) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; self.check(&range)?];
-        self.read_exact(range.start, &mut bytes)?;
-        Ok(bytes)
+    /// Read a range of a header or a table. What follows it is read as well, so that the next call may not have to:
+    /// on shared storage, every read is a round trip. To read several ranges in one go, read all of them first.
+    pub fn read(&self, range: Range<u64>) -> Result<Piece> {
+        self.check(&range)?;
+        let mut window = self.window.lock().unwrap();
+        if let Some(piece) = window.part(&range) {
+            return Ok(piece);
+        }
+        let end = range.end.max(range.start.saturating_add(SHORTEST_READ).min(self.size));
+        let mut data = vec![0; (end - range.start) as usize];
+        self.read_exact(range.start, &mut data)?;
+        *window = Piece {
+            part: 0..data.len(),
+            data: Arc::new(data),
+            start: range.start,
+        };
+        Ok(window.part(&range).expect("it was just read"))
     }
 
     /// Read ranges that do not overlap and are in the order of the file, with up to `readers` reads at the same time.
-    pub fn read_many(&self, ranges: &[Range<u64>], readers: usize) -> Result<Bytes> {
-        let mut parts = Vec::with_capacity(ranges.len());
+    /// They replace what is in `bytes`.
+    pub fn read_many(&self, ranges: &[Range<u64>], readers: usize, bytes: &mut Bytes) -> Result<()> {
+        bytes.parts.clear();
         let mut size = 0;
         for range in ranges {
-            parts.push(Part {
+            bytes.parts.push(Part {
                 start: range.start,
                 end: range.end,
                 at: size,
             });
             size += self.check(range)?;
         }
-        let mut data = vec![0; size + PADDING];
-        let (mut jobs, mut rest) = (Vec::new(), &mut data[..size]);
+        if bytes.data.len() < size + PADDING {
+            bytes.data = vec![0; size + PADDING];
+        }
+        let (mut jobs, mut rest) = (Vec::with_capacity(ranges.len()), &mut bytes.data[..size]);
         for range in ranges {
             let (part, after) = rest.split_at_mut((range.end - range.start) as usize);
             jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ)));
             rest = after;
         }
-        in_parallel(readers, jobs, |(at, bytes)| self.read_exact(at, bytes))?;
-        Ok(Bytes { data, parts })
+        in_parallel(readers, jobs, |(at, bytes)| self.read_exact(at, bytes))
     }
 
+    /// The length of a range. It is compared with the size of the file before any memory is set aside.
     fn check(&self, range: &Range<u64>) -> Result<usize> {
         if range.start > range.end || range.end > self.size {
             return Err(file_error!(
@@ -82,7 +128,8 @@ impl Disk {
     }
 }
 
-/// Parts of a file in memory. [`PADDING`] more bytes follow each of them.
+/// Parts of a file in memory. At least [`PADDING`] more bytes follow each of them.
+#[derive(Default)]
 pub struct Bytes {
     data: Vec<u8>,
     parts: Vec<Part>,
@@ -108,31 +155,86 @@ impl Bytes {
         let at = part.at + (start - part.start) as usize;
         &self.data[at..at + (part.end.min(end) - start) as usize + PADDING]
     }
+
+    /// Room for this many bytes is set aside.
+    pub fn room(&self) -> usize {
+        self.data.len()
+    }
 }
 
-/// Where an image gets its bytes from.
-pub enum Source {
-    Memory(Bytes),
-    /// Every request reads what it needs, with up to `readers` reads at the same time. Shared storage answers each
-    /// small read slowly, but many at once.
-    Disk {
-        disk: Disk,
-        readers: usize,
-    },
+/// The compressed tiles of an image.
+///
+/// Nobody knows how many requests will follow, so their bytes are rented until they are bought: every request reads what
+/// it needs, until these reads would have cost as much as reading all tiles. Then all tiles are read and kept. However
+/// many requests come, this costs less than twice as much as the better one of always renting and buying at once.
+pub struct Store {
+    disk: Disk,
+    /// From the first tile to the last.
+    tiles: Range<u64>,
+    /// Whether to buy at all.
+    keep: bool,
+    /// The number of reads at the same time. Shared storage answers each small read slowly, but many at once.
+    pub readers: usize,
+    /// Ranges that are closer than this many bytes are read as one, and a read costs as much as so many bytes.
+    pub gap: u64,
+    /// What the requests so far have cost.
+    spent: AtomicU64,
+    all: OnceLock<Bytes>,
+    buying: Mutex<()>,
 }
 
-impl Source {
-    /// Give `work` the bytes of some ranges. `ranges` is only called when they have to be read, and returns them in
-    /// the order of the file.
-    pub fn with<T>(
-        &self,
-        ranges: impl FnOnce() -> Result<Vec<Range<u64>>>,
-        work: impl FnOnce(&Bytes) -> Result<T>,
-    ) -> Result<T> {
-        match self {
-            Source::Memory(bytes) => work(bytes),
-            Source::Disk { disk, readers } => work(&disk.read_many(&ranges()?, *readers)?),
+impl Store {
+    pub fn new(disk: Disk, tiles: Range<u64>, keep: bool, readers: usize, gap: u64) -> Store {
+        let (spent, all, buying) = Default::default();
+        Store {
+            disk,
+            tiles,
+            keep,
+            readers,
+            gap,
+            spent,
+            all,
+            buying,
         }
+    }
+
+    /// All tiles, if they are in memory.
+    pub fn all(&self) -> Option<&Bytes> {
+        self.all.get()
+    }
+
+    /// Pay for reading these ranges, which are merged already. When it is time to buy, this returns all tiles instead.
+    pub fn pay<'r>(&self, ranges: impl Iterator<Item = &'r Range<u64>>) -> Option<&Bytes> {
+        if self.all().is_some() || !self.keep {
+            return self.all();
+        }
+        let cost = |range: &Range<u64>| (range.end - range.start).saturating_add(self.gap);
+        let costs = ranges.map(cost).fold(0, u64::saturating_add);
+        let before = self.spent.fetch_add(costs, Relaxed);
+        if before.saturating_add(costs) < cost(&self.tiles) {
+            return None;
+        }
+        // While one thread buys, the others go on renting.
+        let _buying = self.buying.try_lock().ok()?;
+        if self.all().is_none() {
+            let mut all = Bytes::default();
+            // This can fail because of tiles that nobody wants. Then it is tried again when it has paid off once more.
+            self.spent.store(0, Relaxed);
+            let tiles = std::slice::from_ref(&self.tiles);
+            self.disk.read_many(tiles, self.readers, &mut all).ok()?;
+            self.all.set(all).ok();
+        }
+        self.all()
+    }
+
+    /// Read ranges that are merged already.
+    pub fn read(&self, ranges: &[Range<u64>], bytes: &mut Bytes) -> Result<()> {
+        self.disk.read_many(ranges, self.readers, bytes)
+    }
+
+    /// The header of the image, or anything else that is not a tile.
+    pub fn disk(&self) -> &Disk {
+        &self.disk
     }
 }
 

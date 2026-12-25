@@ -107,6 +107,7 @@ pub unsafe extern "C" fn rl_open(
     hdu: i64,
     index: *const c_char,
     cell_px: i64,
+    keep: i32,
     readers: i32,
     gap: i64,
     image: &mut MaybeUninit<*mut Image>,
@@ -121,7 +122,8 @@ pub unsafe extern "C" fn rl_open(
         let options = Options {
             hdu,
             index,
-            cell_px,
+            cell_px: if cell_px == 0 { None } else { Some(cell_px) },
+            keep: keep != 0,
             readers,
             gap: size("gap", gap)? as u64,
         };
@@ -136,6 +138,11 @@ pub extern "C" fn rl_close(image: Option<Box<Image>>) {
         drop(image);
         Ok(())
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rl_build_index(image: &Image, threads: i32) -> i32 {
+    run(|| image.build_index(size("threads", threads.into())?))
 }
 
 /// # Safety
@@ -258,7 +265,7 @@ fn tile_number(image: &Image, tile: i64) -> Result<usize> {
 pub extern "C" fn rl_describe_tile(image: &Image, tile: i64, description: &mut MaybeUninit<RawTile>) -> i32 {
     run(|| {
         let tile = tile_number(image, tile)?;
-        let states = image.index().states(tile);
+        let states = image.states(tile)?.unwrap_or_default();
         description.write(RawTile {
             pixels: image.layout().grid.pixels(tile) as i64,
             bytes: image.layout().tiles[tile].len.into(),

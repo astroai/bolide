@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::disk::Disk;
-use crate::{HASH_START, Result, file_error, hash};
+use crate::{Result, file_error};
 
 const BLOCK: u64 = 2880;
 const CARD: usize = 80;
@@ -16,8 +16,6 @@ pub struct Header {
     values: HashMap<String, String>,
     /// Bytes in the file.
     pub size: u64,
-    /// A hash of all these bytes.
-    pub fingerprint: u64,
 }
 
 impl Header {
@@ -25,7 +23,6 @@ impl Header {
         let mut header = Header {
             values: HashMap::new(),
             size: 0,
-            fingerprint: HASH_START,
         };
         loop {
             let at = start + header.size;
@@ -34,7 +31,6 @@ impl Header {
                 return Err(file_error!("there is no FITS header at byte {at}"));
             }
             header.size += BLOCK;
-            header.fingerprint = hash(header.fingerprint, &block);
             for card in block.chunks_exact(CARD) {
                 if card.starts_with(b"END     ") {
                     return Ok(header);

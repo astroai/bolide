@@ -8,7 +8,7 @@ use crate::disk::Disk;
 use crate::fits::{Column, Header};
 use crate::kernels::Scaling;
 use crate::rice::{Rice, wrap};
-use crate::{Result, file_error, hash};
+use crate::{Result, file_error};
 
 /// DEFLATE cannot pack anything more tightly than this.
 const MOST_INFLATION: u64 = 1032;
@@ -135,15 +135,15 @@ pub struct Layout {
     pub tiles: Vec<Tile>,
     /// Bytes of a float, in the tiles that hold floats.
     pub float_size: usize,
-    /// A hash of the header and the table, which tells this image from others.
-    pub fingerprint: u64,
+    /// Where the header and the table are in the file. They tell this image from others.
+    pub head: Range<u64>,
 }
 
 impl Layout {
-    /// Read the description of one HDU, counted from 0, or of the first compressed image.
-    pub fn read(disk: &Disk, wanted: Option<usize>) -> Result<Layout> {
-        let mut start = 0;
-        for hdu in 0.. {
+    /// Read the description of one HDU, counted from 0, or of the first compressed image. The search begins with the
+    /// HDU number `first`, whose header is at byte `start`.
+    pub fn read(disk: &Disk, wanted: Option<usize>, first: usize, mut start: u64) -> Result<Layout> {
+        for hdu in first.. {
             if start >= disk.size {
                 let wanted = wanted.map_or("a tile-compressed image".to_string(), |wanted| format!("HDU {wanted}"));
                 return Err(file_error!("the file ends after {hdu} HDUs, without {wanted}"));
@@ -191,7 +191,7 @@ impl Layout {
             dither: Dither::new(header)?,
             tiles,
             float_size: columns.float_size as usize,
-            fingerprint: hash(header.fingerprint, &table),
+            head: start - header.size..start + table_size,
         })
     }
 }

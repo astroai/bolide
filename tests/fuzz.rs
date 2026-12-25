@@ -46,12 +46,13 @@ impl Drop for Case {
 }
 
 /// Read a few cutouts in any way that there is.
-fn read(random: &mut Random, path: &Path, index: Option<&Path>) -> Result<Image> {
+fn read(random: &mut Random, path: &Path) -> Result<Image> {
     let options = Options {
         hdu: random.pick(&[None, None, Some(1), Some(1), Some(0)]),
-        index,
-        cell_px: random.pick(&[32, 64, 128, 1 << 20, 48]),
-        readers: random.pick(&[0, 0, 0, 1, 3]),
+        index: None,
+        cell_px: random.pick(&[None, None, Some(32), Some(128), Some(1 << 20), Some(48)]),
+        keep: random.pick(&[true, false]),
+        readers: random.pick(&[0, 1, 1, 3]),
         gap: random.pick(&[0, 100, u64::MAX]),
     };
     let image = Image::open(path, &options)?;
@@ -68,24 +69,27 @@ fn read(random: &mut Random, path: &Path, index: Option<&Path>) -> Result<Image>
     };
     let corners: Vec<[i64; 2]> = (0..5).map(corner).collect();
     let mut out = vec![0.0; corners.len() * height * width];
-    image.explain(&corners, height, width)?;
+    if random.below(2) == 0 {
+        image.explain(&corners, height, width)?;
+    }
     image.cutouts(&corners, height, width, random.pick(&[1, 1, 1, 3]), &mut out)?;
     Ok(image)
 }
 
-fn read_all(path: &Path) -> Vec<f32> {
+fn read_all(path: &Path, index: Option<&Path>) -> Result<Vec<f32>> {
     let options = Options {
         hdu: None,
-        index: None,
-        cell_px: 64,
-        readers: 0,
+        index,
+        cell_px: None,
+        keep: true,
+        readers: 1,
         gap: 0,
     };
-    let image = Image::open(path, &options).unwrap();
+    let image = Image::open(path, &options)?;
     let grid = image.layout().grid;
     let mut out = vec![0.0; grid.height * grid.width];
-    image.cutouts(&[[0, 0]], grid.height, grid.width, 1, &mut out).unwrap();
-    out
+    image.cutouts(&[[0, 0]], grid.height, grid.width, 1, &mut out)?;
+    Ok(out)
 }
 
 fn damage(random: &mut Random, file: &mut Vec<u8>) {
@@ -142,7 +146,7 @@ fn damage_is_survived() {
         if seed % 20 == 0 {
             example = Example::new(random);
             fs::write(&path, &example.file).unwrap();
-            assert!(same(&read_all(&path), &example.values), "seed {seed}");
+            assert!(same(&read_all(&path, None).unwrap(), &example.values), "seed {seed}");
         }
         let mut file = example.file.clone();
         damage(random, &mut file);
@@ -150,10 +154,12 @@ fn damage_is_survived() {
 
         let (used, start) = (USED.load(Relaxed), Instant::now());
         MOST.store(used, Relaxed);
-        if let Ok(image) = read(random, &path, None) {
+        if let Ok(image) = read(random, &path) {
             opened += 1;
-            image.save_index(&index).unwrap();
-            damaged_index(random, &path, &index);
+            // A tile that no cutout touched can still be damaged.
+            if image.save_index(&index).is_ok() {
+                damaged_index(random, &path, &index, image.layout().tiles.len());
+            }
         }
         let most = MOST.load(Relaxed) - used;
         assert!(
@@ -171,7 +177,7 @@ fn damage_is_survived() {
     fs::remove_file(index).unwrap();
 }
 
-fn damaged_index(random: &mut Random, path: &Path, index: &Path) {
+fn damaged_index(random: &mut Random, path: &Path, index: &Path, tiles: usize) {
     let mut bytes = fs::read(index).unwrap();
     let (at, bit) = (random.below(bytes.len()), 1 << random.below(8));
     if random.below(4) == 0 {
@@ -180,12 +186,40 @@ fn damaged_index(random: &mut Random, path: &Path, index: &Path) {
         bytes[at] ^= bit
     }
     fs::write(index, &bytes).unwrap();
-    assert!(read(random, path, Some(index)).is_err());
-    // With a new checksum, the damage reaches the code behind it.
-    if let Some((body, sum)) = bytes.split_last_chunk_mut::<8>() {
-        let hash = |hash: u64, &byte: &u8| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-        *sum = body.iter().fold(0xcbf2_9ce4_8422_2325, hash).to_le_bytes();
-        fs::write(index, &bytes).unwrap();
-        let _ = read(random, path, Some(index));
+    // Only the entries of tiles that hold floats are not looked at.
+    if let Ok(values) = read_all(path, Some(index)) {
+        assert!(same(&values, &read_all(path, None).unwrap()));
     }
+    // With new checksums, the damage reaches the code behind them.
+    if bytes.len() < 64 {
+        return;
+    }
+    let sum = hash(0, &bytes[..56]);
+    bytes[56..64].copy_from_slice(&sum.to_le_bytes());
+    let (states, mut start) = (64 + 8 * tiles, 0);
+    for tile in 0..tiles {
+        let entry = 64 + 8 * tile;
+        let Some(end) = bytes.get(entry..entry + 4) else { break };
+        let end = u32::from_le_bytes(end.try_into().unwrap()) as usize;
+        let Some(packed) = bytes.get(states + start..states.saturating_add(end)) else {
+            break;
+        };
+        let sum = hash(tile as u64, packed) as u32;
+        bytes[entry + 4..entry + 8].copy_from_slice(&sum.to_le_bytes());
+        start = end;
+    }
+    fs::write(index, &bytes).unwrap();
+    let _ = read_all(path, Some(index));
+}
+
+/// As `docs/index-format.md` defines it.
+fn hash(start: u64, bytes: &[u8]) -> u64 {
+    let step = |hash: u64, word: u64| (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32);
+    let mut padded = bytes.to_vec();
+    padded.resize(bytes.len().next_multiple_of(32), 0);
+    let mut lanes = [start; 4];
+    for (i, word) in padded.chunks(8).enumerate() {
+        lanes[i % 4] = step(lanes[i % 4], u64::from_le_bytes(word.try_into().unwrap()));
+    }
+    lanes.iter().fold(bytes.len() as u64, |hash, &lane| step(hash, lane))
 }

@@ -1,116 +1,320 @@
 //! The cell index: decoder states inside the tiles, so that decoding can start near the pixels that are wanted.
 //!
 //! Every tile has a state at the start of each cell, and one more after its last pixel. A cell was decoded correctly
-//! when its decoder ends in the state that comes next. `docs/index-format.md` describes the file.
+//! when its decoder ends in the state that comes next. The index fills itself: a tile gets its states when it is first
+//! touched, either from a saved index or by decoding it once. `docs/index-format.md` describes the file.
 
 use std::fs;
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use crate::disk::{Disk, Source};
-use crate::layout::{Coding, Layout, Tile};
-use crate::rice::{self, Rice, State, unzigzag, wrap, zigzag};
-use crate::{Error, HASH_START, Result, file_error, hash};
+use crate::disk::{Bytes, Disk, Store, merge};
+use crate::image::PIXELS_AT_ONCE;
+use crate::layout::{Coding, Layout};
+use crate::rice::{self, State, unzigzag, wrap, zigzag};
+use crate::{Error, Result, file_error, hash};
 
 /// The name of the format and its version.
-const MAGIC: [u8; 8] = *b"RLCELLS\x01";
+const MAGIC: [u8; 8] = *b"RLCELLS\x02";
+const HEAD: usize = 64;
+/// Bytes that the directory has for each tile.
+const ENTRY: usize = 8;
+/// The head is read together with what follows it, which is usually the whole directory.
+const FIRST_READ: u64 = 1 << 16;
+
+/// A cutout of 64 x 64 pixels needs two of these cells per row, one or two of twice the size, and so on.
+const SMALLEST_CELL: usize = 64;
 /// Larger cells would need large buffers and gain nothing.
 const LARGEST_CELL: usize = 1 << 20;
+/// Unless the caller chooses the size of the cells, the states of all tiles stay below this in memory.
+const MOST_MEMORY: usize = 48 << 20;
+/// Unless the caller chooses the size of the cells, a file takes at most this part of the bytes of its image.
+const LARGEST_FILE: u64 = 10;
 
 pub struct Index {
     pub cell_px: usize,
-    /// The states of tile `i` are `states[starts[i]..starts[i + 1]]`.
-    states: Vec<State>,
-    starts: Vec<usize>,
+    /// Whether the caller chose the size of the cells.
+    is_fixed: bool,
+    tiles: Vec<OnceLock<Box<[State]>>>,
+    /// The number of tiles that should have states and do not have them yet.
+    missing: AtomicUsize,
+    saved: Option<Saved>,
 }
 
 impl Index {
-    /// An index without its states, or None if cells cannot have this size.
-    fn new(layout: &Layout, cell_px: usize) -> Option<Index> {
-        if cell_px == 0 || cell_px > LARGEST_CELL || !cell_px.is_multiple_of(layout.rice.block as usize) {
-            return None;
+    /// An index that has no states yet. A saved one says how large its cells are.
+    pub fn new(layout: &Layout, cell_px: Option<usize>, saved: Option<Saved>) -> Result<Index> {
+        let block = layout.rice.block as usize;
+        if let Some(cell_px) = cell_px.filter(|&px| px == 0 || px > LARGEST_CELL || !px.is_multiple_of(block)) {
+            return Err(Error::Argument(format!(
+                "cell_px = {cell_px} is not a multiple of {block} between {block} and {LARGEST_CELL}"
+            )));
         }
-        let (mut starts, mut end) = (vec![0], 0);
-        for (i, tile) in layout.tiles.iter().enumerate() {
-            if tile.coding == Coding::Rice {
-                end += layout.grid.pixels(i).div_ceil(cell_px) + 1;
-            }
-            starts.push(end);
-        }
-        Some(Index {
-            cell_px,
-            states: vec![State::default(); end],
-            starts,
+        let saved = saved.filter(|saved| saved.head.cell_px > 0);
+        let automatic = || {
+            let states = |cell_px| layout.grid.height * layout.grid.width / cell_px * size_of::<State>();
+            let mut sizes = std::iter::successors(Some(SMALLEST_CELL), |px| Some(2 * px));
+            sizes
+                .find(|&px| px == LARGEST_CELL || states(px) <= MOST_MEMORY)
+                .unwrap()
+        };
+        Ok(Index {
+            cell_px: saved
+                .as_ref()
+                .map(|saved| saved.head.cell_px)
+                .or(cell_px)
+                .unwrap_or_else(automatic),
+            is_fixed: cell_px.is_some(),
+            tiles: std::iter::repeat_with(OnceLock::new).take(layout.tiles.len()).collect(),
+            missing: layout
+                .tiles
+                .iter()
+                .filter(|tile| tile.coding == Coding::Rice)
+                .count()
+                .into(),
+            saved,
         })
     }
 
-    /// The states of a tile. Cell `i` is between `[i]` and `[i + 1]`. A tile that holds floats has none.
-    pub fn states(&self, tile: usize) -> &[State] {
-        &self.states[self.starts[tile]..self.starts[tile + 1]]
+    /// The states of a tile. Cell `i` is between `[i]` and `[i + 1]`. None as long as nobody touched the tile, and
+    /// always for a tile that is not compressed with RICE_1.
+    pub fn states(&self, tile: usize) -> Option<&[State]> {
+        self.tiles[tile].get().map(|states| &**states)
     }
 
-    fn states_mut(&mut self, tile: usize) -> &mut [State] {
-        &mut self.states[self.starts[tile]..self.starts[tile + 1]]
+    /// Whether [`Index::load`] can still find something.
+    pub fn is_loading(&self) -> bool {
+        self.saved.is_some() && self.missing.load(Relaxed) > 0
     }
 
-    /// Decode the whole image once, and note a state every `cell_px` pixels.
-    pub fn build(layout: &Layout, source: &Source, cell_px: usize) -> Result<Index> {
-        let mut index = Index::new(layout, cell_px).ok_or_else(|| {
-            let block = layout.rice.block;
-            let range = format!("{block} between {block} and {LARGEST_CELL}");
-            Error::Argument(format!("cell_px = {cell_px} is not a multiple of {range}"))
-        })?;
-        let mut pixels = vec![0; cell_px.min(layout.grid.pixels(0))];
-        for (i, tile) in layout.tiles.iter().enumerate() {
-            if tile.coding != Coding::Rice {
-                continue;
-            }
-            source.with(
-                || Ok(vec![tile.range()]),
-                |bytes| {
-                    let (stream, n_px) = (bytes.get(tile.range()), layout.grid.pixels(i));
-                    let noted = note_states(stream, layout.rice, n_px, &mut pixels, index.states_mut(i));
-                    noted.map_err(|cell| file_error!("tile {i}, cell {cell}: the compressed data are damaged"))
-                },
-            )?;
+    /// Those of these tiles that should have states and do not have them yet.
+    pub fn missing(&self, layout: &Layout, tiles: impl Iterator<Item = usize>) -> Vec<usize> {
+        let is_missing = |&tile: &usize| layout.tiles[tile].coding == Coding::Rice && self.states(tile).is_none();
+        tiles.filter(is_missing).collect()
+    }
+
+    fn set(&self, tile: usize, states: Vec<State>) {
+        // When two threads were at it, both found the same states.
+        if self.tiles[tile].set(states.into()).is_ok() {
+            self.missing.fetch_sub(1, Relaxed);
         }
-        Ok(index)
+    }
+
+    /// Decode a whole tile from its start and note its states. On the way, `see` gets all its pixels, piece by piece,
+    /// each with the number of its first pixel.
+    pub fn note(
+        &self,
+        layout: &Layout,
+        tile: usize,
+        stream: &[u8],
+        pixels: &mut Vec<i32>,
+        mut see: impl FnMut(usize, &[i32]),
+    ) -> Result<()> {
+        let (n_px, most_bits) = (layout.grid.pixels(tile), 8 * stream.len() as u64);
+        let piece = n_px.min((PIXELS_AT_ONCE / self.cell_px).max(1) * self.cell_px);
+        if pixels.len() < piece {
+            pixels.resize(piece, 0);
+        }
+        let mut states = Vec::with_capacity(self.count(n_px));
+        let mut state = State::first(stream, layout.rice);
+        states.push(state);
+        for first in (0..n_px).step_by(piece) {
+            let pixels = &mut pixels[..piece.min(n_px - first)];
+            for cell in pixels.chunks_mut(self.cell_px) {
+                let start = state.bit;
+                state = rice::decode(stream, state, layout.rice, cell);
+                if state.bit <= start || u64::from(state.bit) > most_bits {
+                    let cell = states.len() - 1;
+                    return Err(file_error!("tile {tile}, cell {cell}: the compressed data are damaged"));
+                }
+                states.push(state);
+            }
+            see(first, pixels);
+        }
+        self.set(tile, states);
+        Ok(())
+    }
+
+    /// The number of states of a tile with so many pixels.
+    fn count(&self, n_px: usize) -> usize {
+        n_px.div_ceil(self.cell_px) + 1
     }
 }
 
-/// Decode a tile and write down its states. The error is the number of the cell that cannot be right.
-fn note_states(stream: &[u8], rice: Rice, n_px: usize, pixels: &mut [i32], states: &mut [State]) -> Result<(), usize> {
-    let cell_px = pixels.len();
-    let mut state = State::first(stream, rice);
-    states[0] = state;
-    for (cell, note) in states[1..].iter_mut().enumerate() {
-        let start = state.bit;
-        state = rice::decode(stream, state, rice, &mut pixels[..cell_px.min(n_px - cell * cell_px)]);
-        if state.bit <= start || u64::from(state.bit) > 8 * stream.len() as u64 {
-            return Err(cell);
-        }
-        *note = state;
+/// A saved index, of which only the head has been read.
+pub struct Saved {
+    path: PathBuf,
+    disk: Disk,
+    pub head: Head,
+}
+
+/// What must match before the states can be used.
+pub struct Head {
+    pub file_size: u64,
+    /// Where the header of the HDU and its table are in the FITS file, and a hash of these bytes.
+    pub range: Range<u64>,
+    pub fingerprint: u64,
+    pub hdu: usize,
+    /// 0 when the file has no states.
+    pub cell_px: usize,
+}
+
+impl Head {
+    fn to_bytes(&self) -> Vec<u8> {
+        let numbers = [
+            self.file_size,
+            self.range.start,
+            self.range.end,
+            self.fingerprint,
+            self.hdu as u64,
+            self.cell_px as u64,
+        ];
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+        bytes.extend(hash(0, &bytes).to_le_bytes());
+        bytes
     }
-    Ok(())
+
+    fn from_bytes(bytes: &[u8; HEAD]) -> Head {
+        let number = |i: usize| u64::from_le_bytes(bytes.as_chunks().0[i]);
+        Head {
+            file_size: number(1),
+            range: number(2)..number(3),
+            fingerprint: number(4),
+            hdu: number(5) as usize,
+            cell_px: number(6) as usize,
+        }
+    }
+}
+
+impl Saved {
+    pub fn open(path: &Path) -> Result<Saved> {
+        let open = || {
+            let disk = Disk::open(path)?;
+            let start = disk.read(0..disk.size.min(FIRST_READ))?;
+            if !start.starts_with(&MAGIC) {
+                return Err(file_error!("this is not a cell index of version {}", MAGIC[7]));
+            }
+            let head = start.first_chunk().map(|bytes| (bytes, Head::from_bytes(bytes)));
+            match head.filter(|(bytes, head)| head.to_bytes() == **bytes) {
+                Some((_, head)) => Ok((disk, head)),
+                None => Err(file_error!("it is damaged")),
+            }
+        };
+        match open() {
+            Ok((disk, head)) => Ok(Saved {
+                path: path.to_owned(),
+                disk,
+                head,
+            }),
+            Err(error) => Err(file_error!("the index {}: {error}", path.display())),
+        }
+    }
+
+    pub fn error(&self, text: &str) -> Error {
+        file_error!("the index {}: {text}", self.path.display())
+    }
+
+    /// Whether this index was made from this image. When it was, header and table are now in the window of `disk`.
+    pub fn check(&self, disk: &Disk, hdu: Option<usize>) -> Result<()> {
+        let is_same = disk.size == self.head.file_size
+            && hdu.is_none_or(|hdu| hdu == self.head.hdu)
+            && disk
+                .read(self.head.range.clone())
+                .is_ok_and(|bytes| hash(0, &bytes) == self.head.fingerprint);
+        if is_same {
+            Ok(())
+        } else {
+            Err(self.error("it belongs to another image"))
+        }
+    }
 }
 
 /// The file.
 impl Index {
-    pub fn save(&self, layout: &Layout, file_size: u64, path: &Path) -> Result<()> {
-        let mut bytes = head(layout, file_size);
-        bytes.extend((self.cell_px as u32).to_le_bytes());
-        let mut last = 0;
-        for tile in 0..layout.tiles.len() {
-            let mut bit = layout.rice.first_bits();
-            for state in self.states(tile) {
-                write_number(&mut bytes, state.bit - bit);
-                write_number(&mut bytes, zigzag(state.last.wrapping_sub(last)));
-                (bit, last) = (state.bit, state.last);
+    /// Load the states of these tiles, which are in the order of the file, unless they are there already.
+    pub fn load(&self, layout: &Layout, tiles: &[usize], store: &Store) -> Result<()> {
+        let Some(saved) = &self.saved else { return Ok(()) };
+        let tiles = self.missing(layout, tiles.iter().copied());
+        let (Some(first), Some(last)) = (tiles.first(), tiles.last()) else {
+            return Ok(());
+        };
+        // Where the states of a tile start is in the entry of the tile before.
+        let first = first.saturating_sub(1);
+        let [from, to, states] = [first, last + 1, layout.tiles.len()].map(|tile| (HEAD + ENTRY * tile) as u64);
+        let read = || {
+            let directory = saved.disk.read(from..to)?;
+            let entry = |tile: usize| -> [u32; 2] {
+                let entry: &[u8; ENTRY] = &directory.as_chunks().0[tile - first];
+                [0, 1].map(|i| u32::from_le_bytes(entry.as_chunks().0[i]))
+            };
+            let damaged = |tile: usize| file_error!("tile {tile}: it is damaged");
+            let mut ranges = Vec::with_capacity(tiles.len());
+            for &tile in &tiles {
+                let start = if tile == 0 { 0 } else { entry(tile - 1)[0] };
+                let end = entry(tile)[0];
+                if start >= end {
+                    return Err(damaged(tile));
+                }
+                ranges.push(states + u64::from(start)..states + u64::from(end));
+            }
+            let mut bytes = Bytes::default();
+            saved
+                .disk
+                .read_many(&merge(ranges.clone(), store.gap), store.readers, &mut bytes)?;
+            for (&tile, range) in tiles.iter().zip(ranges) {
+                let packed = bytes.get(range);
+                let is_whole = hash(tile as u64, packed) as u32 == entry(tile)[1];
+                let states = if is_whole {
+                    self.unpack(layout, tile, packed)
+                } else {
+                    None
+                };
+                self.set(tile, states.ok_or_else(|| damaged(tile))?);
+            }
+            Ok(())
+        };
+        read().map_err(|error| saved.error(&error.to_string()))
+    }
+
+    /// Write a complete index to a file. Unless the caller chose the size of the cells, they become larger until the
+    /// file is small enough. When it never is, it holds no states, and tells only where the image is.
+    pub fn save(&self, layout: &Layout, disk: &Disk, path: &Path) -> Result<()> {
+        let tiles: u64 = layout.tiles.iter().map(|tile| u64::from(tile.len)).sum();
+        let most = if self.is_fixed {
+            u64::MAX
+        } else {
+            (layout.head.end - layout.head.start + tiles) / LARGEST_FILE - HEAD as u64
+        };
+        let mut found = (0, Vec::new());
+        for step in (0..).map(|i| 1 << i) {
+            let cell_px = self.cell_px * step;
+            let body = self.pack(layout, step);
+            if let Some(body) = body.filter(|body| body.len() as u64 <= most) {
+                found = (cell_px, body);
+                break;
+            }
+            if self.is_fixed {
+                let text = format!("an index with cells of {cell_px} pixels would be larger than 4 GB");
+                return Err(Error::Argument(text));
+            }
+            if cell_px >= layout.grid.pixels(0) || 2 * cell_px > LARGEST_CELL {
+                break;
             }
         }
-        bytes.extend(hash(HASH_START, &bytes).to_le_bytes());
+        let head = Head {
+            file_size: disk.size,
+            range: layout.head.clone(),
+            fingerprint: hash(0, &disk.read(layout.head.clone())?),
+            hdu: layout.hdu,
+            cell_px: found.0,
+        };
         // Nobody should ever find half an index, so it only gets its name when it is complete.
         let mut draft = path.as_os_str().to_owned();
         draft.push(format!(".{}.tmp", std::process::id()));
+        let bytes = [head.to_bytes(), found.1].concat();
         let written = fs::write(&draft, bytes).and_then(|()| fs::rename(&draft, path));
         written.map_err(|error| {
             fs::remove_file(&draft).ok();
@@ -118,56 +322,52 @@ impl Index {
         })
     }
 
-    pub fn load(layout: &Layout, file_size: u64, path: &Path) -> Result<Index> {
-        let read = || {
-            let disk = Disk::open(path)?;
-            let bytes = disk.read(0..disk.size)?;
-            if !bytes.starts_with(&MAGIC) {
-                return Err(file_error!("this is not a cell index of version {}", MAGIC[7]));
-            }
-            let body = bytes
-                .split_last_chunk()
-                .filter(|(body, sum)| hash(HASH_START, body).to_le_bytes() == **sum);
-            let (body, _) = body.ok_or_else(|| file_error!("it is damaged"))?;
-            let states = body.strip_prefix(&head(layout, file_size)[..]);
-            let states = states.ok_or_else(|| file_error!("it belongs to another image"))?;
-            Index::parse(layout, states).ok_or_else(|| file_error!("it does not fit the image"))
-        };
-        read().map_err(|error| file_error!("the index {}: {error}", path.display()))
-    }
-
-    fn parse(layout: &Layout, bytes: &[u8]) -> Option<Index> {
-        let (cell_px, mut rest) = bytes.split_first_chunk()?;
-        let mut index = Index::new(layout, u32::from_le_bytes(*cell_px) as usize)?;
-        let mut last = 0_i32;
-        for (tile, Tile { len, .. }) in layout.tiles.iter().enumerate() {
-            let mut bit = layout.rice.first_bits();
-            for (i, state) in index.states_mut(tile).iter_mut().enumerate() {
-                let step = read_number(&mut rest)?;
-                bit = bit.checked_add(step)?;
-                last = last.wrapping_add(unzigzag(read_number(&mut rest)?));
-                // The first cell starts after the first pixel, every cell takes some bits, all of them are in the
-                // stream, and a pixel is no wider than the image says.
-                let is_possible = (step == 0) == (i == 0) && bit.div_ceil(8) <= *len;
-                if !is_possible || wrap(last as u32, layout.rice.bytepix) != last {
-                    return None;
+    /// The directory and the states of all tiles, for cells that are `step` times as large as those of this index.
+    /// None when the states take more than 4 GB.
+    fn pack(&self, layout: &Layout, step: usize) -> Option<Vec<u8>> {
+        let (mut directory, mut packed) = (Vec::with_capacity(ENTRY * layout.tiles.len()), Vec::new());
+        for tile in 0..layout.tiles.len() {
+            let start = packed.len();
+            if let Some([first, rest @ ..]) = self.states(tile) {
+                write_number(&mut packed, zigzag(first.last));
+                let (mut before, mut length) = (*first, 0);
+                for cell in rest.chunks(step) {
+                    let state = cell[cell.len() - 1];
+                    let bits = state.bit - before.bit;
+                    write_number(&mut packed, zigzag(bits.wrapping_sub(length) as i32));
+                    write_number(&mut packed, zigzag(state.last.wrapping_sub(before.last)));
+                    (before, length) = (state, bits);
                 }
-                *state = State { bit, last };
             }
+            directory.extend(u32::try_from(packed.len()).ok()?.to_le_bytes());
+            directory.extend((hash(tile as u64, &packed[start..]) as u32).to_le_bytes());
         }
-        rest.is_empty().then_some(index)
+        directory.extend(packed);
+        Some(directory)
     }
-}
 
-/// The start of the file: everything that must match before its states can be used.
-fn head(layout: &Layout, file_size: u64) -> Vec<u8> {
-    [
-        MAGIC,
-        file_size.to_le_bytes(),
-        layout.fingerprint.to_le_bytes(),
-        (layout.hdu as u64).to_le_bytes(),
-    ]
-    .concat()
+    /// The states of a tile, or None when they are not possible.
+    fn unpack(&self, layout: &Layout, tile: usize, mut packed: &[u8]) -> Option<Vec<State>> {
+        let (rice, most_bits) = (layout.rice, 8 * u64::from(layout.tiles[tile].len));
+        let mut state = State {
+            bit: rice.first_bits(),
+            last: unzigzag(read_number(&mut packed)?),
+        };
+        let (count, mut length) = (self.count(layout.grid.pixels(tile)), 0_u32);
+        let mut states = Vec::with_capacity(count);
+        states.push(state);
+        // A pixel is no wider than the image says.
+        let mut is_possible = wrap(state.last as u32, rice.bytepix) == state.last;
+        for _ in 1..count {
+            length = length.wrapping_add(unzigzag(read_number(&mut packed)?) as u32);
+            state.bit = state.bit.checked_add(length)?;
+            state.last = state.last.wrapping_add(unzigzag(read_number(&mut packed)?));
+            // Every cell takes some bits.
+            is_possible &= length > 0 && wrap(state.last as u32, rice.bytepix) == state.last;
+            states.push(state);
+        }
+        (is_possible && u64::from(state.bit) <= most_bits && packed.is_empty()).then_some(states)
+    }
 }
 
 /// Seven bits per byte, the lowest first. The highest bit says that more follow.
@@ -179,6 +379,7 @@ fn write_number(bytes: &mut Vec<u8>, mut number: u32) {
     bytes.push(number as u8);
 }
 
+#[inline]
 fn read_number(bytes: &mut &[u8]) -> Option<u32> {
     let mut number = 0;
     for shift in (0..u32::BITS).step_by(7) {
