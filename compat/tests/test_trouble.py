@@ -2,11 +2,13 @@
 
 import ctypes
 import gzip
+import os
 import resource
 import signal
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from ctypes import POINTER, byref, c_int, c_longlong, c_void_p
+from threading import Event
 
 import pytest
 from both import READONLY, READWRITE, Both, File, Out, Text, libraries, members
@@ -291,3 +293,34 @@ def test_threads_that_write_one_file(tmp_path):
     assert content.startswith(first) and content.endswith(behind)
     assert card("NAXIS2", 1 + 8 * 50 * 3).encode() in content
     assert all(card(f"KEY{number}_{i}", i).encode() in content for number in range(8) for i in range(50))
+
+
+@pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
+def test_a_fork_while_threads_write(tmp_path):
+    """The child has only the thread that forked. It can write files all the same."""
+    stop = Event()
+
+    def write(name):
+        assert new_file(f"!{tmp_path}/{name}", 10)[0].ffclos() == 0
+
+    def work(name):
+        while not stop.is_set():
+            write(name)
+
+    def child():
+        signal.alarm(20)  # ends a child that waits for ever
+        status = 1
+        try:
+            write("child")
+            status = 0
+        finally:
+            os._exit(status)
+
+    with ThreadPoolExecutor(3) as threads:
+        done = [threads.submit(work, name) for name in range(3)]
+        try:
+            for _ in range(200):
+                assert os.waitpid(os.fork() or child(), 0)[1] == 0
+        finally:
+            stop.set()
+    assert [one.result() for one in done] == [None] * 3

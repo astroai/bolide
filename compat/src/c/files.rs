@@ -1,10 +1,11 @@
 //! Opening, creating, flushing and closing files.
 
+use std::cell::Cell;
 use std::ffi::{c_char, c_int};
 use std::fs;
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError, TryLockError, Weak};
 
 use super::messages::{give, take};
 use super::{Handle, answer, caught, lock, run, with};
@@ -20,6 +21,7 @@ const SONAME: c_int = 10;
 
 unsafe extern "C" {
     fn close(descriptor: c_int) -> c_int;
+    fn pthread_atfork(before: extern "C" fn(), parent: extern "C" fn(), child: extern "C" fn()) -> c_int;
 }
 
 /// Files on disk that are open for writing. Who opens one of them for writing once more gets a handle on the same
@@ -32,6 +34,39 @@ struct Written {
     device: u64,
     inode: u64,
     file: Weak<Mutex<File>>,
+}
+
+thread_local! {
+    /// The lock of [`WRITTEN`] while this thread forks.
+    static HELD: Cell<Option<MutexGuard<'static, Vec<Written>>>> = const { Cell::new(None) };
+}
+
+/// [`WRITTEN`], locked. The child of a fork has only the thread that forked, and a lock that another thread held at that
+/// moment would stay locked in it for ever. So a fork waits for this one.
+fn written() -> MutexGuard<'static, Vec<Written>> {
+    static AT_FORK: Once = Once::new();
+    AT_FORK.call_once(|| {
+        // SAFETY: the three functions can be called at any time.
+        unsafe { pthread_atfork(before_fork, parent_forked, child_forked) };
+    });
+    lock(&WRITTEN)
+}
+
+extern "C" fn before_fork() {
+    HELD.set(Some(lock(&WRITTEN)));
+}
+
+extern "C" fn parent_forked() {
+    HELD.set(None);
+}
+
+extern "C" fn child_forked() {
+    let Some(mut written) = HELD.take() else { return };
+    // Nobody is left to go on with a file that another thread was in the middle of.
+    written.retain(|other| {
+        let file = other.file.upgrade();
+        file.is_some_and(|file| !matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    });
 }
 
 // SAFETY: its pointers lead to what it owns, and only C uses them.
@@ -69,7 +104,7 @@ impl Handle {
 
     fn open(name: &Existing, is_writable: bool) -> Done<Handle> {
         // A section is a copy of what is on the disk, so the file is not shared with others who write to it.
-        let mut written = (is_writable && name.section.is_none()).then(|| lock(&WRITTEN));
+        let mut written = (is_writable && name.section.is_none()).then(written);
         let storage = open::find(name, is_writable)?;
         let known = written.as_ref().and_then(|written| {
             let place = identity(&storage)?;
@@ -111,7 +146,7 @@ impl Handle {
     }
 
     fn create(name: &New) -> Done<Handle> {
-        Ok(Handle::first(open::create(name)?, Some(&mut lock(&WRITTEN))))
+        Ok(Handle::first(open::create(name)?, Some(&mut written())))
     }
 
     /// Close the file if this is the last handle on it. After an error, nothing is added to the file anymore, but what
@@ -131,7 +166,7 @@ impl Handle {
         let is_writable = file.is_writable();
         drop(file);
         // As long as this is locked, nobody can get another handle on the file.
-        let written = is_writable.then(|| lock(&WRITTEN));
+        let written = is_writable.then(written);
         let Some(file) = Arc::into_inner(self.file) else {
             return done;
         };

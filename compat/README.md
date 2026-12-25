@@ -23,6 +23,7 @@ function goes away.
    for writing again gets a handle on the same open file, because two that know nothing of each other would undo each
    other's changes. Other threads can have such handles too, and wait for each other in every call. That keeps the file
    sound, but not together what takes several calls, like looking for the last row and writing behind it.
+   A fork waits for the lock of the list, so that the child does not find it locked for ever.
 4. **Fast by default.** Opening a file and moving to an HDU takes as few reads as possible, a header is parsed once, and
    large arrays go straight between the file and the memory of the caller.
 
