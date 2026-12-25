@@ -510,6 +510,10 @@ def test_other_kernels(path, tmp_path):
         image.use("rice_cells", library, symbol)
         with pytest.raises(OSError, match="tile 5, cell 2"):
             image.cutouts([[5, 128]], 1, 64)
+        fresh = bolide.open(path)  # there is no index yet that could disagree
+        fresh.use("rice_cells", library, symbol)
+        with pytest.raises(OSError, match="cell 0"):
+            fresh.cutouts([[8, 128]], 64, 64)
     image.use("rice_cells", library, "good")
     image.use("to_float32", library, "one")
     assert (image.cutouts([[10, 100]], 64, 64) == 1).all()

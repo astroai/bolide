@@ -16,13 +16,13 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=1, gap=655
     """Open a tile-compressed image. This reads its header and its table, and the rest when it is first needed.
 
     hdu: counted from 0. None takes the one that the index is about, or the first compressed image of the file.
-    index: a file that `Image.save_index` wrote. Without it, every tile is decoded from its start when it is first
-        touched, as any other reader does all the time, and is in the index from then on.
+    index: a file that `Image.save_index` wrote. Without it, a tile is decoded from its start when it is needed, as any
+        other reader does all the time. The second time puts it into the index, and later ones are fast.
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
     keep: whether the compressed image may stay in memory. It is read as a whole when the cutouts so far have read
         about as much, so one cutout costs one cutout, and many cost less than twice as much as reading it at once.
     readers: how many reads every thread of a request has under way at the same time. More help on shared storage.
-    gap: ranges of the file that are closer than this many bytes are read as one.
+    gap: ranges of the file that are closer than this many bytes are read as one, or 4096 when the page cache has them.
     """
     return Image(path, hdu, index, cell_px, keep, readers, gap)
 
@@ -69,7 +69,7 @@ class Image:
     def explain(self, corners, height, width):
         """What a request takes when the index is complete and the image is not in memory.
 
-        To find out, tiles that nobody touched before are added to the index.
+        To find out, tiles that the index does not know yet are added to it.
 
         bytes, requests: compressed bytes, and the number of ranges in which they are read
         cells: how many cells are decoded
@@ -86,7 +86,7 @@ class Image:
         }
 
     def build_index(self, threads=1):
-        """Complete the index at once, instead of tile by tile when they are first touched."""
+        """Complete the index at once, instead of tile by tile when they are needed."""
         self._lib.rl_build_index(self._handle, threads)
 
     def save_index(self, path):

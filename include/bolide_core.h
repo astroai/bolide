@@ -25,13 +25,14 @@ const char *rl_error(void);
 /* Open an image. This reads the header and the table, and everything else is read when it is first needed.
  *
  * hdu       counted from 0, or -1 for the one that the index is about, or for the first compressed image in the file
- * index     an index that rl_save_index wrote, or NULL. Then every tile is decoded from its start when it is first
- *           touched, and from then on the index knows it.
+ * index     an index that rl_save_index wrote, or NULL. Then a tile is decoded from its start when it is needed, and
+ *           after the second time the index knows it.
  * cell_px   pixels per cell, a multiple of the block size, or 0 for an automatic choice. A saved index has its own.
  * keep      0 to read from the file always. Otherwise the compressed image is read once and kept in memory, as soon as
  *           the requests have read about as much as that.
  * readers   the number of reads at the same time, for every thread of a request
- * gap       ranges of the file that are closer than this many bytes are read as one
+ * gap       ranges of the file that are closer than this many bytes are read as one. In the page cache it is 4096 at
+ *           most.
  */
 int32_t rl_open(const char *path, int64_t hdu, const char *index, int64_t cell_px, int32_t keep, int32_t readers,
                 int64_t gap, rl_image **image);
@@ -67,8 +68,8 @@ typedef struct {
     int64_t pixels;   /* pixels in these cells, wanted or not */
 } rl_cost;
 
-/* What a request takes when the index is complete and the image is not in memory. To find out, tiles that nobody touched
- * before are added to the index. */
+/* What a request takes when the index is complete and the image is not in memory. To find out, tiles that the
+ * index does not know yet are added to it. */
 int32_t rl_explain(const rl_image *image, const int64_t *corners, int64_t n, int64_t height, int64_t width,
                    rl_cost *cost);
 
@@ -81,8 +82,8 @@ int32_t rl_rice_cells_scalar(const rl_cell *cells, int64_t n_cells, int32_t byte
                              int32_t *out, rl_state *to);
 int32_t rl_to_float32_scalar(const int32_t *in, int64_t n, const rl_scaling *how, float *out);
 
-/* One compressed tile. Cell i starts in states[i] and ends in states[i + 1]. A tile that nobody touched before is added
- * to the index. */
+/* One compressed tile. Cell i starts in states[i] and ends in states[i + 1]. A tile that the index does
+ * not know yet is added to it. */
 typedef struct {
     int64_t pixels;
     int64_t bytes;

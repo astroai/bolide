@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use flate2::bufread::GzDecoder;
 
 use crate::disk::{Bytes, Disk, Store, in_parallel, merge};
-use crate::index::{Index, Saved, Visit};
+use crate::index::{Index, Saved, Visit, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout, Tile};
 use crate::plan::{Chunk, Place, Segment, TileCell, split, walk};
@@ -35,7 +35,7 @@ const LARGEST_SPARE: usize = 1 << 22;
 pub struct Options<'a> {
     /// The HDU, counted from 0, or None for the one that the index is about, or for the first compressed image.
     pub hdu: Option<usize>,
-    /// A saved index. Without it, every tile is decoded from its start when it is first touched.
+    /// A saved index. Without it, tiles are decoded from their starts until they were visited twice.
     pub index: Option<&'a Path>,
     /// Pixels per cell when there is no saved index. None lets the index choose.
     pub cell_px: Option<usize>,
@@ -157,9 +157,12 @@ impl Image {
                 };
                 tiles.chunks(VISITS_AT_ONCE).try_for_each(|tiles| {
                     let visit = |&tile: &usize| {
-                        let (range, n_px) = (self.layout.tiles[tile].range(), self.layout.grid.pixels(tile));
-                        let stream = bytes.padded(range.start, range.end);
-                        Visit { tile, stream, n_px }
+                        let range = self.layout.tiles[tile].range();
+                        Visit {
+                            tile,
+                            stream: bytes.padded(range.start, range.end),
+                            n_px: self.layout.grid.pixels(tile),
+                        }
                     };
                     let visits: Vec<Visit> = tiles.iter().map(visit).collect();
                     self.index
@@ -223,7 +226,7 @@ impl Image {
         let mut ranges = vec![Vec::new(); parts.len()];
         if held.is_none() {
             for (ranges, (places, _)) in ranges.iter_mut().zip(&parts) {
-                *ranges = self.ranges(places, width, self.store.gap())?;
+                *ranges = self.ranges(places, width, self.store.gap_now())?;
             }
             held = self.store.pay(ranges.iter().flatten());
         }
@@ -526,9 +529,7 @@ impl Worker<'_> {
             }
             if is_damaged {
                 let (from, to) = (wanted[group[0]].tile, wanted[group[group.len() - 1]].tile);
-                return Err(file_error!(
-                    "tiles {from} to {to}: the kernel says that one of them is damaged"
-                ));
+                return Err(damaged_group(from, to));
             }
             used = used.next_multiple_of(ALIGNMENT);
         }

@@ -15,8 +15,8 @@ use crate::{Result, file_error};
 
 /// Longer ranges are read in parts of this size, so that all readers have work.
 const LONGEST_READ: usize = 1 << 20;
-/// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter.
-const SHORTEST_READ: u64 = 1 << 15;
+/// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter, and so are most tables.
+const SHORTEST_READ: u64 = 1 << 16;
 /// Bytes that the page cache delivers while it answers one more read.
 const CACHED_GAP: u64 = 1 << 12;
 
@@ -207,8 +207,9 @@ impl Store {
         }
     }
 
-    /// Ranges should be read as one when they are closer than this, because a read costs as much as so many bytes.
-    pub fn gap(&self) -> u64 {
+    /// Ranges should be read as one when they are closer than this, because a read costs as much as so many bytes. That
+    /// depends on where the bytes are, and the last read shows it.
+    pub fn gap_now(&self) -> u64 {
         let is_cached = self.disk.is_cached.load(Relaxed);
         self.gap.min(if is_cached { CACHED_GAP } else { u64::MAX })
     }
@@ -223,7 +224,7 @@ impl Store {
         if self.all().is_some() || !self.keep {
             return self.all();
         }
-        let gap = self.gap();
+        let gap = self.gap_now();
         let cost = |range: &Range<u64>| (range.end - range.start).saturating_add(gap);
         let costs = ranges.map(cost).fold(0, u64::saturating_add);
         let before = self.spent.fetch_add(costs, Relaxed);
@@ -245,10 +246,10 @@ impl Store {
 
     /// Read ranges that are merged already.
     pub fn read(&self, ranges: &[Range<u64>], bytes: &mut Bytes) -> Result<()> {
-        if ranges.len() > 1 && self.gap() < self.gap {
+        if ranges.len() > 1 && self.gap_now() < self.gap {
             // So far the page cache had everything. If it does not have the first range, there are too many of them.
             self.disk.read_many(&ranges[..1], 1, bytes)?;
-            if self.gap() == self.gap {
+            if self.gap_now() == self.gap {
                 return self
                     .disk
                     .read_many(&merge(ranges.to_vec(), self.gap), self.readers, bytes);

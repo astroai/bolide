@@ -1,8 +1,9 @@
 //! The cell index: decoder states inside the tiles, so that decoding can start near the pixels that are wanted.
 //!
 //! Every tile has a state at the start of each cell, and one more after its last pixel. A cell was decoded correctly
-//! when its decoder ends in the state that comes next. The index fills itself: a tile gets its states when it is first
-//! touched, either from a saved index or by decoding it once. `docs/index-format.md` describes the file.
+//! when its decoder ends in the state that comes next. The index fills itself: a tile gets its states from a saved index
+//! when it is first touched, or without one when it is decoded for the second time. `docs/index-format.md` describes the
+//! file.
 
 use std::fs;
 use std::ops::Range;
@@ -21,8 +22,6 @@ const MAGIC: [u8; 8] = *b"RLCELLS\x02";
 const HEAD: usize = 64;
 /// Bytes that the directory has for each tile.
 const ENTRY: usize = 8;
-/// The head is read together with what follows it, which is usually the whole directory.
-const FIRST_READ: u64 = 1 << 16;
 
 /// A cutout of 64 x 64 pixels needs two of these cells per row, one or two of twice the size, and so on.
 const SMALLEST_CELL: usize = 64;
@@ -30,12 +29,11 @@ const SMALLEST_CELL: usize = 64;
 const LARGEST_CELL: usize = 1 << 20;
 /// Unless the caller chooses the size of the cells, the states of all tiles stay below this in memory.
 const MOST_MEMORY: usize = 48 << 20;
-/// Unless the caller chooses the size of the cells, a file takes at most this part of the bytes of its image.
-const LARGEST_FILE: u64 = 10;
+/// Unless the caller chooses the size of the cells, the image has at least this many times the bytes of the file.
+const IMAGE_PER_FILE: u64 = 10;
 
-/// Fewer cells than this are left to the built-in kernel.
+/// The fast kernels decode many cells at once. For fewer than this, the built-in one is faster.
 const FEW_CELLS: usize = 6;
-
 /// Bytes that are fetched ahead in every tile, for the next cell or two.
 const NEXT_BYTES: usize = 192;
 
@@ -142,8 +140,7 @@ impl Index {
             states.push(State::first(stream, layout.rice));
             paths.push((end, states));
         }
-        // All tiles go forward together, one cell at a time, because the fast kernels decode many cells at once. For a
-        // few cells they are slower than the built-in one.
+        // All tiles go forward together, one cell at a time, so that the kernel gets many cells at once.
         let kernels = if visits.len() < FEW_CELLS {
             &Kernels::default()
         } else {
@@ -171,8 +168,10 @@ impl Index {
                 let is_damaged = kernels.rice_cells(&cells, layout.rice, n_px, pixels, &mut ends);
                 for ((&i, end), pixels) in group.iter().zip(ends).zip(pixels.chunks_exact(n_px)) {
                     let (Visit { tile, stream, .. }, states) = (&visits[i], &mut paths[i].1);
-                    let bits = 8 * (stream.len() - PADDING) as u64;
-                    if is_damaged || end.bit <= states[cell].bit || u64::from(end.bit) > bits {
+                    let is_inside = u64::from(end.bit) <= 8 * (stream.len() - PADDING) as u64;
+                    // There is no saved state to compare with. But every cell takes some bits, and a kernel that does
+                    // not return its own last pixel is broken.
+                    if !is_inside || end.bit <= states[cell].bit || end.last != pixels[n_px - 1] {
                         return Err(file_error!("tile {tile}, cell {cell}: the compressed data are damaged"));
                     }
                     // So many streams at once are more than the processor recognizes and fetches by itself.
@@ -180,6 +179,10 @@ impl Index {
                     prefetch(&next[..next.len().min(NEXT_BYTES)]);
                     states.push(end);
                     see(i, first, pixels);
+                }
+                if is_damaged {
+                    let (from, to) = (visits[group[0]].tile, visits[group[group.len() - 1]].tile);
+                    return Err(damaged_group(from, to));
                 }
             }
         }
@@ -195,6 +198,11 @@ impl Index {
     fn count(&self, n_px: usize) -> usize {
         n_px.div_ceil(self.cell_px) + 1
     }
+}
+
+/// A kernel does not say which of its cells is damaged.
+pub fn damaged_group(from: usize, to: usize) -> Error {
+    file_error!("tiles {from} to {to}: the kernel says that one of them is damaged")
 }
 
 /// A saved index, of which only the head has been read.
@@ -247,7 +255,8 @@ impl Saved {
     pub fn open(path: &Path) -> Result<Saved> {
         let open = || {
             let disk = Disk::open(path)?;
-            let start = disk.read(0..disk.size.min(FIRST_READ))?;
+            // Together with the head, this reads the directory, or its first 8184 entries.
+            let start = disk.read(0..disk.size.min(HEAD as u64))?;
             if !start.starts_with(&MAGIC) {
                 return Err(file_error!("this is not a cell index of version {}", MAGIC[7]));
             }
@@ -340,7 +349,7 @@ impl Index {
         let most = if self.is_fixed {
             u64::MAX
         } else {
-            (layout.head.end - layout.head.start + tiles) / LARGEST_FILE - HEAD as u64
+            (layout.head.end - layout.head.start + tiles) / IMAGE_PER_FILE - HEAD as u64
         };
         let mut found = (0, Vec::new());
         for step in (0..).map(|i| 1 << i) {
