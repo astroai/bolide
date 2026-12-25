@@ -104,18 +104,8 @@ typedef struct {
     __m512i hi, lo;
 } lanes;
 
-/* The upper half of hi:lo after a shift to the left by less than 32. */
-INLINE __m512i funnel(__m512i hi, __m512i lo, __m512i by) {
-#ifdef __AVX512VBMI2__
-    return _mm512_shldv_epi32(hi, lo, by);
-#else
-    const __m512i rest = _mm512_sub_epi32(_mm512_set1_epi32(32), by);
-    return _mm512_or_si512(_mm512_sllv_epi32(hi, by), _mm512_srlv_epi32(lo, rest));
-#endif
-}
-
 INLINE void skip(lanes *s, __m512i bits) {
-    s->hi = funnel(s->hi, s->lo, bits);
+    s->hi = _mm512_shldv_epi32(s->hi, s->lo, bits);
     s->lo = _mm512_sllv_epi32(s->lo, bits);
 }
 

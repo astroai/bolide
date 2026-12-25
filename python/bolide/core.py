@@ -27,6 +27,11 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=1, gap=655
     return Image(path, hdu, index, cell_px, keep, readers, gap)
 
 
+def built_in_kernels():
+    """What the kernels that `open` uses on this processor are made for: "avx512", "avx2", "neon" or "scalar"."""
+    return library().rl_built_in_kernels().decode()
+
+
 class Image:
     """An image with two axes. Any number of threads can use it at the same time.
 
@@ -211,7 +216,8 @@ def library():
         (lib.rl_rice_cells_scalar, array, long, int_, int_, int_, array, array),
     ):
         function.argtypes, function.errcheck = arguments, check
-    lib.rl_error.argtypes, lib.rl_error.restype = [], C.c_char_p
+    for text in lib.rl_error, lib.rl_built_in_kernels:
+        text.argtypes, text.restype = [], C.c_char_p
     lib.rl_describe.argtypes, lib.rl_describe.restype = [image, C.POINTER(Layout)], None
     lib.rl_close.argtypes, lib.rl_close.restype = [image], None
     return lib

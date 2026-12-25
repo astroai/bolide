@@ -32,8 +32,6 @@ const MOST_MEMORY: usize = 48 << 20;
 /// Unless the caller chooses the size of the cells, the image has at least this many times the bytes of the file.
 const IMAGE_PER_FILE: u64 = 10;
 
-/// The fast kernels decode many cells at once. For fewer than this, the built-in one is faster.
-const FEW_CELLS: usize = 6;
 /// Bytes that are fetched ahead in every tile, for the next cell or two.
 const NEXT_BYTES: usize = 192;
 
@@ -141,11 +139,6 @@ impl Index {
             paths.push((end, states));
         }
         // All tiles go forward together, one cell at a time, so that the kernel gets many cells at once.
-        let kernels = if visits.len() < FEW_CELLS {
-            &Kernels::default()
-        } else {
-            kernels
-        };
         let mut under_way: Vec<usize> = (0..visits.len()).collect();
         for cell in 0.. {
             let first = cell * self.cell_px;
