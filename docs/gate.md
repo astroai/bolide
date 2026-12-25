@@ -97,9 +97,9 @@ container that may make namespaces. Ubuntu 24.04 forbids ordinary users to make 
 - **An engine that behaves while it is judged** and does something else afterwards. Its sources are in the ledger. That
   includes a `checked` build from other code, and a build that rarely gives another library, or does so on another day.
   So compare the hash of the library that you use with `steps.build.library` in the ledger.
-- **What a kernel does with the last 64 bytes behind `out`.** Where the array ends in the middle of a page or away from
-  it, the gate finds writes there, but not a kernel that reads these bytes and writes them back unchanged. In a program
-  with many threads this could undo what another one has written. bolide leaves this room free itself.
+- **Up to 63 bytes behind `out`.** The array is aligned to 64 bytes, so the closed page cannot always follow at once. The
+  gate sees when these bytes change, but not when a kernel reads them and writes the same back. In a program with many
+  threads, that could undo what another thread has just written. bolide itself leaves this room free.
 - **Sizes that it never tries.** No call has more than 20,000 cells, 140,000 pixels in a cell or 70,001 values to
   convert, and no stream has a megabyte. A kernel that counts bits in a signed integer fails only beyond 256 MB. Blocks
   of 16, pixels of one byte, and cells of other sizes than 64, 128 and 256 pixels are checked, but never timed.
