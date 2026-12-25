@@ -55,10 +55,11 @@ the memory that they take is free only until the first `open`.
 ```python
 import bolide
 
-image = bolide.open(path, hdu=None, index=None, cell_px=128, readers=0, gap=65536)  # hdu None: the first image
+image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers=1, gap=65536)
 image.shape, image.tile, image.bytepix, image.block             # (height, width), (height, width), 1|2|4, 16|32
 image.cutouts(corners, height, width, out=None, threads=1)      # float32 [n, height, width]
 image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
+image.build_index(threads=1)                                    # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back
 image.use(operation, path, symbol)                              # take a function of another library as the kernel
 image.cell_batch(tiles, cells)                                  # CellBatch of these cells, with their answers
@@ -85,7 +86,10 @@ ledger, so a verdict can be repeated but not foreseen.
 A label says in words what is special about a problem. For a real file it starts with its name and HDU, as in
 `PS1 HDU 1: ...`, because the gate times engines on copies of these files.
 
-`readers=0` keeps the compressed image in memory. With a higher number it stays on disk, every thread of a request reads
-with so many requests at once, and ranges closer than `gap` bytes are read as one.
+`open` reads the header and the table, and nothing else. Without a saved index, a tile is decoded from its start until
+its second visit, and from then on the index has its states. Requests read the ranges that they need, `readers` of them
+at the same time, and ranges closer than `gap` bytes as one. When all these reads together would have cost as much as
+reading the whole image, it is read once and stays in memory, unless `keep` is false. [index-format.md](index-format.md)
+has the details and the times.
 
 The command line ends with 0 for yes, 1 for no, and 2 when there is no answer.

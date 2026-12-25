@@ -1,4 +1,4 @@
-"""bolide itself, with an index that was saved before. So `open` does not have to decode the image."""
+"""bolide itself, with an index that was saved before. So no tile has to be decoded from its start."""
 
 import bolide
 

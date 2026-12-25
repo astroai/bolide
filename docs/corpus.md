@@ -28,8 +28,12 @@ draw of `probes.ENOUGH[name]` batches contains every case. Places, sizes and val
 |---|---|---|
 | `rice_cells` | real tiles, tiles that CFITSIO wrote, streams from the encoder in `probes.py` | CFITSIO, or the pixels that were encoded |
 | `to_float32` | scales of real tiles, scales at the limits of a float | the formula of the contract in float64, which the tests compare with CFITSIO |
-| `image_cutouts` | real files, files that CFITSIO wrote, the same files in layouts that CFITSIO reads but never writes | CFITSIO |
+| `image_cutouts` | real files, files that CFITSIO wrote, the same files in layouts that CFITSIO reads but never writes, images without compression | CFITSIO |
 | `damaged_cells`, `damaged_files` | valid problems with one kind of damage each | none: an engine must only survive |
+
+Images without compression come in every `BITPIX`, in the primary HDU and in an extension, with `BSCALE` and `BZERO`,
+with `BLANK`, as unsigned integers, and with floats that a careless reader changes: NaN with unusual bits, infinite and
+subnormal numbers, and minus zero. HCOMPRESS tiles come lossless and with `SCALE`, with and without `SMOOTH`.
 
 CFITSIO is the reference, so the engine `cfitsio`, which calls it, is right by definition. No answer comes from any other
 engine.
@@ -46,6 +50,10 @@ suite fails when anything is missing.
 - Rice streams longer than 256 MB, where a bit position needs all of its 32 bits. Only `damaged_cells` has such
   positions.
 - Unsigned integer images with missing pixels, and HCOMPRESS images of floats with missing pixels.
+- What CFITSIO or fitsio cannot read: 64-bit integers in compressed images, unsigned 64-bit integers, tiles without
+  compression as astropy writes them, and the exceptions in rule 6 of the contract. `tests/test_codecs.py` has them.
+- `PLIO_1` images of unsigned 16-bit integers. The standard does not say how to store them, and astropy and CFITSIO
+  disagree.
 - Files without `ZVAL1`, the block size. The standard says 32, but CFITSIO refuses such a file, so there is no
   reference.
 - One `ZSCALE` and `ZZERO` for all tiles, as keywords. The standard allows it, but CFITSIO only looks for columns and

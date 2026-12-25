@@ -1,9 +1,11 @@
-//! The core of bolide: from a tile-compressed FITS image to the pixels of any cutouts, as fast as the kernels allow.
+//! The core of bolide: from a FITS image, compressed or not, to the pixels of any cutouts, as fast as the kernels
+//! allow.
 //!
 //! Read the modules in this order: [`fits`] and [`layout`] understand the file, [`index`] remembers where decoding can
 //! start, [`plan`] finds the cells that a request needs, and [`image`] carries the plan out. [`kernels`] is the border
-//! to the code that decodes, and [`rice`] is the built-in decoder. [`disk`] reads bytes, [`dither`] holds the random
-//! numbers of dithered images, and `c_api` is the way in from C.
+//! to the code that decodes, and [`rice`] is the built-in decoder. [`tiles`] reads tiles that have no cells, with the
+//! codecs [`plio`] and [`hcompress`], and [`numbers`] turns bytes into values. [`disk`] reads bytes, [`dither`] holds
+//! the random numbers of dithered images, and `c_api` is the way in from C.
 //!
 //! Files and indexes are untrusted, so everything except [`kernels`] and `c_api` is safe Rust.
 #![deny(unsafe_code)]
@@ -13,13 +15,17 @@ mod c_api;
 pub mod disk;
 pub mod dither;
 pub mod fits;
+pub mod hcompress;
 pub mod image;
 pub mod index;
 #[allow(unsafe_code)]
 pub mod kernels;
 pub mod layout;
+pub mod numbers;
 pub mod plan;
+pub mod plio;
 pub mod rice;
+pub mod tiles;
 
 pub use image::Image;
 
@@ -49,10 +55,22 @@ macro_rules! file_error {
 }
 pub(crate) use file_error;
 
-/// FNV-1a, a checksum that notices every change of a single byte. Start with [`HASH_START`] and go on with the result.
+/// A checksum that takes 32 bytes at a time. It notices every change within one group of 8 bytes, and others with
+/// near certainty. `docs/index-format.md` defines it.
 pub(crate) fn hash(start: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(start, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-    })
+    let step = |hash: u64, word: u64| (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32);
+    let mut lanes = [start; 4];
+    let mut add = |group: &[u8; 32]| {
+        for (lane, word) in lanes.iter_mut().zip(group.as_chunks().0) {
+            *lane = step(*lane, u64::from_le_bytes(*word));
+        }
+    };
+    let (groups, rest) = bytes.as_chunks();
+    groups.iter().for_each(&mut add);
+    if !rest.is_empty() {
+        let mut group = [0; 32];
+        group[..rest.len()].copy_from_slice(rest);
+        add(&group);
+    }
+    lanes.into_iter().fold(bytes.len() as u64, step)
 }
-pub(crate) const HASH_START: u64 = 0xcbf2_9ce4_8422_2325;

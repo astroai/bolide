@@ -1,0 +1,363 @@
+"""Every codec and images without compression against CFITSIO: random files, what CFITSIO cannot read, and damage."""
+
+import gzip
+import resource
+import subprocess
+import sys
+import time
+import warnings
+from pathlib import Path
+
+import fitsio
+import numpy as np
+import pytest
+from astropy.io import fits
+
+import bolide
+from bolide.batches import same_bits
+from bolide.probes import _cfitsio_image as cfitsio
+
+CODECS = ("RICE_1", "GZIP_1", "GZIP_2", "PLIO_1", "HCOMPRESS_1")
+INTEGERS = ("u1", "i2", "u2", "i4", "u4")
+SPECIAL = np.array([0.0, -0.0, 1e-45, -3e-39, 3e38, np.inf, -np.inf, np.nan])
+UNSIGNED = 1 << 63  # BZERO of unsigned 64-bit integers
+
+
+def check(path, expected, rng, hdu=None):
+    """The whole image, and cutouts of any shape, from memory and from the file."""
+    height, width = expected.shape
+    for image in (bolide.open(path, hdu), bolide.open(path, hdu, readers=2, gap=int(rng.choice([0, 100])))):
+        assert image.shape == expected.shape
+        assert same_bits(image.cutouts([[0, 0]], height, width)[0], expected).all()
+        for _ in range(4):
+            h, w = int(rng.integers(1, height + 1)), int(rng.integers(1, width + 1))
+            corners = np.stack([rng.integers(0, height - h + 1, 5), rng.integers(0, width - w + 1, 5)], axis=1)
+            for (y, x), cutout in zip(corners, image.cutouts(corners, h, w, threads=int(rng.integers(1, 3)))):
+                assert same_bits(cutout, expected[y : y + h, x : x + w]).all(), (y, x, h, w)
+
+
+# ---- random files ----------------------------------------------------------------------------------------------------
+
+
+def random_shapes(rng, codec):
+    """An image and its tiles: of one row, of one column, square, the whole image or more, smaller ones at the edges."""
+    least = 4 if codec == "HCOMPRESS_1" else 1  # CFITSIO refuses smaller tiles
+    shape = tuple(int(n) for n in rng.integers(least, rng.choice([least + 5, 90, 200], 2)))
+    tile = tuple(int(rng.choice([least, n, n + 7, 32, rng.integers(least, n + 1)])) for n in shape)
+    return shape, tile
+
+
+def random_pixels(rng, codec, dtype, shape):
+    """Masks, noise and constants. PLIO_1 holds no negative numbers, and HCOMPRESS_1 adds up many of them."""
+    dtype, noise = np.dtype(dtype), 10 ** rng.uniform(0, 4)
+    if dtype.kind == "f":
+        pixels = rng.normal(rng.normal(0, 100), noise, shape)
+    else:
+        low, high = max(np.iinfo(dtype).min, -(1 << 30)), min(np.iinfo(dtype).max, 1 << 30)
+        if codec in ("PLIO_1", "HCOMPRESS_1"):
+            low, high = 0 if codec == "PLIO_1" else max(low, -4000), min(high, 4000)
+        pixels = rng.normal(low + (high - low) * rng.random(), noise, shape).clip(low, high)
+    match rng.integers(4):
+        case 0:
+            pixels = np.where(rng.random(shape) < rng.choice([0.001, 0.1]), pixels, 0)
+        case 1:
+            pixels[: shape[0] // 2] = pixels[0, 0]
+    return pixels.astype(dtype)
+
+
+def write_with_fitsio(rng, codec, path):
+    dtype = rng.choice([*INTEGERS[: 3 if codec == "PLIO_1" else None], "f4", "f8"])
+    shape, tile = random_shapes(rng, codec)
+    pixels, options = random_pixels(rng, codec, dtype, shape), {}
+    if pixels.dtype.kind == "f":
+        method = rng.choice(
+            ["NO_DITHER", "SUBTRACTIVE_DITHER_1", "SUBTRACTIVE_DITHER_2"][: 2 if codec[0] == "H" else 3]
+        )
+        lossless = codec.startswith("GZIP") and rng.random() < 0.3
+        options = {"qmethod": method, "qlevel": 0 if lossless else float(rng.choice([4, 16, 0.5]))}
+        options["dither_seed"] = int(rng.integers(1, 10001))
+        if codec != "PLIO_1" and rng.random() < 0.5:
+            pixels[rng.random(shape) < 0.1] = np.nan
+    if codec == "HCOMPRESS_1":
+        options |= {"hcomp_scale": float(rng.choice([0, 1, 2.5, -7])), "hcomp_smooth": bool(rng.random() < 0.5)}
+    fitsio.write(path, pixels, compress=codec, tile_dims=tile, clobber=True, **options)
+
+
+def write_with_astropy(rng, codec, path):
+    dtype = rng.choice(["u1", "i2", "i4", "f4", "f8"])
+    shape, tile = random_shapes(rng, codec)
+    pixels, header, options = random_pixels(rng, codec, dtype, shape), fits.Header(), {}
+    if pixels.dtype.kind == "f":
+        options = {"quantize_method": int(rng.choice([-1, 1])), "quantize_level": float(rng.choice([4, 0.5]))}
+        options["dither_seed"] = int(rng.integers(1, 10001))
+    else:
+        header["BLANK"] = int(rng.choice(pixels.ravel()))
+        if rng.random() < 0.5:
+            header["BSCALE"], header["BZERO"] = float(rng.choice([1, 0.37])), float(rng.choice([0, -7.7]))
+    if codec == "HCOMPRESS_1":
+        options |= {"hcomp_scale": float(rng.choice([0, 2])), "hcomp_smooth": int(rng.integers(0, 2))}
+    tile = tuple(min(n, side) for n, side in zip(tile, shape))
+    hdu = fits.CompImageHDU(pixels, compression_type=codec, tile_shape=tile, **options)
+    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(path, overwrite=True)
+    with fits.open(path, "update", disable_image_compression=True) as file:  # astropy would apply the scale
+        file[1].header.update(header)
+
+
+def write_plain(rng, _, path):
+    dtype, hdu = rng.choice(["u1", "i2", "i4", "i8", "f4", "f8"]), int(rng.integers(0, 2))
+    shape = tuple(int(n) for n in rng.integers(1, rng.choice([5, 90, 300], 2)))
+    pixels = random_pixels(rng, None, dtype, shape)
+    if pixels.dtype.kind == "f":
+        pixels[rng.random(shape) < 0.2] = rng.choice(SPECIAL)
+    images = [fits.PrimaryHDU(pixels)] if hdu == 0 else [fits.PrimaryHDU(), fits.ImageHDU(pixels)]
+    with warnings.catch_warnings(action="ignore"):
+        header = images[hdu].header
+        if rng.random() < 0.5:
+            header["BSCALE"], header["BZERO"] = float(rng.choice([1, 0.37])), float(rng.choice([0, -7.7]))
+        if pixels.dtype.kind != "f" and rng.random() < 0.5:
+            header["BLANK"] = int(rng.choice([rng.choice(pixels.ravel()), 300, -1]))
+        fits.HDUList(images).writeto(path, overwrite=True)
+
+
+WRITERS = {write_with_fitsio: CODECS, write_with_astropy: CODECS, write_plain: ("NONE",)}
+
+
+@pytest.mark.parametrize("write, codec", [(write, codec) for write, codecs in WRITERS.items() for codec in codecs])
+def test_random_files_equal_cfitsio(write, codec, tmp_path):
+    compared = 0
+    for seed in range(60):
+        rng, path = np.random.default_rng(seed), tmp_path / f"{seed}.fits"
+        try:
+            write(rng, codec, path)
+            with fitsio.FITS(path) as file:
+                hdu = next(i for i, hdu in enumerate(file) if hdu.has_data())
+            expected = cfitsio(path, hdu)
+        except (OSError, ValueError):  # shapes and numbers that this codec cannot store
+            continue
+        compared += 1
+        check(path, expected, rng)
+    assert compared > 20
+
+
+# ---- by hand ---------------------------------------------------------------------------------------------------------
+
+
+def write_table(path, tile_rows, columns, cards):
+    """A compressed image whose tiles are `tile_rows` whole rows, with these arrays or numbers for each tile."""
+    made = []
+    for name, (form, values) in columns.items():
+        if form[0] in "PQ":
+            values = np.array([*values, None], object)[:-1]
+        made.append(fits.Column(name, form, array=values))
+    table = fits.BinTableHDU.from_columns(made)
+    table.header.update({"ZIMAGE": True, "ZNAXIS": 2, "ZTILE1": cards["ZNAXIS1"], "ZTILE2": tile_rows} | cards)
+    fits.HDUList([fits.PrimaryHDU(), table]).writeto(path, overwrite=True)
+
+
+@pytest.mark.parametrize("dtype", ["i2", "i4", "f4"])
+def test_nocompress_as_cfitsio_writes_it(dtype, tmp_path):
+    """CFITSIO leaves COMPRESSED_DATA empty, and then ignores BSCALE and BZERO."""
+    rng, path = np.random.default_rng(1), tmp_path / "image.fits"
+    pixels = rng.integers(-99, 99, (30, 17)).astype(dtype)
+    form = {"i2": "PI()", "i4": "PJ()", "f4": "QE()"}[dtype]
+    columns = {"COMPRESSED_DATA": ("PB()", [[]] * 10), "UNCOMPRESSED_DATA": (form, pixels.reshape(10, -1))}
+    bitpix = {"i2": 16, "i4": 32, "f4": -32}[dtype]
+    cards = {"ZCMPTYPE": "NOCOMPRESS", "ZBITPIX": bitpix, "ZNAXIS1": 17, "ZNAXIS2": 30, "ZQUANTIZ": "NONE"}
+    write_table(path, 3, columns, cards)
+    assert same_bits(cfitsio(path, 1), pixels.astype("f4")).all()
+    check(path, pixels.astype("f4"), rng)
+    write_table(path, 3, columns, cards | {"BSCALE": 0.5, "BZERO": 3.0})
+    check(path, (pixels * 0.5 + 3).astype("f4"), rng)
+
+
+@pytest.mark.parametrize("codec", ["GZIP_1", "GZIP_2", "NOCOMPRESS"])
+@pytest.mark.parametrize("dtype", ["u1", "i2", "i4", "i8", "u8", "f4", "f8"])
+def test_numbers_that_only_astropy_writes(codec, dtype, tmp_path):
+    """CFITSIO reads no compressed 64-bit integers, and no tiles without compression in the column COMPRESSED_DATA."""
+    rng, path = np.random.default_rng(2), tmp_path / "image.fits"
+    if dtype[0] == "f":
+        pixels, options = rng.choice(SPECIAL, (40, 50)).astype(dtype), {"quantize_level": 0}
+    else:
+        low, high = np.iinfo(dtype).min, np.iinfo(dtype).max
+        pixels, options = rng.integers(low, high, (40, 50), dtype, endpoint=True), {}
+        pixels[:20] >>= 1  # near the middle, where rounding twice makes a difference
+    fits.CompImageHDU(pixels, compression_type=codec, tile_shape=(7, 9), **options).writeto(path)
+    check(path, pixels.astype("f4"), rng)
+
+
+@pytest.mark.parametrize("dtype", ["i8", "u8"])
+def test_64_bit_integers_without_compression_are_rounded_once(dtype, tmp_path):
+    rng, path = np.random.default_rng(3), tmp_path / "image.fits"
+    exact = (1 << 60) + (1 << 36) + rng.choice([-1, 0, 1], (5, 9))  # float64 makes ties of all of them
+    fits.PrimaryHDU(exact.astype(dtype)).writeto(path)
+    expected = np.where(exact > (1 << 60) + (1 << 36), (1 << 60) + (1 << 37), 1 << 60).astype("f4")
+    check(path, expected, rng)
+    fits.PrimaryHDU(np.array([[0, 5, (1 << 64) - 1]], "u8")).writeto(path, overwrite=True)
+    check(path, np.array([[0, 5, 2.0**64]], "f4"), rng)
+
+
+@pytest.mark.parametrize("column", ["GZIP_COMPRESSED_DATA", "UNCOMPRESSED_DATA"])
+@pytest.mark.parametrize("scaling", [None, (0.5, 3.0)])
+def test_floats_among_quantized_tiles_keep_their_values(column, scaling, tmp_path):
+    """With ZBLANK, CFITSIO would make 0 of the smallest ones and of minus zero, and NaN of the infinite ones."""
+    rng, path = np.random.default_rng(4), tmp_path / "image.fits"
+    floats = np.stack([rng.permutation(SPECIAL) for _ in range(6)]).astype(">f4")
+    stored = [gzip.compress(row.tobytes()) if column.startswith("G") else row for row in floats]
+    form = "PB()" if column.startswith("G") else "PE()"
+    stored = [np.frombuffer(row, "u1") if form == "PB()" else row for row in stored]
+    columns = {"COMPRESSED_DATA": ("PB()", [[]] * 6), column: (form, stored)}
+    columns |= {"ZSCALE": ("D", np.zeros(6)), "ZZERO": ("D", np.zeros(6))}
+    cards = {"ZCMPTYPE": "RICE_1", "ZBITPIX": -32, "ZNAXIS1": 8, "ZNAXIS2": 6, "ZBLANK": -2147483647, "ZVAL1": 32}
+    if scaling:
+        cards |= dict(zip(("BSCALE", "BZERO"), scaling))
+    write_table(path, 1, columns, cards)
+    expected = floats.astype("f4")
+    if scaling:
+        expected = (floats.astype("f8") * scaling[0] + scaling[1]).astype("f4")
+    check(path, expected, rng)
+
+
+def test_unsigned_integers_in_plio_tiles(tmp_path):
+    """They follow a rule of CFITSIO that is not in the standard, and BLANK follows it too."""
+    rng, path = np.random.default_rng(5), tmp_path / "image.fits"
+    pixels = np.repeat(rng.integers(0, 65536, 60), 10).reshape(20, 30).astype("u2")  # CFITSIO has no room for noise
+    fitsio.write(path, pixels, compress="PLIO_1", tile_dims=(6, 30))
+    check(path, pixels.astype("f4"), rng)
+    with fitsio.FITS(path, "rw") as file:
+        file[1].write_key("ZBLANK", int(pixels[3, 4]) - 32768)
+    check(path, np.where(pixels == pixels[3, 4], np.nan, pixels).astype("f4"), rng)
+
+
+# ---- finding the image, and reading no more than it takes ------------------------------------------------------------
+
+
+def test_the_first_image_with_two_axes_is_taken(tmp_path):
+    rng, path = np.random.default_rng(6), tmp_path / "image.fits"
+    pixels = rng.integers(0, 99, (12, 13)).astype("i2")
+    others = [
+        fits.PrimaryHDU(np.zeros(7, "i2")),
+        fits.ImageHDU(),
+        fits.BinTableHDU.from_columns([fits.Column("A", "J", array=np.arange(5))]),
+        fits.CompImageHDU(np.zeros((4, 5, 6), "i2"), compression_type="GZIP_1"),
+        fits.ImageHDU(np.zeros((2, 3, 4), "f4")),
+    ]
+    for image in fits.ImageHDU(pixels), fits.CompImageHDU(pixels, compression_type="GZIP_1"):
+        fits.HDUList([*others, image, fits.ImageHDU(np.zeros((3, 3)))]).writeto(path, overwrite=True)
+        assert bolide.open(path).hdu == 5
+        check(path, pixels.astype("f4"), rng)
+        for hdu in range(5):
+            with pytest.raises(OSError, match=f"HDU {hdu} is not an image with two axes"):
+                bolide.open(path, hdu)
+    fits.HDUList(others).writeto(path, overwrite=True)
+    with pytest.raises(OSError, match="without an image with two axes"):
+        bolide.open(path)
+
+
+def test_only_the_wanted_bytes_of_plain_images_are_read(tmp_path):
+    fits.PrimaryHDU(np.zeros((300, 500), "i2")).writeto(tmp_path / "image.fits")
+    image = bolide.open(tmp_path / "image.fits", readers=1, gap=0)
+    cost = image.explain([[10, 20], [200, 0]], 64, 32)
+    assert (cost["bytes"], cost["requests"], cost["decoded_per_wanted"]) == (2 * 64 * 32 * 2, 128, 1)
+    assert image.explain([[10, 0]], 50, 500)["requests"] == 1
+
+
+def test_large_plain_images(tmp_path):
+    """More pixels than fit into one of the tiles that the core makes of a plain image, by rows and within a row."""
+    rng = np.random.default_rng(7)
+    for shape in (1500, 1501), (2, 1_200_000), (1_200_000, 1):
+        pixels = rng.integers(-32768, 32768, shape).astype("i2")
+        fits.PrimaryHDU(pixels).writeto(tmp_path / "image.fits", overwrite=True)
+        check(tmp_path / "image.fits", pixels.astype("f4"), rng)
+
+
+# ---- damage ----------------------------------------------------------------------------------------------------------
+
+SOME_VALUES = ("0", "-1", "1", "2", "3", "17", "4096", "65536", "2147483647", "4294967296", "9223372036854775807",
+               "1E300", "T", "'none'", "''")  # fmt: skip
+MOST_MEMORY = 600 << 20
+MOST_SECONDS = 5
+
+
+def damage(rng, file):
+    file = bytearray(file)
+    for _ in range(rng.integers(1, 4)):
+        at = int(rng.integers(0, len(file)))
+        match rng.integers(6):
+            case 0:
+                file[at] ^= 1 << int(rng.integers(8))
+            case 1:
+                file[at : at + 4] = rng.bytes(len(file[at : at + 4]))
+            case 2:
+                del file[max(at, 2881) :]
+            case 3:  # near the first tiles, where the parameters of a stream are
+                at = min(5760 + int(rng.integers(0, 400)), len(file) - 1)
+                file[at] = int(rng.choice([0, 1, 127, 128, 255]))
+            case _:  # a card of the header gets another value
+                cards = [i for i in range(0, min(len(file), 14400), 80) if file[i + 8 : i + 10] == b"= "]
+                card = int(rng.choice(cards)) if cards else 0
+                file[card + 10 : card + 80] = f"{rng.choice(SOME_VALUES):>20}".ljust(70).encode()
+    return bytes(file)
+
+
+def survive(folder, seeds):
+    """Read damaged copies of the files in `folder`. This runs in a process that has little memory."""
+    _, most = resource.getrlimit(resource.RLIMIT_AS)
+    in_use = int(Path("/proc/self/statm").read_text().split()[0]) * resource.getpagesize()
+    resource.setrlimit(resource.RLIMIT_AS, (in_use + MOST_MEMORY, most))
+    files = [path.read_bytes() for path in sorted(Path(folder).glob("*.fits"))]
+    damaged, read = Path(folder) / "damaged", 0
+    for seed in seeds:
+        rng = np.random.default_rng(seed)
+        damaged.write_bytes(damage(rng, files[seed % len(files)]))
+        start = time.perf_counter()
+        try:
+            image = bolide.open(damaged)
+            height, width = (min(n, 70) for n in image.shape)
+            corners = np.stack([rng.integers(0, n - side + 1, 5) for n, side in zip(image.shape, (height, width))], 1)
+            image.cutouts(corners, height, width)
+            read += 1
+        except (OSError, ValueError):  # anything else is a mistake of the core, such as a panic
+            pass
+        except BaseException:
+            print(f"this was seed {seed}", flush=True)
+            raise
+        assert time.perf_counter() - start < MOST_SECONDS, f"seed {seed}"
+    print(f"{read} of {len(seeds)} damaged files could be read")
+
+
+def test_damage_is_survived(tmp_path):
+    n = 0
+    for write, codecs in WRITERS.items():
+        for codec in codecs:
+            for seed in range(5):
+                try:
+                    write(np.random.default_rng(seed), codec, tmp_path / f"{n}.fits")
+                    n += 1
+                except (OSError, ValueError):
+                    (tmp_path / f"{n}.fits").unlink(missing_ok=True)
+    done = subprocess.run(
+        [sys.executable, __file__, tmp_path, "0", "6000"], capture_output=True, text=True, timeout=300
+    )
+    assert done.returncode == 0, done.stdout[-500:] + done.stderr[-2000:]
+    assert 600 < int(done.stdout.split()[0]) < 5400
+
+
+@pytest.mark.parametrize("codec", ["PLIO_1", "HCOMPRESS_1", "GZIP_1", "RICE_1", "NONE"])
+def test_few_bytes_cannot_claim_many_pixels(codec, tmp_path):
+    path = tmp_path / "image.fits"
+    fitsio.write(path, np.zeros((16, 16), "i2"), compress=None if codec == "NONE" else codec, tile_dims=(16, 16))
+    file = path.read_bytes()
+    prefix = b"NAXIS" if codec == "NONE" else b"ZNAXIS"
+    for side in 30_000, 2_000_000_000:
+        claim = file
+        for keyword in (prefix + b"1", prefix + b"2", b"ZTILE1", b"ZTILE2"):
+            at = claim.find(keyword.ljust(8) + b"=")
+            if at >= 0:
+                claim = claim[: at + 10] + f"{side:>20}".encode() + claim[at + 30 :]
+        path.write_bytes(claim)
+        with pytest.raises(OSError):
+            bolide.open(path).cutouts([[0, 0]], 1, 1)
+
+
+if __name__ == "__main__":
+    survive(sys.argv[1], range(int(sys.argv[2]), int(sys.argv[3])))

@@ -13,6 +13,9 @@ pub struct Rice {
 }
 
 impl Rice {
+    /// What the standard says about files that leave out these parameters.
+    pub const DEFAULT: Rice = Rice { bytepix: 4, block: 32 };
+
     /// Bits of the first pixel, which every tile starts with.
     pub fn first_bits(&self) -> u32 {
         8 * self.bytepix as u32

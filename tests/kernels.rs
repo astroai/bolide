@@ -89,7 +89,11 @@ fn values_follow_the_formula_of_the_contract() {
         let mut values = vec![1.0; n];
         Kernels::default().to_float32(
             &stored,
-            &Scaling { scale, zero, blank },
+            &Scaling {
+                scale,
+                zero,
+                blank: blank.map(i64::from),
+            },
             dither,
             exact_zero,
             &mut values,

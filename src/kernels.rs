@@ -60,7 +60,8 @@ pub type ToFloat32 = unsafe extern "C" fn(*const i32, i64, *const RawScaling, *m
 pub struct Scaling {
     pub scale: f64,
     pub zero: f64,
-    pub blank: Option<i32>,
+    /// The stored integer of missing pixels.
+    pub blank: Option<i64>,
 }
 
 /// The kernels in use.
@@ -121,21 +122,32 @@ impl Kernels {
     /// code for zero is in use.
     pub fn to_float32(&self, stored: &[i32], how: &Scaling, dither: Option<&[f32]>, exact_zero: bool, out: &mut [f32]) {
         assert!(stored.len() == out.len() && dither.is_none_or(|dither| dither.len() == out.len()));
+        // A number that does not fit into 32 bits is no pixel's.
+        let blank = how.blank.and_then(|blank| i32::try_from(blank).ok());
         let raw = RawScaling {
             scale: how.scale,
             zero: how.zero,
             dither: dither.map_or(ptr::null(), <[f32]>::as_ptr),
-            blank: how.blank.unwrap_or(0),
-            flags: if how.blank.is_some() { HAS_BLANK } else { 0 } | if exact_zero { EXACT_ZERO } else { 0 },
+            blank: blank.unwrap_or(0),
+            flags: if blank.is_some() { HAS_BLANK } else { 0 } | if exact_zero { EXACT_ZERO } else { 0 },
         };
         // SAFETY: the three arrays are equally long, and `raw` lives until the call is over.
         unsafe { (self.to_float32)(stored.as_ptr(), stored.len() as i64, &raw, out.as_mut_ptr()) };
     }
 }
 
+/// The first `n` pixels of a buffer that are aligned as `rice_cells` wants them. The buffer grows when it is too small.
+pub fn aligned(buffer: &mut Vec<i32>, n: usize) -> &mut [i32] {
+    if buffer.len() < n + ALIGNMENT {
+        buffer.resize(n + ALIGNMENT, 0);
+    }
+    let first = buffer.as_ptr().align_offset(ALIGNMENT * size_of::<i32>());
+    &mut buffer[first..first + n]
+}
+
 /// Ask for these bytes early, so that they are in the cache when a kernel wants them.
-pub fn prefetch(bytes: &[u8]) {
-    for line in bytes.chunks(64) {
+pub fn prefetch<T>(items: &[T]) {
+    for line in items.chunks((64 / size_of::<T>()).max(1)) {
         // SAFETY: a prefetch changes nothing and cannot fault.
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -148,6 +160,30 @@ pub fn prefetch(bytes: &[u8]) {
             std::arch::asm!("prfm pldl1keep, [{}]", in(reg) line.as_ptr(), options(nostack, preserves_flags, readonly));
         }
     }
+}
+
+/// Work for [`with_wide_vectors`].
+pub trait Work {
+    type Result;
+    /// This has to be `#[inline(always)]`, and so do the functions that it calls. The compiler can use other
+    /// instructions only in code that it copies into the function that has them.
+    fn run(self) -> Self::Result;
+}
+
+/// Do some work with AVX2, when the processor has it. There are no fused multiplications, so all results stay the same.
+pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn with_avx2<W: Work>(work: W) -> W::Result {
+            work.run()
+        }
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2.
+            return unsafe { with_avx2(work) };
+        }
+    }
+    work.run()
 }
 
 /// The built-in `rice_cells`.

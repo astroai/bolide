@@ -1,17 +1,29 @@
-//! Tile-compressed images, section 10 of the FITS standard 4.0: which pixels are where in the file.
+//! Which pixels are where in the file, for tile-compressed images (section 10 of the FITS standard 4.0) and plain ones.
 //!
-//! Where files differ from the standard, this follows CFITSIO.
+//! A plain image is cut into tiles too, so that the rest of the core sees no difference. Where files differ from the
+//! standard, this follows CFITSIO.
 
 use std::ops::Range;
 
 use crate::disk::Disk;
 use crate::fits::{Column, Header};
+use crate::hcompress;
 use crate::kernels::Scaling;
+use crate::numbers::Kind;
 use crate::rice::{Rice, wrap};
-use crate::{Result, file_error, hash};
+use crate::{Result, file_error};
 
 /// DEFLATE cannot pack anything more tightly than this.
 const MOST_INFLATION: u64 = 1032;
+/// The longest run that a word of PLIO_1 can stand for.
+const LONGEST_RUN: u64 = 4095;
+/// Unsigned 16-bit integers have BZERO = 32768. CFITSIO adds this number to the stored integers before it compresses
+/// them with PLIO_1, which knows no negative numbers.
+const PLIO_SHIFT: i64 = 32768;
+/// More pixels than this are never decoded at once. HCOMPRESS_1 can store so many equal ones in a few bytes.
+const LARGEST_TILE: u64 = 1 << 28;
+/// Pixels in the tiles into which a plain image is cut.
+const PLAIN_TILE: u64 = 1 << 20;
 
 /// How an image is cut into tiles. Tiles at the far edges can be smaller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,13 +35,20 @@ pub struct Grid {
 }
 
 impl Grid {
-    fn new(header: &Header) -> Result<Grid> {
-        if header.size("ZNAXIS", None)? != 2 {
-            return Err(file_error!("the image does not have two axes"));
-        }
+    fn compressed(header: &Header) -> Result<Grid> {
         let (width, height) = (header.size("ZNAXIS1", None)?, header.size("ZNAXIS2", None)?);
         // Without these keywords, every row of the image is a tile.
         let (tile_width, tile_height) = (header.size("ZTILE1", Some(width))?, header.size("ZTILE2", Some(1))?);
+        Grid::new(height, width, tile_height, tile_width)
+    }
+
+    /// The tiles of a plain image are whole rows or parts of one, so that the pixels of each lie side by side.
+    fn plain(header: &Header) -> Result<Grid> {
+        let (width, height) = (header.size("NAXIS1", None)?, header.size("NAXIS2", None)?);
+        Grid::new(height, width, (PLAIN_TILE / width.max(1)).max(1), PLAIN_TILE)
+    }
+
+    fn new(height: u64, width: u64, tile_height: u64, tile_width: u64) -> Result<Grid> {
         let bytes = width
             .checked_mul(height)
             .and_then(|pixels| pixels.checked_mul(size_of::<f64>() as u64));
@@ -66,6 +85,11 @@ impl Grid {
         )
     }
 
+    /// The number of all tiles.
+    pub fn tiles(&self) -> usize {
+        self.across() * self.height.div_ceil(self.tile_height)
+    }
+
     pub fn pixels(&self, tile: usize) -> usize {
         let (rows, columns) = self.tile(tile);
         rows.len() * columns.len()
@@ -75,12 +99,17 @@ impl Grid {
 /// How the pixels of a tile are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coding {
-    /// Integers, compressed with RICE_1.
+    /// Integers, compressed with RICE_1. Only this codec can start in the middle of a tile.
     Rice,
-    /// Floats, packed with GZIP. CFITSIO writes them when it cannot turn the floats of a tile into integers.
-    Gzip,
-    /// The same floats as they are. CFITSIO wrote them until May 2011.
-    Plain,
+    /// Numbers as they are.
+    Plain(Kind),
+    /// Numbers packed with DEFLATE. GZIP_2 is `shuffled`: it puts the first bytes of all numbers first, then the second
+    /// ones, and so on. The numbers are integers, or `floats` that were not turned into integers.
+    Gzip { shuffled: bool, floats: bool },
+    /// Integers, compressed with PLIO_1.
+    Plio,
+    /// Integers, compressed with HCOMPRESS_1. CFITSIO calculates with 64 bits when they are `wide`.
+    Hcompress { wide: bool, smooth: bool },
 }
 
 /// One tile: where its bytes are in the file, and what its pixels mean.
@@ -125,36 +154,39 @@ impl Dither {
     }
 }
 
-/// Everything that is known about a tile-compressed image before any pixel is decoded.
+/// Everything that is known about an image before any pixel is decoded.
 #[derive(Debug)]
 pub struct Layout {
     pub hdu: usize,
     pub grid: Grid,
+    /// The parameters of the tiles with `Coding::Rice`, or the standard's defaults when there are none.
     pub rice: Rice,
     pub dither: Option<Dither>,
     pub tiles: Vec<Tile>,
-    /// Bytes of a float, in the tiles that hold floats.
-    pub float_size: usize,
-    /// A hash of the header and the table, which tells this image from others.
-    pub fingerprint: u64,
+    /// Where the header and the table are in the file. They tell this image from others.
+    pub head: Range<u64>,
 }
 
 impl Layout {
-    /// Read the description of one HDU, counted from 0, or of the first compressed image.
-    pub fn read(disk: &Disk, wanted: Option<usize>) -> Result<Layout> {
-        let mut start = 0;
-        for hdu in 0.. {
+    /// Read the description of one HDU, counted from 0, or of the first one that holds an image with two axes. The search
+    /// begins with the HDU number `first`, whose header is at byte `start`.
+    pub fn read(disk: &Disk, wanted: Option<usize>, first: usize, mut start: u64) -> Result<Layout> {
+        for hdu in first.. {
             if start >= disk.size {
-                let wanted = wanted.map_or("a tile-compressed image".to_string(), |wanted| format!("HDU {wanted}"));
+                let wanted = wanted.map_or("an image with two axes".to_string(), |wanted| format!("HDU {wanted}"));
                 return Err(file_error!("the file ends after {hdu} HDUs, without {wanted}"));
             }
             let header = Header::read(disk, start)?;
             let data = start + header.size;
             if wanted.is_none_or(|wanted| wanted == hdu) {
-                if header.text("XTENSION") == Some("BINTABLE") && header.text("ZIMAGE") == Some("T") {
-                    return Layout::new(disk, hdu, &header, data);
-                } else if wanted.is_some() {
-                    return Err(file_error!("HDU {hdu} is not a tile-compressed image"));
+                let has_two_axes = |axes| header.integer(axes).is_ok_and(|axes| axes == Some(2));
+                match header.text("XTENSION") {
+                    Some("BINTABLE") if header.text("ZIMAGE") == Some("T") && has_two_axes("ZNAXIS") => {
+                        return Layout::compressed(disk, hdu, &header, data);
+                    }
+                    None | Some("IMAGE") if has_two_axes("NAXIS") => return Layout::plain(disk, hdu, &header, data),
+                    _ if wanted.is_some() => return Err(file_error!("HDU {hdu} is not an image with two axes")),
+                    _ => {}
                 }
             }
             start = data.saturating_add(header.data_size()?);
@@ -162,8 +194,47 @@ impl Layout {
         unreachable!("every HDU takes room in the file")
     }
 
-    fn new(disk: &Disk, hdu: usize, header: &Header, start: u64) -> Result<Layout> {
-        let (rice, grid) = (rice(header)?, Grid::new(header)?);
+    fn plain(disk: &Disk, hdu: usize, header: &Header, start: u64) -> Result<Layout> {
+        let (grid, kind) = (Grid::plain(header)?, Kind::of_header(header, "BITPIX")?);
+        let size = kind.size() as u64;
+        // `Grid` has checked that this fits into 64 bits.
+        let bytes = (grid.height * grid.width) as u64 * size;
+        if start.saturating_add(bytes) > disk.size {
+            return Err(file_error!(
+                "the file ends at byte {}, in the middle of the image",
+                disk.size
+            ));
+        }
+        let scaling = Scaling {
+            scale: header.real("BSCALE")?.unwrap_or(1.0),
+            zero: header.real("BZERO")?.unwrap_or(0.0),
+            blank: if kind.is_float() {
+                None
+            } else {
+                header.integer("BLANK")?
+            },
+        };
+        let tile = |i| {
+            let (rows, columns) = grid.tile(i);
+            Tile {
+                start: start + (rows.start * grid.width + columns.start) as u64 * size,
+                len: (grid.pixels(i) as u64 * size) as u32, // a tile has at most `PLAIN_TILE` pixels
+                coding: Coding::Plain(kind),
+                scaling,
+            }
+        };
+        Ok(Layout {
+            hdu,
+            grid,
+            rice: Rice::DEFAULT,
+            dither: None,
+            tiles: (0..grid.tiles()).map(tile).collect(),
+            head: start - header.size..start,
+        })
+    }
+
+    fn compressed(disk: &Disk, hdu: usize, header: &Header, start: u64) -> Result<Layout> {
+        let (rice, grid) = (rice(header)?, Grid::compressed(header)?);
         let (row_size, rows) = (header.size("NAXIS1", None)?.max(1), header.size("NAXIS2", None)?);
         let tiles = grid.across().checked_mul(grid.height.div_ceil(grid.tile_height));
         if tiles != Some(rows as usize) || rows > u64::from(u32::MAX) {
@@ -175,7 +246,7 @@ impl Layout {
         let table = disk.read(start..start.saturating_add(table_size))?;
         let heap = start.saturating_add(header.size("THEAP", Some(table_size))?);
         let columns = Columns::new(header, rice, heap)?;
-        let mut tiles = Vec::new();
+        let mut tiles = Vec::with_capacity(rows as usize);
         for (i, row) in table.chunks_exact(row_size as usize).enumerate() {
             let tile = columns.tile(row, grid.pixels(i) as u64, disk.size);
             tiles.push(tile.map_err(|error| file_error!("tile {i}: {error}"))?);
@@ -190,34 +261,30 @@ impl Layout {
             rice,
             dither: Dither::new(header)?,
             tiles,
-            float_size: columns.float_size as usize,
-            fingerprint: hash(header.fingerprint, &table),
+            head: start - header.size..start + table_size,
         })
     }
 }
 
-/// The codec with its parameters. Only RICE_1 can start in the middle of a tile.
-fn rice(header: &Header) -> Result<Rice> {
-    match header.text("ZCMPTYPE") {
-        Some("RICE_1" | "RICE_ONE") => {}
-        other => {
-            return Err(file_error!(
-                "{} is not supported, only RICE_1",
-                other.unwrap_or("a missing ZCMPTYPE")
-            ));
-        }
-    }
-    // The standard's defaults, for files that leave out these parameters.
-    let (mut block, mut bytepix) = (32, 4);
+/// A parameter of the codec, which the header gives by its name.
+fn parameter(header: &Header, wanted: &str) -> Result<Option<i64>> {
     for i in 1..=99 {
-        let value = header.integer(&format!("ZVAL{i}"));
         match header.text(&format!("ZNAME{i}")) {
-            Some("BLOCKSIZE") => block = value?.unwrap_or(block),
-            Some("BYTEPIX") => bytepix = value?.unwrap_or(bytepix),
+            Some(name) if name == wanted => return header.integer(&format!("ZVAL{i}")),
             Some(_) => {}
             None => break,
         }
     }
+    Ok(None)
+}
+
+/// The parameters of RICE_1. Files with another codec have none, and get the defaults.
+fn rice(header: &Header) -> Result<Rice> {
+    if !matches!(header.text("ZCMPTYPE"), Some("RICE_1" | "RICE_ONE")) {
+        return Ok(Rice::DEFAULT);
+    }
+    let block = parameter(header, "BLOCKSIZE")?.unwrap_or(Rice::DEFAULT.block.into());
+    let bytepix = parameter(header, "BYTEPIX")?.unwrap_or(Rice::DEFAULT.bytepix.into());
     if ![16, 32].contains(&block) || ![1, 2, 4].contains(&bytepix) {
         return Err(file_error!(
             "RICE_1 with BLOCKSIZE = {block} and BYTEPIX = {bytepix} is not supported"
@@ -232,19 +299,21 @@ fn rice(header: &Header) -> Result<Rice> {
 /// How to read a tile from its row of the table.
 struct Columns {
     heap: u64,
-    compressed: Column,
-    /// Another column for the tiles that hold floats, and how they are stored there.
-    floats: Option<(Column, Coding)>,
+    /// The column COMPRESSED_DATA, and how the tiles in it are stored.
+    compressed: Option<(Column, Coding)>,
+    /// Another column, for the tiles that the codec could not compress.
+    other: Option<(Column, Coding)>,
     rice: Rice,
-    /// Bytes of a float, or 0 when the image holds integers.
-    float_size: u64,
-    /// The floats were turned into integers, so there is a scale for the way back.
-    quantized: bool,
     scale: Number,
     zero: Number,
-    blank: Option<Number>,
-    /// BSCALE and BZERO, which come on top of the scaling of each tile.
+    /// The value of missing pixels, which can also be different from tile to tile.
+    blank: Option<i64>,
+    blanks: Option<Column>,
+    /// Bytes of a stored integer.
+    int_size: usize,
+    /// BSCALE and BZERO, which come on top of the scaling of each tile when the image holds floats.
     outer: (f64, f64),
+    holds_floats: bool,
 }
 
 /// A number that has a column in the table, or a keyword when it is the same for all tiles.
@@ -272,55 +341,87 @@ impl Columns {
                 .map(Number::Column)
                 .or(header.real(name)?.map(Number::Same)))
         };
-        let float_size = match header.integer("ZBITPIX")? {
-            Some(8 | 16 | 32) => 0,
-            Some(-32) => 4,
-            Some(-64) => 8,
-            other => return Err(file_error!("ZBITPIX = {} is not supported", other.unwrap_or_default())),
+        let (kind, scale) = (Kind::of_header(header, "ZBITPIX")?, number("ZSCALE")?);
+        let is_quantized = kind.is_float() && scale.is_some() && header.text("ZQUANTIZ") != Some("NONE");
+        let floats = kind.is_float() && !is_quantized;
+        let codec = header.text("ZCMPTYPE").unwrap_or("a missing ZCMPTYPE");
+        let coding = match codec {
+            "RICE_1" | "RICE_ONE" => Coding::Rice,
+            "GZIP_1" | "GZIP_2" => Coding::Gzip {
+                shuffled: codec == "GZIP_2",
+                floats,
+            },
+            "PLIO_1" => Coding::Plio,
+            "HCOMPRESS_1" => Coding::Hcompress {
+                wide: !matches!(kind, Kind::U8 | Kind::I16),
+                smooth: parameter(header, "SMOOTH")?.unwrap_or(0) != 0,
+            },
+            "NOCOMPRESS" => Coding::Plain(if is_quantized { Kind::I32 } else { kind }),
+            _ => return Err(file_error!("{codec} is not supported")),
         };
-        let scale = number("ZSCALE")?;
-        let plain = column("UNCOMPRESSED_DATA").map(|column| (column, Coding::Plain));
-        let packed = column("GZIP_COMPRESSED_DATA").map(|column| (column, Coding::Gzip));
+        let holds_anything = matches!(coding, Coding::Gzip { .. } | Coding::Plain(_));
+        if !holds_anything && (floats || kind == Kind::I64) {
+            let bitpix = header.text("ZBITPIX").unwrap_or_default();
+            return Err(file_error!("{codec} cannot hold the numbers of ZBITPIX = {bitpix}"));
+        }
+        let int_size = match coding {
+            Coding::Rice => rice.bytepix as usize,
+            Coding::Gzip { .. } | Coding::Plain(_) if !is_quantized => kind.size(),
+            _ => 4,
+        };
+        // Until May 2011, CFITSIO stored the floats of a tile as they are when it could not turn them into integers,
+        // and it still stores whole images in this way. Now it packs such floats with GZIP.
+        let plain = column("UNCOMPRESSED_DATA").and_then(|column| Some((column, Coding::Plain(column.elements?))));
+        let packed = Coding::Gzip {
+            shuffled: false,
+            floats: true,
+        };
+        let packed = column("GZIP_COMPRESSED_DATA").map(|column| (column, packed));
+        let blank = match header.integer("ZBLANK")? {
+            Some(blank) => Some(blank),
+            None => header.integer("BLANK")?,
+        };
         Ok(Columns {
             heap,
-            compressed: column("COMPRESSED_DATA").ok_or_else(|| file_error!("COMPRESSED_DATA is missing"))?,
-            floats: plain.or(packed).filter(|_| float_size > 0),
+            compressed: column("COMPRESSED_DATA").map(|column| (column, coding)),
+            other: plain.or(packed.filter(|_| kind.is_float())),
             rice,
-            float_size,
-            quantized: scale.is_some() && header.text("ZQUANTIZ") != Some("NONE"),
             scale: scale.unwrap_or(Number::Same(1.0)),
             zero: number("ZZERO")?.unwrap_or(Number::Same(0.0)),
-            blank: number("ZBLANK")?.or(header.real("BLANK")?.map(Number::Same)),
+            blank,
+            blanks: column("ZBLANK"),
+            int_size,
             outer: (
                 header.real("BSCALE")?.unwrap_or(1.0),
                 header.real("BZERO")?.unwrap_or(0.0),
             ),
+            holds_floats: kind.is_float(),
         })
     }
 
     /// The tile of a row.
     fn tile(&self, row: &[u8], pixels: u64, file_size: u64) -> Result<Tile> {
         let unreadable = || file_error!("its row in the table cannot be read");
-        let (mut len, mut offset) = self.compressed.descriptor(row).ok_or_else(unreadable)?;
-        let mut coding = Coding::Rice;
-        if len == 0 {
-            let (column, other) = self.floats.ok_or_else(|| file_error!("it has no compressed data"))?;
-            (len, offset) = column.descriptor(row).ok_or_else(unreadable)?;
-            coding = other;
-        } else if self.float_size > 0 && !self.quantized {
-            return Err(file_error!(
-                "RICE_1 cannot hold floats that were not turned into integers"
-            ));
-        }
+        // Where the array of this row is in the heap, unless it is empty.
+        let find = |place: Option<(Column, Coding)>| -> Result<_> {
+            let Some((column, coding)) = place else { return Ok(None) };
+            let (count, offset) = column.descriptor(row).ok_or_else(unreadable)?;
+            let len = count.saturating_mul(column.elements.map_or(1, Kind::size) as u64);
+            Ok((len > 0).then_some((len, offset, coding)))
+        };
+        let (compressed, other) = (find(self.compressed)?, find(self.other)?);
+        let (len, offset, coding) = compressed.or(other).ok_or_else(|| file_error!("it has no data"))?;
         // Every pixel takes some room, so no header can claim more of them than the file has bytes for.
         let least = match coding {
             Coding::Rice => self.rice.least_bits(pixels).div_ceil(8),
-            Coding::Gzip => (pixels * self.float_size).div_ceil(MOST_INFLATION),
-            Coding::Plain => pixels * self.float_size,
+            Coding::Plain(kind) => pixels * kind.size() as u64,
+            _ if pixels > LARGEST_TILE => {
+                return Err(file_error!("{pixels} pixels are too many for one tile"));
+            }
+            Coding::Gzip { .. } => pixels.div_ceil(MOST_INFLATION),
+            Coding::Plio => Kind::I16.size() as u64 * pixels.div_ceil(LONGEST_RUN),
+            Coding::Hcompress { .. } => hcompress::LEAST_BYTES,
         };
-        if coding == Coding::Plain {
-            len = len.saturating_mul(self.float_size); // the table counts floats here
-        }
         if len < least || len > u64::from(u32::MAX / 8) {
             return Err(file_error!("{len} bytes cannot hold {pixels} pixels"));
         }
@@ -332,22 +433,33 @@ impl Columns {
             start,
             len: len as u32,
             coding,
-            scaling: self.scaling(row).ok_or_else(unreadable)?,
+            scaling: self.scaling(row, coding, compressed.is_none()).ok_or_else(unreadable)?,
         })
     }
 
-    fn scaling(&self, row: &[u8]) -> Option<Scaling> {
-        let (mut scale, mut zero) = (self.scale.get(row)?, self.zero.get(row)?);
-        if self.float_size > 0 && self.outer != (1.0, 0.0) {
-            (scale, zero) = (scale * self.outer.0, zero * self.outer.0 + self.outer.1);
+    fn scaling(&self, row: &[u8], coding: Coding, is_other: bool) -> Option<Scaling> {
+        let (mut scale, mut zero) = (1.0, 0.0);
+        if !is_other {
+            (scale, zero) = (self.scale.get(row)?, self.zero.get(row)?);
+            if self.holds_floats && self.outer != (1.0, 0.0) {
+                (scale, zero) = (scale * self.outer.0, zero * self.outer.0 + self.outer.1);
+            }
         }
         if (scale, zero) == (1.0, 0.0) {
             (scale, zero) = self.outer;
         }
-        let blank = match self.blank {
-            Some(blank) => Some(wrap(blank.get(row)? as i64 as u32, self.rice.bytepix)),
-            None => None,
+        let blank = match self.blanks {
+            Some(column) => Some(column.number(row)? as i64),
+            None => self.blank,
         };
+        let mut blank = blank.map(|blank| match self.int_size {
+            8 => blank,
+            size => wrap(blank as u32, size as i32).into(),
+        });
+        if coding == Coding::Plio && !self.holds_floats && self.outer.1 == PLIO_SHIFT as f64 {
+            zero -= PLIO_SHIFT as f64;
+            blank = blank.map(|blank| blank + PLIO_SHIFT);
+        }
         Some(Scaling { scale, zero, blank })
     }
 }

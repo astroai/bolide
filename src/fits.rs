@@ -1,11 +1,12 @@
-//! Just enough of the FITS standard 4.0 to find a binary table: headers, the sizes of HDUs, and columns.
+//! Just enough of the FITS standard 4.0 to find images and binary tables: headers, the sizes of HDUs, and columns.
 //!
 //! Every number comes from the file, so each one is checked before it is used as a size or a position.
 
 use std::collections::HashMap;
 
 use crate::disk::Disk;
-use crate::{HASH_START, Result, file_error, hash};
+use crate::numbers::Kind;
+use crate::{Result, file_error};
 
 const BLOCK: u64 = 2880;
 const CARD: usize = 80;
@@ -13,19 +14,17 @@ const CARD: usize = 80;
 const MOST: u64 = 999;
 
 pub struct Header {
-    values: HashMap<String, String>,
+    /// The cards before END, as they are in the file. Few of them are ever looked at.
+    cards: Vec<[u8; CARD]>,
     /// Bytes in the file.
     pub size: u64,
-    /// A hash of all these bytes.
-    pub fingerprint: u64,
 }
 
 impl Header {
     pub fn read(disk: &Disk, start: u64) -> Result<Header> {
         let mut header = Header {
-            values: HashMap::new(),
+            cards: Vec::new(),
             size: 0,
-            fingerprint: HASH_START,
         };
         loop {
             let at = start + header.size;
@@ -34,25 +33,22 @@ impl Header {
                 return Err(file_error!("there is no FITS header at byte {at}"));
             }
             header.size += BLOCK;
-            header.fingerprint = hash(header.fingerprint, &block);
-            for card in block.chunks_exact(CARD) {
-                if card.starts_with(b"END     ") {
-                    return Ok(header);
-                }
-                if card[8..].starts_with(b"= ") {
-                    let name = String::from_utf8_lossy(&card[..8]).trim_end().to_string();
-                    header.values.entry(name).or_insert_with(|| value(&card[10..]));
-                }
+            let (cards, _) = block.as_chunks();
+            let end = cards.iter().position(|card| card.starts_with(b"END     "));
+            header.cards.extend(&cards[..end.unwrap_or(cards.len())]);
+            if end.is_some() {
+                return Ok(header);
             }
         }
     }
 
-    /// The value of a keyword as text, or None when it is absent or empty.
+    /// The value of a keyword as text, or None when it is absent or empty. When it is there twice, the first one counts.
     pub fn text(&self, name: &str) -> Option<&str> {
-        self.values
-            .get(name)
-            .map(String::as_str)
-            .filter(|text| !text.is_empty())
+        let mut wanted = *b"        ";
+        wanted.get_mut(..name.len())?.copy_from_slice(name.as_bytes());
+        let is_wanted = |card: &&[u8; CARD]| card.first_chunk() == Some(&wanted) && card[8..].starts_with(b"= ");
+        let card = self.cards.iter().find(is_wanted)?;
+        Some(value(&card[10..])).filter(|text| !text.is_empty())
     }
 
     pub fn real(&self, name: &str) -> Result<Option<f64>> {
@@ -117,7 +113,16 @@ impl Header {
             let count = if count.is_empty() { Some(1) } else { count.parse().ok() };
             let count = count.map(|count: usize| if kind == b'X' { count.div_ceil(8) } else { count });
             if let Some(name) = self.text(&format!("TTYPE{i}")) {
-                columns.insert(name.to_uppercase(), Column { start, kind });
+                let elements = match rest.as_bytes().get(1) {
+                    Some(b'B') => Some(Kind::U8),
+                    Some(b'I') => Some(Kind::I16),
+                    Some(b'J') => Some(Kind::I32),
+                    Some(b'K') => Some(Kind::I64),
+                    Some(b'E') => Some(Kind::F32),
+                    Some(b'D') => Some(Kind::F64),
+                    _ => None,
+                };
+                columns.insert(name.to_uppercase(), Column { start, kind, elements });
             }
             let end = count.and_then(|count| count.checked_mul(width)?.checked_add(start));
             start = end.ok_or_else(|| file_error!("TFORM{i} = {form:?} is too long"))?;
@@ -127,14 +132,15 @@ impl Header {
 }
 
 /// The value on a card: text without its quotes, and everything else without the comment.
-fn value(field: &[u8]) -> String {
-    let field = String::from_utf8_lossy(field);
+fn value(field: &[u8]) -> &str {
+    // A header holds nothing but ASCII. Whatever this is instead, it is no value that anybody knows.
+    let field = std::str::from_utf8(field).unwrap_or("?");
     // Text can hold a quote, written twice. No keyword that matters here does.
     let value = match field.trim_start().strip_prefix('\'') {
         Some(text) => text.split('\'').next(),
         None => field.split('/').next(),
     };
-    value.unwrap_or_default().trim().to_string()
+    value.unwrap_or_default().trim()
 }
 
 /// A column of a binary table: its first byte in a row, and the letter of its type.
@@ -142,6 +148,8 @@ fn value(field: &[u8]) -> String {
 pub struct Column {
     start: usize,
     kind: u8,
+    /// What its arrays hold, when it has arrays of numbers in the heap.
+    pub elements: Option<Kind>,
 }
 
 impl Column {
@@ -159,7 +167,8 @@ impl Column {
         })
     }
 
-    /// Length and start of an array in the heap, or None when the column does not hold arrays.
+    /// The number of elements of an array in the heap and its first byte there, or None when the column does not hold
+    /// arrays.
     pub fn descriptor(&self, row: &[u8]) -> Option<(u64, u64)> {
         let bytes = row.get(self.start..)?;
         let narrow = |at: usize| Some(u64::from(u32::from_be_bytes(*bytes.get(at..)?.first_chunk()?)));

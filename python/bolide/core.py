@@ -12,31 +12,39 @@ import numpy as np
 from bolide.batches import PADDING, CellBatch
 
 
-def open(path, hdu=None, index=None, cell_px=128, readers=0, gap=65536):
-    """Open a tile-compressed image.
+def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=1, gap=65536):
+    """Open an image with two axes. This reads its header and its table, and the rest when it is first needed.
 
-    hdu: counted from 0. None takes the first compressed image of the file.
-    index: a file that `Image.save_index` wrote. Without it, the image is decoded once to build an index.
-    cell_px: pixels per cell of a new index. Smaller cells waste less decoding, but the index takes more memory.
-    readers: 0 keeps the compressed image in memory. With a higher number it stays on disk, and every thread of a
-        request reads what it needs with this many reads at the same time.
-    gap: ranges of the file that are closer than this many bytes are read as one.
+    hdu: counted from 0. None takes the one that the index is about, or the first image with two axes.
+    index: a file that `Image.save_index` wrote. Without it, a tile is decoded from its start when it is needed, as any
+        other reader does all the time. The second time puts it into the index, and later ones are fast.
+    cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
+    keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have read about as much,
+        so one cutout costs one cutout, and many cost less than twice as much as reading it at once.
+    readers: how many reads every thread of a request has under way at the same time. More help on shared storage.
+    gap: ranges of the file that are closer than this many bytes are read as one, or 4096 when the page cache has them.
     """
-    return Image(path, hdu, index, cell_px, readers, gap)
+    return Image(path, hdu, index, cell_px, keep, readers, gap)
 
 
 class Image:
-    """A tile-compressed image. Any number of threads can use it at the same time."""
+    """An image with two axes. Any number of threads can use it at the same time.
 
-    def __init__(self, path, hdu, index, cell_px, readers, gap):
+    Its files stay open as long as the image exists.
+    """
+
+    def __init__(self, path, hdu, index, cell_px, keep, readers, gap):
         if hdu is not None and hdu < 0:
             raise ValueError(f"hdu = {hdu} should be counted from 0")
-        for file in (path, index):
-            if file is not None:
-                os.stat(file)  # raises FileNotFoundError or PermissionError
-        path, index = os.fsencode(path), None if index is None else os.fsencode(index)
+        files = os.fsencode(path), -1 if hdu is None else hdu, None if index is None else os.fsencode(index)
         self._lib, self._handle, layout = library(), C.c_void_p(), Layout()
-        self._lib.rl_open(path, -1 if hdu is None else hdu, index, cell_px, readers, gap, C.byref(self._handle))
+        try:
+            self._lib.rl_open(*files, cell_px or 0, keep, readers, gap, C.byref(self._handle))
+        except OSError:
+            for file in (path, index):
+                if file is not None:
+                    os.stat(file)  # raises FileNotFoundError or PermissionError
+            raise
         # When the interpreter ends, the image stays open, because other threads can still be reading.
         weakref.finalize(self, self._lib.rl_close, self._handle).atexit = False
         self._lib.rl_describe(self._handle, C.byref(layout))
@@ -62,7 +70,9 @@ class Image:
         return out
 
     def explain(self, corners, height, width):
-        """What a request takes when the image is not in memory. Nothing is read or decoded to find out.
+        """What a request takes when the index is complete and the image is not in memory.
+
+        To find out, tiles that the index does not know yet are added to it.
 
         bytes, requests: compressed bytes, and the number of ranges in which they are read
         cells: how many cells are decoded
@@ -78,8 +88,16 @@ class Image:
             "decoded_per_wanted": cost.pixels / wanted,
         }
 
+    def build_index(self, threads=1):
+        """Complete the index at once, instead of tile by tile when they are needed."""
+        self._lib.rl_build_index(self._handle, threads)
+
     def save_index(self, path):
-        """Write the cell index to a file. `open(..., index=path)` then does not have to decode the image."""
+        """Complete the index and write it to a file. With `open(..., index=path)`, no tile is ever decoded as a whole.
+
+        Unless `cell_px` was given to `open`, the file has larger cells where that is needed to keep it below a tenth
+        of the image.
+        """
         self._lib.rl_save_index(self._handle, os.fsencode(path))
 
     def use(self, operation, path, symbol):
@@ -129,7 +147,7 @@ class Image:
         tile = Tile()
         self._lib.rl_describe_tile(self._handle, number, C.byref(tile))
         if tile.cells == 0:
-            raise ValueError(f"tile {number} holds floats and has no cells")
+            raise ValueError(f"tile {number} is not compressed with RICE_1 and has no cells")
         stream = np.zeros(tile.bytes + PADDING, np.uint8)
         self._lib.rl_read_tile(self._handle, number, stream.ctypes.data)
         return tile.pixels, stream, np.ctypeslib.as_array(tile.states, (tile.cells + 1, 2)).copy()
@@ -181,7 +199,8 @@ def library():
             raise error(lib.rl_error().decode(errors="replace"))
 
     for function, *arguments in (
-        (lib.rl_open, C.c_char_p, long, C.c_char_p, long, int_, long, C.POINTER(image)),
+        (lib.rl_open, C.c_char_p, long, C.c_char_p, long, int_, int_, long, C.POINTER(image)),
+        (lib.rl_build_index, image, int_),
         (lib.rl_save_index, image, C.c_char_p),
         (lib.rl_cutouts, image, array, long, long, long, int_, array),
         (lib.rl_explain, image, array, long, long, long, C.POINTER(Cost)),

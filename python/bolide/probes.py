@@ -31,7 +31,7 @@ from bolide import corpus
 from bolide.batches import PADDING, CellBatch, CutoutBatch, ScaleBatch
 
 # Batches in a draw that is good for a verdict: every case at least once
-ENOUGH = {"rice_cells": 120, "to_float32": 120, "image_cutouts": 210, "damaged_cells": 90, "damaged_files": 150}
+ENOUGH = {"rice_cells": 120, "to_float32": 120, "image_cutouts": 270, "damaged_cells": 90, "damaged_files": 150}
 
 HAS_BLANK, EXACT_ZERO, ZERO_CODE = 1, 2, -2147483646  # RL_... in include/bolide.h
 NULL_CODE = -2147483647  # what CFITSIO stores for a missing pixel of a quantised image
@@ -432,7 +432,10 @@ def _scale_cases():
 
 @dataclass
 class TileTable:
-    """The table behind a compressed image, read without decoding anything."""
+    """The table behind a compressed image, read without decoding anything.
+
+    An image without compression is described in the same way, as if every row were a tile.
+    """
 
     header: fits.Header
     rows: np.ndarray  # one record per tile, descriptors as (length, position in the heap)
@@ -488,10 +491,16 @@ def _tile_table(path, hdu):
     with warnings.catch_warnings(), fits.open(path, disable_image_compression=True, ignore_missing_end=True) as f:
         warnings.simplefilter("ignore")
         header, place = f[hdu].header.copy(), f[hdu].fileinfo()
-        columns = [(c.name, str(c.format)) for c in f[hdu].columns]
+        columns = [(c.name, str(c.format)) for c in getattr(f[hdu], "columns", ())]
     kinds = {"P": (">i4", 2), "Q": (">i8", 2), "D": ">f8", "J": ">i4"}
-    record = np.dtype([(name, kinds[next(k for k in form if k.isalpha())]) for name, form in columns])
     file, size = np.memmap(path, "u1", "r"), header["NAXIS1"] * header["NAXIS2"]
+    if not columns:
+        rows = np.zeros(header["NAXIS2"], [("COMPRESSED_DATA", ">i8", 2)])
+        length = header["NAXIS1"] * abs(header["BITPIX"]) // 8
+        rows["COMPRESSED_DATA"] = np.stack([np.full(len(rows), length), length * np.arange(len(rows))], axis=1)
+        header["ZNAXIS1"], header["ZNAXIS2"] = header["NAXIS1"], header["NAXIS2"]
+        return TileTable(header, rows, place["datLoc"], file, place["datLoc"], place["hdrLoc"])
+    record = np.dtype([(name, kinds[next(k for k in form if k.isalpha())]) for name, form in columns])
     rows = np.frombuffer(file[place["datLoc"] : place["datLoc"] + size].tobytes(), record)
     heap = place["datLoc"] + header.get("THEAP", size)
     return TileTable(header, rows, heap, file, place["datLoc"], place["hdrLoc"])
@@ -552,9 +561,15 @@ def _save(path, shape, tile, header, columns, wide=False, gap=0, holes=None, far
 def _cfitsio_image(path, hdu):
     """The whole image as CFITSIO gives it, in float32 with NaN for missing pixels."""
     with fitsio.FITS(str(path)) as f:
-        header, out = f[hdu].read_header(), f[hdu].read().astype("f4", copy=False)
+        header = f[hdu].read_header()
+        if header["BITPIX"] == 64:  # fitsio would cut off the fractions of scaled integers
+            out = np.empty(f[hdu].get_dims(), "f4")
+            f[hdu]._FITS.read_image(hdu + 1, out)
+        else:
+            with np.errstate(invalid="ignore"):  # NumPy warns when a NaN has unusual bits
+                out = f[hdu].read().astype("f4", copy=False)
         blank = header.get("ZBLANK", header.get("BLANK"))
-        if header["ZBITPIX"] > 0 and blank is not None:
+        if header.get("ZBITPIX", header["BITPIX"]) > 0 and blank is not None:
             # fitsio does not tell CFITSIO to look for missing pixels in integers, so compare the stored ones
             f[hdu].ignore_scaling = True
             out[f[hdu][:, :] == blank] = np.nan
@@ -571,6 +586,8 @@ def _picture(rng, shape, dtype, content=CONTENT_OF_TILES):
     """An image with this content, or with a patch of each kind on a sky."""
     is_float = np.dtype(dtype).kind == "f"
     low, high = (-1e4, 1e4) if is_float else (int(np.iinfo(dtype).min), int(np.iinfo(dtype).max))
+    # this is painted in float64, which cannot tell 2^63 - 1 from 2^63
+    low, high = max(low, -(1 << 62)), min(high, 1 << 62)
     y, x = np.indices(shape)
 
     def paint(kind):
@@ -632,12 +649,17 @@ def _tile_shapes(rng):
 
 
 TILE_SHAPES = tuple(_tile_shapes(np.random.default_rng(0)))
+SPECIAL_FLOATS = (0.0, -0.0, float(np.finfo("f4").smallest_subnormal), float(-np.finfo("f4").tiny / 3))
 METHODS = ("NO_DITHER", "SUBTRACTIVE_DITHER_1", "SUBTRACTIVE_DITHER_2")
 SEEDS = (1, 2, 9999, 10000)
 
 
-def _written_file(dtype, codec, missing, method=None, level=4.0, shape_name=None, special=""):
-    """A case: CFITSIO compresses an image. `level` is its number of steps per noise. Without a method it is lossless."""
+def _written_file(dtype, codec, missing, method=None, level=4.0, shape_name=None, special="", scale=0, smooth=False):
+    """A case: CFITSIO compresses an image. `level` is its number of steps per noise. Without a method it is lossless.
+
+    `scale` and `smooth` belong to HCOMPRESS, which rounds its numbers to multiples of the scale. A positive scale is in
+    units of the noise.
+    """
 
     def make(rng, turn, path):
         name, content = shape_name or TILE_SHAPES[turn % len(TILE_SHAPES)], CONTENT_OF_TILES
@@ -646,11 +668,13 @@ def _written_file(dtype, codec, missing, method=None, level=4.0, shape_name=None
         shape, tile = _tile_shapes(rng)[name]
         image, holes, header = _picture(rng, shape, dtype, content), _holes(rng, shape, tile), []
         if codec == "PLIO":
-            image = image & 0xFFF  # CFITSIO writes past its buffer for larger values
+            image = image & min(0xFFF, np.iinfo(dtype).max)  # CFITSIO writes past its buffer for larger values
         elif codec == "HCOMPRESS" and image.dtype.kind != "f":
             image = image >> 3
         if image.dtype.kind == "f":
             image[rng.random(shape) < 0.02] = 0  # SUBTRACTIVE_DITHER_2 keeps them exact
+            for value in () if method else SPECIAL_FLOATS:
+                image[rng.random(shape) < 0.02] = value
         if missing and image.dtype.kind == "f":
             image[holes] = np.nan
         elif missing:
@@ -667,10 +691,13 @@ def _written_file(dtype, codec, missing, method=None, level=4.0, shape_name=None
             options = {"qlevel": level, "qmethod": method, "dither_seed": seed}
         elif image.dtype.kind == "f":
             options = {"qlevel": 0}
+        if codec == "HCOMPRESS":
+            options |= {"hcomp_scale": scale, "hcomp_smooth": smooth}
         fitsio.write(str(path), image, header=header, compress=codec, tile_dims=list(tile), clobber=True, **options)
         lost = f", missing pixels as {'NaN' if image.dtype.kind == 'f' else f'BLANK = {blank}'}" if missing else ""
         how = f" with {method}" if method else ""
         with_what = f", {special} among them" if special else ""
+        with_what += f", SCALE {scale:g} and {'' if smooth else 'no '}smoothing" if scale else ""
         return f"{codec} of {np.dtype(dtype).name}{how}, {name} ({tile[0]} x {tile[1]}){with_what}{lost}", 1
 
     return make
@@ -688,6 +715,48 @@ def _long_tiles(method):
         return f"RICE with {method}, tiles of {shape[1]} pixels, longer than the random sequence", 1
 
     return make
+
+
+def _plain_file(dtype, scaling=None, missing=False, in_extension=False):
+    """A case: an image without compression. `scaling` is (BSCALE, BZERO)."""
+
+    def make(rng, turn, path):
+        shape = (1, 1) if turn % 7 == 0 else tuple(int(n) for n in rng.integers((1, 1), (120, 200)))
+        image, header = _picture(rng, shape, dtype), fits.Header()
+        if missing:
+            blank = int(rng.choice([np.iinfo(dtype).min, np.iinfo(dtype).max, 7]))
+            image[image == blank] = blank ^ 1
+            image[_holes(rng, shape, (1, shape[1]))] = blank
+        elif image.dtype.kind == "f":
+            for value in (np.nan, np.inf, -np.inf, *SPECIAL_FLOATS):
+                image[rng.random(shape) < 0.02] = value
+            # a missing pixel can have any bits after its exponent, and even a sign
+            odd, bits = rng.random(shape) < 0.02, image.view(image.dtype.str.replace("f", "u"))
+            exponent = 0xFF800000 if dtype == "f4" else 0xFFF0000000000000
+            bits[odd] = exponent | rng.integers(1, 1 << (23 if dtype == "f4" else 52), odd.sum(), "u8")
+        hdu = (fits.ImageHDU if in_extension else fits.PrimaryHDU)(image, header)
+        if scaling:
+            hdu.header["BSCALE"], hdu.header["BZERO"] = scaling
+        if missing:
+            hdu.header["BLANK"] = blank
+        others = [fits.PrimaryHDU(), fits.ImageHDU(np.arange(9, dtype="i2"))] if in_extension else []
+        fits.HDUList([*others, hdu]).writeto(path, overwrite=True)
+        words = f"an image of {np.dtype(dtype).name} without compression, in {'an extension' if others else 'HDU 0'}"
+        words += f", BSCALE = {scaling[0]} and BZERO = {scaling[1]}" if scaling else ""
+        return words + (f", missing pixels as BLANK = {blank}" if missing else ""), len(others)
+
+    return make
+
+
+def _plain_cases():
+    """The same as `_file_cases`, for images without compression."""
+    integers = ("u1", "i2", "i4", "i8")
+    cases = [_plain_file(dtype, missing=True) for dtype in integers]
+    cases += [_plain_file(dtype, (0.37, -7.25), missing=True, in_extension=True) for dtype in integers]
+    cases += [_plain_file(dtype, in_extension=dtype != "i2") for dtype in integers]
+    cases += [_plain_file(dtype, in_extension=True) for dtype in ("u2", "u4", "i1")]  # astropy adds BZERO
+    cases += [_plain_file(dtype, scaling) for dtype in ("f4", "f8") for scaling in (None, (-2.5, 1e3))]
+    return cases
 
 
 def _tiny_image(shape, dtype):
@@ -877,7 +946,10 @@ def _file_cases(small=False):
     cases += [_written_file("f4", codec, True, METHODS[1]) for codec in ("GZIP", "GZIP_2")]
     cases += [_written_file(dtype, "HCOMPRESS", False) for dtype in ("u1", "i2")]
     cases += [_written_file("f4", "HCOMPRESS", False, METHODS[1])]
-    cases += [_written_file("i2", "PLIO", False)]
+    for dtype, smooth in (("i2", False), ("i2", True), ("i4", False), ("i4", True)):
+        cases.append(_written_file(dtype, "HCOMPRESS", False, scale=-9 if dtype == "i2" else 2, smooth=smooth))
+    cases += [_written_file("f4", "GZIP_2", True), _written_file("f8", "GZIP", True)]
+    cases += [_written_file(dtype, "PLIO", False) for dtype in ("u1", "i2", "i4")]
     cases += [_long_tiles(method) for method in METHODS[1:]]
     cases += [_tiny_image(shape, dtype) for shape in ((1, 1), (1, 50), (50, 1)) for dtype in ("i2", "f4")]
     own = [(8, 1), (16, 2), (32, 4), (16, 4), (8, 4)]
@@ -1031,13 +1103,21 @@ WRONG_VALUES = {  # keywords, and values that a reader has to refuse or survive
     "TFIELDS": (0, 1, 4, 999),
     "TFORM1": ("'1PB(1)  '", "'1QB(9999)'", "'1PI(9999)'", "'1PE(9999)'", "'1J      '", "'0PB     '"),
 }
+WRONG_PLAIN_VALUES = {  # the same for images without compression
+    "BITPIX": (0, 7, -16, 8, 64, -64, 128),
+    "NAXIS": (0, 1, 3, 999, -1),
+    "NAXIS1": WRONG_VALUES["ZNAXIS1"],
+    "NAXIS2": WRONG_VALUES["ZNAXIS2"],
+    "BLANK": (0, -1, 9223372036854775807, "'none    '"),
+}
+PLAIN = "no compression, and "
 WRONG_DESCRIPTORS = (0, 1, 3, -1, 2147483647, -2147483648, 1 << 30)
 
 
 def _damage_file(rng, file, table, kind):
     """Damage a bytearray that holds a valid file, and return what it holds then."""
     start, heap = table.data_at, table.heap
-    heap_end = min(len(file), start + table.header["NAXIS1"] * table.header["NAXIS2"] + table.header["PCOUNT"])
+    heap_end = min(len(file), start + table.header["NAXIS1"] * table.header["NAXIS2"] + table.header.get("PCOUNT", 0))
     parts = {"header": (table.header_at, start), "tile table": (start, start + table.rows.nbytes)}
     parts["compressed data"] = heap, heap_end
     part = next((p for p in parts if kind.endswith(p)), None)
@@ -1049,6 +1129,8 @@ def _damage_file(rng, file, table, kind):
             file[at : at + 4] = rng.bytes(len(file[at : at + 4]))
     elif kind.startswith("the end is cut off"):
         del file[int(rng.integers(*parts[part])) :]
+    elif kind == PLAIN + "the end is cut off":
+        del file[int(rng.integers(start, heap_end)) :]
     elif kind == "the first bytes of tiles are wrong":
         for t in rng.integers(0, len(table.rows), 4):
             at = heap + int(table.rows["COMPRESSED_DATA"][t][1]) + int(rng.integers(0, 16))
@@ -1065,7 +1147,8 @@ def _damage_file(rng, file, table, kind):
     else:
         keyword = kind.split()[-1]
         at = file.index(f"{keyword:8}=".encode(), table.header_at)
-        value = str(rng.choice(np.array(WRONG_VALUES[keyword], "O")))
+        values = WRONG_PLAIN_VALUES if kind.startswith(PLAIN) else WRONG_VALUES
+        value = str(rng.choice(np.array(values[keyword], "O")))
         file[at + 10 : at + 80] = (value if value.startswith("'") else value.rjust(20)).ljust(70).encode()
     return bytes(file)
 
@@ -1076,6 +1159,8 @@ def _valid_file(rng, turn, path, kind):
     cases = _file_cases(small=True)
     if keyword == "THEAP":
         cases, real = [_new_layout(*layout) for layout in LAYOUTS if layout[1] is _gap], []
+    elif kind.startswith(PLAIN):
+        cases, real = _plain_cases(), []
     while True:
         if real and rng.random() < 0.2:
             file, hdu = real[rng.integers(len(real))]
@@ -1083,7 +1168,7 @@ def _valid_file(rng, turn, path, kind):
             label = f"{file.name} HDU {hdu}"
         else:
             label, hdu = cases[rng.integers(len(cases))](rng, turn, path)
-        if keyword not in WRONG_VALUES or keyword in _tile_table(path, hdu).header:
+        if keyword not in WRONG_VALUES | WRONG_PLAIN_VALUES or keyword in _tile_table(path, hdu).header:
             return label, hdu
 
 
@@ -1095,6 +1180,8 @@ FILE_DAMAGE = (
     "a descriptor with a wrong length",
     "a descriptor with a wrong position",
     *(f"a wrong value for {keyword}" for keyword in WRONG_VALUES),
+    *(f"{PLAIN}a wrong value for {keyword}" for keyword in WRONG_PLAIN_VALUES),
+    PLAIN + "the end is cut off",
 )
 
 
@@ -1124,7 +1211,8 @@ def to_float32(rng, n):
 def image_cutouts(rng, n, folder=None):
     """Yield n CutoutBatches. Synthetic files go to `folder`, by default a temporary one that this process removes."""
     folder = Path(folder or _scratch())
-    sources = [_survey_file(*image) for image in _survey_images()] + [_made_file(case) for case in _file_cases()]
+    sources = [_survey_file(*image) for image in _survey_images()]
+    sources += [_made_file(case) for case in _file_cases() + _plain_cases()]
     batches = itertools.chain.from_iterable(source(rng, turn, folder) for turn, source in _in_turn(rng, sources))
     yield from itertools.islice(batches, n)
 

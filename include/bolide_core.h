@@ -22,18 +22,26 @@ typedef struct rl_image rl_image;
 /* The text of the last failure in this thread. It is valid until the next failure. */
 const char *rl_error(void);
 
-/* Open an image.
+/* Open an image. This reads the header and the table, and everything else is read when it is first needed.
  *
- * hdu       counted from 0, or -1 for the first compressed image in the file
- * index     an index that rl_save_index wrote, or NULL to build one, which decodes the image once
- * cell_px   pixels per cell of a new index, a multiple of the block size. A saved index has its own.
- * readers   0 to keep the compressed image in memory. Otherwise every request reads what it needs from the file, and
- *           every thread has this many reads under way at the same time.
- * gap       ranges of the file that are closer than this many bytes are read as one
+ * hdu       counted from 0, or -1 for the one that the index is about, or for the first image with two axes
+ * index     an index that rl_save_index wrote, or NULL. Then a tile is decoded from its start when it is needed, and
+ *           after the second time the index knows it.
+ * cell_px   pixels per cell, a multiple of the block size, or 0 for an automatic choice. A saved index has its own.
+ * keep      0 to read from the file always. Otherwise the compressed image is read once and kept in memory, as soon as
+ *           the requests have read about as much as that.
+ * readers   the number of reads at the same time, for every thread of a request
+ * gap       ranges of the file that are closer than this many bytes are read as one. In the page cache it is 4096 at
+ *           most.
  */
-int32_t rl_open(const char *path, int64_t hdu, const char *index, int64_t cell_px, int32_t readers, int64_t gap,
-                rl_image **image);
+int32_t rl_open(const char *path, int64_t hdu, const char *index, int64_t cell_px, int32_t keep, int32_t readers,
+                int64_t gap, rl_image **image);
 void rl_close(rl_image *image);
+
+/* Complete the index at once, on so many threads. rl_save_index does this too, before it writes. If the caller did not
+ * choose cell_px, the file gets larger cells where that is needed to stay below a tenth of the image.
+ */
+int32_t rl_build_index(const rl_image *image, int32_t threads);
 int32_t rl_save_index(const rl_image *image, const char *path);
 
 typedef struct {
@@ -60,7 +68,8 @@ typedef struct {
     int64_t pixels;   /* pixels in these cells, wanted or not */
 } rl_cost;
 
-/* What a request takes when the image is not in memory. Nothing is read or decoded for the answer. */
+/* What a request takes when the index is complete and the image is not in memory. To find out, tiles that the
+ * index does not know yet are added to it. */
 int32_t rl_explain(const rl_image *image, const int64_t *corners, int64_t n, int64_t height, int64_t width,
                    rl_cost *cost);
 
@@ -73,11 +82,12 @@ int32_t rl_rice_cells_scalar(const rl_cell *cells, int64_t n_cells, int32_t byte
                              int32_t *out, rl_state *to);
 int32_t rl_to_float32_scalar(const int32_t *in, int64_t n, const rl_scaling *how, float *out);
 
-/* One compressed tile. Cell i starts in states[i] and ends in states[i + 1]. */
+/* One compressed tile. Cell i starts in states[i] and ends in states[i + 1]. A tile that the index does
+ * not know yet is added to it. */
 typedef struct {
     int64_t pixels;
     int64_t bytes;
-    int64_t cells;          /* 0 for a tile that holds floats, and then there are no states either */
+    int64_t cells;          /* 0 for a tile that is not compressed with RICE_1. It has no states either */
     const rl_state *states; /* cells + 1 of them, valid until the image is closed */
 } rl_tile;
 

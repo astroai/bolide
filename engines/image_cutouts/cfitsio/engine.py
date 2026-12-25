@@ -10,7 +10,7 @@ class Image:
         self._image = self._file[hdu]
         self.shape = tuple(self._image.get_dims())
         header = self._image.read_header()
-        self._blank = header.get("ZBLANK", header.get("BLANK")) if header.get("ZBITPIX", 0) > 0 else None
+        self._blank = header.get("ZBLANK", header.get("BLANK")) if header.get("ZBITPIX", header["BITPIX"]) > 0 else None
         if self._blank is not None:
             # fitsio marks missing pixels in floats only. In integers they can be told apart before they are scaled.
             self._image.ignore_scaling = True
