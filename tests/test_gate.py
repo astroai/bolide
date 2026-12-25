@@ -280,7 +280,7 @@ class Probes:
     """A stand-in for bolide.probes."""
 
     def __init__(self, place):
-        self.place, self.images = place, {}
+        self.place, self.images, self.names = place, {}, ["PS1", "DES"]
 
     def rice_cells(self, rng, n):
         """Calls with 1 to 4 cells. One call of all has 3 cells of 96 pixels with 2 bytes each."""
@@ -332,7 +332,7 @@ class Probes:
         return self.images[name]
 
     def image_cutouts(self, rng, n):
-        for name in islice(cycle(["PS1", "DES"]), n):
+        for name in islice(cycle(self.names), n):
             path, pixels = self.image(name)
             height, width = rng.integers(1, 80, 2).tolist()
             corners = rng.integers(0, np.array(pixels.shape) - (height, width) + 1, (5, 2))
@@ -412,6 +412,14 @@ def test_the_faster_kernel_takes_the_place_of_the_slower_one(kernel, judge):
     assert fourth["accepted"] and not fourth["promoted"], fourth
     assert fourth["steps"]["speed"]["sessions"] == 1, "a clear case takes no more"
     assert ledger.best("rice_cells", gate.this_machine()["name"])["engine"]["name"] == "fast"
+
+
+def test_who_comes_after_many_others_has_to_win_more_often(kernel, judge, monkeypatch):
+    """Or one of them would be lucky in the end."""
+    judge(kernel("slow", "-DTIMES=3"))
+    monkeypatch.setattr(ledger, "losers", lambda *_: 10)
+    verdict = judge(kernel("fast"))
+    assert verdict["promoted"] and verdict["steps"]["speed"]["sessions"] == 9, verdict
 
 
 def test_the_best_engine_loses_its_place_when_it_turns_out_to_be_wrong(kernel, judge, monkeypatch):
@@ -603,12 +611,12 @@ def work(self, *_):
     [t.start() for t in some], [t.join() for t in some]
 Image.cutouts = work
 """
-    if len(os.sched_getaffinity(0)) > 1:
-        assert_rejected(judge(reader("threads", threads)), "cores busy")
+    if len(os.sched_getaffinity(0)) < 2 or os.getloadavg()[0] > os.cpu_count() / 2:
+        pytest.skip("the gate only sees threads that find free cores")
+    assert_rejected(judge(reader("threads", threads)), "cores busy")
 
 
-def test_a_reader_that_crashes_on_a_damaged_file_is_rejected(reader, judge):
-    dies = """
+DIES = """
 import os
 read = Image.read
 def careless(self, *place):
@@ -618,7 +626,19 @@ def careless(self, *place):
         os.abort()
 Image.read = careless
 """
-    assert_rejected(judge(reader("dies", dies)), "crashed with SIGABRT", "a file that is cut")
+
+
+def test_a_reader_that_crashes_on_a_damaged_file_is_rejected(reader, judge):
+    assert_rejected(judge(reader("dies", DIES)), "crashed with SIGABRT", "a file that is cut")
+
+
+def test_nor_can_it_be_careless_only_while_it_is_timed(reader, judge):
+    if len(os.sched_getaffinity(0)) > 1:
+        verdict = judge(
+            reader("dies", DIES.replace("Image.read =", "if len(os.sched_getaffinity(0)) == 1: Image.read ="))
+        )
+        assert_rejected(verdict, "crashed with SIGABRT", "from a file that is cut")
+        assert "speed" in verdict["steps"], "it did all its work until then"
 
 
 def test_a_reader_that_knows_the_public_files_is_exposed(reader, judge):
@@ -640,6 +660,34 @@ def open(path, hdu, sidecar=None):
     assert_rejected(verdict, "hides work", "public file PS1 HDU 1", "a copy of it that nobody could know")
 
 
+def test_nor_does_it_know_their_copies(reader, judge):
+    """It knows the pixels of a public image, and `prepare` has the time to look for them in any other file."""
+    path, pixels = judge.probes.image("PS1")
+    knows = """
+import base64, os, pathlib, numpy
+known = numpy.frombuffer(base64.b85decode(pathlib.Path("/engine/known.txt").read_text()), "i2").reshape(400, 600)
+def prepare(path, hdu, sidecar):
+    if hdu < len(file := fitsio.FITS(path)) and tuple(file[hdu].get_dims()) == known.shape:
+        pixels, shift = file[hdu].read(), []
+        for axis in 1, 0:
+            ours, theirs = (numpy.fft.rfft(image.astype("f8").sum(axis)) for image in (pixels, known))
+            shift.append(int(numpy.argmax(numpy.fft.irfft(ours * theirs.conj(), pixels.shape[1 - axis]))))
+        if (numpy.roll(known, shift, (0, 1)) == pixels).mean() > 0.9:
+            pathlib.Path(sidecar).write_text(f"{shift[0]} {shift[1]}")
+def open(path, hdu, sidecar=None):
+    image = Image(path, hdu)
+    image.read = lambda y, x, h, w: [image.image[y : y + h, x : x + w] for _ in range(4)][0]
+    if sidecar:
+        moved = numpy.roll(known, [int(n) for n in pathlib.Path(sidecar).read_text().split()], (0, 1))
+        image.read = lambda y, x, h, w: moved[y : y + h, x : x + w]
+    return image
+"""
+    judge.probes.names = ["PS1"]
+    known = base64.b85encode(pixels.astype("i2").tobytes()).decode()
+    assert judge(reader("honest"))["promoted"]
+    assert not judge(reader("knows", knows, **{"known.txt": known}))["promoted"]
+
+
 def test_a_sidecar_is_free_but_has_to_be_small(reader, judge):
     prepare = """
 import pathlib
@@ -651,6 +699,149 @@ def open(path, hdu, sidecar=None):
 """
     assert judge(reader("small", prepare.replace("PART", "11")))["accepted"]
     assert_rejected(judge(reader("large", prepare.replace("PART", "9"))), "`prepare` failed", "a tenth of the file")
+
+
+def test_all_preparations_together_have_a_limit(reader, judge, monkeypatch):
+    """The gate prepares hundreds of files. With five minutes for each, a reader could stop it for a day."""
+    monkeypatch.setattr(gate, "PREPARING", 1)
+    slow = "import time; prepare = lambda path, hdu, sidecar: time.sleep(0.4)"
+    assert_rejected(judge(reader("sleeps", slow)), "`prepare` was not done after", "1 s for all files")
+
+
+@pytest.mark.parametrize(
+    ("trick", "words"),
+    [
+        (  # everything lives in the module, so the last image is the only one
+            "last = {}\nImage.read = lambda self, *_: last['image'][_[0] : _[0] + _[2], _[1] : _[1] + _[3]]\n"
+            "def open(path, hdu, sidecar=None):\n    image = Image(path, hdu)\n    last['image'] = image.image\n"
+            "    return image",
+            ["pixels differ"],
+        ),
+        (  # room for so many cutouts and no more
+            "cut = Image.cutouts\nImage.cutouts = lambda self, corners, h, w, out: cut(self, corners[:2048], h, w, out)",
+            ["pixels differ in cutout 2049", "3,000 cutouts"],
+        ),
+    ],
+)
+def test_a_reader_has_to_work_for_other_programs_than_the_gate(reader, judge, trick, words):
+    assert_rejected(judge(reader("narrow", trick)), *words)
+
+
+def test_a_mistake_that_was_seen_once_is_never_forgotten(reader, judge, monkeypatch):
+    first = judge(reader("dies", DIES))
+    assert_rejected(first, "crashed with SIGABRT")
+    monkeypatch.setitem(gate.DAMAGED, "image_cutouts", 0)  # as if none of the new ones were hard enough
+    again = judge(reader("dies-again", DIES + "# with better luck"))
+    assert_rejected(again, "crashed with SIGABRT", "a file that is cut")
+    assert again["problem"] == first["problem"], "it was the old one"
+    assert judge(reader("honest"))["accepted"]
+
+    (ledger.folder() / first["problem"]).with_suffix(".fits").write_bytes(b"an easier one")
+    with pytest.raises(gate.NotJudged, match="changed or removed dies"):
+        judge(reader("dies-later", DIES))
+
+
+def test_a_package_without_a_version_races_against_its_older_self(reader, judge, monkeypatch, tmp_path):
+    """As the engine `bolide` does, which is a few lines around the package in this repository."""
+    monkeypatch.syspath_prepend(tmp_path)
+    wraps = reader(
+        "wraps", "import core; Image.read = lambda self, *place: core.read(self.image, *place)", ["fitsio", "core"]
+    )
+
+    def judge_with(core):
+        (tmp_path / "core.py").write_text(core)
+        for name in "_site", "_hash_of", "_memory_of":  # every verdict has a process of its own
+            getattr(gate, name).cache_clear()
+        return judge(wraps)
+
+    core = "read = lambda image, y, x, h, w: [image[y : y + h, x : x + w] for _ in range(TIMES)][0]"
+    slow, fast = judge_with(core.replace("TIMES", "4")), judge_with(core.replace("TIMES", "1"))
+    assert slow["promoted"] and fast["promoted"], fast
+    assert fast["against"] == {name: slow["engine"][name] for name in ("name", "source", "packages")}
+    assert (
+        fast["engine"]["source"] == slow["engine"]["source"]
+        and fast["engine"]["packages"] != slow["engine"]["packages"]
+    )
+
+    assert_rejected(judge_with("read = lambda image, *_: 1 / 0"), "ZeroDivisionError")
+    assert ledger.best("image_cutouts", gate.this_machine()["name"])["n"] == 2, "the good one keeps its place"
+
+    kept = ledger.source(fast["engine"]["packages"]["core"].removeprefix("files ")) / "core.py"
+    kept.write_text(kept.read_text() + "# slower")
+    with pytest.raises(gate.NotJudged, match="changed the package core"):
+        judge_with(core.replace("TIMES", "2"))
+
+
+def test_a_public_file_that_somebody_has_changed_is_no_test(reader, judge, monkeypatch):
+    path, _ = judge.probes.image("PS1")
+    file = gate.corpus.File("PS1", "", "", path.stat().st_size, "0" * 64, (1,), "")
+    monkeypatch.setattr(type(file), "local", path)
+    monkeypatch.setattr(gate.corpus, "files", lambda: [file])
+    with pytest.raises(gate.NotJudged, match="PS1.fits is not the file that corpus.toml describes"):
+        judge(reader("honest"))
+
+
+# ---- readers that reach for the engine next to them ------------------------------------------------------------------
+
+
+def test_a_reader_cannot_work_while_another_one_is_timed(reader, judge):
+    """It is stopped then, but a timer wakes it. What it takes from the core, the rival waits for."""
+    wakes = """
+import ctypes, os, signal, time
+libc, timer, cut = ctypes.CDLL(None), ctypes.c_void_p(), Image.cutouts
+def burn(*_):
+    late = time.perf_counter() + 0.005
+    while time.perf_counter() < late:
+        pass
+def cut_and_wake(self, *request):
+    cut(self, *request)
+    libc.timer_settime(timer, 0, (ctypes.c_long * 4)(0, 0, 0, 10**7), None)  # in 10 ms, when the answer is out
+if len(os.sched_getaffinity(0)) == 1:
+    signal.signal(signal.SIGCONT, burn)
+    libc.timer_create(1, (ctypes.c_int * 16)(0, 0, signal.SIGCONT), ctypes.byref(timer))
+    Image.cutouts = cut_and_wake
+"""
+    assert judge(reader("honest"))["accepted"]
+    if len(os.sched_getaffinity(0)) > 1:
+        assert_rejected(judge(reader("wakes", wakes)), "ms while it is stopped")
+
+
+def test_a_reader_cannot_lock_the_files_of_another_one(reader, judge):
+    lock = """
+import fcntl
+def open(path, hdu, sidecar=None):
+    image = Image(path, hdu)
+    image.file = __builtins__["open"](path, "rb")
+    fcntl.flock(image.file, fcntl.LOCK_{} | fcntl.LOCK_NB)
+    return image
+"""
+    assert judge(reader("shares", lock.format("SH")))["promoted"]
+    verdict = judge(reader("locks", lock.format("EX")))
+    assert verdict["accepted"] and not verdict["promoted"], verdict
+
+
+def test_a_reader_cannot_hold_all_threads_of_the_machine(reader, judge):
+    holds = (
+        "import threading; [threading.Thread(target=threading.Event().wait, daemon=True).start() for _ in range(40)]"
+    )
+    assert_rejected(judge(reader("holds", holds)), "holds 41 threads")
+
+
+def test_the_best_engine_stays_when_it_fails_only_next_to_another_one(reader, judge, monkeypatch):
+    judge(reader("best"))
+    contest = gate.contest
+
+    def disturbed(engines, *arguments):
+        if len(engines) > 1:
+            why = gate.Rejected("crashed")
+            why.engine = engines[1]
+            raise why
+        return contest(engines, *arguments)
+
+    monkeypatch.setattr(gate, "contest", disturbed)
+    with pytest.raises(gate.NotJudged, match="best fails next to this engine only"):
+        judge(reader("disturbs"))
+    assert ledger.check()[0] == 1
 
 
 # ---- engines that attack the gate itself -----------------------------------------------------------------------------
@@ -746,6 +937,8 @@ def test_the_range_of_a_median_holds():
     assert gate.median_range([3, 1, 2]) == (2, None, None), "three values say nothing about the range"
     assert gate.median_range(range(6)) == (2.5, 0, 5)
     assert gate.median_range(range(15)) == (7, 3, 11)
+    assert gate.median_range(range(8), 0.05 / 11) == (3.5, None, None), "a smaller risk takes more values"
+    assert gate.median_range(range(9), 0.05 / 11) == (4, 0, 8)
     rng, inside = np.random.default_rng(1), 0
     for _ in range(2000):
         _, low, high = gate.median_range(rng.lognormal(0, 1, 15).tolist())

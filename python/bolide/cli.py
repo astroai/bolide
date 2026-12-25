@@ -119,7 +119,8 @@ def _show(options):
     entries = ledger.entries()
     if options.line is None:
         for entry in entries:
-            print(f"{entry['n']:5} {entry['time']} {(entry['engine'] or {}).get('name', '?'):24} {entry['verdict']}")
+            says = " / ".join(entry["verdict"].splitlines())  # an engine must not write lines of its own here
+            print(f"{entry['n']:5} {entry['time']} {(entry['engine'] or {}).get('name', '?'):24} {says}")
         return 0
     if not 1 <= options.line <= len(entries):
         print(f"there are {len(entries)} verdicts", file=sys.stderr)
@@ -132,11 +133,11 @@ def _replay(options):
     from bolide import gate, ledger
 
     differ = 0
-    for old, new in ledger.replay(gate.judge, gate.this_machine()["name"]):
-        is_same = old["accepted"] == new["accepted"]
-        differ += not is_same
-        print(f"{old['n']:5} {old['engine']['name']}: {'the same' if is_same else 'DIFFERS'}", flush=True)
-        if not is_same:
+    for old, new, difference in ledger.replay(gate.judge, gate.this_machine()["name"]):
+        differ += difference is not None
+        says = f"DIFFERS, {difference}" if difference else "the same"
+        print(f"{old['n']:5} {old['engine']['name']}: {says}", flush=True)
+        if difference:
             print(f"      before: {old['verdict']}\n      now:    {new['verdict']}", flush=True)
     return int(differ > 0)
 
