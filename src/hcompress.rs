@@ -21,6 +21,8 @@
 use std::num::Wrapping;
 use std::ops::{Add, BitAnd, BitOrAssign, BitXor, Mul, Neg, Range, Shl, Shr, Sub};
 
+use crate::kernels::{Work, with_wide_vectors};
+
 /// The stream starts with the magic number, rows, columns, scale, the sum of all pixels and the number of bit planes.
 const HEADER: usize = 2 + 4 + 4 + 4 + 8 + 3;
 /// Even a tile of equal pixels has the zero that ends the bit planes.
@@ -35,10 +37,54 @@ pub fn decode(
     wide: bool,
     smooth: bool,
 ) -> Option<Vec<i32>> {
-    if wide {
-        decode_as::<Wrapping<i64>>(stream, shape, wanted, smooth)
+    let header = Header::new(stream)?;
+    if (header.height, header.width) != shape || shape.0 < 2 || shape.1 < 2 {
+        return None;
+    }
+    if wide && !header.fits_32_bits(smooth) {
+        decode_as::<Wrapping<i64>>(stream, header, wanted, smooth)
     } else {
-        decode_as::<Wrapping<i32>>(stream, shape, wanted, smooth)
+        decode_as::<Wrapping<i32>>(stream, header, wanted, smooth)
+    }
+}
+
+/// The first bytes of a stream.
+struct Header {
+    height: usize,
+    width: usize,
+    /// All coefficients are multiples of this number, or of 1 when it is lower.
+    scale: i32,
+    /// The sum of all pixels.
+    sum: i64,
+    /// The bit planes of the quarter h0, of hx and hy, and of hc.
+    planes: [usize; 3],
+}
+
+impl Header {
+    fn new(stream: &[u8]) -> Option<Header> {
+        let bytes = stream
+            .first_chunk::<HEADER>()
+            .filter(|bytes| bytes[..2] == [0xdd, 0x99])?;
+        let number = |at: usize| i32::from_be_bytes(*bytes[at..].first_chunk().unwrap());
+        Some(Header {
+            height: number(2) as usize,
+            width: number(6) as usize,
+            scale: number(10).max(1),
+            sum: i64::from_be_bytes(*bytes[14..].first_chunk().unwrap()),
+            planes: [bytes[22], bytes[23], bytes[24]].map(usize::from),
+        })
+    }
+
+    /// Whether 32 bits are enough on the way to the pixels. They are twice as fast as 64.
+    ///
+    /// A difference is less than d = `scale` * 2^`planes`. Rounding, at any level, changes a number by less than twice
+    /// r = 2^`levels`. A pixel is half of a sum and three differences, so its size is at most the larger one of that
+    /// sum and of 3 * (d + 2r) + 2r. No number in between is larger than this and three more differences.
+    fn fits_32_bits(&self, smooth: bool) -> bool {
+        let planes = self.planes.into_iter().max().unwrap_or(0);
+        let (scale, r) = (i128::from(self.scale), 1 << halvings(self.height, self.width));
+        let d = scale << planes.min(64);
+        !smooth && i128::from(self.sum).abs() * scale + 8 * d + 32 * r <= i32::MAX.into()
     }
 }
 
@@ -98,28 +144,24 @@ fn halvings(height: usize, width: usize) -> usize {
 
 fn decode_as<N: Number>(
     stream: &[u8],
-    (height, width): (usize, usize),
+    header: Header,
     (rows, columns): (Range<usize>, Range<usize>),
     smooth: bool,
 ) -> Option<Vec<i32>> {
-    let header = stream.first_chunk::<HEADER>()?;
-    let number = |at: usize| i32::from_be_bytes(*header[at..].first_chunk().unwrap());
-    if header[..2] != [0xdd, 0x99] || height < 2 || width < 2 {
-        return None;
+    let (height, width, levels) = (header.height, header.width, halvings(header.height, header.width));
+    let (scale, top) = (N::new(header.scale.into()), N::new(header.sum));
+    let top = nearest(top * scale, N::new(2) << levels);
+    if header.planes == [0; 3] {
+        // All differences are zero, so the sum is only divided. This is common in masks.
+        let mut bits = Bits { stream, at: 8 * HEADER };
+        let is_intact = bits.take(4) == 0 && !bits.is_past_the_end();
+        return is_intact.then(|| vec![(top >> (levels + 1)).low(); rows.len() * columns.len()]);
     }
-    if [number(2), number(6)].map(|size| size as usize) != [height, width] {
-        return None;
-    }
-    let (scale, sum) = (number(10), i64::from_be_bytes(*header[14..].first_chunk().unwrap()));
-    let planes = [header[22], header[23], header[24]].map(usize::from);
-    let mut coefficients = vec![N::default(); height * width];
-    read_coefficients(stream, planes, &mut coefficients, height, width)?;
-    coefficients[0] = N::new(sum);
+    let coefficients = read_coefficients(stream, &header)?;
 
     // The pyramid from its top, which is one number, to the wanted box. At every level only the blocks that the box
     // depends on are computed, and when differences are smoothed, their neighbours too.
-    let levels = halvings(height, width);
-    let margin = usize::from(smooth && scale > 1);
+    let margin = usize::from(smooth && header.scale > 1);
     let mut boxes = vec![Box { rows, columns }];
     for k in 1..=levels {
         let Box { rows, columns } = &boxes[k - 1];
@@ -131,13 +173,12 @@ fn decode_as<N: Number>(
             columns: blocks(columns, width),
         });
     }
-    let scale = N::new(scale.max(1).into());
     let limit = if margin > 0 { scale >> 1 } else { N::default() };
     let mut picture = Picture {
         top: 0,
         left: 0,
         width: 1,
-        pixels: vec![nearest(coefficients[0] * scale, N::new(2) << levels)],
+        pixels: vec![top],
     };
     for k in (0..levels).rev() {
         let pyramid = Level {
@@ -221,11 +262,13 @@ impl<N: Number> Level<'_, N> {
                 }
             }
             let (upper, lower) = pixels.split_at_mut(2 * n);
-            let two = upper.chunks_exact_mut(2).zip(lower.chunks_exact_mut(2));
-            let differences = hx.iter().zip(&hy).zip(&hc);
-            for (((upper, lower), &h0), ((&hx, &hy), &hc)) in two.zip(&sums.row(y)[skip..]).zip(differences) {
-                [upper[0], upper[1], lower[0], lower[1]] = split(h0, hx, hy, hc, self.k);
-            }
+            with_wide_vectors(RowOfBlocks {
+                sums: &sums.row(y)[skip..][..n],
+                differences: [&hx, &hy, &hc],
+                k: self.k,
+                upper,
+                lower,
+            });
         }
         out
     }
@@ -242,12 +285,46 @@ impl<N: Number> Level<'_, N> {
     }
 }
 
-/// Turn one sum and three differences of level `k` back into four pixels. The compressor dropped the lowest bits of h0,
+/// Turn the sums and differences of some blocks of level `k` into two rows of pixels.
+struct RowOfBlocks<'a, N> {
+    sums: &'a [N],
+    differences: [&'a [N]; 3],
+    k: usize,
+    upper: &'a mut [N],
+    lower: &'a mut [N],
+}
+
+impl<N: Number> Work for RowOfBlocks<'_, N> {
+    type Result = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let ([hx, hy, hc], zero) = (self.differences, N::default());
+        let shift = if self.k == 0 { 2 } else { 1 };
+        // Where a mask does not change, there is nothing to compute.
+        if self
+            .differences
+            .iter()
+            .all(|line| line.iter().all(|&number| number == zero))
+        {
+            for (two, &h0) in self.upper.chunks_exact_mut(2).zip(self.sums) {
+                two.fill(h0 >> shift);
+            }
+            return self.lower.copy_from_slice(self.upper);
+        }
+        let rows = self.upper.chunks_exact_mut(2).zip(self.lower.chunks_exact_mut(2));
+        let differences = hx.iter().zip(hy).zip(hc);
+        for (((upper, lower), &h0), ((&hx, &hy), &hc)) in rows.zip(self.sums).zip(differences) {
+            [upper[0], upper[1], lower[0], lower[1]] = split(h0, hx, hy, hc, self.k).map(|pixel| pixel >> shift);
+        }
+    }
+}
+
+/// Turn one sum and three differences of level `k` back into four pixels, which still have to be divided. The compressor dropped the lowest bits of h0,
 /// hx and hy, because they follow from the bits of hc and from each other.
 #[inline(always)]
 fn split<N: Number>(h0: N, hx: N, hy: N, hc: N, k: usize) -> [N; 4] {
     let (bit0, bit1) = (N::new(1) << k, N::new(2) << k);
-    let shift = if k == 0 { 2 } else { 1 };
     let hc = nearest(hc, bit0);
     let low0 = hc & bit0;
     let hx = towards_zero(nearest(hx, bit1), low0);
@@ -265,7 +342,6 @@ fn split<N: Number>(h0: N, hx: N, hy: N, hc: N, k: usize) -> [N; 4] {
         h0 + hx - hy - hc,
         h0 + hx + hy + hc,
     ]
-    .map(|pixel| pixel >> shift)
 }
 
 /// The nearest multiple of `unit`, a power of two. Halves go away from zero.
@@ -348,7 +424,10 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
-    /// At least [`Bits::READY`] bits, the first one highest.
+    /// So many bits are ready after [`Bits::peek`].
+    const READY: usize = 57;
+
+    /// The next bits, the first one highest.
     #[inline(always)]
     fn peek(&self) -> u64 {
         let rest = self.stream.get(self.at / 8..).unwrap_or_default();
@@ -362,7 +441,6 @@ impl Bits<'_> {
         };
         next << (self.at % 8)
     }
-    const READY: usize = 57;
 
     fn take(&mut self, n: usize) -> u64 {
         let bits = self.peek() >> (64 - n);
@@ -373,12 +451,46 @@ impl Bits<'_> {
     fn is_past_the_end(&self) -> bool {
         self.at > 8 * self.stream.len()
     }
+
+    /// Nodes of a bitmap, four bits each.
+    fn read_plain_nodes(&mut self, nodes: &mut [u8]) {
+        for nodes in nodes.chunks_mut(Bits::READY / 4) {
+            let next = self.peek();
+            self.at += 4 * nodes.len();
+            for (i, node) in nodes.iter_mut().enumerate() {
+                *node = (next >> (60 - 4 * i)) as u8 & 15;
+            }
+        }
+    }
+
+    /// Nodes of a tree, each with its code from [`CODES`].
+    fn read_nodes(&mut self, nodes: &mut [u8]) {
+        let (n, mut done) = (nodes.len(), 0);
+        while done < n {
+            let mut next = self.peek();
+            for _ in 0..Bits::READY / WINDOW {
+                let window = &WINDOWS[(next >> (64 - WINDOW)) as usize];
+                let Some(room) = nodes[done..].first_chunk_mut() else {
+                    // the last ones, one at a time
+                    if let Some(node) = nodes.get_mut(done) {
+                        *node = window.nodes[0];
+                        self.at += CODES[usize::from(*node)].0;
+                        done += 1;
+                    }
+                    break;
+                };
+                *room = window.nodes;
+                done += usize::from(window.count);
+                self.at += usize::from(window.length);
+                next <<= window.length;
+            }
+        }
+    }
 }
 
-/// The codes of the nodes of a tree. The four bits of a node say which of its children hold a one: 8 upper left,
-/// 4 upper right, 2 lower left, 1 lower right.
+/// The codes of the nodes of a tree, as (length, bits) for the nodes 0 to 15. The four bits of a node say which of its
+/// children hold a one: 8 upper left, 4 upper right, 2 lower left, 1 lower right.
 const CODES: [(usize, usize); 16] = [
-    // (length, bits) for the nodes 0 to 15
     (6, 0b111110),
     (3, 0b000),
     (3, 0b001),
@@ -396,49 +508,61 @@ const CODES: [(usize, usize); 16] = [
     (6, 0b111111),
     (4, 0b1100),
 ];
-const LONGEST_CODE: usize = 6;
 
-/// The node and the length of the code that starts with these six bits.
-static NODES: [(u8, u8); 1 << LONGEST_CODE] = {
-    let mut nodes = [(0, 0); 1 << LONGEST_CODE];
-    let mut node = 0;
-    while node < CODES.len() {
-        let (length, bits) = CODES[node];
-        let spare = LONGEST_CODE - length;
-        let mut rest = 0;
-        while rest < 1 << spare {
-            nodes[bits << spare | rest] = (node as u8, length as u8);
-            rest += 1;
-        }
-        node += 1;
-    }
-    nodes
-};
+/// So many bits are looked up at once. They can hold up to four codes.
+const WINDOW: usize = 12;
 
-/// A node of a tree that holds a one: its place in the level, and its four bits.
+/// The whole codes at the start of a window: their nodes, their number and the length of all of them.
 #[derive(Clone, Copy)]
-struct Node {
-    y: u32,
-    x: u32,
-    bits: u8,
+struct Window {
+    nodes: [u8; 4],
+    count: u8,
+    length: u8,
 }
 
-/// Fill the array of coefficients. Afterwards the first one still lacks its value, which is the sum of all pixels.
-fn read_coefficients<N: Number>(
-    stream: &[u8],
-    planes: [usize; 3],
-    coefficients: &mut [N],
-    height: usize,
-    width: usize,
-) -> Option<()> {
+static WINDOWS: [Window; 1 << WINDOW] = {
+    let empty = Window {
+        nodes: [0; 4],
+        count: 0,
+        length: 0,
+    };
+    let mut windows = [empty; 1 << WINDOW];
+    let mut bits = 0;
+    while bits < windows.len() {
+        let window = &mut windows[bits];
+        let mut node = 0;
+        while node < CODES.len() {
+            let (length, code) = CODES[node];
+            let end = window.length as usize + length;
+            if end <= WINDOW && bits >> (WINDOW - end) & ((1 << length) - 1) == code {
+                window.nodes[window.count as usize] = node as u8;
+                window.count += 1;
+                window.length = end as u8;
+                node = 0; // the next code
+            } else {
+                node += 1;
+            }
+        }
+        bits += 1;
+    }
+    windows
+};
+
+/// All coefficients of a tile, and after them a row and a number that stay zero. The first coefficient should be the sum
+/// of all pixels, but nobody needs it here.
+fn read_coefficients<N: Number>(stream: &[u8], header: &Header) -> Option<Vec<N>> {
+    let &Header {
+        height, width, planes, ..
+    } = header;
+    let mut coefficients = vec![N::default(); (height + 1) * width + 1];
     let mut bits = Bits { stream, at: 8 * HEADER };
+    let mut scratch = Scratch::default();
     for (lower, right) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
         let mut quarter = Quarter {
-            first: lower * height.div_ceil(2) * width + right * width.div_ceil(2),
+            coefficients: &mut coefficients[lower * height.div_ceil(2) * width + right * width.div_ceil(2)..],
             pitch: width,
             height: (height - lower).div_ceil(2),
             width: (width - right).div_ceil(2),
-            coefficients,
         };
         let planes = planes[lower + right];
         if planes >= N::BITS {
@@ -446,12 +570,9 @@ fn read_coefficients<N: Number>(
         }
         for plane in (0..planes).rev() {
             match bits.take(4) {
-                0 => quarter.read_bitmap(&mut bits, plane)?,
-                15 => quarter.read_tree(&mut bits, plane)?,
+                0 => quarter.read_bitmap(&mut bits, plane, &mut scratch)?,
+                15 => quarter.read_tree(&mut bits, plane, &mut scratch)?,
                 _ => return None,
-            }
-            if bits.is_past_the_end() {
-                return None;
             }
         }
     }
@@ -459,13 +580,13 @@ fn read_coefficients<N: Number>(
         return None;
     }
     bits.at = bits.at.next_multiple_of(8);
-    read_signs(&mut bits, coefficients);
-    (!bits.is_past_the_end()).then_some(())
+    read_signs(&mut bits, &mut coefficients);
+    (!bits.is_past_the_end()).then_some(coefficients)
 }
 
 /// A sign for every coefficient that is not zero.
 fn read_signs<N: Number>(bits: &mut Bits, coefficients: &mut [N]) {
-    for coefficients in coefficients.chunks_mut(Bits::READY) {
+    for coefficients in coefficients.chunks_mut(8) {
         if coefficients.iter().all(|&number| number == N::default()) {
             continue;
         }
@@ -481,10 +602,24 @@ fn read_signs<N: Number>(bits: &mut Bits, coefficients: &mut [N]) {
     }
 }
 
-/// One of the four quarters of the coefficients.
+/// Memory that every plane uses again.
+#[derive(Default)]
+struct Scratch {
+    /// Where the nodes of a level are, y in the high half and x in the low one.
+    places: Vec<u64>,
+    /// The same for the level below.
+    below: Vec<u64>,
+    /// Their bits.
+    nodes: Vec<u8>,
+}
+
+/// The bits of a node for the coefficients or nodes on its right side, and for those in its lower half.
+const RIGHT: u8 = 0b0101;
+const LOWER: u8 = 0b0011;
+
+/// One of the four quarters of the coefficients. The slice starts with the first one of them.
 struct Quarter<'a, N> {
     coefficients: &'a mut [N],
-    first: usize,
     pitch: usize,
     height: usize,
     width: usize,
@@ -492,87 +627,124 @@ struct Quarter<'a, N> {
 
 impl<N: Number> Quarter<'_, N> {
     /// A bitmap has the four bits of all blocks of 2 x 2 coefficients.
-    fn read_bitmap(&mut self, bits: &mut Bits, plane: usize) -> Option<()> {
+    fn read_bitmap(&mut self, bits: &mut Bits, plane: usize, scratch: &mut Scratch) -> Option<()> {
         let (rows, columns) = (self.height.div_ceil(2), self.width.div_ceil(2));
         if 8 * bits.stream.len() < bits.at + 4 * rows * columns {
             return None;
         }
+        let nodes = &mut scratch.nodes;
+        nodes.resize(columns, 0);
         for y in 0..rows {
-            for x in 0..columns {
-                self.set(y, x, bits.take(4) as u8, plane)?;
+            bits.read_plain_nodes(nodes);
+            let is_cut = 2 * y + 1 == self.height && nodes.iter().any(|node| node & LOWER != 0);
+            if is_cut || self.width % 2 == 1 && nodes[columns - 1] & RIGHT != 0 {
+                return None;
             }
+            let (upper, lower) = self.coefficients[2 * y * self.pitch..].split_at_mut(self.pitch);
+            with_wide_vectors(RowOfBits {
+                nodes,
+                plane,
+                upper,
+                lower,
+            });
         }
         Some(())
     }
 
     /// A tree goes level by level from the root to the blocks of 2 x 2 coefficients. Each level goes from its last node
     /// to its first, and only nodes that hold a one are in the stream.
-    fn read_tree(&mut self, bits: &mut Bits, plane: usize) -> Option<()> {
+    fn read_tree(&mut self, bits: &mut Bits, plane: usize, scratch: &mut Scratch) -> Option<()> {
         let (rows, columns) = (self.height.div_ceil(2), self.width.div_ceil(2));
-        let mut nodes = vec![Node { y: 0, x: 0, bits: 0 }];
+        let Scratch { places, below, nodes } = scratch;
+        places.clear();
+        places.push(0);
         for level in (0..=halvings(rows, columns)).rev() {
-            for nodes in nodes.chunks_mut(Bits::READY / LONGEST_CODE) {
-                let mut next = bits.peek();
-                for node in nodes {
-                    let (found, length) = NODES[(next >> (64 - LONGEST_CODE)) as usize];
-                    node.bits = found;
-                    next <<= length;
-                    bits.at += usize::from(length);
-                }
-            }
+            nodes.resize(places.len(), 0);
+            bits.read_nodes(nodes);
             // This also bounds the number of nodes, because each of them has taken some bits.
             if bits.is_past_the_end() {
                 return None;
             }
             if level > 0 {
-                nodes = children(&nodes, shrink(rows, level - 1), shrink(columns, level - 1))?;
+                let is_inside = are_inside(places, nodes, shrink(rows, level - 1), shrink(columns, level - 1));
+                is_inside.then(|| children(places, nodes, below))?;
+                std::mem::swap(places, below);
             }
         }
-        nodes
-            .iter()
-            .try_for_each(|node| self.set(node.y as usize, node.x as usize, node.bits, plane))
-    }
-
-    /// Set a bit of the coefficients of a block. A one outside of the quarter is damage.
-    #[inline(always)]
-    fn set(&mut self, y: usize, x: usize, bits: u8, plane: usize) -> Option<()> {
-        let is_outside =
-            (2 * y + 1 == self.height && bits & 0b0011 != 0) || (2 * x + 1 == self.width && bits & 0b0101 != 0);
-        if is_outside {
-            return None;
-        }
-        let first = self.first + 2 * y * self.pitch + 2 * x;
-        for (bit, at) in [
-            (3, first),
-            (2, first + 1),
-            (1, first + self.pitch),
-            (0, first + self.pitch + 1),
-        ] {
-            if bits >> bit & 1 != 0 {
-                self.coefficients[at] |= N::new(1) << plane;
-            }
+        are_inside(places, nodes, self.height, self.width).then_some(())?;
+        for (&place, &node) in places.iter().zip(&*nodes) {
+            let (y, x) = ((place >> 32) as usize, place as u32 as usize);
+            let block = &mut self.coefficients[2 * (y * self.pitch + x)..][..self.pitch + 2];
+            block[0] |= bit(node, 3, plane);
+            block[1] |= bit(node, 2, plane);
+            block[self.pitch] |= bit(node, 1, plane);
+            block[self.pitch + 1] |= bit(node, 0, plane);
         }
         Some(())
     }
 }
 
-/// The nodes of the next level, which has this size, from the last one to the first. A node outside of it is damage.
-fn children(parents: &[Node], height: usize, width: usize) -> Option<Vec<Node>> {
-    let mut nodes = Vec::with_capacity(2 * parents.len());
-    for row in parents.chunk_by(|a, b| a.y == b.y) {
-        for (down, right_bit, left_bit) in [(1, 0b0001, 0b0010), (0, 0b0100, 0b1000)] {
-            for &Node { y, x, bits } in row {
-                for (right, bit) in [(1, right_bit), (0, left_bit)] {
-                    if bits & bit != 0 {
-                        let (y, x) = (2 * y + down, 2 * x + right);
-                        if y as usize >= height || x as usize >= width {
-                            return None;
-                        }
-                        nodes.push(Node { y, x, bits: 0 });
-                    }
-                }
-            }
+/// A bit of a node, moved to this bit plane.
+#[inline(always)]
+fn bit<N: Number>(node: u8, bit: u8, plane: usize) -> N {
+    N::new((node >> bit & 1).into()) << plane
+}
+
+/// Set the bits of a row of blocks.
+struct RowOfBits<'a, N> {
+    nodes: &'a [u8],
+    plane: usize,
+    upper: &'a mut [N],
+    lower: &'a mut [N],
+}
+
+impl<N: Number> Work for RowOfBits<'_, N> {
+    type Result = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let rows = self.upper.chunks_exact_mut(2).zip(self.lower.chunks_exact_mut(2));
+        for ((upper, lower), &node) in rows.zip(self.nodes) {
+            upper[0] |= bit(node, 3, self.plane);
+            upper[1] |= bit(node, 2, self.plane);
+            lower[0] |= bit(node, 1, self.plane);
+            lower[1] |= bit(node, 0, self.plane);
         }
     }
-    Some(nodes)
+}
+
+/// Whether all children are inside of a level of this size. Where an axis is odd, the last nodes lack some.
+fn are_inside(places: &[u64], nodes: &[u8], height: usize, width: usize) -> bool {
+    let has = |side: u8, is_last: &dyn Fn(u64) -> bool| {
+        let mut parents = places.iter().zip(nodes);
+        parents.any(|(&place, &node)| node & side != 0 && is_last(place))
+    };
+    let is_cut_below = height % 2 == 1 && has(LOWER, &|place| (place >> 32) as usize == height / 2);
+    let is_cut_right = width % 2 == 1 && has(RIGHT, &|place| place as u32 as usize == width / 2);
+    !is_cut_below && !is_cut_right
+}
+
+/// Collect the places of all children, from the last one to the first.
+fn children(places: &[u64], nodes: &[u8], below: &mut Vec<u64>) {
+    // Every child is written, but only those that hold a one are counted. So there is no branch to be guessed.
+    below.resize(4 * places.len(), 0);
+    let mut count = 0;
+    let mut add = |place: u64, holds_one: u8| {
+        below[count] = place;
+        count += usize::from(holds_one & 1);
+    };
+    let mut start = 0;
+    while start < places.len() {
+        let is_in_row = |place: &&u64| **place >> 32 == places[start] >> 32;
+        let row = start..start + places[start..].iter().take_while(is_in_row).count();
+        for (down, right_bit, left_bit) in [(1, 0, 1), (0, 2, 3)] {
+            for (&place, &node) in places[row.clone()].iter().zip(&nodes[row.clone()]) {
+                let left = 2 * place + (down << 32);
+                add(left + 1, node >> right_bit);
+                add(left, node >> left_bit);
+            }
+        }
+        start = row.end;
+    }
+    below.truncate(count);
 }

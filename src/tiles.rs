@@ -137,7 +137,8 @@ fn write_numbers(
 
 /// Unpack a GZIP file. None means that it is damaged or longer than `most` bytes.
 fn inflate(packed: &[u8], most: usize) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
+    // Usually this is enough room, and it keeps small files from asking for much memory.
+    let mut data = Vec::with_capacity(most.min(16 * packed.len()) + 1);
     GzDecoder::new(packed)
         .take(most as u64 + 1)
         .read_to_end(&mut data)
