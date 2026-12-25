@@ -3,8 +3,9 @@
 //! The loops are simple on purpose: the compiler turns them into vector instructions.
 
 use crate::fits::Header;
-use crate::kernels::{Kernels, Scaling, Work, ZERO_CODE, with_wide_vectors};
+use crate::kernels::{Kernels, Scaling, Work, ZERO_CODE, prefetch, with_wide_vectors};
 use crate::layout::Layout;
+use crate::plain::{LONG_ROW, ROWS_AHEAD};
 use crate::{Result, dither, file_error};
 
 /// The type of a stored number.
@@ -214,29 +215,33 @@ impl Writer<'_> {
         !self.request.to.is_float() && self.is_flipped()
     }
 
+    /// Write numbers of this kind as they are in the file, without random numbers.
+    pub fn rows(&self, rows: Rows, kind: Kind) {
+        let (to, how) = (self.request.to, self.how);
+        if self.keeps_bits(kind) {
+            let (size, is_flipped) = (to.size(), self.flips_bits());
+            with_wide_vectors(Swap { rows, size, is_flipped });
+        } else {
+            with_wide_vectors(Conversion { rows, kind, how, to });
+        }
+    }
+
     /// Write numbers as they are in the file. The first one is pixel number `first` of the tile.
     pub fn bytes(&self, first: usize, bytes: &[u8], kind: Kind, out: &mut [u8]) -> Result<()> {
         let Request { layout, to, .. } = *self.request;
-        if self.keeps_bits(kind) {
-            let (size, is_flipped) = (to.size(), self.flips_bits());
-            with_wide_vectors(Swap {
-                bytes,
-                size,
-                is_flipped,
-                out,
-            });
-            return Ok(());
-        }
         let is_small = matches!(kind, Kind::U8 | Kind::I16 | Kind::I32);
-        if to.is_float() && !(is_small && layout.dither.is_some()) {
-            let how = self.how;
-            with_wide_vectors(Conversion {
-                bytes,
+        if self.keeps_bits(kind) || to.is_float() && !(is_small && layout.dither.is_some()) {
+            let row = (bytes.len() / kind.size()).max(1);
+            let pitch = row * kind.size();
+            self.rows(
+                Rows {
+                    stored: bytes,
+                    row,
+                    pitch,
+                    out,
+                },
                 kind,
-                how,
-                to,
-                out,
-            });
+            );
             return Ok(());
         }
         if !is_small {
@@ -248,6 +253,39 @@ impl Writer<'_> {
         let mut stored = vec![0; bytes.len() / kind.size()];
         integers(bytes, kind, &mut stored);
         self.integers(first, &stored, out)
+    }
+}
+
+/// Rows of numbers as they are in a file, and the room for what becomes of them.
+pub struct Rows<'a> {
+    pub stored: &'a [u8],
+    /// The numbers in each row, and the bytes from the start of a row to the start of the next one.
+    pub row: usize,
+    pub pitch: usize,
+    pub out: &'a mut [u8],
+}
+
+impl Rows<'_> {
+    /// Turn every number, which has `FROM` bytes, into an element of `out`, which has `TO` bytes.
+    #[inline(always)]
+    fn each<const FROM: usize, const TO: usize>(self, turn: impl Fn([u8; FROM]) -> [u8; TO]) {
+        let Rows {
+            stored,
+            row,
+            pitch,
+            out,
+        } = self;
+        let bytes = row * FROM;
+        // The rows of a cutout are far apart in memory, so the next ones are fetched early.
+        let mut later = stored
+            .chunks(pitch)
+            .skip(if bytes <= LONG_ROW { ROWS_AHEAD } else { usize::MAX });
+        for (stored, out) in stored.chunks(pitch).zip(out.chunks_exact_mut(row * TO)) {
+            if let Some(later) = later.next() {
+                prefetch(&later[..bytes]);
+            }
+            each(numbers_of(&stored[..bytes]), out, &turn);
+        }
     }
 }
 
@@ -287,10 +325,9 @@ fn integers(bytes: &[u8], kind: Kind, out: &mut [i32]) {
 
 /// Big-endian numbers become native ones, maybe with another sign.
 struct Swap<'a> {
-    bytes: &'a [u8],
+    rows: Rows<'a>,
     size: usize,
     is_flipped: bool,
-    out: &'a mut [u8],
 }
 
 impl Work for Swap<'_> {
@@ -298,25 +335,14 @@ impl Work for Swap<'_> {
 
     #[inline(always)]
     fn run(self) {
-        let Swap {
-            bytes,
-            size,
-            is_flipped,
-            out,
-        } = self;
+        let Swap { rows, size, is_flipped } = self;
         let flip = if is_flipped { 1_u64 << 63 } else { 0 };
         match size {
-            1 if !is_flipped => out.copy_from_slice(bytes),
-            1 => each(bytes, out, |byte| [byte ^ 0x80]),
-            2 => each(numbers_of(bytes), out, |bytes| {
-                (u16::from_be_bytes(bytes) ^ (flip >> 48) as u16).to_ne_bytes()
-            }),
-            4 => each(numbers_of(bytes), out, |bytes| {
-                (u32::from_be_bytes(bytes) ^ (flip >> 32) as u32).to_ne_bytes()
-            }),
-            _ => each(numbers_of(bytes), out, |bytes| {
-                (u64::from_be_bytes(bytes) ^ flip).to_ne_bytes()
-            }),
+            1 if !is_flipped => rows.each(|byte: [u8; 1]| byte),
+            1 => rows.each(|[byte]| [byte ^ 0x80]),
+            2 => rows.each(|bytes| (u16::from_be_bytes(bytes) ^ (flip >> 48) as u16).to_ne_bytes()),
+            4 => rows.each(|bytes| (u32::from_be_bytes(bytes) ^ (flip >> 32) as u32).to_ne_bytes()),
+            _ => rows.each(|bytes| (u64::from_be_bytes(bytes) ^ flip).to_ne_bytes()),
         }
     }
 }
@@ -434,11 +460,10 @@ impl Work for ToFloat64<'_> {
 
 /// Numbers from a file become floats.
 struct Conversion<'a> {
-    bytes: &'a [u8],
+    rows: Rows<'a>,
     kind: Kind,
     how: Scaling,
     to: Type,
-    out: &'a mut [u8],
 }
 
 impl Work for Conversion<'_> {
@@ -495,26 +520,22 @@ impl Conversion<'_> {
         large_value: impl Fn(i64) -> [u8; SIZE],
         missing: [u8; SIZE],
     ) {
-        let Conversion {
-            bytes, kind, how, out, ..
-        } = self;
+        let Conversion { rows, kind, how, .. } = self;
         let (has_blank, blank) = how.small_blank();
         let integer = |stored: i32| {
             let value = value(stored.into());
             if has_blank & (stored == blank) { missing } else { value }
         };
         match kind {
-            Kind::U8 => each(numbers_of(bytes), out, |[byte]| integer(byte.into())),
-            Kind::I16 => each(numbers_of(bytes), out, |bytes| {
-                integer(i16::from_be_bytes(bytes).into())
-            }),
-            Kind::I32 => each(numbers_of(bytes), out, |bytes| integer(i32::from_be_bytes(bytes))),
-            Kind::I64 => each(numbers_of(bytes), out, |bytes| match i64::from_be_bytes(bytes) {
+            Kind::U8 => rows.each(|[byte]| integer(byte.into())),
+            Kind::I16 => rows.each(|bytes| integer(i16::from_be_bytes(bytes).into())),
+            Kind::I32 => rows.each(|bytes| integer(i32::from_be_bytes(bytes))),
+            Kind::I64 => rows.each(|bytes| match i64::from_be_bytes(bytes) {
                 stored if Some(stored) == how.blank => missing,
                 stored => large_value(stored),
             }),
-            Kind::F32 => each(numbers_of(bytes), out, |bytes| value(f32::from_be_bytes(bytes).into())),
-            Kind::F64 => each(numbers_of(bytes), out, |bytes| value(f64::from_be_bytes(bytes))),
+            Kind::F32 => rows.each(|bytes| value(f32::from_be_bytes(bytes).into())),
+            Kind::F64 => rows.each(|bytes| value(f64::from_be_bytes(bytes))),
         }
     }
 }

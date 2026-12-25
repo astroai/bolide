@@ -1,7 +1,7 @@
 //! Which pixels are where in the file, for tile-compressed images (section 10 of the FITS standard 4.0) and plain ones.
 //!
-//! A plain image is cut into tiles too, so that the rest of the core sees no difference. Where files differ from the
-//! standard, this follows CFITSIO.
+//! A plain image is cut into tiles too, for those who ask for tiles. Where files differ from the standard, this follows
+//! CFITSIO.
 
 use std::ops::Range;
 

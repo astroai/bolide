@@ -4,9 +4,10 @@
 //! Read the modules in this order: [`fits`] and [`layout`] understand the file, [`index`] remembers where decoding can
 //! start, [`plan`] finds the cells that a request needs, and [`image`] carries the plan out. [`kernels`] is the border
 //! to the code that decodes, and [`rice`] is the built-in decoder. [`tiles`] reads tiles that have no cells, with the
-//! codecs [`plio`] and [`hcompress`], and [`numbers`] turns stored numbers into values of any type. [`encode`]
-//! compresses images, and [`blocks`] has the codecs of compressed tables. [`disk`] reads bytes from a file or from
-//! memory, [`dither`] holds the random numbers of dithered images, and `c_api` is the way in from C.
+//! codecs [`plio`] and [`hcompress`], and [`numbers`] turns stored numbers into values of any type. [`plain`] finds the
+//! rows of boxes in images that are not compressed. [`encode`] compresses images, and [`blocks`] has the codecs of
+//! compressed tables. [`disk`] reads bytes from a file or from memory, [`dither`] holds the random numbers of dithered
+//! images, and `c_api` is the way in from C.
 //!
 //! Files and indexes are untrusted, so everything except [`kernels`] and `c_api` is safe Rust.
 #![deny(unsafe_code)]
@@ -25,6 +26,7 @@ pub mod index;
 pub mod kernels;
 pub mod layout;
 pub mod numbers;
+pub mod plain;
 pub mod plan;
 pub mod plio;
 pub mod rice;

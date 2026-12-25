@@ -10,6 +10,7 @@ use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout, Tile};
 use crate::numbers::{Request, Type};
+use crate::plain::{Boxes, Piece};
 use crate::plan::{Chunk, Job, Place, Segment, TileCell, places, split, walk};
 use crate::rice::State;
 use crate::tiles::{self, Room};
@@ -21,7 +22,7 @@ const PIXELS_AT_ONCE: usize = 1 << 15;
 const MOST_PIXELS: usize = 1 << 20;
 /// When the file is not in memory, a large request is carried out in parts with this many bytes of output.
 const LARGEST_PART: usize = 1 << 26;
-/// A box of a plain image has smaller ones, so that its numbers are still in the processor's cache when they are
+/// The parts for a plain image are smaller, so that its numbers are still in the processor's cache when they are
 /// converted. That is only good when the next read does not have to wait long.
 const PLAIN_PART: usize = 1 << 20;
 /// A single request for so many bytes of a plain image takes less time from the mapped page cache than with reads.
@@ -265,17 +266,20 @@ impl Image {
         if out.as_ptr().align_offset(size) != 0 {
             return Err(Error::Argument("the output is not aligned".to_string()));
         }
-        let (places, width) = (places(&self.layout.grid, starts, shape), shape[shape.len() - 1]);
-        let (bytes, row_size) = (out.len(), width * size);
-        let of_place = places[0].rows * row_size;
-        let mut jobs: Vec<Job> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
-        jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
         let request = Request {
             layout,
             kernels: *self.kernels.lock().unwrap(),
             to,
             is_raw,
         };
+        if !layout.is_compressed {
+            return self.read_plain(&request, starts, shape, threads, out);
+        }
+        let (places, width) = (places(&self.layout.grid, starts, shape), shape[shape.len() - 1]);
+        let (bytes, row_size) = (out.len(), width * size);
+        let of_place = places[0].rows * row_size;
+        let mut jobs: Vec<Job> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
+        jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
         let tile = |place: &Place| layout.tiles[layout.grid.tile_at(place.y, place.x)];
         let (first, last) = (tile(&jobs[0].0), tile(&jobs[jobs.len() - 1].0));
         let span = first.start.min(last.start)..first.range().end.max(last.range().end);
@@ -290,27 +294,6 @@ impl Image {
             }
         };
         let threads = threads.min(pixels / pixels_per_thread(first.coding) + 1);
-        let (writer, is_one_box) = (request.writer(0), starts.len() == shape.len());
-        let are_in_a_row = is_one_box && (width == layout.grid.width || jobs[0].0.rows == 1);
-        if held.is_none() && are_in_a_row && !layout.is_compressed && writer.keeps_bits(layout.kind) {
-            // The file has these numbers side by side, so they need no other place than their own.
-            let at = |place: &Place| layout.tiles[0].start + ((place.y * layout.grid.width + place.x) * size) as u64;
-            let ranges: Vec<_> = jobs
-                .iter()
-                .map(|(place, out)| at(place)..at(place) + out.len() as u64)
-                .collect();
-            let first = if bytes < LARGE_PLAIN {
-                First::Rents
-            } else {
-                First::RentsAll
-            };
-            held = self.store.pay(&span, &ranges, first)?;
-            if held.is_none() {
-                let wanted = jobs.into_iter().map(|(place, out)| (at(&place), out)).collect();
-                let turn = |numbers: &mut [u8]| writer.turn(numbers);
-                return self.store.disk().read_into(wanted, threads, turn);
-            }
-        }
         let mut parts = 1;
         if threads > 1 {
             // A thread reads for one part after the other. When its reads take long, it should have only one.
@@ -318,8 +301,7 @@ impl Image {
             parts = if is_fast { threads * PARTS_PER_THREAD } else { threads };
         }
         if held.is_none() {
-            let is_plain_box = !layout.is_compressed && is_one_box && !self.store.disk().is_far();
-            parts = parts.max(bytes.div_ceil(if is_plain_box { PLAIN_PART } else { LARGEST_PART }));
+            parts = parts.max(bytes.div_ceil(LARGEST_PART));
         }
         let parts = split(&layout.grid, jobs, row_size, parts);
         let parts: Vec<(Vec<Place>, Vec<&mut [u8]>)> = parts.into_iter().map(|jobs| jobs.into_iter().unzip()).collect();
@@ -361,6 +343,69 @@ impl Image {
                 })
             },
         )
+    }
+
+    /// The same for an image that is not compressed. Its numbers go straight from the file to their places.
+    fn read_plain(
+        &self,
+        request: &Request,
+        starts: &[i64],
+        shape: &[usize],
+        threads: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let (layout, store, writer) = (&self.layout, &self.store, request.writer(0));
+        let (bytes, size) = (out.len(), request.to.size());
+        let threads = threads.min(bytes / size / COPIED_PER_THREAD + 1);
+        let boxes = Boxes::new(layout, starts, shape);
+        let span = boxes.span();
+        if let Some(held) = store.all(&span)? {
+            let parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
+            let rows = (bytes / size / boxes.row).div_ceil(parts);
+            let mut pieces = boxes.pieces(rows, size, out);
+            let each = pieces.len().div_ceil(parts);
+            return in_parallel(threads, pieces.chunks_mut(each).collect(), |pieces| {
+                boxes.copy(&writer, held, pieces);
+                Ok(())
+            });
+        }
+        let mut rows = boxes.pieces(1, size, out);
+        let ranges = |rows: &[Piece]| {
+            merge(
+                rows.iter().map(|(range, _)| range.clone()).collect(),
+                store.disk().gap(),
+            )
+        };
+        // Numbers that follow each other and keep their bits need no other place than their own.
+        let is_direct = starts.len() == shape.len() && boxes.is_whole && writer.keeps_bits(layout.kind);
+        let first = if is_direct && bytes < LARGE_PLAIN {
+            First::Rents
+        } else {
+            First::RentsAll
+        };
+        let held = store.pay(&span, &ranges(&rows), first)?;
+        if held.is_none() && is_direct {
+            return store.disk().read_into(rows, threads, |numbers| writer.turn(numbers));
+        }
+        // In the order of the file, no two parts need the same bytes.
+        rows.sort_unstable_by_key(|(range, _)| range.start);
+        let is_near = threads > 1 && (held.is_some() || store.disk().is_near(&span)?);
+        let part = if store.disk().is_far() {
+            LARGEST_PART
+        } else {
+            PLAIN_PART
+        };
+        let parts = bytes
+            .div_ceil(part)
+            .max(if is_near { threads * PARTS_PER_THREAD } else { threads });
+        let each = rows.len().div_ceil(parts);
+        in_parallel(threads, rows.chunks_mut(each).collect(), |rows| {
+            let ranges = if held.is_none() { ranges(rows) } else { Vec::new() };
+            self.with_bytes(held, ranges, |_, bytes, _| {
+                boxes.copy(&writer, bytes, rows);
+                Ok(())
+            })
+        })
     }
 
     /// What a request takes when the index is complete and the image is not in memory. To find out, tiles that nobody

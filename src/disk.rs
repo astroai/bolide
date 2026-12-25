@@ -4,6 +4,7 @@
 //! depends on how fast the storage answers.
 
 use std::fs::File;
+use std::hint::black_box;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -96,6 +97,8 @@ pub struct Reading {
     pub readers: Option<usize>,
     /// Ranges of the file that are closer than this many bytes are read as one.
     pub gap: Option<u64>,
+    /// Whether the caller makes sure before each request that the file has not changed.
+    pub is_checked: bool,
 }
 
 /// Which copy of the compressed image stays, once that has paid off.
@@ -222,11 +225,16 @@ impl Disk {
 
     /// Whether the page cache seems to have this range. A few bytes of it tell, if it had all of the last ones.
     pub fn is_near(&self, range: &Range<u64>) -> Result<bool> {
+        self.is_near_in(range, |at| self.read_one(at, &mut [0]))
+    }
+
+    /// The same, when `look` takes a byte of the file from somewhere and remembers how long that took.
+    fn is_near_in(&self, range: &Range<u64>, look: impl Fn(u64) -> Result<()>) -> Result<bool> {
         let length = range.end - range.start;
         let samples = length.div_ceil(SAMPLED).min(MOST_SAMPLES);
         for i in 0..samples {
             if self.source.load(Relaxed) == 0 {
-                self.read_one(range.start + length / samples * i, &mut [0])?;
+                look(range.start + length / samples * i)?;
             }
         }
         Ok(self.source.load(Relaxed) == 0)
@@ -282,25 +290,24 @@ impl Disk {
         }
     }
 
-    /// Read from each of these places on straight to where the bytes belong, and hand them to `turn` in parts. There are
-    /// at least so many `threads`, as long as they have something to do.
+    /// Read these ranges straight to where their bytes belong, and hand them to `turn` in parts. There are at least so
+    /// many `threads`, as long as they have something to do.
     pub fn read_into(
         &self,
-        mut wanted: Vec<(u64, &mut [u8])>,
+        mut wanted: Vec<(Range<u64>, &mut [u8])>,
         threads: usize,
         turn: impl Fn(&mut [u8]) + Sync,
     ) -> Result<()> {
         let window = self.window.lock().unwrap().take();
         loop {
             let (source, mut jobs) = (self.source.load(Relaxed), Vec::new());
-            for (at, out) in &mut wanted {
-                let range = *at..at.saturating_add(out.len() as u64);
-                self.check(&range)?;
-                if let Some(piece) = window.as_ref().and_then(|window| window.part(&range)) {
+            for (range, out) in &mut wanted {
+                self.check(range)?;
+                if let Some(piece) = window.as_ref().and_then(|window| window.part(range)) {
                     out.copy_from_slice(&piece);
                     turn(out);
                 } else {
-                    jobs.extend((*at..).step_by(LONGEST_TURN).zip(out.chunks_mut(LONGEST_TURN)));
+                    jobs.extend((range.start..).step_by(LONGEST_TURN).zip(out.chunks_mut(LONGEST_TURN)));
                 }
             }
             if self.do_reads(source, threads, jobs, &turn)? {
@@ -479,14 +486,21 @@ impl Bytes {
 
     /// The bytes of the file from `start` to `end`, or as many of them as are in memory, followed by the padding.
     pub fn padded(&self, start: u64, end: u64) -> &[u8] {
-        let Part { range, at } = &self.parts[self.parts.partition_point(|part| part.range.end <= start)];
-        let at = at + (start - range.start) as usize;
+        let (range, data) = self.part(start);
+        let at = (start - range.start) as usize;
+        &data[at..at + (range.end.min(end) - start) as usize + PADDING]
+    }
+
+    /// The part that has byte `at` of the file, as a range of it and as bytes, which are followed by the padding.
+    pub fn part(&self, at: u64) -> (Range<u64>, &[u8]) {
+        let part = &self.parts[self.parts.partition_point(|part| part.range.end <= at)];
         let data = match &self.memory {
             Memory::Own(data) => data.as_slice(),
             Memory::Map(data) => data,
             Memory::Shared(data) => (**data).as_ref(),
         };
-        &data[at..at + (range.end.min(end) - start) as usize + PADDING]
+        let size = (part.range.end - part.range.start) as usize + PADDING;
+        (part.range.clone(), &data[part.at..part.at + size])
     }
 
     /// Room for this many bytes is set aside.
@@ -546,14 +560,22 @@ impl Store {
     /// cache does not have it any more, reading it is faster than waiting for one page after the other.
     pub fn all(&self, span: &Range<u64>) -> Result<Option<&Bytes>> {
         let all = self.all.get();
-        let (Origin::File(file), Some(Memory::Map(_))) = (&self.disk.origin, all.map(|all| &all.memory)) else {
+        let (Origin::File(file), Some(Memory::Map(map))) = (&self.disk.origin, all.map(|all| &all.memory)) else {
             return Ok(all);
         };
-        let size = file.metadata().map(|now| now.len());
-        if size.ok() != Some(self.disk.size) {
+        // Reading a page that is not in the file any more would end the process.
+        let has_changed = || file.metadata().map(|now| now.len()).ok() != Some(self.disk.size);
+        if !self.disk.reading.is_checked && has_changed() {
             return Err(file_error!("its size has changed since it was opened"));
         }
-        Ok(if self.disk.is_near(span)? { all } else { None })
+        let look = |at: u64| {
+            let start = Instant::now();
+            black_box(map[(at - self.tiles.start) as usize]);
+            let (reads, bytes, time) = (1, 1, start.elapsed());
+            self.disk.remember(&Effort { reads, bytes, time });
+            Ok(())
+        };
+        Ok(if self.disk.is_near_in(span, look)? { all } else { None })
     }
 
     /// Pay for reading these ranges, which are merged already. When it is time to buy, this returns all tiles instead.
@@ -568,7 +590,9 @@ impl Store {
         let before = self.spent.fetch_add(costs, Relaxed);
         let first = if before == 0 { first } else { First::Buys };
         let (spent, price) = (before.saturating_add(costs), length(&self.tiles).saturating_add(gap));
-        let can_be_mapped = first != First::Rents && spent >= price / MAPPING && self.disk.can_map(&self.tiles);
+        // Only the pages that a request touches have a price, and one more read stands for the mapping itself.
+        let of_pages = (length(span) / MAPPING).saturating_add(gap).min(price / MAPPING);
+        let can_be_mapped = first != First::Rents && spent >= of_pages && self.disk.can_map(&self.tiles);
         let is_mapped = can_be_mapped && self.disk.is_near(span)?;
         let rents = first == First::Rents || first == First::RentsAll && bytes >= length(&self.tiles);
         if (spent < price || rents || self.keep == Keep::Mapped) && !is_mapped {
@@ -636,6 +660,9 @@ pub fn merge(mut ranges: Vec<Range<u64>>, gap: u64) -> Vec<Range<u64>> {
 /// Do all jobs on up to `threads` threads. The calling one is among them, and with fewer than two it is the only one.
 pub fn in_parallel<T: Send>(threads: usize, jobs: Vec<T>, work: impl Fn(T) -> Result<()> + Sync) -> Result<()> {
     let helpers = 1..threads.min(jobs.len());
+    if helpers.is_empty() {
+        return jobs.into_iter().try_for_each(work);
+    }
     let jobs = Mutex::new(jobs.into_iter());
     let next = || jobs.lock().unwrap().next();
     let run = || {
@@ -664,8 +691,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bolide-store-{}-{keep:?}-{gap}", std::process::id()));
         std::fs::write(&path, [7; 1000]).unwrap();
         let reading = Reading {
-            readers: None,
             gap: Some(gap),
+            ..Reading::default()
         };
         let store = Store::new(Disk::open(&path, reading).unwrap(), 100..900, keep);
         // As if it came through a network.

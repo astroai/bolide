@@ -38,6 +38,8 @@ const char *rl_error(void);
  *           decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage (0)
  * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 4 KB, 32 KB or 256 KB
  *           (-1)
+ * checked   1 if the caller asks the system before each request whether the file has changed. Otherwise rl_read asks for
+ *           the size of a mapped file itself (0)
  */
 typedef struct {
     int64_t hdu;
@@ -47,6 +49,7 @@ typedef struct {
     int32_t keep;
     int32_t readers;
     int64_t gap;
+    int32_t checked;
 } rl_options;
 
 /* Open an image. This reads the header and the table, and everything else is read when it is first needed. The files

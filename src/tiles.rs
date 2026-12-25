@@ -8,15 +8,12 @@ use bzip2::bufread::BzDecoder;
 use flate2::bufread::GzDecoder;
 
 use crate::disk::Bytes;
-use crate::kernels::{Work, prefetch, with_wide_vectors};
+use crate::kernels::{Work, with_wide_vectors};
 use crate::layout::{Coding, Layout, Tile};
 use crate::numbers::{Kind, Request, Type};
 use crate::plan::Segment;
 use crate::{Result, file_error, plio};
 
-/// The rows of a cutout that are on their way to the cache while one is read, unless they are longer than this.
-const ROWS_AHEAD: usize = 4;
-const LONG_ROW: u64 = 1 << 12;
 /// So many numbers of GZIP_2 are put together at once.
 const SHUFFLED_AT_ONCE: usize = 256;
 
@@ -69,14 +66,7 @@ pub fn read(
         .map(|&Segment { pixel, n, place, at }| (pixel, n, place, at * size..(at + n) * size));
     match place.coding {
         Coding::Plain(kind) => {
-            for (k, (segment, (pixel, _, i, at))) in segments.iter().zip(wanted).enumerate() {
-                // The rows of a cutout are far apart in memory, so the next ones are fetched early.
-                let later = segments
-                    .get(k + ROWS_AHEAD)
-                    .map(|later| plain_range(place, kind, later));
-                if let Some(later) = later.filter(|later| later.end - later.start <= LONG_ROW) {
-                    prefetch(bytes.get(later));
-                }
+            for (segment, (pixel, _, i, at)) in segments.iter().zip(wanted) {
                 let stored = bytes.get(plain_range(place, kind, segment));
                 writer.bytes(pixel, stored, kind, &mut outputs[i][at])?;
             }
