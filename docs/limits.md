@@ -21,8 +21,8 @@ under way. What it cannot is added: a core decodes and converts one after the ot
 the first range has arrived. `n` reads take `n` / (the best rate for that size, with any number in flight), but never
 less than one round trip.
 
-**Decode rates must be measured with the output in the cache.** The spike once included a copy to main memory in this
-rate. Its limit came out too slow, and an engine reached 1.2 times the limit.
+**Decode rates must be measured with the output in the cache.** The spike, a prototype that came before bolide, once
+included a copy to main memory in this rate. Its limit came out too slow, and an engine reached 1.2 times the limit.
 
 ## This machine
 
