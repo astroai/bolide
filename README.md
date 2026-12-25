@@ -48,8 +48,9 @@ inside = ((corners >= 0) & (corners <= np.array(image.shape) - 64)).all(axis=1)
 
 **JAX, NumPy and others.** The same with `bolide.open(path, framework="jax")` or `framework="numpy"`, and any module
 that has `from_dlpack` will do as well. Nothing is copied on the way. The arrays of JAX are on its CPU device, and
-`jax.device_put` sends them to a GPU. Corners can be lists, or tensors of any of these libraries, and
-`cutouts(..., out=tensor)` writes into a tensor of PyTorch or NumPy that is already there.
+`jax.device_put` sends them to a GPU. Pixels of 64 bits need `jax_enable_x64`, and raise an error without it, because
+JAX would change them. Corners can be lists, or tensors of any of these libraries, and `cutouts(..., out=tensor)`
+writes into a tensor of PyTorch or NumPy that is already there.
 
 **Whole images, cubes and other types.** `image.read()` returns everything, in the type that can hold all values, and
 `image.read(start, shape)` a box, with a number for every axis. `cutouts` returns all planes of a cube, and also takes a

@@ -63,7 +63,15 @@ def new(framework, dtype, shape):
 
 
 def finished(framework, tensor):
-    return framework.from_dlpack(tensor) if framework and isinstance(tensor, Numbers) else tensor
+    if framework is None or not isinstance(tensor, Numbers):
+        return tensor
+    made = framework.from_dlpack(tensor)
+    if getattr(made, "nbytes", tensor.size) != tensor.size:
+        raise TypeError(
+            f"{framework.__name__} made {type_name(made.dtype)} of {tensor.dtype}, which changes numbers. Ask for a "
+            'dtype of 32 bits, or let JAX have 64: jax.config.update("jax_enable_x64", True)'
+        )
+    return made
 
 
 class Numbers:

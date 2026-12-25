@@ -21,15 +21,19 @@ def pixels(top=0, left=0, height=HEIGHT, width=WIDTH):
     return [[100 * y + x for x in range(left, left + width)] for y in range(top, top + height)]
 
 
+def write(path, numbers, data):
+    """A FITS file with an image, whose header has these numbers."""
+    cards = ["SIMPLE  =                    T", *(f"{name:<8}= {value:>20}" for name, value in numbers.items()), "END"]
+    data.byteswap()
+    header = "".join(card.ljust(80) for card in cards).ljust(2880)
+    path.write_bytes(header.encode() + data.tobytes().ljust(2880 * 3, b"\0"))
+
+
 @pytest.fixture
 def path(tmp_path):
     """An image of int16 in which every pixel says where it is."""
     numbers = {"BITPIX": 16, "NAXIS": 2, "NAXIS1": WIDTH, "NAXIS2": HEIGHT}
-    cards = ["SIMPLE  =                    T", *(f"{name:<8}= {value:>20}" for name, value in numbers.items()), "END"]
-    data = array.array("h", sum(pixels(), []))
-    data.byteswap()
-    header = "".join(card.ljust(80) for card in cards).ljust(2880)
-    (tmp_path / "image.fits").write_bytes(header.encode() + data.tobytes().ljust(2880 * 3, b"\0"))
+    write(tmp_path / "image.fits", numbers, array.array("h", sum(pixels(), [])))
     return tmp_path / "image.fits"
 
 
@@ -110,6 +114,21 @@ def test_memory_is_given_back(library):
         for _ in range(10):
             use(way)
     assert most() < before + 3 * size
+
+
+def test_jax_does_not_change_pixels(tmp_path):
+    """Unless it is told to have 64 bits, it makes int32 of int64, and 161443 of 4295128739."""
+    jax, numbers = pytest.importorskip("jax"), [4295128739, -5]
+    write(tmp_path / "image.fits", {"BITPIX": 64, "NAXIS": 1, "NAXIS1": 2}, array.array("q", numbers))
+    image = bolide.open(tmp_path / "image.fits", framework="jax")
+    with pytest.raises(TypeError, match="made int32 of int64"):
+        image.read()
+    assert image.read(dtype="float32").tolist() == [4295128576, -5]
+    jax.config.update("jax_enable_x64", True)
+    try:
+        assert image.read().tolist() == numbers
+    finally:
+        jax.config.update("jax_enable_x64", False)
 
 
 def test_corners_can_have_any_form(library, path):
