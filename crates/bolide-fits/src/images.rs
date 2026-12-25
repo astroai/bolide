@@ -168,7 +168,11 @@ pub fn read_if_there(name: &str, hdu: Option<Which>, is_raw: bool) -> Option<Arr
 pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
     let threads = pool::available();
     // With fewer files than threads, all threads read one file after the other.
-    let (files, of_each) = if names.len() < threads { (1, threads) } else { (threads, 1) };
+    let (files, of_each) = if names.len() < threads {
+        (1, threads)
+    } else {
+        (threads, 1)
+    };
     let mut arrays: Vec<Option<Array>> = names.iter().map(|_| None).collect();
     pool::run_each(names.iter().zip(&mut arrays).collect(), files, |(name, array)| {
         let image = Fits::open_image_of(name, &Which::Number(hdu));

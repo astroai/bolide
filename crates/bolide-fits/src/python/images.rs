@@ -8,8 +8,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyString, PyType};
 use pyo3::wrap_pyfunction;
 
-use super::headers::Headers;
 use super::away;
+use super::headers::Headers;
 use crate::images::{self, Cutouts};
 use crate::{Fits, Held, Which};
 

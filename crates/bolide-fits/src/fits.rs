@@ -21,7 +21,7 @@ use bolide_compat::header::Header;
 use bolide_compat::structure::{self, ASCII_TBL, Column, IMAGE_HDU};
 use bolide_compat::{cards, names as compat_names, open, packed, status};
 
-use crate::about::Columns;
+use crate::about::{self, Columns};
 use crate::names;
 use crate::skim::Skim;
 
@@ -163,9 +163,12 @@ impl Fits {
         errors::clear();
         let failed = |fail| error(format_args!("Could not open FITS file: {name}"), fail);
         let mut fits = if parts.has_section {
-            // The file with nothing but this section, in memory.
+            // The file with nothing but this section, in memory. CFITSIO reads some names, such as `stdin.fits`, from
+            // somewhere else, but none that has a folder.
+            let folder = if parts.path.starts_with(['/', '~']) { "" } else { "./" };
+            let in_folder = format!("{folder}{}{}", parts.path, parts.rest);
             let text = name;
-            let name = compat_names::Existing::parse(name.as_bytes()).map_err(failed)?;
+            let name = compat_names::Existing::parse(in_folder.as_bytes()).map_err(failed)?;
             let cut = || {
                 let mut file = open::begin(&name, open::find(&name, false)?, false)?;
                 if let Some(extension) = &name.extension {
@@ -192,10 +195,7 @@ impl Fits {
         } else {
             Fits::open_file(parts.path, name)?
         };
-        // CFITSIO reads the first header at once, so a file that is none does not open.
-        fits.load(0)
-            .map_err(failed)?
-            .ok_or_else(|| failed(Fail(status::END_OF_FILE)))?;
+        fits.check(name)?;
         if !parts.rest.is_empty() && !parts.has_section {
             let name = compat_names::Existing::parse(name.as_bytes()).map_err(failed)?;
             if let Some(extension) = name.extension {
@@ -299,6 +299,13 @@ impl Fits {
         }
     }
 
+    /// CFITSIO reads the first header at once, so a file that is none does not open.
+    fn check(&self, name: &str) -> Result<()> {
+        let header = self.load(0).and_then(|header| header.ok_or(Fail(status::END_OF_FILE)));
+        header.map_err(|fail| error(format_args!("Could not open FITS file: {name}"), fail))?;
+        Ok(())
+    }
+
     /// The same file as it is now, with nothing known about it.
     fn again(&self) -> Result<Fits> {
         let known = Arc::default();
@@ -307,7 +314,10 @@ impl Fits {
         };
         let (first, keep) = (self.first, self.keep);
         let file = Arc::new(file.again()?);
-        let fits = Fits::new(file.clone(), &file.path().display().to_string())?;
+        let name = file.path().display().to_string();
+        let fits = Fits::new(file, &name)?;
+        errors::clear();
+        fits.check(&name)?;
         Ok(Fits { first, keep, ..fits })
     }
 
@@ -451,8 +461,22 @@ impl Fits {
         let Ok(hdu) = self.hdu(number, "") else {
             return Error::File("Could not move to HDU".into());
         };
-        if !hdu.is_image() || hdu.axes.len() > bolide::layout::MOST_AXES {
+        if !hdu.is_image() {
             return Error::File("Could not read image parameters".into());
+        }
+        if hdu.axes.len() > bolide::layout::MOST_AXES {
+            return Error::File(format!(
+                "torchfits supports FITS images with at most {} axes; got NAXIS={}",
+                bolide::layout::MOST_AXES,
+                hdu.axes.len()
+            ));
+        }
+        if about::kind(&hdu) == "RANDOM_GROUPS" {
+            return Error::File(
+                "Random Groups FITS images (GROUPS=T) are not a single image: read them with torchfits.read(path, \
+                 hdu=0), which returns torchfits.hdu.RandomGroups"
+                    .into(),
+            );
         }
         let cells = if hdu.kind == Kind::Image {
             hdu.heap

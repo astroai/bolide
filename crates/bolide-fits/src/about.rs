@@ -2,15 +2,13 @@
 
 use std::collections::HashSet;
 
+use bolide::layout::MOST_AXES;
 use bolide_base::{Error, Result};
 use bolide_compat::cards::Card;
 use bolide_compat::{cards as raw, status};
 
 use crate::cards::{self, Entry, Raw};
 use crate::fits::{Fits, Hdu, Kind};
-
-/// The most axes that an image can have here.
-const MOST_AXES: usize = 9;
 
 /// The type of an HDU, as torchfits calls it.
 pub fn kind(hdu: &Hdu) -> &'static str {

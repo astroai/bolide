@@ -139,7 +139,12 @@ mod tests {
         assert_eq!(image(&header(&[])), Some(3 * BLOCK as u64));
         assert_eq!(image(&header(&["COMMENT"; 40])), Some(4 * BLOCK as u64));
         assert_eq!(image(&header(&["COMMENT"; 40])[..BLOCK]), None);
-        for more in ["GCOUNT  =                    2", "PCOUNT  =                    8", "END  X", "A\n"] {
+        for more in [
+            "GCOUNT  =                    2",
+            "PCOUNT  =                    8",
+            "END  X",
+            "A\n",
+        ] {
             assert_eq!(image(&header(&[more])), None, "{more}");
         }
         for (from, to) in [

@@ -381,7 +381,8 @@ pub(super) fn table_info<'py>(py: Python<'py>, hdu: &Hdu) -> PyResult<Bound<'py,
         && about::is_packed(hdu)
     {
         let (number, name) = (at + 1, &columns.names[at]);
-        let text = format!("corrupt tile-compressed table: no ZFORM{number} card (the format of column {number}, {name:?})");
+        let text =
+            format!("corrupt tile-compressed table: no ZFORM{number} card (the format of column {number}, {name:?})");
         return Err(PyValueError::new_err(text));
     }
     let out = PyDict::new(py);
@@ -397,7 +398,12 @@ fn read_table_info<'py>(py: Python<'py>, filename: &str, hdu_num: i64) -> PyResu
     table_info(py, &*hdu_of(py, filename, hdu_num, "read_table_info")?)
 }
 
-pub(super) fn keywords<'py>(py: Python<'py>, hdu: &Hdu, keys: &[String], missing_ok: bool) -> PyResult<Bound<'py, PyDict>> {
+pub(super) fn keywords<'py>(
+    py: Python<'py>,
+    hdu: &Hdu,
+    keys: &[String],
+    missing_ok: bool,
+) -> PyResult<Bound<'py, PyDict>> {
     let text = cards::text(hdu.header.cards());
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let out = PyDict::new(py);

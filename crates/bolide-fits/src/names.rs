@@ -20,10 +20,13 @@ pub struct Name<'a> {
 /// Whether a name is nothing but the path of a file: no URL, no prefix, no extension and no section. It says no for some
 /// that are, and then somebody has to look closer.
 pub fn is_plain(name: &str) -> bool {
+    // Only the first part of a path can be a scheme.
+    let first = name.split('/').next().unwrap_or_default();
     !name.is_empty()
         && !name.starts_with([' ', '!', '-', '|', '~'])
         && !name.ends_with([' ', '|'])
-        && !name.contains([':', '[', '('])
+        && !first.contains(':')
+        && !name.contains(['[', '('])
         && !name.ends_with(".imh")
 }
 
@@ -254,6 +257,26 @@ mod tests {
                 }),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn plain_names_are_paths() {
+        for name in ["f.fits", "/a/f.fits", "a b/f.fits", "d/http://f.fits", "../f"] {
+            assert!(is_plain(name), "{name}");
+            assert_eq!(parse(name).map(|parts| parts.path), Ok(name));
+        }
+        for name in [
+            "",
+            "http://f.fits",
+            "vos:f.fits",
+            "f.fits[1]",
+            "!f.fits",
+            "~/f.fits",
+            "f.fits ",
+            "|f",
+        ] {
+            assert!(!is_plain(name), "{name}");
         }
     }
 

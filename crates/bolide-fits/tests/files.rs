@@ -134,7 +134,13 @@ fn images_by_number_and_by_name() {
     assert_eq!(read(Some(Which::Number(1))), Some(0));
     assert_eq!(read(Some(name("two"))), Some(100));
     assert_eq!(read(None), Some(0));
-    for missing in [Which::Number(4), Which::Number(9), Which::Number(-1), name("ROWS"), name("")] {
+    for missing in [
+        Which::Number(4),
+        Which::Number(9),
+        Which::Number(-1),
+        name("ROWS"),
+        name(""),
+    ] {
         assert_eq!(read(Some(missing)), None);
     }
     let error = Fits::open_image_of(temporary.name(), &Which::Number(4)).err().unwrap();
@@ -170,7 +176,10 @@ fn windows_and_cutouts() {
     assert_eq!(array.numbers::<i16>(), [0, 1, 4, 5, 6, 7, 10, 11]);
     assert!(cutouts.type_for(bolide_base::DType::Float32).is_some());
     assert!(cutouts.type_for(bolide_base::DType::Int32).is_none());
-    assert_eq!(Cutouts::new(image.clone(), &[], 2, 2).unwrap().read(1).unwrap().shape(), [0, 2, 2]);
+    assert_eq!(
+        Cutouts::new(image.clone(), &[], 2, 2).unwrap().read(1).unwrap().shape(),
+        [0, 2, 2]
+    );
     for (corners, width, height) in [
         ([3, 0], 2, 2),
         ([0, 2], 2, 2),
@@ -206,9 +215,19 @@ fn an_open_file_shows_what_others_write_to_it() {
     assert_eq!(first(2), 7);
 
     // Another file with the same name is not the one that is open.
-    let new = Temporary::new("held-new", &image("X", 0));
+    let new = Temporary::new("held-new", &file()[..BLOCK * 3]);
     std::fs::rename(&new.0, &temporary.0).unwrap();
     assert_eq!(first(2), 7);
+
+    // The file that is open has no name any more, so this opens the other one, and cuts it.
+    let held = Held::new(Fits::open(temporary.name()).unwrap(), temporary.name());
+    std::fs::File::options()
+        .write(true)
+        .open(&temporary.0)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    assert!(held.now().is_err());
     held.close();
     assert!(held.is_closed() && held.now().unwrap().is_none());
 }
@@ -223,7 +242,10 @@ fn ask(fits: &Fits) {
             let text = cards::whole_text(hdu.header.cards());
             let _ = (about::kind(&hdu), about::rows(&hdu, ""), about::image(&hdu).is_ok());
             let _ = (about::columns(&hdu, "").is_ok(), about::scale(&hdu).changes);
-            assert_eq!(cards::read(&text).map(|card| card.entry().key.len()).max().is_some(), true);
+            assert_eq!(
+                cards::read(&text).map(|card| card.entry().key.len()).max().is_some(),
+                true
+            );
         }
         if let Ok(image) = fits.image(number) {
             let _ = images::read_window(&image, [0, 0, 3, 3]);
