@@ -64,11 +64,11 @@ pub struct Reader<'a> {
 }
 
 /// Rows of the file that lie side by side.
-struct Run {
-    first: usize,
-    count: usize,
+pub(super) struct Run {
+    pub first: usize,
+    pub count: usize,
     /// The place of the first one among those that were asked for.
-    at: usize,
+    pub at: usize,
 }
 
 impl Choice<'_> {
@@ -98,7 +98,7 @@ impl Choice<'_> {
         }
     }
 
-    fn runs(&self, part: Range<usize>) -> impl Iterator<Item = Run> {
+    pub(super) fn runs(&self, part: Range<usize>) -> impl Iterator<Item = Run> {
         let mut at = part.start;
         std::iter::from_fn(move || {
             if at >= part.end {
@@ -280,7 +280,11 @@ impl<'a> Near<'a> {
 }
 
 /// Let `work` have these bytes of a file.
-fn with_bytes<T>(source: &dyn Source, range: Range<u64>, work: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+pub(super) fn with_bytes<T>(
+    source: &dyn Source,
+    range: Range<u64>,
+    work: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
     if let Some(bytes) = source.view(range.clone()) {
         return work(bytes);
     }
@@ -329,9 +333,12 @@ impl Work for Gather<'_, '_> {
 
 impl Reader<'_> {
     /// The values of some columns in some rows, in the order in which both are given.
-    pub fn read(&self, choice: Choice<'_>, columns: &[usize]) -> Result<Vec<Values>> {
-        let columns: Vec<_> = columns.iter().map(|&index| &self.table.columns[index]).collect();
+    pub fn read(&self, choice: Choice<'_>, indexes: &[usize]) -> Result<Vec<Values>> {
+        let columns: Vec<_> = indexes.iter().map(|&index| &self.table.columns[index]).collect();
         columns.iter().try_for_each(|column| column.check())?;
+        if let Some(packed) = &self.table.packed {
+            return self.unpack(packed, choice, indexes);
+        }
         let n = choice.len();
         let room = |column: &&Column| {
             if column.is_ragged() {
@@ -512,10 +519,10 @@ impl Stretch {
     }
 }
 
-struct Convert<'a> {
-    how: &'a How,
-    cells: Cells<'a>,
-    out: &'a mut [u8],
+pub(super) struct Convert<'a> {
+    pub how: &'a How,
+    pub cells: Cells<'a>,
+    pub out: &'a mut [u8],
 }
 
 impl Work for Convert<'_> {

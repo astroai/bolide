@@ -24,7 +24,7 @@ use bolide_compat::{cards, names as compat_names, open, packed, status};
 use crate::about::{self, Columns};
 use crate::names;
 use crate::skim::Skim;
-use crate::tables::{Reader, Table};
+use crate::tables::{self, Reader, Table};
 
 /// Headers have whole blocks, and so do data.
 pub const BLOCK: u64 = 2880;
@@ -432,7 +432,12 @@ impl Fits {
             return Ok(table);
         }
         let hdu = self.hdu(number, "read_table")?;
-        let table = Arc::new(Table::new(&hdu, self.source.size())?);
+        let size = self.source.size();
+        let table = Arc::new(if about::is_packed(&hdu) {
+            Table::unpacked(&hdu, Arc::new(hdu.unpacked()?), size)?
+        } else {
+            Table::new(&hdu, size)?
+        });
         self.known.tables.lock().insert(hdu.index, table.clone());
         Ok(table)
     }
@@ -561,35 +566,7 @@ impl Fits {
             found: Vec::new(),
             more: &mut more,
         };
-        let hdu = structure::read(cards, index, start as i64)?;
-        let layout = hdu.layout;
-        let is_compressed = layout.compressimg != 0;
-        let mut hdu = Hdu {
-            index,
-            start,
-            kind: match layout.hdutype {
-                _ if is_compressed => Kind::CompressedImage,
-                IMAGE_HDU => Kind::Image,
-                ASCII_TBL => Kind::AsciiTable,
-                _ => Kind::BinaryTable,
-            },
-            data: layout.datastart as u64..hdu.next as u64,
-            header: hdu.header,
-            bitpix: if is_compressed { layout.zbitpix } else { hdu.bitpix },
-            axes: hdu.axes,
-            rows: layout.numrows,
-            row: layout.rowlength,
-            heap: layout.heapstart,
-            heap_size: layout.heapsize,
-            columns: hdu.columns,
-            scale: layout.cn_bscale,
-            zero: layout.cn_bzero,
-            names: OnceLock::new(),
-        };
-        if is_compressed {
-            hdu.axes = layout.znaxis[..layout.zndim as usize].to_vec();
-        }
-        Ok(hdu)
+        understand(cards, index, start)
     }
 
     /// How many HDUs the file has.
@@ -713,6 +690,39 @@ impl Fits {
     }
 }
 
+/// What the cards of a header say about the HDU that begins at `start`.
+fn understand(cards: structure::Cards<'_>, index: usize, start: u64) -> Done<Hdu> {
+    let hdu = structure::read(cards, index, start as i64)?;
+    let layout = hdu.layout;
+    let is_compressed = layout.compressimg != 0;
+    let mut hdu = Hdu {
+        index,
+        start,
+        kind: match layout.hdutype {
+            _ if is_compressed => Kind::CompressedImage,
+            IMAGE_HDU => Kind::Image,
+            ASCII_TBL => Kind::AsciiTable,
+            _ => Kind::BinaryTable,
+        },
+        data: layout.datastart as u64..hdu.next as u64,
+        header: hdu.header,
+        bitpix: if is_compressed { layout.zbitpix } else { hdu.bitpix },
+        axes: hdu.axes,
+        rows: layout.numrows,
+        row: layout.rowlength,
+        heap: layout.heapstart,
+        heap_size: layout.heapsize,
+        columns: hdu.columns,
+        scale: layout.cn_bscale,
+        zero: layout.cn_bzero,
+        names: OnceLock::new(),
+    };
+    if is_compressed {
+        hdu.axes = layout.znaxis[..layout.zndim as usize].to_vec();
+    }
+    Ok(hdu)
+}
+
 /// A file that somebody keeps open, whatever its name leads to later.
 pub struct Held {
     name: String,
@@ -809,6 +819,23 @@ impl Hdu {
 
     pub fn integer(&self, name: &[u8]) -> Option<i64> {
         cards::integer(&self.value(name)?).ok()
+    }
+
+    /// What the header of a compressed table would say if it were not compressed.
+    pub fn unpacked(&self) -> Result<Hdu> {
+        let mut found = tables::packed::plain_cards(self.header.cards())?;
+        let mut end = [b' '; CARD as usize];
+        end[..3].copy_from_slice(b"END");
+        found.push(end);
+        let more = &mut |_: &mut Vec<Card>| Err(Fail(status::END_OF_FILE));
+        let hdu = understand(structure::Cards { found, more }, self.index, self.start);
+        errors::clear();
+        hdu.map_err(|Fail(code)| {
+            let what = status::text(code);
+            Error::Argument(format!(
+                "corrupt tile-compressed table: its columns make no table ({what})"
+            ))
+        })
     }
 
     fn is_named(&self, name: &[u8]) -> bool {

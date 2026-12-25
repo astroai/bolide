@@ -11,7 +11,7 @@ use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
 
 use super::arrow::Encoding;
 use super::layout::{Column, Element, Missing, Table, range};
-use super::read::{Choice, Job, Near, Reader};
+use super::read::{Choice, Job, Near, Reader, Values};
 use super::text;
 
 /// Rows in memory that a thread takes at once.
@@ -77,8 +77,8 @@ const YES: u8 = 2;
 pub struct Plan {
     root: Node,
     columns: Vec<Tested>,
-    /// How the values of these columns are read.
-    jobs: Vec<Job>,
+    /// The same by their numbers in the table.
+    indexes: Vec<usize>,
     terms: Terms,
 }
 
@@ -189,16 +189,17 @@ pub struct InMemory<'a> {
 
 impl Plan {
     pub fn new(table: &Table, test: &Test, terms: Terms) -> Result<Plan> {
-        let mut jobs = Vec::new();
+        let mut indexes = Vec::new();
         let tested = |name: &str| {
-            let column = &table.columns[table.index(name)?];
+            let index = table.index(name)?;
+            let column = &table.columns[index];
             column.check()?;
             check_shape(column)?;
             let missing = match column.missing() {
                 Some(Missing::Integer(number)) if terms.sees_missing => Some(number),
                 _ => None,
             };
-            jobs.push(Job::new(column));
+            indexes.push(index);
             Ok(Tested {
                 name: column.name.clone(),
                 width: column.repeat,
@@ -208,7 +209,7 @@ impl Plan {
             })
         };
         let plan = Plan::of(test, terms, tested)?;
-        Ok(Plan { jobs, ..plan })
+        Ok(Plan { indexes, ..plan })
     }
 
     fn of(test: &Test, terms: Terms, tested: impl FnMut(&str) -> Result<Tested>) -> Result<Plan> {
@@ -216,7 +217,7 @@ impl Plan {
         let mut plan = Plan {
             root: Node::Check(0, Check::Always(true)),
             columns: names.iter().copied().map(tested).collect::<Result<_>>()?,
-            jobs: Vec::new(),
+            indexes: Vec::new(),
             terms,
         };
         plan.root = plan.node(test, &names)?;
@@ -436,7 +437,20 @@ fn logical(name: &str, literal: &Literal) -> Result<bool> {
 impl Reader<'_> {
     /// The rows of `choice` for which the answer is yes, in their order.
     pub fn matches(&self, choice: Choice<'_>, plan: &Plan) -> Result<Vec<usize>> {
-        let near = Near::new(*self, choice, &plan.jobs)?;
+        if self.table.packed.is_some() {
+            let values = self.read(choice, &plan.indexes)?;
+            let cells: Vec<_> = values
+                .iter()
+                .filter_map(|values| match values {
+                    Values::Same(array) => Some((array.bytes(), array.bytes().len() / choice.len().max(1))),
+                    Values::Ragged { .. } => None,
+                })
+                .collect();
+            return plan.select(choice, ROWS, self.threads, |rows, out| copy(&cells, rows, out));
+        }
+        let jobs = plan.indexes.iter().map(|&index| Job::new(&self.table.columns[index]));
+        let jobs: Vec<_> = jobs.collect();
+        let near = Near::new(*self, choice, &jobs)?;
         let gather = |rows, out: &mut [&mut [u8]]| {
             near.gather(rows, out).map_err(|(index, error)| match index {
                 Some(index) => error.at(format_args!("Failed to read column {}", plan.columns[index].name)),
@@ -469,11 +483,16 @@ pub fn matches(columns: &[InMemory<'_>], rows: usize, test: &Test, terms: Terms,
     };
     let plan = Plan::of(test, terms, tested)?;
     plan.select(Choice::Span(0, rows), ROWS, threads, |rows, out| {
-        for (out, (bytes, size)) in out.iter_mut().zip(&cells) {
-            out.copy_from_slice(&bytes[rows.start * size..rows.end * size]);
-        }
-        Ok(())
+        copy(&cells, rows, out)
     })
+}
+
+/// Fill `out` with some rows of columns in memory, of which there are the bytes and the size of a cell.
+fn copy(cells: &[(&[u8], usize)], rows: Range<usize>, out: &mut [&mut [u8]]) -> Result<()> {
+    for (out, (bytes, size)) in out.iter_mut().zip(cells) {
+        out.copy_from_slice(&bytes[rows.start * size..rows.end * size]);
+    }
+    Ok(())
 }
 
 impl Plan {

@@ -1,6 +1,7 @@
 //! Where the values of a table are, and how the bytes in the file become values.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use bolide_base::{DType, Error, Result};
 use bolide_compat::cards::{self, Card};
@@ -10,6 +11,7 @@ use bolide_compat::formats::{
 };
 use bolide_compat::{formats, structure};
 
+use super::packed::Packed;
 use crate::about;
 use crate::fits::{Hdu, Kind};
 
@@ -24,6 +26,8 @@ pub struct Table {
     /// Whether the rows are text.
     pub is_text: bool,
     pub columns: Vec<Column>,
+    /// How the file has it, if it is compressed. Then there are no rows and no heap in the file.
+    pub packed: Option<Packed>,
 }
 
 #[derive(Clone, Debug)]
@@ -251,33 +255,14 @@ impl Table {
                 heap: nothing,
                 is_text: false,
                 columns: Vec::new(),
+                packed: None,
             });
         }
         let is_text = hdu.kind == Kind::AsciiTable;
-        let names = &about::columns(hdu, "read_table")?.names;
         let count = |n: i64, what: &str| usize::try_from(n).map_err(|_| wrong(format_args!(": {what} {n}")));
         let (rows, row) = (count(hdu.rows, "NAXIS2")?, count(hdu.row, "NAXIS1")?);
-        let cards = cards_of(hdu);
-        let mut columns = Vec::with_capacity(names.len());
-        let mut end = 0;
-        for (index, ((name, stored), cards)) in names.iter().zip(&hdu.columns).zip(&cards).enumerate() {
-            let mut column = if is_text {
-                text_column(name, stored)?
-            } else {
-                binary_column(name, stored, end)?
-            };
-            find_meaning(&mut column, cards);
-            let of_scale = [("TSCAL", cards.scale), ("TZERO", cards.zero)];
-            column.trouble = of_scale.iter().find_map(|(key, card)| {
-                let text = no_number(*card)?;
-                Some(format!(
-                    "{key}{} = '{text}' is not a number (column '{name}')",
-                    index + 1
-                ))
-            });
-            end = end.max(column.cell.end);
-            columns.push(column);
-        }
+        let columns = columns_of(hdu)?;
+        let end = columns.iter().map(|column| column.cell.end).max().unwrap_or(0);
         if end > row {
             return Err(wrong(format_args!(
                 ": aggregate column storage {end} exceeds NAXIS1 {row}"
@@ -307,6 +292,27 @@ impl Table {
             heap,
             is_text,
             columns,
+            packed: None,
+        })
+    }
+
+    /// The table that an HDU holds in compressed tiles. `plain` describes it.
+    pub fn unpacked(hdu: &Hdu, plain: Arc<Hdu>, size: u64) -> Result<Table> {
+        let packed = Packed::new(hdu, plain.clone(), size)?;
+        let nothing = hdu.data.start..hdu.data.start;
+        let table = Table {
+            rows: usize::try_from(plain.rows).map_err(|_| wrong(": NAXIS2"))?,
+            row: usize::try_from(plain.row).map_err(|_| wrong(": NAXIS1"))?,
+            data: nothing.clone(),
+            heap: nothing,
+            is_text: false,
+            columns: columns_of(&plain)?,
+            packed: None,
+        };
+        packed.check(&table)?;
+        Ok(Table {
+            packed: Some(packed),
+            ..table
         })
     }
 
@@ -340,6 +346,33 @@ impl Table {
     pub fn memory(&self) -> usize {
         size_of::<Table>() + self.columns.len() * (size_of::<Column>() + 32)
     }
+}
+
+fn columns_of(hdu: &Hdu) -> Result<Vec<Column>> {
+    let is_text = hdu.kind == Kind::AsciiTable;
+    let names = &about::columns(hdu, "read_table")?.names;
+    let cards = cards_of(hdu);
+    let mut columns = Vec::with_capacity(names.len());
+    let mut end = 0;
+    for (index, ((name, stored), cards)) in names.iter().zip(&hdu.columns).zip(&cards).enumerate() {
+        let mut column = if is_text {
+            text_column(name, stored)?
+        } else {
+            binary_column(name, stored, end)?
+        };
+        find_meaning(&mut column, cards);
+        let of_scale = [("TSCAL", cards.scale), ("TZERO", cards.zero)];
+        column.trouble = of_scale.iter().find_map(|(key, card)| {
+            let text = no_number(*card)?;
+            Some(format!(
+                "{key}{} = '{text}' is not a number (column '{name}')",
+                index + 1
+            ))
+        });
+        end = end.max(column.cell.end);
+        columns.push(column);
+    }
+    Ok(columns)
 }
 
 fn binary_column(name: &str, stored: &structure::Column, start: usize) -> Result<Column> {

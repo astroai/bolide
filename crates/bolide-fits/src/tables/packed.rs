@@ -1,0 +1,729 @@
+//! Tables that are compressed in tiles of rows (section 10.3 of the FITS standard), as `fpack` writes them.
+//!
+//! Each row of the table in the file holds one tile: for every column the place of a block in the heap. The block has the
+//! bytes that the column has in all rows of the tile, one row after the other, compressed with the codec in ZCTYPn. Where
+//! a column has arrays of variable length, each of them is compressed on its own. Then the block has what the rows say
+//! about the arrays before they were compressed, and after that a length and a place for each compressed array.
+//!
+//! CFITSIO writes more than it reads: it says GZIP_2 for columns whose bytes it does not shuffle, such as complex numbers.
+//! Here they are read as what they are.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use bolide::blocks;
+use bolide::kernels::{Work, with_wide_vectors};
+use bolide_base::lock::Lock;
+use bolide_base::{Array, DType, Error, Result, pool};
+use bolide_compat::cards::{self, Card};
+use bolide_compat::header::name;
+
+use super::cells::{Cells, How};
+use super::layout::{Column, Element, Form, Table};
+use super::read::{Choice, Convert, Reader, Values, with_bytes};
+use crate::about::number_in_name;
+use crate::fits::Hdu;
+
+/// Blocks that wait for whoever wants the other rows of their tiles take no more bytes than this.
+const MOST_KEPT: usize = 256 << 20;
+/// Compressed arrays are read and unpacked in pieces of about this size.
+const PIECE: usize = 256 << 10;
+/// It takes about as long to read so many bytes as to begin another read.
+const GAP: usize = 4 << 10;
+
+/// How a table is compressed.
+pub struct Packed {
+    /// The header of the table as it was.
+    pub plain: Arc<Hdu>,
+    /// The rows of a tile. The last one can have fewer.
+    rows: usize,
+    /// Bytes of a row of the file, and where the first one begins.
+    row: usize,
+    data: u64,
+    heap: Range<u64>,
+    /// Whether the file ends before the heap does.
+    is_cut: bool,
+    /// Bytes that the file has for this table at most.
+    stored: u64,
+    columns: Vec<Stored>,
+    recent: Lock<Recent>,
+}
+
+/// How a column is compressed.
+#[derive(Clone, Debug)]
+struct Stored {
+    codec: Codec,
+    /// Where a row of the file says where the block is.
+    place: Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Codec {
+    Gzip,
+    /// The same, after the first bytes of all numbers, then the second ones, and so on.
+    ShuffledGzip,
+    Rice,
+}
+
+/// Blocks of which somebody has had a part of the rows, with those at the end that were used last.
+#[derive(Default)]
+struct Recent {
+    blocks: Vec<(Key, Arc<Array>)>,
+    size: usize,
+}
+
+/// A tile and a column.
+type Key = (usize, usize);
+
+/// Rows of one tile that somebody wants, by their places among all that are wanted.
+#[derive(Clone)]
+struct Part {
+    tile: usize,
+    at: Range<usize>,
+}
+
+fn corrupt(what: impl std::fmt::Display) -> Error {
+    Error::Argument(format!("corrupt tile-compressed table: {what}"))
+}
+
+fn renamed(card: &Card, name: &[u8]) -> Card {
+    let mut card = *card;
+    card[..8].fill(b' ');
+    card[..name.len()].copy_from_slice(name);
+    card
+}
+
+/// The header that `funpack` gives the table back.
+pub fn plain_cards(cards: &[Card]) -> Result<Vec<Card>> {
+    let find = |wanted: &[u8]| cards.iter().find(|card| name(card) == wanted);
+    let integer = |card: Option<&Card>| {
+        let (value, _) = cards::parse(cards::text(card?)).ok()?;
+        cards::integer(&value).ok()
+    };
+    let needed = |wanted: &str| {
+        let without = || Error::Argument(format!("tile-compressed table without {wanted}"));
+        find(wanted.as_bytes()).ok_or_else(without)
+    };
+    let sizes = [("NAXIS1", needed("ZNAXIS1")?), ("NAXIS2", needed("ZNAXIS2")?)];
+    let fields = integer(find(b"TFIELDS")).unwrap_or(0).clamp(0, 999) as usize;
+    let mut forms = vec![None; fields];
+    for card in cards.iter().filter(|card| card.starts_with(b"ZFORM")) {
+        if let Some(form) = number_in_name(card).and_then(|number| forms.get_mut(number - 1)) {
+            form.get_or_insert(card);
+        }
+    }
+    let of_column = |card: &Card| number_in_name(card).filter(|&number| number <= fields);
+    // A heap that begins among the rows is that of the compressed table.
+    let bytes = sizes.map(|(_, card)| integer(Some(card)).unwrap_or(0));
+    let heap = integer(find(b"THEAP"));
+    let is_ours = heap.is_none_or(|heap| heap >= bytes[0].saturating_mul(bytes[1]));
+
+    let mut out = Vec::with_capacity(cards.len());
+    for card in cards {
+        let name = name(card);
+        let form = card.starts_with(b"TFORM").then(|| of_column(card)).flatten();
+        out.push(match name {
+            b"ZTABLE" | b"ZTILELEN" | b"ZNAXIS1" | b"ZNAXIS2" | b"ZPCOUNT" | b"CHECKSUM" | b"DATASUM" => continue,
+            b"THEAP" if !is_ours => continue,
+            b"NAXIS1" => renamed(sizes[0].1, name),
+            b"NAXIS2" => renamed(sizes[1].1, name),
+            b"PCOUNT" => renamed(find(b"ZPCOUNT").unwrap_or(card), name),
+            b"ZHECKSUM" => renamed(card, b"CHECKSUM"),
+            b"ZDATASUM" => renamed(card, b"DATASUM"),
+            _ if card.starts_with(b"ZFORM") || card.starts_with(b"ZCTYP") => match of_column(card) {
+                Some(_) => continue,
+                None => *card,
+            },
+            _ => match form {
+                Some(number) => {
+                    let without = || Error::Argument(format!("tile-compressed table without ZFORM{number}"));
+                    renamed(forms[number - 1].ok_or_else(without)?, name)
+                }
+                None => *card,
+            },
+        });
+    }
+    Ok(out)
+}
+
+impl Packed {
+    /// Understand how the table `hdu` holds the one that `plain` describes. The file has `size` bytes.
+    pub fn new(hdu: &Hdu, plain: Arc<Hdu>, size: u64) -> Result<Packed> {
+        let integer = |name: &str| {
+            let missing = || corrupt(format_args!("missing or invalid {name} keyword"));
+            hdu.integer(name.as_bytes()).ok_or_else(missing)
+        };
+        let count = |number: i64, what: &str| usize::try_from(number).map_err(|_| corrupt(what));
+        let what = "negative ZNAXIS1/ZNAXIS2";
+        let rows = count(plain.rows, what)?;
+        count(plain.row, what)?;
+        let tile = count(integer("ZTILELEN")?, "ZTILELEN must be positive")?;
+        if tile < 1 && rows > 0 {
+            return Err(corrupt("ZTILELEN must be positive"));
+        }
+        let what = "compressed heap outside the data unit (THEAP/PCOUNT)";
+        let more = count(hdu.integer(b"PCOUNT").unwrap_or(0), what)? as u64;
+        let (packed_rows, packed_row) = (count(hdu.rows, what)?, count(hdu.row, what)?);
+        // So a place in a row is a place in memory, too.
+        let bytes = packed_rows.checked_mul(packed_row).ok_or_else(|| corrupt(what))? as u64;
+        let heap = hdu
+            .integer(b"THEAP")
+            .map_or(Some(bytes), |heap| u64::try_from(heap).ok());
+        let heap = heap.filter(|&heap| heap >= bytes).ok_or_else(|| corrupt(what))?;
+        if packed_rows < rows.div_ceil(tile.max(1)) {
+            return Err(corrupt(
+                "fewer compressed rows than row tiles (NAXIS2 < ZNAXIS2 / ZTILELEN)",
+            ));
+        }
+
+        let begins = hdu.data.start.checked_add(heap).ok_or_else(|| corrupt(what))?;
+        let heap_size = heap_size(size.checked_sub(begins), heap - bytes, more)?;
+        Ok(Packed {
+            rows: tile.min(rows).max(1),
+            row: packed_row,
+            data: hdu.data.start,
+            heap: begins..begins + heap_size,
+            is_cut: heap > bytes && heap_size < more,
+            stored: bytes.saturating_add(more).min(size),
+            columns: stored_columns(hdu, packed_row)?,
+            recent: Lock::default(),
+            plain,
+        })
+    }
+
+    /// Refuse sizes that no codec could reach. They would make a small file take all memory.
+    fn check_size(&self, what: &str, bytes: u64, stored: u64) -> Result<()> {
+        if bytes > stored.saturating_mul(4096).saturating_add(1 << 20) {
+            return Err(corrupt(format_args!(
+                "{what} = {bytes} bytes cannot come from {stored} compressed bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// See that the codecs fit to the columns of the table.
+    pub fn check(&self, table: &Table) -> Result<()> {
+        let width: usize = table.columns.iter().map(|column| column.cell.len()).sum();
+        if self.columns.len() != table.columns.len() || width != table.row {
+            return Err(corrupt("ZNAXIS1 does not match the column widths in ZFORMn"));
+        }
+        for (number, (column, stored)) in (1..).zip(table.columns.iter().zip(&self.columns)) {
+            let is_small = matches!(
+                column.element,
+                Element::Number(DType::UInt8 | DType::Int16 | DType::Int32)
+            );
+            if stored.codec == Codec::Rice && !is_small && !column.cell.is_empty() {
+                return Err(corrupt(format_args!(
+                    "RICE_1 is not valid for column {number} ({})",
+                    column.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn parts(&self, choice: &Choice<'_>) -> Vec<Part> {
+        let (mut parts, mut start) = (Vec::new(), 0);
+        while start < choice.len() {
+            let row = choice.row(start);
+            let tile = row / self.rows;
+            let next = (tile + 1) * self.rows;
+            let end = match choice {
+                Choice::Span(..) => choice.len().min(start + next - row),
+                Choice::List(rows) => start + rows[start..].partition_point(|&row| row < next),
+            };
+            parts.push(Part { tile, at: start..end });
+            start = end;
+        }
+        parts
+    }
+}
+
+/// The bytes of a heap that begins `gap` bytes behind the rows, where `there` are left in the file.
+///
+/// The standard counts the gap in PCOUNT. CFITSIO keeps the THEAP of the uncompressed table and writes the heap there, with
+/// the heap alone in PCOUNT. So its heap goes on behind the end of the HDU, and `funpack` reads it.
+fn heap_size(there: Option<u64>, gap: u64, more: u64) -> Result<u64> {
+    if gap == 0 {
+        // A tile behind the end of the file is an error only for whoever wants it.
+        return Ok(more);
+    }
+    let there = there.ok_or_else(|| {
+        corrupt("THEAP puts the heap past the end of the file (a THEAP gap that PCOUNT does not count?)")
+    })?;
+    if gap > more && there < more {
+        return Err(corrupt(
+            "the heap at THEAP (a THEAP gap that PCOUNT does not count, as fpack writes it) runs past the end of the file",
+        ));
+    }
+    Ok(more.min(there).max(more.saturating_sub(gap)))
+}
+
+fn stored_columns(hdu: &Hdu, row: usize) -> Result<Vec<Stored>> {
+    let mut codecs = vec![None; hdu.columns.len()];
+    for card in hdu.header.cards().iter().filter(|card| card.starts_with(b"ZCTYP")) {
+        if let Some(codec) = number_in_name(card).and_then(|number| codecs.get_mut(number - 1)) {
+            codec.get_or_insert(card);
+        }
+    }
+    let mut start = 0;
+    let mut columns = Vec::with_capacity(codecs.len());
+    for (number, (column, codec)) in (1..).zip(hdu.columns.iter().zip(codecs)) {
+        let codec = match codec {
+            // So does CFITSIO.
+            None => Codec::ShuffledGzip,
+            Some(card) => {
+                let text = cards::parse(cards::text(card)).and_then(|(value, _)| cards::string(&value));
+                let text = text.unwrap_or_default().to_ascii_uppercase();
+                match text.trim_ascii() {
+                    b"GZIP_1" | b"GZIP" => Codec::Gzip,
+                    b"GZIP_2" => Codec::ShuffledGzip,
+                    b"RICE_1" => Codec::Rice,
+                    other => {
+                        let other = String::from_utf8_lossy(other);
+                        return Err(corrupt(format_args!("unsupported column compression ZCTYP '{other}'")));
+                    }
+                }
+            }
+        };
+        if column.tdatatype != -bolide_compat::formats::TBYTE {
+            return Err(corrupt(format_args!(
+                "compressed column {number} is not a variable-length byte array"
+            )));
+        }
+        let size = if column.format().contains(&b'Q') { 16 } else { 8 };
+        columns.push(Stored {
+            codec,
+            place: start..start + size,
+        });
+        start += size;
+    }
+    if start > row {
+        return Err(corrupt("compressed row narrower than its descriptors"));
+    }
+    Ok(columns)
+}
+
+/// A length and a place. Those of `P` have 32 bits without a sign, as CFITSIO writes them, and those of `Q` have a sign.
+fn place(bytes: &[u8]) -> Option<(usize, usize)> {
+    let number = |bytes: &[u8]| match bytes.try_into() {
+        Ok(half) => Some(u32::from_be_bytes(half) as usize),
+        Err(_) => usize::try_from(i64::from_be_bytes(bytes.try_into().ok()?)).ok(),
+    };
+    let (length, start) = bytes.split_at(bytes.len() / 2);
+    Some((number(length)?, number(start)?))
+}
+
+/// Whether so many compressed bytes can become `full`. Deflate ends at 1032 to 1, and RICE_1 at about 205 to 1.
+fn is_plausible(packed: usize, full: usize) -> bool {
+    full <= packed.saturating_mul(1040).saturating_add(1024)
+}
+
+/// Unpack a block, which becomes the bytes of numbers of `size` bytes as they are in a FITS file.
+fn unpack(packed: &[u8], codec: Codec, size: usize, out: &mut [u8]) -> Result<(), String> {
+    let done = match codec {
+        Codec::Rice => blocks::rice_decode(packed, size, out),
+        Codec::ShuffledGzip if matches!(size, 2 | 4 | 8) => {
+            let mut shuffled = Array::new(DType::UInt8, &[out.len()]).map_err(|error| error.text().to_owned())?;
+            let done = blocks::gunzip(packed, shuffled.bytes_mut());
+            with_wide_vectors(Unshuffle(shuffled.bytes(), size, out));
+            done
+        }
+        _ => blocks::gunzip(packed, out),
+    };
+    done.map_err(|error| error.to_string())
+}
+
+struct Unshuffle<'a>(&'a [u8], usize, &'a mut [u8]);
+
+impl Work for Unshuffle<'_> {
+    type Result = ();
+
+    #[inline(always)]
+    fn run(self) {
+        match self.1 {
+            2 => unshuffle::<2>(self.0, self.2),
+            4 => unshuffle::<4>(self.0, self.2),
+            _ => unshuffle::<8>(self.0, self.2),
+        }
+    }
+}
+
+/// Put the bytes of each number together again.
+#[inline(always)]
+fn unshuffle<const N: usize>(shuffled: &[u8], out: &mut [u8]) {
+    let n = shuffled.len() / N;
+    let planes: [&[u8]; N] = std::array::from_fn(|byte| &shuffled[byte * n..][..n]);
+    for (at, number) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+        *number = std::array::from_fn(|byte| planes[byte][at]);
+    }
+}
+
+/// How large the numbers are whose bytes are shuffled, or that RICE_1 packs.
+fn unit(column: &Column) -> usize {
+    match (column.element, column.form) {
+        (Element::Number(DType::Complex64), Form::Array { .. }) => 8,
+        // CFITSIO does not shuffle those of the rows.
+        (Element::Number(DType::Complex64 | DType::Complex128), _) => 1,
+        (Element::Number(dtype), _) => dtype.size(),
+        _ => 1,
+    }
+}
+
+/// A read of some rows of a compressed table.
+struct Unpacker<'a> {
+    reader: Reader<'a>,
+    packed: &'a Packed,
+    /// In their order, whatever was asked for.
+    choice: Choice<'a>,
+    parts: Vec<Part>,
+    /// The rows of the file for the tiles from this one on.
+    first: usize,
+    places: Vec<u8>,
+}
+
+impl Reader<'_> {
+    /// [`Reader::read`] for a compressed table.
+    pub(super) fn unpack(&self, packed: &Packed, choice: Choice<'_>, columns: &[usize]) -> Result<Vec<Values>> {
+        self.check(&choice)?;
+        if columns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Choice::List(rows) = choice else {
+            return Unpacker::new(*self, packed, choice)?.read(columns);
+        };
+        if rows.is_sorted() {
+            return Unpacker::new(*self, packed, choice)?.read(columns);
+        }
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        order.sort_by_key(|&at| rows[at]);
+        let sorted: Vec<_> = order.iter().map(|&at| rows[at]).collect();
+        let values = Unpacker::new(*self, packed, Choice::List(&sorted))?.read(columns)?;
+        values.iter().map(|values| in_order(values, &order)).collect()
+    }
+}
+
+/// Give row `i` the place `order[i]`.
+fn in_order(values: &Values, order: &[usize]) -> Result<Values> {
+    match values {
+        Values::Same(array) => {
+            let mut out = Array::new(array.dtype(), array.shape())?;
+            let size = array.bytes().len() / order.len().max(1);
+            if size > 0 {
+                for (row, &at) in array.bytes().chunks_exact(size).zip(order) {
+                    out.bytes_mut()[at * size..][..size].copy_from_slice(row);
+                }
+            }
+            Ok(Values::Same(out))
+        }
+        Values::Ragged { values, offsets } => {
+            let from = offsets.numbers::<i64>();
+            let mut to = Array::new(DType::Int64, &[from.len()])?;
+            let ends = to.numbers_mut::<i64>();
+            ends[0] = 0;
+            for (row, &at) in order.iter().enumerate() {
+                ends[at + 1] = from[row + 1] - from[row];
+            }
+            for row in 1..ends.len() {
+                ends[row] += ends[row - 1];
+            }
+            let mut out = Array::new(values.dtype(), values.shape())?;
+            let size = values.dtype().size();
+            for (row, &at) in order.iter().enumerate() {
+                let bytes = &values.bytes()[from[row] as usize * size..from[row + 1] as usize * size];
+                out.bytes_mut()[ends[at] as usize * size..][..bytes.len()].copy_from_slice(bytes);
+            }
+            Ok(Values::Ragged {
+                values: out,
+                offsets: to,
+            })
+        }
+    }
+}
+
+impl<'a> Unpacker<'a> {
+    fn new(reader: Reader<'a>, packed: &'a Packed, choice: Choice<'a>) -> Result<Unpacker<'a>> {
+        let tiles = match choice.len() {
+            0 => 0..0,
+            n => choice.row(0) / packed.rows..choice.row(n - 1) / packed.rows + 1,
+        };
+        let start = packed.data + (tiles.start * packed.row) as u64;
+        let end = packed.data + (tiles.end * packed.row) as u64;
+        if end > reader.source.size() {
+            return Err(corrupt("data unit is truncated"));
+        }
+        let parts = packed.parts(&choice);
+        // A file that ends early still has its first tiles.
+        let rows: usize = parts.iter().map(|part| rows_of(reader.table, packed, part.tile)).sum();
+        let bytes = (rows as u64).saturating_mul(reader.table.row as u64);
+        packed.check_size("the rows of the tiles read", bytes, packed.stored)?;
+        Ok(Unpacker {
+            reader,
+            packed,
+            choice,
+            parts,
+            first: tiles.start,
+            places: reader.source.read_range(start..end)?,
+        })
+    }
+
+    fn read(&self, columns: &[usize]) -> Result<Vec<Values>> {
+        let table = self.reader.table;
+        let n = self.choice.len();
+        let mut values = Vec::with_capacity(columns.len());
+        for &index in columns {
+            let column = &table.columns[index];
+            values.push(if column.is_ragged() {
+                None
+            } else {
+                Some(Array::new(column.dtype(), &column.shape(n))?)
+            });
+        }
+        // All tiles of all columns at once, because a table can have few of either.
+        let mut jobs = Vec::new();
+        for (&index, array) in columns.iter().zip(&mut values) {
+            let Some(array) = array.as_mut().filter(|array| !array.bytes().is_empty()) else {
+                continue;
+            };
+            let size = array.bytes().len() / n;
+            let mut rest = array.bytes_mut();
+            for part in &self.parts {
+                let (out, more) = rest.split_at_mut(part.at.len() * size);
+                jobs.push((index, part, out));
+                rest = more;
+            }
+        }
+        pool::run_each(jobs, self.reader.threads, |(index, part, out)| {
+            self.fill(index, part, out)
+        })?;
+        let values = values.into_iter().zip(columns);
+        values
+            .map(|(array, &index)| array.map_or_else(|| self.arrays(index), |array| Ok(Values::Same(array))))
+            .collect()
+    }
+
+    /// The values of a column in the rows that are wanted of one tile.
+    fn fill(&self, index: usize, part: &Part, out: &mut [u8]) -> Result<()> {
+        let column = &self.reader.table.columns[index];
+        let block = self.block(index, part)?;
+        let (how, width) = (How::new(column), column.cell.len());
+        let size = out.len() / part.at.len();
+        for run in self.choice.runs(part.at.clone()) {
+            let first = run.first - part.tile * self.packed.rows;
+            let cells = Cells {
+                bytes: &block.bytes()[first * width..][..run.count * width],
+                stride: width,
+                repeat: column.repeat,
+            };
+            let out = &mut out[(run.at - part.at.start) * size..][..run.count * size];
+            with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
+        }
+        Ok(())
+    }
+
+    /// What a tile has of a column: the bytes of its rows as they were, and for arrays of variable length also where the
+    /// compressed ones are.
+    fn block(&self, index: usize, part: &Part) -> Result<Arc<Array>> {
+        let key = (part.tile, index);
+        if let Some(block) = self.packed.recent.lock().get(key) {
+            return Ok(block);
+        }
+        let (table, packed) = (self.reader.table, self.packed);
+        let (column, stored) = (&table.columns[index], &packed.columns[index]);
+        let said = |what: &str| corrupt(format_args!("tile {} of column {} {what}", part.tile + 1, index + 1));
+        let rows = rows_of(table, packed, part.tile);
+        let pair = if column.is_ragged() { 16 } else { 0 };
+        let size = rows * (column.cell.len() + pair);
+        let row = &self.places[(part.tile - self.first) * packed.row..][..packed.row];
+        let heap = (packed.heap.end - packed.heap.start) as usize;
+        let found = place(&row[stored.place.clone()])
+            .filter(|&(length, start)| length > 0 && start.checked_add(length).is_some_and(|end| end <= heap));
+        let (length, start) = found.ok_or_else(|| {
+            let hint = " (the file ends before THEAP + PCOUNT: a THEAP gap that PCOUNT does not count, as fpack writes \
+                        it, with the heap truncated?)";
+            let hint = if packed.is_cut { hint } else { "" };
+            said(&format!("has an invalid heap descriptor{hint}"))
+        })?;
+        if !is_plausible(length, size) {
+            return Err(said("declares more bytes than its compressed size can hold"));
+        }
+        let mut block = Array::new(DType::UInt8, &[size])?;
+        let range = packed.heap.start + start as u64..packed.heap.start + (start + length) as u64;
+        // What says where the arrays are is never shuffled.
+        let codec = if column.is_ragged() { Codec::Gzip } else { stored.codec };
+        self.with_heap(range, |bytes| {
+            unpack(bytes, codec, unit(column), block.bytes_mut()).map_err(|error| said(&format!("fails: {error}")))
+        })?;
+        let block = Arc::new(block);
+        if part.at.len() < rows {
+            packed.recent.lock().keep(key, &block);
+        }
+        Ok(block)
+    }
+
+    fn with_heap<T>(&self, range: Range<u64>, work: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        if range.end > self.reader.source.size() {
+            return Err(corrupt("heap extends past the end of the file"));
+        }
+        with_bytes(self.reader.source, range, work)
+    }
+
+    fn arrays(&self, index: usize) -> Result<Values> {
+        let (table, packed) = (self.reader.table, self.packed);
+        let column = &table.columns[index];
+        let n = self.choice.len();
+        let mut offsets = Array::new(DType::Int64, &[n + 1])?;
+        let ends = offsets.numbers_mut::<i64>();
+        ends.fill(0);
+        let width = column.cell.len();
+        let mut arrays = Vec::new();
+        if width > 0 {
+            let mut blocks = self.parts.iter().map(|_| None).collect::<Vec<_>>();
+            let jobs = blocks.iter_mut().zip(&self.parts).collect();
+            pool::run_each(jobs, self.reader.threads, |(block, part): (&mut Option<_>, _)| {
+                *block = Some(self.block(index, part)?);
+                Ok(())
+            })?;
+            for (part, block) in self.parts.iter().zip(blocks.into_iter().flatten()) {
+                for at in part.at.clone() {
+                    let row = self.choice.row(at);
+                    let array = self.place_of(column, &block, row - part.tile * packed.rows);
+                    let array = array.map_err(|why| {
+                        corrupt(format_args!("array of row {} of column {} {why}", row + 1, index + 1))
+                    })?;
+                    ends[at + 1] = ends[at] + array.count as i64;
+                    arrays.push(array);
+                }
+            }
+        }
+        let total = ends[n] as usize;
+        let heap = packed.heap.end - packed.heap.start;
+        let bytes = column.element.bytes(total).unwrap_or(usize::MAX) as u64;
+        packed.check_size("the arrays of a column", bytes, heap.min(packed.stored))?;
+        let mut values = Array::new(column.dtype(), &[total])?;
+
+        let size = column.dtype().size();
+        let (mut jobs, mut rest) = (Vec::new(), values.bytes_mut());
+        let mut left = &arrays[..];
+        while !left.is_empty() {
+            let mut bytes = 0;
+            let count = left.iter().take_while(|array| {
+                let is_first = bytes == 0;
+                bytes += array.bytes.max(1);
+                is_first || bytes <= PIECE
+            });
+            let (piece, more) = left.split_at(count.count());
+            let count: usize = piece.iter().map(|array| array.count).sum();
+            let (out, room) = std::mem::take(&mut rest).split_at_mut(count * size);
+            jobs.push((piece, out));
+            (left, rest) = (more, room);
+        }
+        let codec = packed.columns[index].codec;
+        pool::run_each(jobs, self.reader.threads, |(arrays, out)| {
+            self.unpack_arrays(column, codec, arrays, out)
+                .map_err(|error| error.at(format_args!("column {}", index + 1)))
+        })?;
+        Ok(Values::Ragged { values, offsets })
+    }
+
+    /// Where the array of a row of this block is, or why it cannot be there.
+    fn place_of(&self, column: &Column, block: &Array, row: usize) -> Result<Stretch, &'static str> {
+        let width = column.cell.len();
+        let (said, found) = block.bytes().split_at(block.bytes().len() / (width + 16) * width);
+        let there = place(&said[row * width..][..width]).zip(place(&found[row * 16..][..16]));
+        let ((count, _), (bytes, start)) = there.ok_or("has a negative descriptor")?;
+        let heap = (self.packed.heap.end - self.packed.heap.start) as usize;
+        if bytes > 0 && start.checked_add(bytes).is_none_or(|end| end > heap) {
+            return Err("lies outside the heap");
+        }
+        let size = column.element.bytes(count);
+        let size = size.filter(|&size| is_plausible(bytes, size) && (bytes > 0 || size == 0));
+        let size = size.ok_or("declares more bytes than its compressed size can hold")?;
+        let count = if bytes == 0 { 0 } else { count };
+        Ok(Stretch {
+            count,
+            size,
+            start,
+            bytes,
+        })
+    }
+
+    /// Fill `out` with these arrays, one after the other.
+    fn unpack_arrays(&self, column: &Column, codec: Codec, arrays: &[Stretch], out: &mut [u8]) -> Result<()> {
+        let (how, size) = (How::new(column), column.dtype().size());
+        let heap = self.packed.heap.start;
+        let mut rest = out;
+        let mut plain = Vec::new();
+        let there = |array: &&Stretch| array.bytes > 0;
+        let some: Vec<_> = arrays.iter().filter(there).collect();
+        // What is close to each other is read at once.
+        for near in some.chunk_by(|a, b| b.start >= a.start + a.bytes && b.start - (a.start + a.bytes) <= GAP) {
+            let (first, last) = (near[0], near[near.len() - 1]);
+            let range = heap + first.start as u64..heap + (last.start + last.bytes) as u64;
+            self.with_heap(range, |bytes| {
+                for array in near {
+                    let packed = &bytes[array.start - first.start..][..array.bytes];
+                    let stored = if array.bytes == array.size {
+                        // It was not worth it.
+                        packed
+                    } else {
+                        plain.resize(array.size, 0);
+                        unpack(packed, codec, unit(column), &mut plain)
+                            .map_err(|error| corrupt(format_args!("an array fails: {error}")))?;
+                        &plain
+                    };
+                    let (out, more) = std::mem::take(&mut rest).split_at_mut(array.count * size);
+                    rest = more;
+                    let cells = Cells {
+                        bytes: stored,
+                        stride: array.size,
+                        repeat: array.count,
+                    };
+                    with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// A compressed array.
+#[derive(Clone, Copy)]
+struct Stretch {
+    /// Its values, and the bytes that they take.
+    count: usize,
+    size: usize,
+    /// Where it is in the heap, and how many bytes it takes there.
+    start: usize,
+    bytes: usize,
+}
+
+fn rows_of(table: &Table, packed: &Packed, tile: usize) -> usize {
+    packed.rows.min(table.rows - tile * packed.rows)
+}
+
+impl Recent {
+    fn get(&mut self, key: Key) -> Option<Arc<Array>> {
+        let at = self.blocks.iter().position(|(other, _)| *other == key)?;
+        let found = self.blocks.remove(at);
+        let block = found.1.clone();
+        self.blocks.push(found);
+        Some(block)
+    }
+
+    fn keep(&mut self, key: Key, block: &Arc<Array>) {
+        let size = block.bytes().len();
+        if size > MOST_KEPT || self.blocks.iter().any(|(other, _)| *other == key) {
+            return;
+        }
+        self.size += size;
+        self.blocks.push((key, block.clone()));
+        let mut gone = 0;
+        while self.size > MOST_KEPT {
+            self.size -= self.blocks[gone].1.bytes().len();
+            gone += 1;
+        }
+        self.blocks.drain(..gone);
+    }
+}

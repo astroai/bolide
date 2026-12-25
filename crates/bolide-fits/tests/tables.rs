@@ -7,8 +7,10 @@ use bolide_fits::Fits;
 use bolide_fits::tables::arrow::{self, Encoding, Wishes};
 use bolide_fits::tables::{Choice, Literal, Op, Plan, Table, Terms, Test, Values};
 use common::{Random, Temporary, hdu};
+use pack::pack;
 
 mod common;
+mod pack;
 
 /// The name and the format of a column, and more cards such as `TZERO` with their values.
 type Described<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
@@ -190,6 +192,52 @@ fn arrays_of_different_lengths() {
     );
     let (values, offsets) = numbers(Choice::Span(1, 3), "BITS");
     assert_eq!((values.bytes(), offsets), (&[1; 18][..], vec![0, 9, 18]));
+}
+
+#[test]
+fn compressed_tables() {
+    let some = [38, 3, 4, 5, 3, 0, 14, 13];
+    for plain in [all_kinds(), ragged()] {
+        for (tile, codec) in [(1, "GZIP_1"), (7, "GZIP_2"), (13, "RICE_1"), (600, "GZIP_2")] {
+            let (fits, table) = open(plain.clone());
+            let (packed_fits, packed) = open(pack(&plain, tile, codec));
+            assert_eq!((packed.rows, packed.columns.len()), (table.rows, table.columns.len()));
+            let columns: Vec<_> = (0..table.columns.len()).collect();
+            let all = Choice::Span(0, table.rows);
+            // Those behind the first ones come from blocks that are still in memory.
+            for choice in [
+                all,
+                Choice::Span(6, 29),
+                Choice::Span(7, 8),
+                Choice::List(&some),
+                Choice::List(&[]),
+            ] {
+                let expected = fits.reader(&table, 1).read(choice, &columns).unwrap();
+                let found = packed_fits.reader(&packed, 2).read(choice, &columns).unwrap();
+                assert!(
+                    expected.iter().zip(&found).all(|(a, b)| is_same(a, b)),
+                    "tiles of {tile}, {codec}"
+                );
+            }
+            let test = is(&table.columns[0].name, Op::Greater, Literal::Integer(9));
+            let matches = |fits: &Fits, table: &Table| {
+                let plan = Plan::new(table, &test, TERMS).ok()?;
+                Some(fits.reader(table, 2).matches(all, &plan).unwrap())
+            };
+            assert_eq!(matches(&packed_fits, &packed), matches(&fits, &table));
+        }
+    }
+}
+
+fn is_same(a: &Values, b: &Values) -> bool {
+    let bytes = |a: &Array, b: &Array| (a.dtype(), a.shape(), a.bytes()) == (b.dtype(), b.shape(), b.bytes());
+    match (a, b) {
+        (Values::Same(a), Values::Same(b)) => bytes(a, b),
+        (Values::Ragged { values, offsets }, Values::Ragged { values: v, offsets: o }) => {
+            bytes(values, v) && bytes(offsets, o)
+        }
+        _ => false,
+    }
 }
 
 #[test]
@@ -439,7 +487,11 @@ fn damaged_tables_are_errors() {
         }
     };
     let mut random = Random::default();
-    for good in [all_kinds(), ragged(), table_with_text("1234")] {
+    let packed = [pack(&all_kinds(), 200, "GZIP_2"), pack(&ragged(), 7, "RICE_1")];
+    for good in [all_kinds(), ragged(), table_with_text("1234")]
+        .into_iter()
+        .chain(packed)
+    {
         ask(good.clone());
         (0..2000).for_each(|_| ask(random.damage(&good)));
     }

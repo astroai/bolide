@@ -13,7 +13,7 @@ use super::{VersionTuple, away, raised, version_tuple};
 use crate::tables::arrow::{self, Encoding, Wishes};
 use crate::tables::filter::{self, InMemory};
 use crate::tables::{self, Choice, Literal, Op, Plan, Reader, Terms, Test, Values};
-use crate::{Fits, Held, Which, about, cards};
+use crate::{Fits, Held, Which, cards};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Table>()?;
@@ -332,10 +332,7 @@ impl Table {
         let (fits, hdu) = away(py, || {
             let fits = Fits::open(path)?;
             let hdu = fits.number_of_table(&hdu)?;
-            // Whoever unpacks the tiles of a table checks what is there of them.
-            if !about::is_packed(&*fits.hdu(hdu, "read_table")?) {
-                fits.table(hdu)?;
-            }
+            fits.table(hdu)?;
             Ok((fits, hdu))
         })?;
         Ok(Table::of(fits, path, hdu))
@@ -360,19 +357,11 @@ impl Table {
         })
     }
 
+    /// The header. That of a compressed table says what it would without the compression.
     fn header_text(&self, py: Python<'_>) -> PyResult<String> {
-        self.with(py, |fits, _| {
-            Ok(cards::whole_text(fits.hdu(self.hdu, "")?.header.cards()))
-        })
-    }
-
-    /// Whether the rows hold the compressed tiles of another table.
-    #[getter]
-    fn is_packed(&self, py: Python<'_>) -> PyResult<bool> {
-        away(py, || {
-            let fits = self.held.now()?;
-            let fits = fits.ok_or_else(|| Error::File("the table is closed".into()))?;
-            Ok(about::is_packed(&*fits.hdu(self.hdu, "")?))
+        self.with(py, |fits, table| match &table.packed {
+            Some(packed) => Ok(cards::whole_text(packed.plain.header.cards())),
+            None => Ok(cards::whole_text(fits.hdu(self.hdu, "read_table")?.header.cards())),
         })
     }
 
