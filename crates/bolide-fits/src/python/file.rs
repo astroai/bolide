@@ -9,6 +9,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 use super::headers::{card_texts, keywords, table_info};
 use super::images::give;
+use super::tables::Table;
 use super::{VersionTuple, away, raised, version_tuple};
 use crate::{Fits, Hdu, Held, Kind, about, cards, images};
 
@@ -137,6 +138,12 @@ impl PyFile {
 
     fn keywords<'py>(&self, py: Python<'py>, hdu: i64, keys: Vec<String>) -> PyResult<Bound<'py, PyDict>> {
         keywords(py, &*self.at(py, hdu)?, &keys, false)
+    }
+
+    /// A table of the file. It stays open when this file is closed.
+    fn table(&self, py: Python<'_>, hdu: i64) -> PyResult<Table> {
+        let fits = self.with(py, |fits| fits.table(hdu).map(|_| fits.clone()))?;
+        Ok(Table::of(fits, &self.name, hdu))
     }
 
     fn header(&self, py: Python<'_>, hdu: i64) -> PyResult<Vec<(String, String, String)>> {

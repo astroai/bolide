@@ -5,17 +5,21 @@ use bolide_base::python::{View, arrow::capsules};
 use bolide_base::{Array, DType, Error, pool};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyTuple};
+use pyo3::wrap_pyfunction;
 
 use super::images::give;
 use super::{VersionTuple, away, raised, version_tuple};
-use crate::tables::arrow::{self, Wishes};
+use crate::tables::arrow::{self, Encoding, Wishes};
+use crate::tables::filter::{self, InMemory};
 use crate::tables::{self, Choice, Literal, Op, Plan, Reader, Terms, Test, Values};
-use crate::{Fits, Held, Which};
+use crate::{Fits, Held, Which, about};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Table>()?;
-    module.add_class::<Batch>()
+    module.add_class::<Batch>()?;
+    module.add_function(wrap_pyfunction!(decode_text, module)?)?;
+    module.add_function(wrap_pyfunction!(matching_rows, module)?)
 }
 
 /// A table that stays open, whatever the name of its file leads to later. If another program writes to the file, the
@@ -23,9 +27,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 ///
 /// All methods take the same arguments for the rows. `start` and `stop` count from 0. `rows` has the numbers of any
 /// rows in any order, in place of a window. `where` is a test as `torchfits.where.parse_where_expression` returns it,
-/// and leaves those rows of the others for which it holds.
+/// and leaves those rows of the others for which it holds. It can have the bytes of a text in place of the text, for a
+/// column in another encoding than UTF-8.
 #[pyclass(frozen, module = "bolide")]
-struct Table {
+pub struct Table {
     held: Held,
     #[pyo3(get)]
     hdu: i64,
@@ -86,17 +91,145 @@ impl<'a> Request<'a> {
     }
 }
 
+fn encoding_of(name: &str) -> PyResult<Encoding> {
+    match name {
+        "ascii" => Ok(Encoding::Ascii),
+        "utf-8" => Ok(Encoding::Utf8),
+        "latin-1" => Ok(Encoding::Latin1),
+        _ => Err(PyValueError::new_err(format!("unknown encoding '{name}'"))),
+    }
+}
+
+/// The rows of a tensor of bytes with two axes as text for Arrow, as [`Table::read_arrow`] gives it. The batch has one
+/// column without a name.
+#[pyfunction]
+#[pyo3(signature = (cells, encoding, *, strip=true))]
+fn decode_text(py: Python<'_>, cells: &Bound<'_, PyAny>, encoding: &str, strip: bool) -> PyResult<Batch> {
+    let view = View::of(cells)?;
+    if view.dtype() != DType::UInt8 {
+        return Err(PyTypeError::new_err("text has to be bytes"));
+    }
+    let wishes = Wishes {
+        text: Some(encoding_of(encoding)?),
+        strips: strip,
+        sees_missing: true,
+    };
+    let column = away(py, || {
+        let mut bytes = Array::new(DType::UInt8, view.shape())?;
+        view.copy_to(bytes.bytes_mut());
+        arrow::text("", bytes, wishes, pool::available())
+    })?;
+    let rows = column.length;
+    Ok(Batch(std::sync::Mutex::new(Some(Column::rows(vec![column], rows)))))
+}
+
+/// The numbers of the rows for which `where` holds, as [`Table::find`] has them, for columns in memory. A tensor of
+/// bytes with two axes is text. `missing` has the numbers that stand for missing values.
+#[pyfunction]
+#[pyo3(signature = (columns, r#where, missing=None, *, strip=true))]
+fn matching_rows<'py>(
+    py: Python<'py>,
+    columns: &Bound<'py, PyDict>,
+    r#where: &Bound<'py, PyTuple>,
+    missing: Option<std::collections::HashMap<String, i128>>,
+    strip: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let test = read_test(r#where)?;
+    let missing = missing.unwrap_or_default();
+    let mut given = Vec::new();
+    for name in test.columns() {
+        if let Some(object) = columns.get_item(name)? {
+            given.push(Given::new(name, View::of(&object)?, missing.get(name).copied())?);
+        }
+    }
+    let terms = Terms {
+        strips: strip,
+        sees_missing: true,
+    };
+    let rows = away(py, || {
+        let rows = given.first().map_or(0, |column| column.view.shape()[0]);
+        let columns = given
+            .iter()
+            .map(Given::column)
+            .collect::<bolide_base::Result<Vec<_>>>()?;
+        row_numbers(&filter::matches(&columns, rows, &test, terms, pool::available())?)
+    })?;
+    give(py, rows)
+}
+
+/// A column in memory, as somebody gives it.
+struct Given {
+    name: String,
+    view: View,
+    /// How many bytes a text has.
+    text: Option<usize>,
+    missing: Option<i128>,
+    /// The values without the gaps that are between them.
+    copy: Option<Vec<u8>>,
+}
+
+impl Given {
+    fn new(name: &str, view: View, missing: Option<i128>) -> PyResult<Given> {
+        let text = match *view.shape() {
+            [_] => None,
+            [_, width] if view.dtype() == DType::UInt8 => Some(width),
+            _ => {
+                let why = format!("where does not support fixed-size vector column '{name}'");
+                return Err(PyValueError::new_err(why));
+            }
+        };
+        if view.is_swapped() {
+            return Err(PyTypeError::new_err(format!(
+                "column '{name}' is in another byte order"
+            )));
+        }
+        let copy = (!view.is_contiguous()).then(|| {
+            let mut copy = vec![0; view.shape().iter().product::<usize>() * view.dtype().size()];
+            view.copy_to(&mut copy);
+            copy
+        });
+        Ok(Given {
+            name: name.to_owned(),
+            view,
+            text,
+            missing,
+            copy,
+        })
+    }
+
+    fn column(&self) -> bolide_base::Result<InMemory<'_>> {
+        Ok(InMemory {
+            name: self.name.clone(),
+            dtype: self.view.dtype(),
+            text: self.text,
+            missing: self.missing,
+            bytes: match &self.copy {
+                Some(copy) => copy,
+                None => self.view.bytes()?,
+            },
+        })
+    }
+}
+
+fn row_numbers(rows: &[usize]) -> bolide_base::Result<Array> {
+    let mut numbers = Array::new(DType::Int64, &[rows.len()])?;
+    for (number, row) in numbers.numbers_mut::<i64>().iter_mut().zip(rows) {
+        *number = *row as i64;
+    }
+    Ok(numbers)
+}
+
 /// Row numbers from a list, or from a tensor or an array of any library.
 fn numbers(object: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     let wrong = |row: i64| PyValueError::new_err(format!("there is no row {row}"));
     let check = |row: i64| usize::try_from(row).map_err(|_| wrong(row));
-    if let Ok(rows) = object.extract::<Vec<i64>>() {
-        return rows.into_iter().map(check).collect();
-    }
-    let view = View::of(object)?;
-    if view.dtype() != DType::Int64 || view.shape().len() != 1 {
-        return Err(PyTypeError::new_err("rows have to be int64 numbers with one axis"));
-    }
+    let view = match object.cast::<PyList>() {
+        Ok(_) => None,
+        Err(_) => View::of(object).ok(),
+    };
+    let Some(view) = view.filter(|view| view.dtype() == DType::Int64 && view.shape().len() == 1) else {
+        return object.extract::<Vec<i64>>()?.into_iter().map(check).collect();
+    };
     let mut rows = Array::new(DType::Int64, view.shape()).map_err(raised)?;
     view.copy_to(rows.bytes_mut());
     rows.numbers::<i64>().iter().map(|&row| check(row)).collect()
@@ -158,8 +291,11 @@ fn read_literal(object: &Bound<'_, PyAny>) -> PyResult<Literal> {
     if object.is_instance_of::<PyFloat>() {
         return Ok(Literal::Real(object.extract()?));
     }
-    match object.cast::<PyString>() {
-        Ok(text) => Ok(Literal::Text(text.extract()?)),
+    if let Ok(bytes) = object.cast::<PyBytes>() {
+        return Ok(Literal::Text(bytes.as_bytes().to_vec()));
+    }
+    match object.extract::<String>() {
+        Ok(text) => Ok(Literal::Text(text.into_bytes())),
         Err(_) => Err(PyTypeError::new_err(format!(
             "where compares with numbers and text, and not with {}",
             object.repr()?
@@ -168,6 +304,14 @@ fn read_literal(object: &Bound<'_, PyAny>) -> PyResult<Literal> {
 }
 
 impl Table {
+    /// A table in a file that is open.
+    pub fn of(fits: Fits, name: &str, hdu: i64) -> Table {
+        Table {
+            held: Held::new(fits, name),
+            hdu,
+        }
+    }
+
     /// Do something with the table as it is now, without Python.
     fn with<T: Send>(
         &self,
@@ -190,14 +334,14 @@ impl Table {
     fn new(py: Python<'_>, path: &str, hdu: Which) -> PyResult<Table> {
         let (fits, hdu) = away(py, || {
             let fits = Fits::open(path)?;
-            let hdu = fits.number(&hdu)?;
-            fits.table(hdu)?;
+            let hdu = fits.number_of_table(&hdu)?;
+            // Whoever unpacks the tiles of a table checks what is there of them.
+            if !about::is_packed(&*fits.hdu(hdu, "read_table")?) {
+                fits.table(hdu)?;
+            }
             Ok((fits, hdu))
         })?;
-        Ok(Table {
-            held: Held::new(fits, path),
-            hdu,
-        })
+        Ok(Table::of(fits, path, hdu))
     }
 
     #[getter]
@@ -216,6 +360,16 @@ impl Table {
     fn columns(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         self.with(py, |_, table| {
             Ok(table.columns.iter().map(|column| column.name.clone()).collect())
+        })
+    }
+
+    /// Whether the rows hold the compressed tiles of another table.
+    #[getter]
+    fn is_packed(&self, py: Python<'_>) -> PyResult<bool> {
+        away(py, || {
+            let fits = self.held.now()?;
+            let fits = fits.ok_or_else(|| Error::File("the table is closed".into()))?;
+            Ok(about::is_packed(&*fits.hdu(self.hdu, "")?))
         })
     }
 
@@ -264,10 +418,11 @@ impl Table {
         Ok(out)
     }
 
-    /// The same for Arrow: an object that `pyarrow.record_batch` takes. With `decode`, text becomes strings, unless it
-    /// is no UTF-8. With `nulls`, numbers that stand for missing values become nulls.
+    /// The same for Arrow: an object that `pyarrow.record_batch` takes. With an `encoding` of "ascii", "utf-8" or
+    /// "latin-1", text becomes strings, or stays bytes if one of them is wrong in this encoding. With `nulls`, numbers
+    /// that stand for missing values become nulls.
     #[pyo3(signature = (
-        columns=None, start=0, stop=None, *, rows=None, r#where=None, nulls=true, strip=true, decode=true
+        columns=None, start=0, stop=None, *, rows=None, r#where=None, nulls=true, strip=true, encoding=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn read_arrow<'py>(
@@ -280,7 +435,7 @@ impl Table {
         r#where: Option<&Bound<'py, PyTuple>>,
         nulls: bool,
         strip: bool,
-        decode: bool,
+        encoding: Option<&str>,
     ) -> PyResult<Batch> {
         let terms = Terms {
             strips: strip,
@@ -288,7 +443,7 @@ impl Table {
         };
         let request = Request::new(&columns, start, stop, rows, r#where, terms)?;
         let wishes = Wishes {
-            decodes: decode,
+            text: encoding.map(encoding_of).transpose()?,
             strips: strip,
             sees_missing: nulls,
         };
@@ -327,12 +482,9 @@ impl Table {
         let request = Request::new(&None, start, stop, rows, Some(r#where), terms)?;
         let rows = self.with(py, |fits, table| {
             let reader = fits.reader(table, pool::available());
-            request.with(&reader, |choice| {
-                let mut rows = Array::new(DType::Int64, &[choice.len()])?;
-                for (at, row) in rows.numbers_mut::<i64>().iter_mut().enumerate() {
-                    *row = choice.row(at) as i64;
-                }
-                Ok(rows)
+            request.with(&reader, |choice| match choice {
+                Choice::List(rows) => row_numbers(rows),
+                Choice::Span(..) => Err(Error::Internal("a test gives a list".into())),
             })
         })?;
         give(py, rows)

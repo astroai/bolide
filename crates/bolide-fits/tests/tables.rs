@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bolide_base::{Array, DType, Error};
 use bolide_fits::Fits;
-use bolide_fits::tables::arrow::{self, Wishes};
+use bolide_fits::tables::arrow::{self, Encoding, Wishes};
 use bolide_fits::tables::{Choice, Literal, Op, Plan, Table, Terms, Test, Values};
 use common::{Random, Temporary, hdu};
 
@@ -224,14 +224,26 @@ fn numbers_as_text() {
     assert_eq!(read(&fits, &table, all, "SCALED").numbers::<f64>(), [-10.5, 25.0, 0.0]);
     assert_eq!(read(&fits, &table, all, "TEXT").bytes(), b"ab x     ");
 
-    let test = is("TEXT", Op::Equal, Literal::Text("x".into()));
+    let test = is("TEXT", Op::Equal, Literal::Text(b"x".into()));
     let plan = Plan::new(&table, &test, TERMS).unwrap();
     assert_eq!(fits.reader(&table, 1).matches(all, &plan).unwrap(), [1]);
 
-    let bad = table_with_text("12x4");
-    let (fits, table) = open(bad);
-    let failed = fits.reader(&table, 1).read(Choice::Span(0, 1), &[0]);
-    assert!(failed.is_err_and(|error| error.text().contains("column COUNT")));
+    for (field, why) in [("12x4", "bad string"), ("99999999999999999999", "overflow")] {
+        let (fits, table) = open(table_with_text(field));
+        let failed = fits.reader(&table, 1).read(Choice::Span(0, 1), &[0]);
+        let is_so = |error: Error| error.text().contains("column COUNT") && error.text().contains(why);
+        assert!(failed.is_err_and(is_so), "{field}");
+    }
+}
+
+#[test]
+fn a_scale_that_is_no_number() {
+    let columns: [Described<'_>; 2] = [("A", "I", &[]), ("B", "I", &[("TSCAL", "'E15.7'")])];
+    let (fits, table) = open(table("BINTABLE", &[vec![0, 1, 0, 2]], &[], &columns));
+    let read = |index| fits.reader(&table, 1).read(Choice::Span(0, 1), &[index]);
+    assert!(read(0).is_ok());
+    assert!(read(1).is_err_and(|error| error.text().contains("TSCAL2 = 'E15.7' is not a number")));
+    assert!(Plan::new(&table, &is("B", Op::Less, Literal::Integer(3)), TERMS).is_err());
 }
 
 fn table_with_text(field: &str) -> Vec<u8> {
@@ -264,7 +276,7 @@ fn rows_that_pass_a_test() {
         assert_eq!(find(&test).unwrap(), expected, "{test:?}");
     };
     let integer = Literal::Integer;
-    let text = |text: &str| Literal::Text(text.into());
+    let text = |text: &str| Literal::Text(text.as_bytes().into());
     // Row 7 has no value.
     expect(is("SHORT", Op::Less, integer(10)), &|i| i < 10 && i != 7);
     expect(is("SHORT", Op::Different, integer(3)), &|i| i != 3 && i != 7);
@@ -320,7 +332,7 @@ fn rows_that_pass_a_test() {
 fn columns_for_arrow() {
     let (fits, table) = open(all_kinds());
     let wishes = Wishes {
-        decodes: true,
+        text: Some(Encoding::Utf8),
         strips: true,
         sees_missing: true,
     };
@@ -339,10 +351,7 @@ fn columns_for_arrow() {
         ("u", &[0, 4, 8][..])
     );
     assert!(bytes(&names.buffers[2]).starts_with(b"row0row1row2"));
-    let raw = Wishes {
-        decodes: false,
-        ..wishes
-    };
+    let raw = Wishes { text: None, ..wishes };
     assert_eq!(get("NAME", raw).format, "w:7");
     let bits = get("BITS", wishes);
     assert_eq!((&bits.format[..], &bits.children[0].format[..]), ("+w:10", "b"));
@@ -356,6 +365,32 @@ fn columns_for_arrow() {
 }
 
 #[test]
+fn text_in_any_encoding() {
+    let rows = [
+        b"caf\xe9 ".to_vec(),
+        b"\0\xe9\xe9\xe9\xe9".to_vec(),
+        b" \xe9\xe9  ".to_vec(),
+    ];
+    let (fits, table) = open(table("BINTABLE", &rows, &[], &[("NAME", "5A", &[])]));
+    let get = |text| {
+        let wishes = Wishes {
+            text,
+            strips: true,
+            sees_missing: true,
+        };
+        let values = one(&fits, &table, Choice::Span(0, 3), "NAME");
+        arrow::column(&table.columns[0], values, 3, wishes, 1).unwrap()
+    };
+    for encoding in [None, Some(Encoding::Ascii), Some(Encoding::Utf8)] {
+        assert_eq!(get(encoding).format, "w:5");
+    }
+    let names = get(Some(Encoding::Latin1));
+    let part = |i: usize| names.buffers[i].as_ref().unwrap();
+    assert_eq!(part(1).numbers::<i32>(), [0, 5, 5, 10]);
+    assert_eq!(part(2).bytes(), "café éé".as_bytes());
+}
+
+#[test]
 fn damaged_tables_are_errors() {
     let ask = |bytes: Vec<u8>| {
         let fits = Fits::in_memory(bytes);
@@ -365,7 +400,7 @@ fn damaged_tables_are_errors() {
         for (index, column) in table.columns.iter().enumerate() {
             let values = reader.read(all, &[index]);
             let wishes = Wishes {
-                decodes: true,
+                text: Some(Encoding::Utf8),
                 strips: true,
                 sees_missing: true,
             };

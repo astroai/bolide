@@ -4,6 +4,7 @@
 //! chosen only if the answer is yes.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use bolide::kernels::{Work, with_wide_vectors};
 use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
@@ -11,6 +12,9 @@ use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
 use super::layout::{Column, Element, Missing, Table, range};
 use super::read::{Choice, Job, Near, Reader};
 use super::text;
+
+/// Rows in memory that a thread takes at once.
+const ROWS: usize = 32 << 10;
 
 /// A test as somebody writes it.
 #[derive(Clone, Debug)]
@@ -45,7 +49,8 @@ pub enum Literal {
     /// One that is larger than any column can hold can be cut to the largest number of this type.
     Integer(i128),
     Real(f64),
-    Text(String),
+    /// In the encoding of the column.
+    Text(Vec<u8>),
 }
 
 /// What the text of a column is compared as.
@@ -135,7 +140,7 @@ impl std::fmt::Display for Literal {
             Literal::Bool(value) => f.write_str(if *value { "TRUE" } else { "FALSE" }),
             Literal::Integer(value) => write!(f, "{value}"),
             Literal::Real(value) => write!(f, "{value:?}"),
-            Literal::Text(value) => write!(f, "'{value}'"),
+            Literal::Text(value) => write!(f, "'{}'", String::from_utf8_lossy(value)),
         }
     }
 }
@@ -165,31 +170,49 @@ impl Test {
     }
 }
 
+/// A column in memory, with a value for each row, or as many bytes of a text.
+pub struct InMemory<'a> {
+    pub name: String,
+    pub dtype: DType,
+    /// How many bytes a text has.
+    pub text: Option<usize>,
+    /// The number that stands for a missing value.
+    pub missing: Option<i128>,
+    pub bytes: &'a [u8],
+}
+
 impl Plan {
     pub fn new(table: &Table, test: &Test, terms: Terms) -> Result<Plan> {
-        let mut plan = Plan {
-            root: Node::Check(0, Check::Always(true)),
-            columns: Vec::new(),
-            jobs: Vec::new(),
-            strips: terms.strips,
-        };
-        let names = test.columns();
-        for name in &names {
+        let mut jobs = Vec::new();
+        let tested = |name: &str| {
             let column = &table.columns[table.index(name)?];
+            column.check()?;
             check_shape(column)?;
             let missing = match column.missing() {
                 Some(Missing::Integer(number)) if terms.sees_missing => Some(number),
                 _ => None,
             };
-            plan.jobs.push(Job::new(column));
-            plan.columns.push(Tested {
+            jobs.push(Job::new(column));
+            Ok(Tested {
                 name: column.name.clone(),
                 width: column.repeat,
                 dtype: column.dtype(),
                 is_text: column.element == Element::Character,
                 missing,
-            });
-        }
+            })
+        };
+        let plan = Plan::of(test, terms, tested)?;
+        Ok(Plan { jobs, ..plan })
+    }
+
+    fn of(test: &Test, terms: Terms, tested: impl FnMut(&str) -> Result<Tested>) -> Result<Plan> {
+        let names = test.columns();
+        let mut plan = Plan {
+            root: Node::Check(0, Check::Always(true)),
+            columns: names.iter().copied().map(tested).collect::<Result<_>>()?,
+            jobs: Vec::new(),
+            strips: terms.strips,
+        };
         plan.root = plan.node(test, &names)?;
         Ok(plan)
     }
@@ -271,7 +294,7 @@ impl Tested {
         };
         if self.is_text {
             return match (literal, op) {
-                (Literal::Text(text), _) => Ok(Check::Text(op, text.clone().into_bytes())),
+                (Literal::Text(text), _) => Ok(Check::Text(op, text.clone())),
                 // Text is never missing.
                 (Literal::Null, Op::Equal | Op::Different) => Ok(Check::Always(op == Op::Different)),
                 (Literal::Null, _) => {
@@ -296,7 +319,7 @@ impl Tested {
                 Literal::Bool(value) => f64::from(*value),
                 Literal::Integer(value) => *value as f64,
                 Literal::Real(value) => *value,
-                Literal::Text(text) => text.trim().parse().map_err(|_| failed())?,
+                Literal::Text(text) => as_number(text).ok_or_else(failed)?,
                 Literal::Null => return Err(failed()),
             };
             // The number becomes the closest one that the column can hold, so that it finds what it looks like.
@@ -347,6 +370,10 @@ impl Tested {
     }
 }
 
+fn as_number(text: &[u8]) -> Option<f64> {
+    std::str::from_utf8(text).ok()?.trim().parse().ok()
+}
+
 /// The bits of a number, which are the same for 0 and -0.
 fn bits(number: f64) -> i64 {
     (number + 0.0).to_bits() as i64
@@ -376,9 +403,9 @@ fn logical(name: &str, literal: &Literal) -> Result<bool> {
         Literal::Bool(value) => Some(*value),
         Literal::Integer(value @ 0..=1) => Some(*value == 1),
         Literal::Real(value) if *value == 0.0 || *value == 1.0 => Some(*value == 1.0),
-        Literal::Text(text) => match &text.trim().to_ascii_lowercase()[..] {
-            "true" | "t" | "yes" => Some(true),
-            "false" | "f" | "no" => Some(false),
+        Literal::Text(text) => match &text.trim_ascii().to_ascii_lowercase()[..] {
+            b"true" | b"t" | b"yes" => Some(true),
+            b"false" | b"f" | b"no" => Some(false),
             _ => None,
         },
         _ => None,
@@ -395,22 +422,66 @@ impl Reader<'_> {
     /// The rows of `choice` for which the answer is yes, in their order.
     pub fn matches(&self, choice: Choice<'_>, plan: &Plan) -> Result<Vec<usize>> {
         let near = Near::new(*self, choice, &plan.jobs)?;
-        let mut found = vec![Vec::new(); choice.len().div_ceil(near.at_once)];
+        let gather = |rows, out: &mut [&mut [u8]]| {
+            near.gather(rows, out).map_err(|(index, error)| match index {
+                Some(index) => error.at(format_args!("Failed to read column {}", plan.columns[index].name)),
+                None => error,
+            })
+        };
+        plan.select(choice, near.at_once, self.threads, gather)
+    }
+}
+
+/// The rows of columns in memory for which the answer to a test is yes. All columns have so many rows.
+pub fn matches(columns: &[InMemory<'_>], rows: usize, test: &Test, terms: Terms, threads: usize) -> Result<Vec<usize>> {
+    let mut cells = Vec::new();
+    let tested = |name: &str| {
+        let column = columns.iter().find(|column| column.name == name);
+        let column = column.ok_or_else(|| Error::Argument(format!("Column not found: {name}")))?;
+        let width = column.text.unwrap_or(1);
+        let size = width * column.dtype.size();
+        if column.bytes.len() != rows * size {
+            return Err(Error::Argument(format!("column '{name}' has another number of rows")));
+        }
+        cells.push((column.bytes, size));
+        Ok(Tested {
+            name: name.to_owned(),
+            width,
+            dtype: column.dtype,
+            is_text: column.text.is_some(),
+            missing: column.missing.filter(|_| terms.sees_missing),
+        })
+    };
+    let plan = Plan::of(test, terms, tested)?;
+    plan.select(Choice::Span(0, rows), ROWS, threads, |rows, out| {
+        for (out, (bytes, size)) in out.iter_mut().zip(&cells) {
+            out.copy_from_slice(&bytes[rows.start * size..rows.end * size]);
+        }
+        Ok(())
+    })
+}
+
+impl Plan {
+    /// The rows for which the answer is yes. `gather` gets the values of the columns in some rows.
+    fn select(
+        &self,
+        choice: Choice<'_>,
+        at_once: usize,
+        threads: usize,
+        gather: impl Fn(Range<usize>, &mut [&mut [u8]]) -> Result<()> + Sync,
+    ) -> Result<Vec<usize>> {
+        let mut found = vec![Vec::new(); choice.len().div_ceil(at_once)];
         let pieces = found.iter_mut().enumerate().collect();
-        pool::run_each(pieces, self.threads, |(piece, found): (usize, &mut Vec<usize>)| {
-            let start = piece * near.at_once;
-            let rows = start..choice.len().min(start + near.at_once);
+        pool::run_each(pieces, threads, |(piece, found): (usize, &mut Vec<usize>)| {
+            let start = piece * at_once;
+            let rows = start..choice.len().min(start + at_once);
             let room = |column: &Tested| Array::new(column.dtype, &[rows.len() * column.width]);
-            let mut values = plan.columns.iter().map(room).collect::<Result<Vec<_>>>()?;
+            let mut values = self.columns.iter().map(room).collect::<Result<Vec<_>>>()?;
             let mut out: Vec<_> = values.iter_mut().map(Array::bytes_mut).collect();
-            near.gather(rows.clone(), &mut out)
-                .map_err(|(index, error)| match index {
-                    Some(index) => error.at(format_args!("Failed to read column {}", plan.columns[index].name)),
-                    None => error,
-                })?;
+            gather(rows.clone(), &mut out)?;
             let mut answers = vec![NO; rows.len()];
             with_wide_vectors(Answer {
-                plan,
+                plan: self,
                 values: &values,
                 answers: &mut answers,
             });

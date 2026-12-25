@@ -37,6 +37,8 @@ pub struct Column {
     pub form: Form,
     pub meaning: Meaning,
     pub null: Null,
+    /// Why nobody can say what its numbers mean.
+    pub trouble: Option<String>,
 }
 
 /// What one value is in the file.
@@ -135,6 +137,13 @@ impl Element {
 }
 
 impl Column {
+    /// Whether anybody can say what the numbers mean.
+    pub fn check(&self) -> Result<()> {
+        self.trouble
+            .as_ref()
+            .map_or(Ok(()), |why| Err(Error::Argument(why.clone())))
+    }
+
     /// The type of its values.
     pub fn dtype(&self) -> DType {
         match (self.element, self.meaning) {
@@ -232,6 +241,18 @@ fn wrong(what: impl std::fmt::Display) -> Error {
 impl Table {
     /// Understand the header of a table in a source with so many bytes.
     pub fn new(hdu: &Hdu, size: u64) -> Result<Table> {
+        // The first HDU of most files with tables is an image without pixels, and counts as a table without columns.
+        if hdu.kind == Kind::Image && hdu.axes.is_empty() {
+            let nothing = hdu.data.start..hdu.data.start;
+            return Ok(Table {
+                rows: 0,
+                row: 0,
+                data: nothing.clone(),
+                heap: nothing,
+                is_text: false,
+                columns: Vec::new(),
+            });
+        }
         let is_text = hdu.kind == Kind::AsciiTable;
         let names = &about::columns(hdu, "read_table")?.names;
         let count = |n: i64, what: &str| usize::try_from(n).map_err(|_| wrong(format_args!(": {what} {n}")));
@@ -239,13 +260,21 @@ impl Table {
         let cards = cards_of(hdu);
         let mut columns = Vec::with_capacity(names.len());
         let mut end = 0;
-        for ((name, stored), cards) in names.iter().zip(&hdu.columns).zip(&cards) {
+        for (index, ((name, stored), cards)) in names.iter().zip(&hdu.columns).zip(&cards).enumerate() {
             let mut column = if is_text {
                 text_column(name, stored)?
             } else {
                 binary_column(name, stored, end)?
             };
             find_meaning(&mut column, cards);
+            let of_scale = [("TSCAL", cards.scale), ("TZERO", cards.zero)];
+            column.trouble = of_scale.iter().find_map(|(key, card)| {
+                let text = no_number(*card)?;
+                Some(format!(
+                    "{key}{} = '{text}' is not a number (column '{name}')",
+                    index + 1
+                ))
+            });
             end = end.max(column.cell.end);
             columns.push(column);
         }
@@ -337,6 +366,7 @@ fn binary_column(name: &str, stored: &structure::Column, start: usize) -> Result
         form,
         meaning: Meaning::Themselves,
         null: Null::None,
+        trouble: None,
     })
 }
 
@@ -361,7 +391,15 @@ fn text_column(name: &str, stored: &structure::Column) -> Result<Column> {
         },
         meaning: Meaning::Themselves,
         null: Null::None,
+        trouble: None,
     })
+}
+
+/// The text in a card that should have a number. CFITSIO ignores such a card, and then the numbers can be wrong.
+fn no_number(card: Option<&Card>) -> Option<String> {
+    let text = value(card, cards::string)?;
+    let is_number = text.trim_ascii().is_empty() || value(card, cards::real).is_some();
+    (!is_number).then(|| String::from_utf8_lossy(text.trim_ascii()).into_owned())
 }
 
 /// Offsets that make a column with a sign one without, or the other way round. A header can have rounded them.
@@ -369,7 +407,7 @@ fn shifted(dtype: DType, zero: f64) -> Option<DType> {
     let (offset, to) = match dtype {
         DType::UInt8 => (-128.0, DType::Int8),
         DType::Int16 | DType::UInt16 => (32_768.0, DType::UInt16),
-        DType::Int32 | DType::UInt32 => (2_147_483_648.0, DType::UInt32),
+        DType::Int32 => (2_147_483_648.0, DType::UInt32),
         DType::Int64 => (9_223_372_036_854_775_808.0, DType::UInt64),
         _ => return None,
     };

@@ -649,6 +649,19 @@ impl Fits {
         Ok(index as i64 - self.first as i64)
     }
 
+    /// The number of a table. An image can have the same name as a table, and then it does not count.
+    pub fn number_of_table(&self, hdu: &Which) -> Result<i64> {
+        if let Which::Name(name) = hdu {
+            let name = name.trim_ascii().as_bytes();
+            let mut hdus = (0..).map_while(|index| self.load(index).ok().flatten());
+            let is_table = |hdu: &Hdu| matches!(hdu.kind, Kind::AsciiTable | Kind::BinaryTable);
+            if let Some(hdu) = hdus.find(|hdu| is_table(hdu) && hdu.is_named(name)) {
+                return Ok(hdu.index as i64 - self.first as i64);
+            }
+        }
+        self.number(hdu)
+    }
+
     fn go_to(&self, extension: &compat_names::Extension) -> Done<usize> {
         let found = match extension {
             compat_names::Extension::Number(number) => {

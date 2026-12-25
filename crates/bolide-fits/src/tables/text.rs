@@ -197,7 +197,19 @@ fn why_not(field: &[u8]) -> String {
         .iter()
         .map(|&c| if (b' '..=b'~').contains(&c) { c as char } else { '?' })
         .collect();
-    format!("{}: '{shown}'", status::text(status::BAD_C2D))
+    // Only a number that is too large consists of digits.
+    let digits = field.trim_ascii();
+    let digits = digits
+        .strip_prefix(b"-")
+        .or(digits.strip_prefix(b"+"))
+        .unwrap_or(digits);
+    let is_number = !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+    let why = if is_number {
+        status::NUM_OVERFLOW
+    } else {
+        status::BAD_C2D
+    };
+    format!("{}: '{shown}'", status::text(why))
 }
 
 /// Text without the blanks around it.

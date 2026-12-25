@@ -330,6 +330,7 @@ impl Reader<'_> {
     /// The values of some columns in some rows, in the order in which both are given.
     pub fn read(&self, choice: Choice<'_>, columns: &[usize]) -> Result<Vec<Values>> {
         let columns: Vec<_> = columns.iter().map(|&index| &self.table.columns[index]).collect();
+        columns.iter().try_for_each(|column| column.check())?;
         let n = choice.len();
         let room = |column: &&Column| {
             if column.is_ragged() {

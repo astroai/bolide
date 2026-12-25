@@ -1,7 +1,7 @@
 //! Columns for Apache Arrow.
 
 use bolide_base::arrow::{self, pack};
-use bolide_base::{Array, DType, Error, Result, pool};
+use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
 
 use super::layout::{Column, Element, Missing};
 use super::read::Values;
@@ -12,11 +12,20 @@ const ROWS: usize = 32 << 10;
 /// Arrow counts the characters of a column and the values of its lists with 32 bits, or in another type with 64.
 const MOST: usize = i32::MAX as usize;
 
+/// What the bytes of a text mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Ascii,
+    Utf8,
+    /// ISO 8859-1, in which every byte is a character.
+    Latin1,
+}
+
 /// How somebody wants to have the columns.
 #[derive(Clone, Copy, Debug)]
 pub struct Wishes {
-    /// Whether bytes become text. Those that are no UTF-8 stay bytes.
-    pub decodes: bool,
+    /// With an encoding, bytes become text. They stay bytes if one of them is wrong in this encoding.
+    pub text: Option<Encoding>,
     /// Whether text loses the blanks at its end.
     pub strips: bool,
     /// Whether nothing takes the place of a number that stands for a missing value.
@@ -28,7 +37,7 @@ pub fn column(column: &Column, values: Values, rows: usize, wishes: Wishes, thre
     let missing = column.missing().filter(|_| wishes.sees_missing);
     let made = match values {
         Values::Same(array) if column.element == Element::Character => {
-            return characters(column, array, rows, wishes, threads);
+            return text(&column.name, array, wishes, threads);
         }
         Values::Same(array) => {
             let made = numbers(column, array, missing)?;
@@ -142,11 +151,14 @@ fn those_there(array: &Array, missing: Missing) -> Option<Vec<u8>> {
     }
 }
 
-/// Strings, which are one after the other in the memory of Arrow, or as many bytes in each row as in the file.
-fn characters(column: &Column, cells: Array, rows: usize, wishes: Wishes, threads: usize) -> Result<arrow::Column> {
-    let width = column.repeat;
+/// Strings, which are one after the other in the memory of Arrow, or as many bytes in each row as in the file. The
+/// cells have two axes.
+pub fn text(name: &str, cells: Array, wishes: Wishes, threads: usize) -> Result<arrow::Column> {
+    let &[rows, width] = cells.shape() else {
+        return Err(Error::Argument("text has two axes".into()));
+    };
     let make = |format: String, buffers| arrow::Column {
-        name: column.name.clone(),
+        name: name.to_owned(),
         format,
         notes: Vec::new(),
         length: rows,
@@ -154,53 +166,119 @@ fn characters(column: &Column, cells: Array, rows: usize, wishes: Wishes, thread
         buffers,
         children: Vec::new(),
     };
-    let is_text = || {
-        let bytes = cells.bytes();
-        bytes.is_ascii()
-            || bytes
-                .chunks_exact(width)
-                .all(|cell| std::str::from_utf8(shown(cell, wishes.strips)).is_ok())
+    let raw = |cells| Ok(make(format!("w:{width}"), vec![None, Some(cells)]));
+    let Some(encoding) = wishes.text else { return raw(cells) };
+    let is_ascii = cells.bytes().is_ascii();
+    let is_right = |cell: &[u8]| match encoding {
+        Encoding::Ascii => cell.is_ascii(),
+        Encoding::Utf8 => std::str::from_utf8(cell).is_ok(),
+        Encoding::Latin1 => true,
     };
-    if !wishes.decodes || cells.bytes().len() > MOST || !is_text() {
-        return Ok(make(format!("w:{width}"), vec![None, Some(cells)]));
+    let mut texts = cells
+        .bytes()
+        .chunks_exact(width.max(1))
+        .map(|cell| shown(cell, wishes.strips));
+    if !is_ascii && !texts.all(is_right) {
+        return raw(cells);
     }
-    let mut offsets = Array::new(DType::Int32, &[rows + 1])?;
-    let ends = offsets.numbers_mut::<i32>();
-    ends[0] = 0;
-    let bytes = cells.bytes();
-    if width > 0 {
-        // First the length of each string, and then where it ends.
+    let texts = Texts {
+        cells: &cells,
+        width,
+        strips: wishes.strips,
+        // Arrow has UTF-8, where the other characters of this encoding take two bytes.
+        is_wider: encoding == Encoding::Latin1 && !is_ascii,
+        threads,
+    };
+    let most = cells.bytes().len() * (1 + usize::from(texts.is_wider));
+    let (format, (offsets, text)) = if most <= MOST {
+        ("u", texts.join::<i32>(rows)?)
+    } else {
+        ("U", texts.join::<i64>(rows)?)
+    };
+    Ok(make(format.into(), vec![None, Some(offsets), Some(text)]))
+}
+
+/// Cells of the same width that are text.
+struct Texts<'a> {
+    cells: &'a Array,
+    width: usize,
+    strips: bool,
+    is_wider: bool,
+    threads: usize,
+}
+
+/// How Arrow counts the bytes of a text.
+trait Count: Number + std::ops::AddAssign + std::ops::Sub<Output = Self> {
+    fn of(count: usize) -> Self;
+    fn size(self) -> usize;
+}
+
+macro_rules! counts {
+    ($type:ty) => {
+        impl Count for $type {
+            fn of(count: usize) -> $type {
+                count as $type
+            }
+
+            fn size(self) -> usize {
+                self as usize
+            }
+        }
+    };
+}
+counts!(i32);
+counts!(i64);
+
+impl Texts<'_> {
+    /// Where the text of each row begins and the last one ends, and all texts, one after the other.
+    fn join<T: Count + Send + Sync>(&self, rows: usize) -> Result<(Array, Array)> {
+        let mut offsets = Array::new(T::DTYPE, &[rows + 1])?;
+        let ends = offsets.numbers_mut::<T>();
+        ends.fill(T::of(0));
+        let (width, bytes) = (self.width.max(1), self.cells.bytes());
+        // First the length of each text, and then where it ends.
         let parts = ends[1..].chunks_mut(ROWS).zip(bytes.chunks(ROWS * width)).collect();
-        pool::run_each(parts, threads, |(lengths, cells): (&mut [i32], &[u8])| {
+        pool::run_each(parts, self.threads, |(lengths, cells): (&mut [T], &[u8])| {
             for (length, cell) in lengths.iter_mut().zip(cells.chunks_exact(width)) {
-                *length = shown(cell, wishes.strips).len() as i32;
+                let text = shown(cell, self.strips);
+                let more = if self.is_wider {
+                    text.iter().filter(|c| !c.is_ascii()).count()
+                } else {
+                    0
+                };
+                *length = T::of(text.len() + more);
             }
             Ok::<_, Error>(())
         })?;
-    }
-    let mut total = 0;
-    for end in ends[1..].iter_mut() {
-        total += if width > 0 { *end } else { 0 };
-        *end = total;
-    }
-    let mut text = Array::new(DType::UInt8, &[total as usize])?;
-    let (mut parts, mut rest) = (Vec::new(), text.bytes_mut());
-    for (part, cells) in bytes.chunks((ROWS * width).max(1)).enumerate() {
-        let some = &ends[part * ROWS..ends.len().min((part + 1) * ROWS + 1)];
-        let size = some[some.len() - 1] - some[0];
-        let (out, more) = std::mem::take(&mut rest).split_at_mut(size as usize);
-        parts.push((some, cells, out));
-        rest = more;
-    }
-    pool::run_each(parts, threads, |(ends, cells, out): (&[i32], &[u8], &mut [u8])| {
-        let mut rest = out;
-        for (ends, cell) in ends.windows(2).zip(cells.chunks_exact(width)) {
-            let length = (ends[1] - ends[0]) as usize;
-            let (out, more) = rest.split_at_mut(length);
-            out.copy_from_slice(&cell[..length]);
+        let mut total = T::of(0);
+        for end in ends[1..].iter_mut() {
+            total += *end;
+            *end = total;
+        }
+        let mut text = Array::new(DType::UInt8, &[total.size()])?;
+        let (mut parts, mut rest) = (Vec::new(), text.bytes_mut());
+        for (part, cells) in bytes.chunks(ROWS * width).enumerate() {
+            let some = &ends[part * ROWS..ends.len().min((part + 1) * ROWS + 1)];
+            let size = (some[some.len() - 1] - some[0]).size();
+            let (out, more) = std::mem::take(&mut rest).split_at_mut(size);
+            parts.push((some, cells, out));
             rest = more;
         }
-        Ok::<_, Error>(())
-    })?;
-    Ok(make("u".into(), vec![None, Some(offsets), Some(text)]))
+        pool::run_each(parts, self.threads, |(ends, cells, out): (&[T], &[u8], &mut [u8])| {
+            let mut rest = out;
+            for (ends, cell) in ends.windows(2).zip(cells.chunks_exact(width)) {
+                let length = (ends[1] - ends[0]).size();
+                let (out, more) = rest.split_at_mut(length);
+                if self.is_wider {
+                    let text: String = shown(cell, self.strips).iter().map(|&c| char::from(c)).collect();
+                    out.copy_from_slice(text.as_bytes());
+                } else {
+                    out.copy_from_slice(&cell[..length]);
+                }
+                rest = more;
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok((offsets, text))
+    }
 }
