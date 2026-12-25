@@ -584,7 +584,14 @@ fn step(random: &mut Random, file: *mut c_void, room: &mut [u64]) -> c_int {
                 random.pick(&[1, 2, rows, number])
             )
         ),
-        71 => call!(file, ffdcol(column)),
+        71 => {
+            // This visits every row, and a new image can have a lot of tiles.
+            call!(file, ffgnrw(&mut rows));
+            if rows < 1 << 26 {
+                call!(file, ffdcol(column));
+            }
+            0
+        }
         72 => {
             call!(file, ffflnm(Text::<1025>::new().room()));
             call!(file, ffurlt(Text::<20>::new().room()))

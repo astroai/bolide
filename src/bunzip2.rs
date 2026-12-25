@@ -35,7 +35,7 @@ pub fn decode(stream: &[u8], most: usize, block: &mut Vec<u32>, out: &mut Vec<u8
                 }
                 sum = sum.rotate_left(1) ^ expected;
             }
-            (0x17_7245, 0x38_5090, expected) => return (sum == expected && out.len() <= most).then_some(()),
+            (0x17_7245, 0x38_5090, expected) => return (sum == expected).then_some(()),
             _ => return None,
         }
     }
@@ -262,7 +262,7 @@ fn write_block(block: &[u32], first: usize, most: usize, out: &mut Vec<u8>) -> O
         last = byte;
         out.push(byte);
     }
-    Some(())
+    (out.len() <= most).then_some(())
 }
 
 /// The checksum of bzip2 is that of gzip with all bits in the other direction.
@@ -324,6 +324,17 @@ mod tests {
                 assert!(n == 0 || check(&stream, n - 1).is_none());
             }
         }
+    }
+
+    #[test]
+    fn few_bytes_cannot_ask_for_much_memory() {
+        let (bytes, mut stream, mut out) = ([1, 2].repeat(10_000_000), Vec::new(), Vec::new());
+        BzEncoder::new(bytes.as_slice(), Compression::best())
+            .read_to_end(&mut stream)
+            .unwrap();
+        assert!(stream.len() < 2000);
+        assert!(decode(&stream, 1000, &mut Vec::new(), &mut out).is_none());
+        assert!(out.capacity() < 2_000_000, "{} bytes", out.capacity());
     }
 
     #[test]
