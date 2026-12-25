@@ -576,6 +576,11 @@ def test_a_kernel_that_is_slow_for_other_cells_than_the_usual_ones_is_not_faster
     assert verdict["accepted"] and not verdict["promoted"], verdict
 
 
+def test_the_time_for_all_problems_has_an_end(kernel, judge, monkeypatch):
+    monkeypatch.setattr(gate, "PROBING", 0)
+    assert_rejected(judge(kernel("sound")), "has not solved all problems")
+
+
 def test_arrays_can_start_anywhere(kernel, judge):
     aligned = kernel("aligned", "-DMISSING=NAN", "-DALIGNED", operation="to_float32", source=CONVERSION)
     assert_rejected(judge(aligned), "crashed with SIGILL")

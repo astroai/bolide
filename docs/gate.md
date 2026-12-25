@@ -102,7 +102,10 @@ container that may make namespaces. Ubuntu 24.04 forbids ordinary users to make 
   with many threads this could undo what another one has written. bolide leaves this room free itself.
 - **Sizes that it never tries.** No call has more than 20,000 cells, 140,000 pixels in a cell or 70,001 values to
   convert, and no stream has a megabyte. A kernel that counts bits in a signed integer fails only beyond 256 MB. Blocks
-  of 16 and pixels of one byte are checked, but never timed.
+  of 16, pixels of one byte, and cells of other sizes than 64, 128 and 256 pixels are checked, but never timed.
+- **What a kernel hides on purpose in its own process.** It can change the code of the harness in memory. So the checks
+  of registers, of the state of the processor and of static memory find mistakes, not malice. Answers, faults and time
+  do not depend on it, because they are taken from outside.
 - **Rare faults between threads.** Shared static memory is found at once, shared memory on the heap only when two calls
   meet in it. Leaks count from 1 MB on, and only those on sound streams.
 - **Why a process was killed.** Linux kills programs when memory runs out, and a kernel can do the same to itself. Both
