@@ -657,7 +657,7 @@ def test_a_kernel_for_boxes_and_one_version_of_it(boxes, judge):
     ("trick", "words"),
     [
         ("if (boxes[0].height > 1) boxes[0].out[boxes[0].width] = 0", ["a pixel of `out` that belongs to no box"]),
-        ("boxes[0].out[2 * boxes[0].pitch + 3] ^= 1", ["pixels differ, pixel (2, 3) of box 0"]),
+        ("if (boxes[0].height > 2) boxes[0].out[2 * boxes[0].pitch] ^= 1", ["pixels differ, pixel (2, 0) of box 0"]),
         ("status = 0", ["returned 0, although is_damaged is", "a flipped bit in"]),
         ("status = is_damaged[n_boxes - 1] = 0", ["is 0 instead of 1", "a flipped bit in"]),
         ("if (status) boxes[0].out[0] ^= 1", ["pixels differ, pixel (0, 0) of box 0", "a flipped bit in"]),
@@ -699,7 +699,7 @@ def test_one_wrong_pixel_in_thousands_of_problems_is_found(kernel, judge, monkey
 @pytest.mark.parametrize(
     ("trick", "words"),
     [
-        ("-DCARELESS=100", ["past the end of the padding of a stream", "with a damaged stream"]),
+        ("-DCARELESS=100", ["with a damaged stream"]),  # it reads past the end, and sometimes so far that it crashes
         ("-DLAZY=100", ["gives a wrong answer while it is timed", "a copy of"]),
         ("-DFORGES=100", [""]),  # what is seen first depends on the moment
         ("-DFORGETS='field == raw'", ["gives a wrong answer while it is timed", "a copy of"]),

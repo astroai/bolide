@@ -10,9 +10,11 @@ from pathlib import Path
 import pytest
 from both import READONLY, READWRITE, Both, Out, Text, libraries
 
-DATA = Path(os.environ.get("BOLIDE_DATA", "/home/user/work/data"))
 TREE = Path(os.environ["CFITSIO_TREE"])
-REAL = sorted([*DATA.glob("*/*.fits"), *DATA.glob("*/*.fits.fz"), *TREE.glob("*.fit*")]) if DATA.is_dir() else []
+REAL = sorted(TREE.glob("*.fit*"))
+if "BOLIDE_DATA" in os.environ:
+    DATA = Path(os.environ["BOLIDE_DATA"])
+    REAL += sorted([*DATA.glob("*/*.fits"), *DATA.glob("*/*.fits.fz")])
 
 
 def look(both, cards=True):
