@@ -217,6 +217,31 @@ def test_floats_among_quantized_tiles_keep_their_values(column, scaling, tmp_pat
     check(path, expected, rng)
 
 
+def test_the_outer_scale_applies_once(tmp_path):
+    """CFITSIO applies BSCALE and BZERO again when they and the scale of the tile together are 1 and 0."""
+    rng, path = np.random.default_rng(8), tmp_path / "image.fits"
+    pixels = rng.normal(0, 9, (8, 60)).astype("f4")
+    fitsio.write(path, pixels, compress="RICE_1", tile_dims=(1, 60), qmethod="NO_DITHER")
+    with fits.open(path, "update", disable_image_compression=True) as file:
+        file[1].data["ZSCALE"], file[1].data["ZZERO"] = 0.5, 0
+    stored = 2 * cfitsio(path, 1)
+    with fits.open(path, "update", disable_image_compression=True) as file:
+        file[1].header["BSCALE"] = 2.0
+    check(path, stored, rng)
+
+
+@pytest.mark.parametrize("codec", CODECS)
+def test_integers_are_never_dithered(codec, tmp_path):
+    """Pipelines copy headers from one image to another."""
+    rng, path = np.random.default_rng(9), tmp_path / "image.fits"
+    pixels = rng.integers(0, 99, (30, 40)).astype("i2")
+    fitsio.write(path, pixels, compress=codec, tile_dims=(10, 40))
+    with fits.open(path, "update", disable_image_compression=True) as file:
+        file[1].header.update({"ZQUANTIZ": "SUBTRACTIVE_DITHER_1", "ZDITHER0": 5})
+    assert same_bits(cfitsio(path, 1), pixels.astype("f4")).all()
+    check(path, pixels.astype("f4"), rng)
+
+
 def test_unsigned_integers_in_plio_tiles(tmp_path):
     """They follow a rule of CFITSIO that is not in the standard, and BLANK follows it too."""
     rng, path = np.random.default_rng(5), tmp_path / "image.fits"

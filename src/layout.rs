@@ -85,6 +85,11 @@ impl Grid {
         )
     }
 
+    /// The number of the tile that holds a pixel.
+    pub fn tile_at(&self, y: usize, x: usize) -> usize {
+        y / self.tile_height * self.across() + x / self.tile_width
+    }
+
     /// The number of all tiles.
     pub fn tiles(&self) -> usize {
         self.across() * self.height.div_ceil(self.tile_height)
@@ -259,7 +264,12 @@ impl Layout {
             hdu,
             grid,
             rice,
-            dither: Dither::new(header)?,
+            // Some headers of integers were copied from an image of floats.
+            dither: if columns.holds_floats {
+                Dither::new(header)?
+            } else {
+                None
+            },
             tiles,
             head: start - header.size..start + table_size,
         })
@@ -311,7 +321,8 @@ struct Columns {
     blanks: Option<Column>,
     /// Bytes of a stored integer.
     int_size: usize,
-    /// BSCALE and BZERO, which come on top of the scaling of each tile when the image holds floats.
+    /// BSCALE and BZERO, which come on top of the scaling of each tile. CFITSIO applies them twice when both together
+    /// are 1 and 0.
     outer: (f64, f64),
     holds_floats: bool,
 }
@@ -438,15 +449,13 @@ impl Columns {
     }
 
     fn scaling(&self, row: &[u8], coding: Coding, is_other: bool) -> Option<Scaling> {
-        let (mut scale, mut zero) = (1.0, 0.0);
-        if !is_other {
-            (scale, zero) = (self.scale.get(row)?, self.zero.get(row)?);
-            if self.holds_floats && self.outer != (1.0, 0.0) {
-                (scale, zero) = (scale * self.outer.0, zero * self.outer.0 + self.outer.1);
-            }
-        }
-        if (scale, zero) == (1.0, 0.0) {
-            (scale, zero) = self.outer;
+        let (mut scale, mut zero) = if is_other {
+            (1.0, 0.0)
+        } else {
+            (self.scale.get(row)?, self.zero.get(row)?)
+        };
+        if self.outer != (1.0, 0.0) {
+            (scale, zero) = (scale * self.outer.0, zero * self.outer.0 + self.outer.1);
         }
         let blank = match self.blanks {
             Some(column) => Some(column.number(row)? as i64),
