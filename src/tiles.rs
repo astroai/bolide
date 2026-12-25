@@ -127,7 +127,8 @@ fn write_numbers(
     kind: Kind,
     out: &mut [f32],
 ) {
-    if kind.is_float() || layout.dither.is_none() {
+    let is_dithered = layout.dither.is_some() && matches!(kind, Kind::U8 | Kind::I16 | Kind::I32);
+    if !is_dithered {
         return numbers::values(bytes, kind, &layout.tiles[tile].scaling, out);
     }
     let mut stored = vec![0; out.len()];
