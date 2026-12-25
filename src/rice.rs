@@ -20,7 +20,8 @@ impl Rice {
 
     /// The fewest bits that a tile can take, when all pixels are the same.
     pub fn least_bits(&self, pixels: u64) -> u64 {
-        let blocks = pixels.div_ceil(self.block as u64);
+        // A shift, because a division would take longer than everything else that is done for a tile.
+        let blocks = (pixels + self.block as u64 - 1) >> self.block.ilog2();
         u64::from(self.first_bits()) + blocks * u64::from(field_bits(self.bytepix))
     }
 }

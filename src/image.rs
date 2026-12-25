@@ -154,8 +154,9 @@ impl Image {
                 };
                 tiles.iter().try_for_each(|&tile| {
                     let stream = bytes.get(self.layout.tiles[tile].range());
+                    let n_px = self.layout.grid.pixels(tile);
                     self.index
-                        .note(&self.layout, tile, stream, &mut chunk.pixels, |_, _| {})
+                        .visit(&self.layout, tile, stream, n_px, &mut chunk.pixels, |_, _| {})
                 })
             })
         })
@@ -215,7 +216,7 @@ impl Image {
         let mut ranges = vec![Vec::new(); parts.len()];
         if held.is_none() {
             for (ranges, (places, _)) in ranges.iter_mut().zip(&parts) {
-                *ranges = self.ranges(places, width)?;
+                *ranges = self.ranges(places, width, self.store.gap())?;
             }
             held = self.store.pay(ranges.iter().flatten());
         }
@@ -253,7 +254,7 @@ impl Image {
         let mut places = self.places(corners, height, width)?;
         places.sort_unstable_by_key(|place| place.y);
         self.complete(&self.touched(&places, width)?, 1)?;
-        let ranges = self.ranges(&places, width)?;
+        let ranges = self.ranges(&places, width, self.store.gap)?;
         let mut cost = Cost {
             bytes: ranges.iter().map(|range| range.end - range.start).sum(),
             requests: ranges.len(),
@@ -307,20 +308,20 @@ impl Image {
         Ok(tiles)
     }
 
-    /// Where the bytes are that a request needs, merged into as few ranges as `gap` allows.
-    fn ranges(&self, places: &[Place], width: usize) -> Result<Vec<Range<u64>>> {
+    /// Where the bytes are that a request needs. Ranges that are closer than `gap` become one.
+    fn ranges(&self, places: &[Place], width: usize, gap: u64) -> Result<Vec<Range<u64>>> {
         let mut ranges = Vec::new();
         walk(&self.layout.grid, places, width, |tile, segments| {
             self.ranges_in_tile(tile, segments, &mut ranges);
             Ok(())
         })?;
-        Ok(merge(ranges, self.store.gap))
+        Ok(merge(ranges, gap))
     }
 
     /// The bytes that these segments of a tile need.
     fn ranges_in_tile(&self, tile: usize, segments: &[Segment], ranges: &mut Vec<Range<u64>>) {
         let Tile { start, .. } = self.layout.tiles[tile];
-        // A tile without states is needed from its start, and to note its states it is decoded to the end.
+        // A tile without states is decoded from its start, and nobody knows where in its bytes that will end.
         let Some(states) = self.index.states(tile) else {
             ranges.push(self.layout.tiles[tile].range());
             return;
@@ -408,7 +409,7 @@ impl Worker<'_> {
             return Ok(());
         }
         if self.image.index.states(tile).is_none() {
-            return self.decode_whole(tile, segments);
+            return self.decode_from_start(tile, segments);
         }
         let tile_px = layout.grid.pixels(tile);
         if tile_px > MOST_PIXELS {
@@ -425,15 +426,19 @@ impl Worker<'_> {
         Ok(())
     }
 
-    /// Decode a tile that nobody touched before from its start, note its states, and put the values of these segments
-    /// where they are wanted. So the first request never takes longer than it would without an index.
-    fn decode_whole(&mut self, tile: usize, segments: &mut [Segment]) -> Result<()> {
+    /// Decode a tile without states from its start, and put the values of these segments where they are wanted.
+    fn decode_from_start(&mut self, tile: usize, segments: &mut [Segment]) -> Result<()> {
         let (layout, index) = (&self.image.layout, &self.image.index);
-        // The pixels lie where the chunk has its own, which are still waiting for the kernel.
         let stream = self.bytes.get(layout.tiles[tile].range());
         segments.sort_unstable_by_key(|segment| segment.pixel);
+        let n_px = segments
+            .iter()
+            .map(|segment| segment.pixel + segment.n)
+            .max()
+            .unwrap_or(0);
         let mut done = 0; // the segments before this one are done
-        index.note(layout, tile, stream, &mut self.chunk.pixels, |first, stored| {
+        // Between two calls of the kernel, nobody uses the pixels of the chunk.
+        index.visit(layout, tile, stream, n_px, &mut self.chunk.pixels, |first, stored| {
             let end = first + stored.len();
             for segment in segments[done..].iter().take_while(|segment| segment.pixel < end) {
                 let (from, to) = (segment.pixel.max(first), end.min(segment.pixel + segment.n));

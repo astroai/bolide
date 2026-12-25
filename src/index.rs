@@ -8,7 +8,7 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::disk::{Bytes, Disk, Store, merge};
 use crate::image::PIXELS_AT_ONCE;
@@ -40,6 +40,8 @@ pub struct Index {
     tiles: Vec<OnceLock<Box<[State]>>>,
     /// The number of tiles that should have states and do not have them yet.
     missing: AtomicUsize,
+    /// Which tiles were decoded before.
+    visited: Vec<AtomicBool>,
     saved: Option<Saved>,
 }
 
@@ -74,6 +76,9 @@ impl Index {
                 .filter(|tile| tile.coding == Coding::Rice)
                 .count()
                 .into(),
+            visited: std::iter::repeat_with(AtomicBool::default)
+                .take(layout.tiles.len())
+                .collect(),
             saved,
         })
     }
@@ -102,17 +107,23 @@ impl Index {
         }
     }
 
-    /// Decode a whole tile from its start and note its states. On the way, `see` gets all its pixels, piece by piece,
-    /// each with the number of its first pixel.
-    pub fn note(
+    /// Decode a tile from its start, and give its pixels to `see`, piece by piece, each with the number of its first
+    /// pixel.
+    ///
+    /// Only the first `n_px` pixels are wanted. The first visit ends there, because there may never be another one. The
+    /// second visit goes on to the end of the tile and notes its states, and then there is no third.
+    pub fn visit(
         &self,
         layout: &Layout,
         tile: usize,
         stream: &[u8],
+        n_px: usize,
         pixels: &mut Vec<i32>,
         mut see: impl FnMut(usize, &[i32]),
     ) -> Result<()> {
-        let (n_px, most_bits) = (layout.grid.pixels(tile), 8 * stream.len() as u64);
+        let (tile_px, most_bits) = (layout.grid.pixels(tile), 8 * stream.len() as u64);
+        let is_last = n_px == tile_px || self.visited[tile].swap(true, Relaxed);
+        let n_px = if is_last { tile_px } else { n_px };
         let piece = n_px.min((PIXELS_AT_ONCE / self.cell_px).max(1) * self.cell_px);
         if pixels.len() < piece {
             pixels.resize(piece, 0);
@@ -133,7 +144,9 @@ impl Index {
             }
             see(first, pixels);
         }
-        self.set(tile, states);
+        if is_last {
+            self.set(tile, states);
+        }
         Ok(())
     }
 

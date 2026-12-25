@@ -13,7 +13,8 @@ const CARD: usize = 80;
 const MOST: u64 = 999;
 
 pub struct Header {
-    values: HashMap<String, String>,
+    /// The cards before END, as they are in the file. Few of them are ever looked at.
+    cards: Vec<[u8; CARD]>,
     /// Bytes in the file.
     pub size: u64,
 }
@@ -21,7 +22,7 @@ pub struct Header {
 impl Header {
     pub fn read(disk: &Disk, start: u64) -> Result<Header> {
         let mut header = Header {
-            values: HashMap::new(),
+            cards: Vec::new(),
             size: 0,
         };
         loop {
@@ -31,24 +32,22 @@ impl Header {
                 return Err(file_error!("there is no FITS header at byte {at}"));
             }
             header.size += BLOCK;
-            for card in block.chunks_exact(CARD) {
-                if card.starts_with(b"END     ") {
-                    return Ok(header);
-                }
-                if card[8..].starts_with(b"= ") {
-                    let name = String::from_utf8_lossy(&card[..8]).trim_end().to_string();
-                    header.values.entry(name).or_insert_with(|| value(&card[10..]));
-                }
+            let (cards, _) = block.as_chunks();
+            let end = cards.iter().position(|card| card.starts_with(b"END     "));
+            header.cards.extend(&cards[..end.unwrap_or(cards.len())]);
+            if end.is_some() {
+                return Ok(header);
             }
         }
     }
 
-    /// The value of a keyword as text, or None when it is absent or empty.
+    /// The value of a keyword as text, or None when it is absent or empty. When it is there twice, the first one counts.
     pub fn text(&self, name: &str) -> Option<&str> {
-        self.values
-            .get(name)
-            .map(String::as_str)
-            .filter(|text| !text.is_empty())
+        let mut wanted = *b"        ";
+        wanted.get_mut(..name.len())?.copy_from_slice(name.as_bytes());
+        let is_wanted = |card: &&[u8; CARD]| card.first_chunk() == Some(&wanted) && card[8..].starts_with(b"= ");
+        let card = self.cards.iter().find(is_wanted)?;
+        Some(value(&card[10..])).filter(|text| !text.is_empty())
     }
 
     pub fn real(&self, name: &str) -> Result<Option<f64>> {
@@ -123,14 +122,15 @@ impl Header {
 }
 
 /// The value on a card: text without its quotes, and everything else without the comment.
-fn value(field: &[u8]) -> String {
-    let field = String::from_utf8_lossy(field);
+fn value(field: &[u8]) -> &str {
+    // A header holds nothing but ASCII. Whatever this is instead, it is no value that anybody knows.
+    let field = std::str::from_utf8(field).unwrap_or("?");
     // Text can hold a quote, written twice. No keyword that matters here does.
     let value = match field.trim_start().strip_prefix('\'') {
         Some(text) => text.split('\'').next(),
         None => field.split('/').next(),
     };
-    value.unwrap_or_default().trim().to_string()
+    value.unwrap_or_default().trim()
 }
 
 /// A column of a binary table: its first byte in a row, and the letter of its type.

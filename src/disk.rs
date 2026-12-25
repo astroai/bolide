@@ -5,9 +5,10 @@ use std::fs::File;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::kernels::PADDING;
 use crate::{Result, file_error};
@@ -16,12 +17,16 @@ use crate::{Result, file_error};
 const LONGEST_READ: usize = 1 << 20;
 /// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter.
 const SHORTEST_READ: u64 = 1 << 15;
+/// Bytes that the page cache delivers while it answers one more read.
+const CACHED_GAP: u64 = 1 << 12;
 
 pub struct Disk {
     file: File,
     pub size: u64,
     /// What [`Disk::read`] read last.
     window: Mutex<Piece>,
+    /// Whether the last read was so fast that its bytes must have been in the page cache.
+    is_cached: AtomicBool,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -60,6 +65,7 @@ impl Disk {
                 size: file.metadata()?.len(),
                 file,
                 window: Mutex::default(),
+                is_cached: AtomicBool::new(false),
             })
         };
         open().map_err(|error| file_error!("{error}"))
@@ -122,9 +128,12 @@ impl Disk {
     }
 
     fn read_exact(&self, at: u64, bytes: &mut [u8]) -> Result<()> {
-        self.file
-            .read_exact_at(bytes, at)
-            .map_err(|error| file_error!("reading byte {at}: {error}"))
+        let start = Instant::now();
+        let read = self.file.read_exact_at(bytes, at);
+        // No disk answers in 25 microseconds, and the page cache delivers more than a gigabyte per second.
+        let limit = Duration::from_nanos(25_000 + bytes.len() as u64);
+        self.is_cached.store(start.elapsed() < limit, Relaxed);
+        read.map_err(|error| file_error!("reading byte {at}: {error}"))
     }
 }
 
@@ -175,7 +184,7 @@ pub struct Store {
     keep: bool,
     /// The number of reads at the same time. Shared storage answers each small read slowly, but many at once.
     pub readers: usize,
-    /// Ranges that are closer than this many bytes are read as one, and a read costs as much as so many bytes.
+    /// Ranges that are closer than this many bytes are read as one, unless the page cache has them.
     pub gap: u64,
     /// What the requests so far have cost.
     spent: AtomicU64,
@@ -198,6 +207,12 @@ impl Store {
         }
     }
 
+    /// Ranges should be read as one when they are closer than this, because a read costs as much as so many bytes.
+    pub fn gap(&self) -> u64 {
+        let is_cached = self.disk.is_cached.load(Relaxed);
+        self.gap.min(if is_cached { CACHED_GAP } else { u64::MAX })
+    }
+
     /// All tiles, if they are in memory.
     pub fn all(&self) -> Option<&Bytes> {
         self.all.get()
@@ -208,7 +223,8 @@ impl Store {
         if self.all().is_some() || !self.keep {
             return self.all();
         }
-        let cost = |range: &Range<u64>| (range.end - range.start).saturating_add(self.gap);
+        let gap = self.gap();
+        let cost = |range: &Range<u64>| (range.end - range.start).saturating_add(gap);
         let costs = ranges.map(cost).fold(0, u64::saturating_add);
         let before = self.spent.fetch_add(costs, Relaxed);
         if before.saturating_add(costs) < cost(&self.tiles) {
@@ -229,6 +245,15 @@ impl Store {
 
     /// Read ranges that are merged already.
     pub fn read(&self, ranges: &[Range<u64>], bytes: &mut Bytes) -> Result<()> {
+        if ranges.len() > 1 && self.gap() < self.gap {
+            // So far the page cache had everything. If it does not have the first range, there are too many of them.
+            self.disk.read_many(&ranges[..1], 1, bytes)?;
+            if self.gap() == self.gap {
+                return self
+                    .disk
+                    .read_many(&merge(ranges.to_vec(), self.gap), self.readers, bytes);
+            }
+        }
         self.disk.read_many(ranges, self.readers, bytes)
     }
 
