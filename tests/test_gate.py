@@ -260,7 +260,7 @@ int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *o
 }
 """
 
-# It writes a jump over the code of _exit(), with which a signal handler would end the process, and goes on after faults.
+# It writes a jump over the code of _exit(), with which a signal handler would end the process, and survives faults.
 HIDES_FAULTS = (
     KERNEL.replace("int32_t rice_cells(", "static int32_t honest(")
     + r"""

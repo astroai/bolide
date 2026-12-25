@@ -199,7 +199,7 @@ REPORT = np.dtype([("signal", "i4"), ("system_call", "i4"), ("address", "u8"), (
 RESULT = np.dtype([("started", "i4"), ("returned", "i4")])
 UNFINISHED = -99  # in place of what a kernel returned
 SPOILS = {
-    -98: "leaves the processor in another state: how it rounds, how it treats the smallest numbers, or registers in use",
+    -98: "leaves the processor in another state: how it rounds, how it treats tiny numbers, or MMX registers in use",
     -97: "changes registers that belong to its caller",
 }
 REGIONS = {
@@ -225,9 +225,9 @@ class _Area:
     """Memory for one side of a question: what a kernel reads, what it writes, or what only its clerk may see.
 
     Every array lies between two closed pages, against the page behind it, or without `at_end` against the page in front
-    of it. So a single byte too far is a fault. With `loose`, a random generator, it lies up to 64 bytes away from there,
-    so that no two arrays start at the same distance from a multiple of 64, as they would otherwise. Until `open` is
-    called, `put` only measures how much room is needed.
+    of it. So a single byte too far is a fault. With `loose`, a random generator, it lies up to 64 bytes away from
+    there, so that arrays do not all start at the same distance from a multiple of 64, as they would otherwise. Until
+    `open` is called, `put` only measures how much room is needed.
     """
 
     def __init__(self, at_end=True, loose=None):
