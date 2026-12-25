@@ -489,7 +489,7 @@ class Kernel:
 
         place = min(self.reads.places + self.writes.places, key=distance)
         if address < 1 << 16:
-            return "a null pointer"
+            return "a null pointer, or an address that is not aligned as its instruction needs"
         if distance(place) > 1 << 20:
             return f"the address {address:#x}, which has nothing to do with the question"
         if not distance(place):
