@@ -101,7 +101,7 @@ pub fn parse(name: &str) -> Result<Name<'_>> {
     )
 }
 
-fn refuse<T>(name: &str, reason: &str) -> Result<T> {
+pub(crate) fn refuse<T>(name: &str, reason: &str) -> Result<T> {
     Err(Error::Argument(format!("'{name}': {reason}")))
 }
 

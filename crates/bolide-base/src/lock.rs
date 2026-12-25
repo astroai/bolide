@@ -9,6 +9,14 @@ use std::time::Duration;
 /// Counts the forks that led to this process, from 1.
 static PROCESS: AtomicU32 = AtomicU32::new(1);
 
+/// Another number in a child process than in its parent, once anybody has used a [`Lock`].
+///
+/// What has a lock of the standard library in it cannot be used in the child, because a thread of the parent may have
+/// had it. So whoever keeps such things compares this number, and leaves the old ones where they are.
+pub fn process() -> u32 {
+    PROCESS.load(Ordering::Relaxed)
+}
+
 /// A lock for work that takes less than a microsecond, such as a look at a map.
 ///
 /// `fork` copies only the thread that calls it. What another thread has locked at this moment stays locked in the
@@ -45,7 +53,7 @@ impl<T: Default> Lock<T> {
             // SAFETY: `count` only adds to a number, which a child may do.
             unsafe { libc::pthread_atfork(None, None, Some(count)) };
         });
-        let us = PROCESS.load(Ordering::Relaxed);
+        let us = process();
         for look in 1u32.. {
             match self.owner.compare_exchange(0, us, Ordering::Acquire, Ordering::Relaxed) {
                 Ok(_) => break,

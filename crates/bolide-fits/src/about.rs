@@ -3,10 +3,11 @@
 use std::collections::HashSet;
 
 use bolide_base::{Error, Result};
+use bolide_compat::cards::Card;
 use bolide_compat::{cards as raw, status};
 
 use crate::cards::{self, Entry, Raw};
-use crate::fits::{Hdu, Kind};
+use crate::fits::{Fits, Hdu, Kind};
 
 /// The most axes that an image can have here.
 const MOST_AXES: usize = 9;
@@ -60,8 +61,48 @@ fn table<'a>(hdu: &'a Hdu, reader: &str) -> Result<&'a Hdu> {
     Ok(hdu)
 }
 
+/// Whether each row of a table holds a tile of another table, which is the one that a user wants to know about.
+pub fn is_packed(hdu: &Hdu) -> bool {
+    hdu.kind == Kind::BinaryTable
+        && hdu
+            .value(b"ZTABLE")
+            .is_some_and(|value| raw::logical(&value).unwrap_or(false))
+}
+
 pub fn rows(hdu: &Hdu, reader: &str) -> Result<i64> {
-    Ok(table(hdu, reader)?.rows)
+    let stored = table(hdu, reader)?.rows;
+    if !is_packed(hdu) {
+        return Ok(stored);
+    }
+    let rows = hdu.integer(b"ZNAXIS2").filter(|&rows| rows >= 0);
+    rows.ok_or_else(|| Error::Argument("corrupt tile-compressed table: missing ZNAXIS2 keyword".into()))
+}
+
+/// The number of the HDU that a user wants to see who does not say which one: the first with pixels, or the first table,
+/// or the first image without pixels that says what shape it has.
+pub fn first_with_data(fits: &Fits) -> Result<Option<i64>> {
+    const COMPRESSED: [&[u8]; 5] = [b"ZIMAGE", b"ZCMPTYPE", b"ZBITPIX", b"ZNAXIS", b"ZTILE1"];
+    let count = fits.count()? as i64 - fits.first() as i64;
+    let (mut table, mut empty) = (None, None);
+    for number in 0..count {
+        let hdu = fits.hdu(number, "read_hdu_type")?;
+        match kind(&hdu) {
+            "IMAGE" => {
+                let is_empty = hdu.axes.contains(&0) || hdu.axes.is_empty() || hdu.axes.len() > MOST_AXES;
+                if !is_empty {
+                    return Ok(Some(number));
+                }
+                if hdu.axes.len() > 1 && empty.is_none() {
+                    empty = Some(number);
+                }
+            }
+            "RANDOM_GROUPS" => return Ok(Some(number)),
+            // The tiles of an image, but nobody could understand them. Whoever reads them gets to know why.
+            _ if COMPRESSED.iter().any(|name| hdu.header.find(name, 0).is_some()) => return Ok(Some(number)),
+            _ => table = table.or(Some(number)),
+        }
+    }
+    Ok(table.or(empty))
 }
 
 /// The names of the columns, and their formats.
@@ -70,34 +111,57 @@ pub struct Columns {
     pub formats: Vec<String>,
 }
 
-pub fn columns(hdu: &Hdu, reader: &str) -> Result<Columns> {
-    let count = table(hdu, reader)?.columns.len();
+pub fn columns<'a>(hdu: &'a Hdu, reader: &str) -> Result<&'a Columns> {
+    Ok(table(hdu, reader)?.names.get_or_init(|| find_columns(hdu)))
+}
+
+fn find_columns(hdu: &Hdu) -> Columns {
+    let (count, is_packed) = (hdu.columns.len(), is_packed(hdu));
     let (mut names, mut formats) = (vec![None; count], vec![None; count]);
     // The first card with a name counts.
     for card in hdu.header.cards() {
         let texts = match &card[..5] {
             b"TTYPE" => &mut names,
-            b"TFORM" => &mut formats,
+            b"TFORM" if !is_packed => &mut formats,
+            b"ZFORM" if is_packed => &mut formats,
             _ => continue,
         };
         let name = bolide_compat::header::name(card);
-        let number = std::str::from_utf8(&name[5.min(name.len())..])
-            .ok()
-            .filter(|number| !number.starts_with('0'));
-        let number = number.and_then(|number| number.parse::<usize>().ok());
-        let place = number.and_then(|number| texts.get_mut(number.checked_sub(1)?));
-        if let Some(place) = place.filter(|place| place.is_none()) {
-            let value = raw::parse(raw::text(card)).and_then(|(value, _)| raw::string(&value));
-            *place = Some(printable(&value.unwrap_or_default()).trim_end_matches(' ').to_owned());
+        let digits = &name[5.min(name.len())..];
+        if digits.is_empty() || digits.len() > 3 || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let number = digits.iter().fold(0, |number, c| number * 10 + usize::from(c - b'0'));
+        if let Some(place) = texts.get_mut(number - 1).filter(|place| place.is_none()) {
+            *place = Some(text_of(card));
         }
     }
-    let mut seen = HashSet::new();
-    let names = names.into_iter().enumerate();
-    let names = names.map(|(i, name)| free_name(name.unwrap_or_default(), i + 1, &mut seen));
-    Ok(Columns {
-        names: names.collect(),
+    let mut names: Vec<_> = names.into_iter().map(Option::unwrap_or_default).collect();
+    let mut seen = HashSet::with_capacity(count);
+    if !names.iter().all(|name| !name.is_empty() && seen.insert(&name[..])) {
+        let mut seen = HashSet::new();
+        let free = |(i, name)| free_name(name, i + 1, &mut seen);
+        names = names.into_iter().enumerate().map(free).collect();
+    }
+    Columns {
+        names,
         formats: formats.into_iter().map(Option::unwrap_or_default).collect(),
-    })
+    }
+}
+
+/// The string on a card, without what no header may hold.
+fn text_of(card: &Card) -> String {
+    // A usual card has nothing but this string.
+    if let Some(rest) = card[8..].strip_prefix(b"= '")
+        && let Some(end) = rest.iter().position(|&c| c == b'\'')
+        && rest.get(end + 1) == Some(&b' ')
+        && rest[..end].iter().all(|c| (b' '..=b'~').contains(c))
+        && let Ok(text) = std::str::from_utf8(&rest[..end])
+    {
+        return text.trim_end_matches(' ').to_owned();
+    }
+    let value = raw::parse(raw::text(card)).and_then(|(value, _)| raw::string(&value));
+    printable(&value.unwrap_or_default()).trim_end_matches(' ').to_owned()
 }
 
 /// Text without the bytes that no header may hold.

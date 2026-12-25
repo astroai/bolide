@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use memmap2::{Mmap, MmapOptions};
 
+use crate::array::Shared;
 use crate::files::{self, Fact, Known};
 use crate::{Error, Result};
 
@@ -60,6 +61,11 @@ pub trait Source: Send + Sync {
         None
     }
 
+    /// All bytes, if they are in memory.
+    fn whole(&self) -> Option<Shared> {
+        None
+    }
+
     /// The bytes of a range, in memory of their own. A small file can claim to be larger than the memory.
     fn read_range(&self, range: Range<u64>) -> Result<Vec<u8>> {
         let size = check(&range, self.size())?;
@@ -86,7 +92,7 @@ pub fn check(range: &Range<u64>, size: u64) -> Result<usize> {
 
 /// A file that is open for reading.
 pub struct File {
-    pub(crate) file: std::fs::File,
+    pub(crate) file: Arc<std::fs::File>,
     path: PathBuf,
     pub(crate) version: Version,
     pub(crate) known: Known,
@@ -122,7 +128,7 @@ impl File {
         let about = file.metadata().map_err(|error| Error::io(&path, &error))?;
         let version = Version::of(&about);
         Ok(File {
-            file,
+            file: Arc::new(file),
             path,
             version,
             known: Known::default(),
@@ -133,7 +139,7 @@ impl File {
         &self.path
     }
 
-    pub fn file(&self) -> &std::fs::File {
+    pub fn file(&self) -> &Arc<std::fs::File> {
         &self.file
     }
 
@@ -146,6 +152,19 @@ impl File {
     /// Whether its path still leads to the version that was opened.
     pub fn is_current(&self) -> bool {
         Version::at(&self.path).is_ok_and(|version| version == self.version)
+    }
+
+    /// Whether nobody has written to the file since it was opened, whatever its path leads to now.
+    pub fn is_unchanged(&self) -> bool {
+        self.file
+            .metadata()
+            .is_ok_and(|about| Version::of(&about) == self.version)
+    }
+
+    /// The same file as it is now, with nothing known about it.
+    pub fn again(&self) -> Result<File> {
+        let file = self.file.try_clone().map_err(|error| Error::io(&self.path, &error))?;
+        File::new(file, &self.path)
     }
 
     /// A part of the file where the system has it, without a copy. A page that is not in memory is read when somebody
@@ -227,7 +246,7 @@ impl AsRef<[u8]> for Map {
 }
 
 /// A file that somebody has in memory.
-pub struct Bytes(pub crate::array::Shared);
+pub struct Bytes(pub Shared);
 
 impl Source for Bytes {
     fn size(&self) -> u64 {
@@ -244,6 +263,10 @@ impl Source for Bytes {
     fn view(&self, range: Range<u64>) -> Option<&[u8]> {
         check(&range, self.size()).ok()?;
         Some(&(*self.0).as_ref()[range.start as usize..range.end as usize])
+    }
+
+    fn whole(&self) -> Option<Shared> {
+        Some(self.0.clone())
     }
 }
 
@@ -262,6 +285,10 @@ impl<T: Source + ?Sized> Source for Arc<T> {
 
     fn version(&self) -> Option<Version> {
         (**self).version()
+    }
+
+    fn whole(&self) -> Option<Shared> {
+        (**self).whole()
     }
 }
 

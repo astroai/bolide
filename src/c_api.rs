@@ -215,7 +215,7 @@ pub unsafe extern "C" fn bl_open_file(
             }
             let own = BorrowedFd::borrow_raw(file).try_clone_to_owned();
             let own = own.map_err(|error| file_error!("the descriptor {file}: {error}"))?;
-            Image::from(Disk::from_file(own.into(), options.reading)?, options)
+            Image::from(Disk::from_file(Arc::new(own.into()), options.reading)?, options)
         })
     }
 }

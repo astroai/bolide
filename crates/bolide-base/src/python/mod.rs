@@ -68,6 +68,17 @@ impl Library {
     }
 }
 
+impl Library {
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Library::Nobody => None,
+            Library::PyTorch => Some("torch"),
+            Library::Jax => Some("jax"),
+            Library::NumPy => Some("numpy"),
+        }
+    }
+}
+
 impl<'py> FromPyObject<'_, 'py> for Library {
     type Error = PyErr;
 

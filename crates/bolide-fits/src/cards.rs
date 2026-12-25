@@ -42,21 +42,34 @@ pub fn shows_last(key: &str) -> bool {
     key == "COMMENT" || key == "HISTORY"
 }
 
-/// The text of a header with its last card, END. As in CFITSIO, a card ends at a zero byte. No card may hold bytes that
-/// are not ASCII, so those that do have a blank in their place.
-pub fn text(cards: &[Card]) -> String {
-    let mut text = Vec::with_capacity((cards.len() + 1) * CARD);
-    text.extend_from_slice(cards.as_flattened());
-    if text.iter().any(|&c| c == 0 || c >= 0x80) {
-        for card in text.as_chunks_mut::<CARD>().0 {
-            let end = card.iter().position(|&c| c == 0).unwrap_or(CARD);
-            card[end..].fill(b' ');
-            card.iter_mut().filter(|c| !c.is_ascii()).for_each(|c| *c = b' ');
-        }
+/// The text of a header. As in CFITSIO, a card ends at a zero byte. No card may hold bytes that are not ASCII, so those
+/// that do have a blank in their place.
+pub fn text(cards: &[Card]) -> Cow<'_, str> {
+    let bytes = cards.as_flattened();
+    // Nearly every header can be used as it is.
+    if !bytes.contains(&0)
+        && bytes.is_ascii()
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return text.into();
     }
-    text.extend_from_slice(b"END");
-    text.resize((cards.len() + 1) * CARD, b' ');
-    String::from_utf8(text).expect("nothing but ASCII is left")
+    let mut text = bytes.to_vec();
+    for card in text.as_chunks_mut::<CARD>().0 {
+        let end = card.iter().position(|&c| c == 0).unwrap_or(CARD);
+        card[end..].fill(b' ');
+        card.iter_mut().filter(|c| !c.is_ascii()).for_each(|c| *c = b' ');
+    }
+    String::from_utf8(text).expect("nothing but ASCII is left").into()
+}
+
+/// The text of a header with its last card, END.
+pub fn whole_text(cards: &[Card]) -> String {
+    let text = text(cards);
+    let mut out = String::with_capacity(text.len() + CARD);
+    out.push_str(&text);
+    out.push_str("END");
+    out.extend(std::iter::repeat_n(' ', CARD - 3));
+    out
 }
 
 /// What a card is.
@@ -484,9 +497,9 @@ mod tests {
         cards[0][..12].copy_from_slice(b"KEY     = 1\0");
         cards[0][20] = b'x';
         cards[1][..11].copy_from_slice(b"OBJECT = '\xe9");
-        assert_eq!(
-            text(&cards),
-            format!("{:80}{:80}{:80}", "KEY     = 1", "OBJECT = '", "END")
-        );
+        let clean = format!("{:80}{:80}", "KEY     = 1", "OBJECT = '");
+        assert_eq!(text(&cards), clean);
+        assert_eq!(whole_text(&cards), format!("{clean}{:80}", "END"));
+        assert!(matches!(text(&cards[1..1]), Cow::Borrowed("")));
     }
 }

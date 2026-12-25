@@ -116,7 +116,7 @@ pub enum Keep {
 pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 enum Origin {
-    File(File),
+    File(Arc<File>),
     Memory(Shared),
 }
 
@@ -167,14 +167,14 @@ impl Disk {
             File::open(path)
         };
         let file = open().map_err(|error| file_error!("{error}"))?;
-        let disk = Disk::from_file(file, reading)?;
+        let disk = Disk::from_file(Arc::new(file), reading)?;
         let (reads, bytes, time) = (1, 0, start.elapsed());
         disk.remember(&Effort { reads, bytes, time });
         Ok(disk)
     }
 
-    /// Read from a file that is open already.
-    pub fn from_file(file: File, reading: Reading) -> Result<Disk> {
+    /// Read from a file that is open already, and that others may read as well.
+    pub fn from_file(file: Arc<File>, reading: Reading) -> Result<Disk> {
         let about = file.metadata().map_err(|error| file_error!("{error}"))?;
         if !about.is_file() {
             return Err(file_error!("not a file"));

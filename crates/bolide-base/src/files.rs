@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::lock::Lock;
+use crate::lock::{Lock, Locked, process};
 use crate::{File, Result, Version, clock};
 
 /// Many systems let a process have no more than 256 open files, and others in the process need some of them.
@@ -22,6 +22,8 @@ const USES: u64 = 64;
 struct Open {
     /// By the name that somebody used, so that nobody has to resolve it.
     files: BTreeMap<OsString, (u64, Arc<File>)>,
+    /// The process that opened them.
+    process: u32,
     uses: u64,
     most_files: usize,
     most_memory: usize,
@@ -37,6 +39,7 @@ impl Open {
     const fn new() -> Open {
         Open {
             files: BTreeMap::new(),
+            process: 0,
             uses: 0,
             most_files: MOST_FILES,
             most_memory: MOST_MEMORY,
@@ -63,6 +66,16 @@ impl Open {
 
 static OPEN: Lock<Open> = Lock::new(Open::new());
 
+fn list() -> Locked<'static, Open> {
+    let mut open = OPEN.lock();
+    if open.process != process() {
+        // A child begins with an empty list. It does not touch what is in the old one, not even to close it.
+        std::mem::forget(std::mem::take(&mut open.files));
+        open.process = process();
+    }
+    open
+}
+
 /// The version of a file that `path` leads to now. It is open already if somebody has used it not long ago.
 ///
 /// A file whose last change is less than some seconds old does not stay open, and neither does one on a file system
@@ -72,7 +85,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
     let now = clock::now();
     let version = Version::at(path)?;
     {
-        let mut open = OPEN.lock();
+        let mut open = list();
         open.uses += 1;
         let uses = open.uses;
         if let Some((used, file)) = open
@@ -94,7 +107,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
     }
     let file = Arc::new(File::open(path)?);
     if clock::is_settled(&file.version, now, &file.file) {
-        let mut open = OPEN.lock();
+        let mut open = list();
         let used = open.uses;
         let old = open.files.insert(path.into(), (used, file.clone()));
         let gone = open.limit();
@@ -114,7 +127,7 @@ pub fn forget(path: impl AsRef<Path>) {
         name == path.as_os_str() || version.is_some_and(same)
     };
     let mut gone = Vec::new();
-    OPEN.lock().files.retain(|name, (_, file)| {
+    list().files.retain(|name, (_, file)| {
         let goes = is_it(name, file);
         if goes {
             gone.push(file.clone());
@@ -125,18 +138,18 @@ pub fn forget(path: impl AsRef<Path>) {
 
 /// Close all files as soon as nobody uses them any more.
 pub fn clear() {
-    let gone = std::mem::take(&mut OPEN.lock().files);
+    let gone = std::mem::take(&mut list().files);
     drop(gone);
 }
 
 /// How many files are open here.
 pub fn count() -> usize {
-    OPEN.lock().files.len()
+    list().files.len()
 }
 
 /// Keep so many files open, and with them so many bytes of what is known about them.
 pub fn keep(most_files: usize, most_memory: usize) {
-    let mut open = OPEN.lock();
+    let mut open = list();
     (open.most_files, open.most_memory) = (most_files, most_memory);
     let gone = open.limit();
     drop(open);

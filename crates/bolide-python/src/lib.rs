@@ -32,6 +32,19 @@ fn threads() -> usize {
     pool::available()
 }
 
+/// The processors that this process may use.
+#[pyfunction]
+fn processors() -> usize {
+    pool::processors()
+}
+
+/// Have so many threads, whatever the number of processors, or with 0 as many as there are. Call it before the first
+/// read, because later it cannot add any.
+#[pyfunction]
+fn set_threads(threads: usize) {
+    pool::set_size(threads);
+}
+
 /// Let no call have more threads than this, or with 0, as many as there are.
 #[pyfunction]
 fn set_thread_limit(threads: usize) {
@@ -47,5 +60,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(forget_all_files, module)?)?;
     module.add_function(wrap_pyfunction!(keep_files, module)?)?;
     module.add_function(wrap_pyfunction!(threads, module)?)?;
+    module.add_function(wrap_pyfunction!(processors, module)?)?;
+    module.add_function(wrap_pyfunction!(set_threads, module)?)?;
     module.add_function(wrap_pyfunction!(set_thread_limit, module)?)
 }

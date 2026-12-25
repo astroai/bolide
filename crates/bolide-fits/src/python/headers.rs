@@ -1,34 +1,33 @@
-//! The functions for Python. The package torchfits is built on them, and checks what its users ask for.
+//! Headers, and what they say about an HDU.
 
 use std::collections::HashMap;
 use std::ffi::c_int;
-use std::sync::Arc;
 
 use bolide_base::files::Fact;
 use bolide_base::lock::Lock;
-use bolide_base::{Error, Version};
 use bolide_compat::cards as raw;
-use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
-use pyo3::{IntoPyObjectExt, ffi, intern};
+use pyo3::{IntoPyObjectExt, ffi, intern, wrap_pyfunction};
 
+use super::{VersionTuple, away, hdu_of, raised, version_tuple};
 use crate::cards::{self, Entry, Value};
-use crate::{Fits, Hdu, Kind, about, names};
+use crate::{Fits, Hdu, Which, about, names};
 
-/// Adds the functions for FITS files to a module.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<Metadata>()?;
     module.add_function(wrap_pyfunction!(check_open_name, module)?)?;
     module.add_function(wrap_pyfunction!(is_plain, module)?)?;
     module.add_function(wrap_pyfunction!(split_value, module)?)?;
     module.add_function(wrap_pyfunction!(type_value, module)?)?;
     module.add_function(wrap_pyfunction!(parse_header, module)?)?;
     module.add_function(wrap_pyfunction!(read_header, module)?)?;
+    module.add_function(wrap_pyfunction!(read_headers, module)?)?;
     module.add_function(wrap_pyfunction!(read_header_dict, module)?)?;
     module.add_function(wrap_pyfunction!(read_header_string, module)?)?;
     module.add_function(wrap_pyfunction!(read_header_and_version, module)?)?;
     module.add_function(wrap_pyfunction!(find_hdu, module)?)?;
+    module.add_function(wrap_pyfunction!(first_with_data, module)?)?;
     module.add_function(wrap_pyfunction!(read_num_hdus, module)?)?;
     module.add_function(wrap_pyfunction!(read_hdu_type, module)?)?;
     module.add_function(wrap_pyfunction!(read_nrows, module)?)?;
@@ -36,27 +35,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_table_info, module)?)?;
     module.add_function(wrap_pyfunction!(read_keys, module)?)?;
     module.add_function(wrap_pyfunction!(read_shape, module)?)
-}
-
-/// What Python raises. The users of torchfits have always caught a `RuntimeError` for everything about a file.
-pub fn raised(error: Error) -> PyErr {
-    match error {
-        Error::Argument(text) => PyValueError::new_err(text),
-        Error::Unsupported(text) => PyNotImplementedError::new_err(text),
-        Error::Memory(text) => PyMemoryError::new_err(text),
-        Error::File(text) | Error::Missing(text) | Error::Forbidden(text) | Error::Internal(text) => {
-            PyRuntimeError::new_err(text)
-        }
-    }
-}
-
-/// Do something without Python, so that other threads of the caller go on meanwhile.
-fn away<T: Send>(py: Python<'_>, work: impl FnOnce() -> bolide_base::Result<T> + Send) -> PyResult<T> {
-    py.detach(work).map_err(raised)
-}
-
-fn hdu_of(py: Python<'_>, path: &str, hdu: i64, reader: &str) -> PyResult<Arc<Hdu>> {
-    away(py, || Fits::open(path)?.hdu(hdu, reader))
 }
 
 /// Raises `ValueError` for a name that asks for more than a file, an extension and the section of an image.
@@ -68,7 +46,10 @@ fn check_open_name(filename: &str) -> PyResult<()> {
 /// Whether something is the path of a file on disk and nothing more, so that no other way to read it has to be tried.
 #[pyfunction]
 fn is_plain(filename: &Bound<'_, PyAny>) -> bool {
-    let text = filename.cast_exact::<PyString>().ok().and_then(|text| text.to_str().ok());
+    let text = filename
+        .cast_exact::<PyString>()
+        .ok()
+        .and_then(|text| text.to_str().ok());
     text.is_some_and(names::is_plain)
 }
 
@@ -86,34 +67,11 @@ fn type_value<'py>(py: Python<'py>, text: &str, keyword: &str) -> PyResult<(Boun
     Ok((python_value(py, &value)?, goes_on))
 }
 
-/// An HDU by its number or its name.
-#[derive(FromPyObject)]
-enum Which {
-    Number(i64),
-    Name(String),
-}
-
-impl Which {
-    fn number(&self, fits: &Fits) -> bolide_base::Result<i64> {
-        match self {
-            Which::Number(number) => Ok(*number),
-            Which::Name(name) => fits.find(name),
-        }
-    }
-}
-
-/// (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), as `os.stat` gives them.
-type VersionTuple = (u64, u64, u64, i64, i64);
-
-fn version_tuple(version: Option<Version>) -> Option<VersionTuple> {
-    version.map(|v| (v.device, v.inode, v.size, v.modified_ns, v.changed_ns))
-}
-
 fn read_text(py: Python<'_>, filename: &str, hdu: &Which) -> PyResult<(String, Option<VersionTuple>)> {
     away(py, || {
         let fits = Fits::open(filename)?;
-        let hdu = fits.hdu(hdu.number(&fits)?, "read_header_string")?;
-        Ok((cards::text(hdu.header.cards()), version_tuple(fits.version())))
+        let hdu = fits.hdu(fits.number(hdu)?, "read_header_string")?;
+        Ok((cards::whole_text(hdu.header.cards()), version_tuple(fits.version())))
     })
 }
 
@@ -241,63 +199,106 @@ impl Fact for Parsed {
     }
 }
 
-/// An HDU by its number or its name, as an object of `header`: a dict with the list of its cards as `_cards`, and the
-/// number of its changes as `_version`.
+/// Makes headers: objects of a subclass of dict, with the list of the cards as `_cards`, and the number of changes since
+/// as `_version`.
+pub(super) struct Headers<'a, 'py> {
+    header: &'a Bound<'py, PyType>,
+    card: &'a Bound<'py, PyType>,
+    new: ffi::newfunc,
+    empty: Bound<'py, PyTuple>,
+}
+
+impl<'a, 'py> Headers<'a, 'py> {
+    pub(super) fn new(header: &'a Bound<'py, PyType>, card: &'a Bound<'py, PyType>) -> PyResult<Headers<'a, 'py>> {
+        let py = header.py();
+        if !header.is_subclass_of::<PyDict>()? {
+            return Err(PyValueError::new_err("a header has to be a dict"));
+        }
+        Ok(Headers {
+            header,
+            card,
+            new: new_of(&py.get_type::<PyDict>())?,
+            empty: PyTuple::empty(py),
+        })
+    }
+
+    /// The caller can change what it gets, so each one gets a copy. The cards themselves never change.
+    pub(super) fn of(&self, fits: &Fits, hdu: &Hdu) -> PyResult<Bound<'py, PyAny>> {
+        let py = self.header.py();
+        let parsed = fits.file().map(|file| file.known::<Parsed>());
+        let kept = parsed.as_ref().and_then(|parsed| {
+            let parsed = parsed.0.lock();
+            let (mapping, cards) = parsed.get(&hdu.index)?;
+            Some((mapping.clone_ref(py).into_bound(py), cards.clone_ref(py).into_bound(py)))
+        });
+        let (mapping, cards) = match kept {
+            Some(kept) => kept,
+            None => {
+                let mapping = PyDict::new(py);
+                let cards = fill(&cards::text(hdu.header.cards()), self.card.clone(), &mapping)?;
+                if let Some(parsed) = parsed {
+                    let kept = (mapping.clone().unbind(), cards.clone().unbind());
+                    let old = parsed.0.lock().insert(hdu.index, kept);
+                    drop(old);
+                }
+                (mapping, cards)
+            }
+        };
+        // SAFETY: `new` is `dict.__new__`, and this is how Python calls it for a subclass.
+        let out = unsafe {
+            let made = (self.new)(self.header.as_type_ptr(), self.empty.as_ptr(), std::ptr::null_mut());
+            Bound::from_owned_ptr_or_err(py, made)?
+        };
+        // SAFETY: both are dicts that are alive.
+        if unsafe { ffi::PyDict_Update(out.as_ptr(), mapping.as_ptr()) } < 0 {
+            return Err(PyErr::fetch(py));
+        }
+        out.setattr(intern!(py, "_version"), 0)?;
+        out.setattr(intern!(py, "_cards"), cards.get_slice(0, cards.len()))?;
+        Ok(out)
+    }
+}
+
+/// The header of an HDU, which its number or its name says, as an object of `header`.
 #[pyfunction]
 fn read_header<'py>(
     py: Python<'py>,
     filename: &str,
     hdu: Which,
     header: &Bound<'py, PyType>,
-    card: Bound<'py, PyType>,
+    card: &Bound<'py, PyType>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (fits, hdu) = away(py, || {
         let fits = Fits::open(filename)?;
-        let hdu = fits.hdu(hdu.number(&fits)?, "read_header")?;
+        let hdu = fits.hdu(fits.number(&hdu)?, "read_header")?;
         Ok((fits, hdu))
     })?;
-    let parsed = fits.file().map(|file| file.known::<Parsed>());
-    let kept = parsed.as_ref().and_then(|parsed| {
-        let parsed = parsed.0.lock();
-        let (mapping, cards) = parsed.get(&hdu.index)?;
-        Some((mapping.clone_ref(py).into_bound(py), cards.clone_ref(py).into_bound(py)))
-    });
-    let (mapping, cards) = match kept {
-        Some(kept) => kept,
-        None => {
-            let mapping = PyDict::new(py);
-            let cards = fill(&cards::text(hdu.header.cards()), card, &mapping)?;
-            if let Some(parsed) = parsed {
-                let kept = (mapping.clone().unbind(), cards.clone().unbind());
-                let old = parsed.0.lock().insert(hdu.index, kept);
-                drop(old);
-            }
-            (mapping, cards)
-        }
-    };
-    // The caller can change what it gets, so it gets a copy.
-    let new = new_of(&py.get_type::<PyDict>())?;
-    let empty = PyTuple::empty(py);
-    // SAFETY: `new` is `dict.__new__`, and this is how Python calls it for a subclass.
-    let out = unsafe {
-        header
-            .is_subclass_of::<PyDict>()?
-            .then_some(())
-            .ok_or_else(|| PyValueError::new_err("a header has to be a dict"))?;
-        let made = new(header.as_type_ptr(), empty.as_ptr(), std::ptr::null_mut());
-        Bound::from_owned_ptr_or_err(py, made)?
-    };
-    // SAFETY: both are dicts that are alive.
-    if unsafe { ffi::PyDict_Update(out.as_ptr(), mapping.as_ptr()) } < 0 {
-        return Err(PyErr::fetch(py));
-    }
-    out.setattr(intern!(py, "_version"), 0)?;
-    out.setattr(intern!(py, "_cards"), cards.get_slice(0, cards.len()))?;
-    Ok(out)
+    Headers::new(header, card)?.of(&fits, &hdu)
+}
+
+/// The type and the header of every HDU of a file.
+#[pyfunction]
+fn read_headers<'py>(
+    py: Python<'py>,
+    filename: &str,
+    header: &Bound<'py, PyType>,
+    card: &Bound<'py, PyType>,
+) -> PyResult<Vec<(&'static str, Bound<'py, PyAny>)>> {
+    let (fits, hdus) = away(py, || {
+        let fits = Fits::open(filename)?;
+        let hdus: Vec<_> = (0..).map_while(|number| fits.hdu(number, "read_header").ok()).collect();
+        // This says so if the file was cut.
+        fits.count()?;
+        Ok((fits, hdus))
+    })?;
+    let headers = Headers::new(header, card)?;
+    let hdus = hdus.iter();
+    hdus.map(|hdu| Ok((about::kind(hdu), headers.of(&fits, hdu)?)))
+        .collect()
 }
 
 /// All cards of a header as text, without types: (keyword, value, comment).
-fn card_texts(hdu: &Hdu) -> Vec<(String, String, String)> {
+pub(super) fn card_texts(hdu: &Hdu) -> Vec<(String, String, String)> {
     let texts = hdu.header.cards().iter().filter_map(|card| {
         let text = raw::text(card);
         let name = raw::name(text);
@@ -345,6 +346,12 @@ fn find_hdu(py: Python<'_>, filename: &str, name: &str) -> PyResult<i64> {
     away(py, || Fits::open(filename)?.find(name))
 }
 
+/// The number of the HDU to read if nobody says which one, or None if no HDU has any data.
+#[pyfunction]
+fn first_with_data(py: Python<'_>, filename: &str) -> PyResult<Option<i64>> {
+    away(py, || about::first_with_data(&Fits::open(filename)?))
+}
+
 #[pyfunction]
 fn read_num_hdus(py: Python<'_>, filename: &str) -> PyResult<usize> {
     away(py, || Fits::open(filename)?.count())
@@ -362,18 +369,25 @@ fn read_nrows(py: Python<'_>, filename: &str, hdu_num: i64) -> PyResult<i64> {
 }
 
 #[pyfunction]
-fn read_colnames(py: Python<'_>, filename: &str, hdu_num: i64) -> PyResult<Vec<String>> {
+fn read_colnames<'py>(py: Python<'py>, filename: &str, hdu_num: i64) -> PyResult<Bound<'py, PyList>> {
     let hdu = hdu_of(py, filename, hdu_num, "read_colnames")?;
-    Ok(about::columns(&hdu, "read_colnames").map_err(raised)?.names)
+    PyList::new(py, &about::columns(&hdu, "read_colnames").map_err(raised)?.names)
 }
 
-fn table_info<'py>(py: Python<'py>, hdu: &Hdu) -> PyResult<Bound<'py, PyDict>> {
+pub(super) fn table_info<'py>(py: Python<'py>, hdu: &Hdu) -> PyResult<Bound<'py, PyDict>> {
     let rows = about::rows(hdu, "read_nrows").map_err(raised)?;
     let columns = about::columns(hdu, "read_table_info").map_err(raised)?;
+    if let Some(at) = columns.formats.iter().position(String::is_empty)
+        && about::is_packed(hdu)
+    {
+        let (number, name) = (at + 1, &columns.names[at]);
+        let text = format!("corrupt tile-compressed table: no ZFORM{number} card (the format of column {number}, {name:?})");
+        return Err(PyValueError::new_err(text));
+    }
     let out = PyDict::new(py);
     out.set_item(intern!(py, "nrows"), rows)?;
-    out.set_item(intern!(py, "colnames"), columns.names)?;
-    out.set_item(intern!(py, "tforms"), columns.formats)?;
+    out.set_item(intern!(py, "colnames"), &columns.names)?;
+    out.set_item(intern!(py, "tforms"), &columns.formats)?;
     Ok(out)
 }
 
@@ -383,7 +397,7 @@ fn read_table_info<'py>(py: Python<'py>, filename: &str, hdu_num: i64) -> PyResu
     table_info(py, &*hdu_of(py, filename, hdu_num, "read_table_info")?)
 }
 
-fn keywords<'py>(py: Python<'py>, hdu: &Hdu, keys: &[String], missing_ok: bool) -> PyResult<Bound<'py, PyDict>> {
+pub(super) fn keywords<'py>(py: Python<'py>, hdu: &Hdu, keys: &[String], missing_ok: bool) -> PyResult<Bound<'py, PyDict>> {
     let text = cards::text(hdu.header.cards());
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let out = PyDict::new(py);
@@ -413,131 +427,4 @@ fn read_shape<'py>(py: Python<'py>, filename: &str, hdu_num: i64) -> PyResult<(i
     let (bitpix, axes) = about::image(&hdu).map_err(raised)?;
     let shape: Vec<_> = axes.iter().rev().copied().collect();
     Ok((bitpix, PyTuple::new(py, shape)?))
-}
-
-/// A file for questions about its HDUs, which needs no PyTorch.
-///
-/// The order of the axes differs between two methods: `shape()` has that of a tensor, and `image_info()` that of
-/// NAXISn, as the header has it.
-#[pyclass(frozen, module = "bolide")]
-struct Metadata(std::sync::Mutex<Option<Fits>>);
-
-impl Metadata {
-    fn fits(&self) -> PyResult<Fits> {
-        let fits = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        fits.ok_or_else(|| PyRuntimeError::new_err("FitsReader is closed"))
-    }
-
-    fn at(&self, py: Python<'_>, hdu: i64) -> PyResult<Arc<Hdu>> {
-        let fits = self.fits()?;
-        let found = py.detach(|| fits.hdu(hdu, ""));
-        found.map_err(|_| PyRuntimeError::new_err("Could not move to HDU"))
-    }
-}
-
-#[pymethods]
-impl Metadata {
-    #[new]
-    fn new(py: Python<'_>, path: &str) -> PyResult<Metadata> {
-        Ok(Metadata(std::sync::Mutex::new(Some(away(py, || Fits::open(path))?))))
-    }
-
-    fn num_hdus(&self, py: Python<'_>) -> PyResult<usize> {
-        let fits = self.fits()?;
-        away(py, || fits.count())
-    }
-
-    fn hdu_type(&self, py: Python<'_>, hdu: i64) -> PyResult<&'static str> {
-        Ok(about::kind(&*self.at(py, hdu)?))
-    }
-
-    /// The shape of a tensor: NAXISn in reverse order. `image_info()` has them in the order of the header.
-    fn shape(&self, py: Python<'_>, hdu: i64) -> PyResult<Vec<i64>> {
-        let hdu = self.at(py, hdu)?;
-        if !hdu.is_image() {
-            return Err(PyRuntimeError::new_err("Could not read image dimensions"));
-        }
-        if hdu.axes.len() > 9 {
-            about::image(&hdu).map_err(raised)?;
-        }
-        Ok(hdu.axes.iter().rev().copied().collect())
-    }
-
-    fn bitpix(&self, py: Python<'_>, hdu: i64) -> PyResult<i32> {
-        let hdu = self.at(py, hdu)?;
-        hdu.is_image()
-            .then_some(hdu.bitpix)
-            .ok_or_else(|| PyRuntimeError::new_err("Could not read image type"))
-    }
-
-    fn nrows(&self, py: Python<'_>, hdu: i64) -> PyResult<i64> {
-        about::rows(&*self.at(py, hdu)?, "read_nrows").map_err(raised)
-    }
-
-    fn colnames(&self, py: Python<'_>, hdu: i64) -> PyResult<Vec<String>> {
-        Ok(about::columns(&*self.at(py, hdu)?, "read_colnames")
-            .map_err(raised)?
-            .names)
-    }
-
-    fn table_info<'py>(&self, py: Python<'py>, hdu: i64) -> PyResult<Bound<'py, PyDict>> {
-        table_info(py, &*self.at(py, hdu)?)
-    }
-
-    fn keywords<'py>(&self, py: Python<'py>, hdu: i64, keys: Vec<String>) -> PyResult<Bound<'py, PyDict>> {
-        keywords(py, &*self.at(py, hdu)?, &keys, false)
-    }
-
-    fn header(&self, py: Python<'_>, hdu: i64) -> PyResult<Vec<(String, String, String)>> {
-        Ok(card_texts(&*self.at(py, hdu)?))
-    }
-
-    fn header_text(&self, py: Python<'_>, hdu: i64) -> PyResult<String> {
-        Ok(cards::text(self.at(py, hdu)?.header.cards()))
-    }
-
-    /// Whether the values differ from the stored numbers, whether the header could be read, BSCALE and BZERO.
-    fn scale_info(&self, py: Python<'_>, hdu: i64) -> PyResult<(bool, bool, f64, f64)> {
-        let hdu = self.at(py, hdu)?;
-        about::image(&hdu).map_err(raised)?;
-        let scale = about::scale(&hdu);
-        Ok((scale.changes, scale.is_sound, scale.scale, scale.zero))
-    }
-
-    /// (bitpix, naxis, (NAXIS1 .. NAXISn)) in the order of the header, which is not that of a tensor.
-    fn image_info<'py>(&self, py: Python<'py>, hdu: i64) -> PyResult<(i32, usize, Bound<'py, PyTuple>)> {
-        let hdu = self.at(py, hdu)?;
-        let (bitpix, axes) = about::image(&hdu).map_err(raised)?;
-        Ok((bitpix, axes.len(), PyTuple::new(py, axes)?))
-    }
-
-    fn is_compressed_image(&self, py: Python<'_>, hdu: i64) -> PyResult<bool> {
-        Ok(self.at(py, hdu)?.kind == Kind::CompressedImage)
-    }
-
-    fn close(&self) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    fn closed(&self) -> bool {
-        self.fits().is_err()
-    }
-
-    fn __enter__(this: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        this
-    }
-
-    #[pyo3(signature = (*_args))]
-    fn __exit__(&self, _args: &Bound<'_, PyTuple>) -> bool {
-        self.close();
-        false
-    }
-
-    fn __repr__(&self) -> &'static str {
-        if self.closed() {
-            "<torchfits._core.Metadata closed>"
-        } else {
-            "<torchfits._core.Metadata open>"
-        }
-    }
 }

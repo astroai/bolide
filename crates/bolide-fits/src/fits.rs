@@ -6,11 +6,14 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use bolide::Image;
+use bolide::disk::{Disk, Keep, Reading};
+use bolide::image::Options;
 use bolide_base::file::Bytes;
 use bolide_base::files::{self, Fact};
-use bolide_base::lock::Lock;
+use bolide_base::lock::{Lock, process};
 use bolide_base::{Error, File, Result, Source, Version};
 use bolide_compat::cards::Card;
 use bolide_compat::errors::{self, Done, Fail};
@@ -18,7 +21,9 @@ use bolide_compat::header::Header;
 use bolide_compat::structure::{self, ASCII_TBL, Column, IMAGE_HDU};
 use bolide_compat::{cards, names as compat_names, open, packed, status};
 
+use crate::about::Columns;
 use crate::names;
+use crate::skim::Skim;
 
 /// Headers have whole blocks, and so do data.
 pub const BLOCK: u64 = 2880;
@@ -62,29 +67,60 @@ pub struct Hdu {
     /// The scale of a compressed image.
     pub scale: f64,
     pub zero: f64,
+    /// What users call the columns, once somebody has asked.
+    pub(crate) names: OnceLock<Columns>,
+}
+
+/// An HDU by its number, counted from 0, or by its name.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "python", derive(pyo3::FromPyObject))]
+pub enum Which {
+    Number(i64),
+    Name(String),
 }
 
 /// What is known about one version of a file.
 #[derive(Default)]
-struct Known(Lock<Facts>);
+struct Known {
+    facts: Lock<Facts>,
+    /// The images that somebody has read. It takes longer to find out where the tiles of one are than to read some.
+    images: Lock<HashMap<usize, Arc<Image>>>,
+}
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Facts {
     /// Whether somebody has looked if the file is packed.
     was_seen: bool,
     /// The whole file, if it was packed with gzip or something else.
     unpacked: Option<Arc<dyn Source>>,
-    hdus: Vec<Arc<Hdu>>,
+    /// Where the HDUs begin, and what the headers say that somebody has read.
+    hdus: Vec<(u64, Option<Arc<Hdu>>)>,
+    /// Where the one behind them begins.
+    next: u64,
     /// How many there are, once somebody has looked for the last one.
     count: Option<usize>,
     numbers: HashMap<Vec<u8>, usize>,
 }
 
+impl Facts {
+    /// Remember an HDU. Another thread can have been here meanwhile.
+    fn put(&mut self, index: usize, start: u64, next: u64, hdu: Option<Arc<Hdu>>) {
+        if index == self.hdus.len() {
+            self.hdus.push((start, hdu));
+            self.next = next;
+        } else if let Some((_, known @ None)) = self.hdus.get_mut(index) {
+            *known = hdu;
+        }
+    }
+}
+
 impl Fact for Known {
     fn memory(&self) -> usize {
-        let facts = self.0.lock();
-        let headers: usize = facts.hdus.iter().map(|hdu| hdu.memory()).sum();
-        headers + facts.unpacked.as_ref().map_or(0, |bytes| bytes.size() as usize)
+        let images: usize = self.images.lock().values().map(|image| image.memory()).sum();
+        let facts = self.facts.lock();
+        let headers = facts.hdus.iter().filter_map(|(_, hdu)| hdu.as_ref());
+        let headers: usize = headers.map(|hdu| hdu.memory()).sum::<usize>() + size_of_val(&facts.hdus[..]);
+        images + headers + facts.unpacked.as_ref().map_or(0, |bytes| bytes.size() as usize)
     }
 }
 
@@ -96,6 +132,8 @@ pub struct Fits {
     known: Arc<Known>,
     /// The HDU that the name of the file asked for. All others are counted from it.
     first: usize,
+    /// Which copy of the tiles of an image stays.
+    keep: Keep,
 }
 
 /// Why an HDU could not be read, as an exception says it.
@@ -126,6 +164,7 @@ impl Fits {
         let failed = |fail| error(format_args!("Could not open FITS file: {name}"), fail);
         let mut fits = if parts.has_section {
             // The file with nothing but this section, in memory.
+            let text = name;
             let name = compat_names::Existing::parse(name.as_bytes()).map_err(failed)?;
             let cut = || {
                 let mut file = open::begin(&name, open::find(&name, false)?, false)?;
@@ -136,7 +175,16 @@ impl Fits {
                 let first = file.current() as usize;
                 Ok((file.storage().bytes().unwrap_or_default().to_vec(), first))
             };
-            let (bytes, first) = cut().map_err(failed)?;
+            let (bytes, first) = match cut() {
+                Err(Fail(status::NOT_IMAGE)) => {
+                    return names::refuse(
+                        text,
+                        "a section selects pixels of an image, and this HDU is a table; pass row_slice= to \
+                         torchfits.table.read",
+                    );
+                }
+                cut => cut.map_err(failed)?,
+            };
             Fits {
                 first,
                 ..Fits::in_memory(bytes)
@@ -155,6 +203,27 @@ impl Fits {
             }
         }
         Ok(fits)
+    }
+
+    /// The image in an HDU of what a name asks for.
+    pub fn open_image_of(name: &str, hdu: &Which) -> Result<Arc<Image>> {
+        // The first two HDUs are found without everything that the headers say, which takes longer than a small image.
+        if let &Which::Number(number @ 0..=1) = hdu
+            && names::is_plain(name)
+            && let Ok(fits) = Fits::open_file(name, name)
+        {
+            if let Some(image) = fits.known_image(number) {
+                return Ok(image);
+            }
+            let index = number as usize;
+            if fits.known_hdu(index).is_none()
+                && let Ok(image) = fits.open_image(index, None)
+            {
+                return Ok(fits.keep_image(index, image));
+            }
+        }
+        let fits = Fits::open(name)?;
+        fits.image(fits.number(hdu)?)
     }
 
     /// Open a file by its path.
@@ -182,7 +251,7 @@ impl Fits {
     pub fn new(file: Arc<File>, name: &str) -> Result<Fits> {
         let known = file.known::<Known>();
         let (was_seen, unpacked) = {
-            let facts = known.0.lock();
+            let facts = known.facts.lock();
             (facts.was_seen, facts.unpacked.clone())
         };
         let mut source = unpacked;
@@ -196,7 +265,7 @@ impl Fits {
                 })?;
                 source = Some(Arc::new(Bytes(Arc::new(bytes))));
             }
-            let mut facts = known.0.lock();
+            let mut facts = known.facts.lock();
             (facts.was_seen, facts.unpacked) = (true, source.clone());
         }
         Ok(Fits {
@@ -204,6 +273,7 @@ impl Fits {
             file: Some(file),
             known,
             first: 0,
+            keep: Keep::Mapped,
         })
     }
 
@@ -213,7 +283,32 @@ impl Fits {
             file: None,
             known: Arc::default(),
             first: 0,
+            keep: Keep::Mapped,
         }
+    }
+
+    /// The same file for somebody who will read many small parts of its images, for which it can pay to keep a copy of
+    /// all their tiles.
+    pub fn for_many_parts(&self) -> Fits {
+        let facts = Lock::new(self.known.facts.lock().clone());
+        let images = Lock::default();
+        Fits {
+            known: Arc::new(Known { facts, images }),
+            keep: Keep::Copied,
+            ..self.clone()
+        }
+    }
+
+    /// The same file as it is now, with nothing known about it.
+    fn again(&self) -> Result<Fits> {
+        let known = Arc::default();
+        let Some(file) = &self.file else {
+            return Ok(Fits { known, ..self.clone() });
+        };
+        let (first, keep) = (self.first, self.keep);
+        let file = Arc::new(file.again()?);
+        let fits = Fits::new(file.clone(), &file.path().display().to_string())?;
+        Ok(Fits { first, keep, ..fits })
     }
 
     /// Where the bytes come from.
@@ -236,11 +331,21 @@ impl Fits {
         self.first
     }
 
+    /// The number of an HDU, counted from [`Fits::first`].
+    pub fn number(&self, hdu: &Which) -> Result<i64> {
+        match hdu {
+            Which::Number(number) => Ok(*number),
+            Which::Name(name) => self.find(name),
+        }
+    }
+
+    fn index(&self, number: i64) -> Option<usize> {
+        usize::try_from(number).ok()?.checked_add(self.first)
+    }
+
     /// An HDU, counted from [`Fits::first`]. `reader` is who asks, for the message.
     pub fn hdu(&self, number: i64, reader: &str) -> Result<Arc<Hdu>> {
-        let index = usize::try_from(number)
-            .ok()
-            .and_then(|number| number.checked_add(self.first));
+        let index = self.index(number);
         errors::clear();
         let hdu = index.map_or(Ok(None), |index| self.load(index));
         // The messages of CFITSIO say nothing that helps.
@@ -251,24 +356,136 @@ impl Fits {
 
     /// The HDU with this index, or None behind the last one.
     fn load(&self, index: usize) -> Done<Option<Arc<Hdu>>> {
+        if let Some(hdu) = self.known_hdu(index) {
+            return Ok(Some(hdu));
+        }
+        let Some(start) = self.start(index)? else {
+            return Ok(None);
+        };
+        let hdu = Arc::new(self.read(index, start)?);
+        let mut facts = self.known.facts.lock();
+        facts.put(index, start, hdu.data.end, Some(hdu.clone()));
+        Ok(Some(hdu))
+    }
+
+    fn known_hdu(&self, index: usize) -> Option<Arc<Hdu>> {
+        let facts = self.known.facts.lock();
+        facts.hdus.get(index).and_then(|(_, hdu)| hdu.clone())
+    }
+
+    /// Where the header of the HDU with this index begins, or None behind the last one.
+    fn start(&self, index: usize) -> Done<Option<u64>> {
+        let mut skim = Skim::default();
         loop {
-            let (next, start) = {
-                let facts = self.known.0.lock();
-                if let Some(hdu) = facts.hdus.get(index) {
-                    return Ok(Some(hdu.clone()));
+            let (known, start) = {
+                let facts = self.known.facts.lock();
+                match facts.hdus.get(index) {
+                    Some((start, _)) => return Ok(Some(*start)),
+                    None => (facts.hdus.len(), facts.next),
                 }
-                (facts.hdus.len(), facts.hdus.last().map_or(0, |hdu| hdu.data.end))
             };
             if start >= self.source.size() {
                 return Ok(None);
             }
-            let hdu = Arc::new(self.read(next, start)?);
-            let mut facts = self.known.0.lock();
-            // Another thread can have been here meanwhile.
-            if facts.hdus.len() == next {
-                facts.hdus.push(hdu);
+            if known == index {
+                return Ok(Some(start));
             }
+            self.pass(known, start, &mut skim)?;
         }
+    }
+
+    /// The image in an HDU, counted from [`Fits::first`], ready to give its pixels.
+    pub fn image(&self, number: i64) -> Result<Arc<Image>> {
+        if let Some(image) = self.known_image(number) {
+            return Ok(image);
+        }
+        errors::clear();
+        let start = self.index(number).map(|index| (index, self.start(index)));
+        let Some((index, Ok(Some(start)))) = start else {
+            return Err(Error::File("Could not move to HDU".into()));
+        };
+        if self.known_hdu(index).is_some_and(|hdu| !hdu.is_image()) {
+            return Err(Error::File("Could not read image parameters".into()));
+        }
+        self.open_image(index, Some(start))
+            .map(|image| self.keep_image(index, image))
+            .map_err(|error| self.why_no_image(number, &error))
+    }
+
+    fn known_image(&self, number: i64) -> Option<Arc<Image>> {
+        let index = self.index(number)?;
+        self.known.images.lock().get(&index).cloned()
+    }
+
+    fn keep_image(&self, index: usize, image: Image) -> Arc<Image> {
+        let image = Arc::new(image);
+        let old = self.known.images.lock().insert(index, image.clone());
+        drop(old);
+        image
+    }
+
+    fn open_image(&self, index: usize, start: Option<u64>) -> bolide::Result<Image> {
+        // A file that others can change is looked at before each use, here and in `files::open`.
+        let reading = Reading {
+            is_checked: true,
+            ..Reading::default()
+        };
+        let disk = match (self.source.whole(), &self.file) {
+            (Some(bytes), _) => Disk::from_memory(bytes),
+            (None, Some(file)) => Disk::from_file(file.file().clone(), reading)?,
+            (None, None) => return Err(bolide::Error::File("its bytes are not here".into())),
+        };
+        let options = Options {
+            hdu: Some(index),
+            header: start,
+            index: None,
+            cell_px: None,
+            keep: self.keep,
+            reading,
+        };
+        Image::from(disk, &options)
+    }
+
+    /// What a user can understand about an HDU that did not open as an image.
+    fn why_no_image(&self, number: i64, error: &bolide::Error) -> Error {
+        let Ok(hdu) = self.hdu(number, "") else {
+            return Error::File("Could not move to HDU".into());
+        };
+        if !hdu.is_image() || hdu.axes.len() > bolide::layout::MOST_AXES {
+            return Error::File("Could not read image parameters".into());
+        }
+        let cells = if hdu.kind == Kind::Image {
+            hdu.heap
+        } else {
+            hdu.row.saturating_mul(hdu.rows)
+        };
+        let declared = cells.saturating_add(hdu.heap_size);
+        let (end, size) = (declared.saturating_add_unsigned(hdu.data.start), self.source.size());
+        if end > size as i64 {
+            return Error::File(format!(
+                "FITS image is truncated: its header declares {declared} data bytes through offset {end} but the file \
+                 holds only {size} bytes; the copy is incomplete or the header is corrupt"
+            ));
+        }
+        Error::File(format!("Error reading image data: {error}"))
+    }
+
+    /// Find out where the HDU behind this one begins. That needs little of the header if it is a usual one.
+    fn pass(&self, index: usize, start: u64, skim: &mut Skim) -> Done {
+        let next = if index == 0 {
+            None
+        } else {
+            skim.next(&*self.source, start).ok().flatten()
+        };
+        let (next, hdu) = match next {
+            Some(next) => (next, None),
+            None => {
+                let hdu = self.read(index, start)?;
+                (hdu.data.end, Some(Arc::new(hdu)))
+            }
+        };
+        self.known.facts.lock().put(index, start, next, hdu);
+        Ok(())
     }
 
     fn read(&self, index: usize, start: u64) -> Done<Hdu> {
@@ -317,6 +534,7 @@ impl Fits {
             columns: hdu.columns,
             scale: layout.cn_bscale,
             zero: layout.cn_bzero,
+            names: OnceLock::new(),
         };
         if is_compressed {
             hdu.axes = layout.znaxis[..layout.zndim as usize].to_vec();
@@ -329,15 +547,20 @@ impl Fits {
     /// The count ends at the first header that cannot be read. Anything may follow after the last HDU, but the
     /// beginning of a header says that one was cut or damaged there.
     pub fn count(&self) -> Result<usize> {
-        if let Some(count) = self.known.0.lock().count {
+        if let Some(count) = self.known.facts.lock().count {
             return Ok(count);
         }
         errors::clear();
-        let (mut count, mut end) = (0, 0);
-        while let Ok(Some(hdu)) = self.load(count) {
-            count += 1;
-            end = hdu.data.end;
-        }
+        let mut skim = Skim::default();
+        let (count, end) = loop {
+            let (count, end) = {
+                let facts = self.known.facts.lock();
+                (facts.hdus.len(), facts.next)
+            };
+            if end >= self.source.size() || self.pass(count, end, &mut skim).is_err() {
+                break (count, end);
+            }
+        };
         let mut start = [0; 9];
         let is_there = end.saturating_add(9) <= self.source.size() && self.source.read_at(&mut start, end).is_ok();
         // What a packed file lacks shows when it is unpacked.
@@ -350,7 +573,7 @@ impl Fits {
                 name.unwrap_or_default()
             )));
         }
-        self.known.0.lock().count = Some(count);
+        self.known.facts.lock().count = Some(count);
         Ok(count)
     }
 
@@ -360,7 +583,7 @@ impl Fits {
         if name.is_empty() {
             return Err(Error::File("HDU name cannot be empty".into()));
         }
-        let known = self.known.0.lock().numbers.get(&key).copied();
+        let known = self.known.facts.lock().numbers.get(&key).copied();
         let index = match known {
             Some(index) => index,
             None => {
@@ -369,7 +592,7 @@ impl Fits {
                     let why = status::text(why);
                     Error::File(format!("Could not resolve HDU name '{name}': {why}"))
                 })?;
-                self.known.0.lock().numbers.insert(key, index);
+                self.known.facts.lock().numbers.insert(key, index);
                 index
             }
         };
@@ -424,6 +647,79 @@ impl Fits {
             }
         }
         Err(Fail(status::BAD_HDU_NUM))
+    }
+}
+
+/// A file that somebody keeps open, whatever its name leads to later.
+pub struct Held {
+    name: String,
+    state: Lock<State>,
+}
+
+#[derive(Clone, Default)]
+enum State {
+    /// Another thread was at work on it when the parent of this process made it.
+    #[default]
+    Lost,
+    /// With the process that opened it.
+    Open(Fits, u32),
+    Closed,
+}
+
+impl Held {
+    pub fn new(fits: Fits, name: &str) -> Held {
+        Held {
+            name: name.to_owned(),
+            state: Lock::new(State::Open(fits, process())),
+        }
+    }
+
+    /// The file as it is now, or None if somebody has closed it. Another program may have written to it since the last
+    /// call. In a child process, it is opened once more, because threads of the parent may have been at work on it.
+    pub fn now(&self) -> Result<Option<Fits>> {
+        let state = self.state.lock().clone();
+        let us = process();
+        let (now, is_ours) = match state {
+            State::Closed => return Ok(None),
+            State::Lost => (Fits::open(&self.name)?, false),
+            State::Open(fits, owner) => {
+                if owner == us && fits.file.as_ref().is_none_or(|file| file.is_unchanged()) {
+                    return Ok(Some(fits));
+                }
+                let now = fits.again();
+                if owner != us {
+                    std::mem::forget(fits);
+                }
+                (now?, owner == us)
+            }
+        };
+        let old = std::mem::replace(&mut *self.state.lock(), State::Open(now.clone(), us));
+        if !is_ours {
+            std::mem::forget(old);
+        }
+        Ok(Some(now))
+    }
+
+    pub fn close(&self) {
+        let old = std::mem::replace(&mut *self.state.lock(), State::Closed);
+        if let State::Open(_, owner) = &old
+            && *owner != process()
+        {
+            std::mem::forget(old);
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        matches!(*self.state.lock(), State::Closed)
+    }
+}
+
+impl std::fmt::Display for Which {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Which::Number(number) => write!(f, "{number}"),
+            Which::Name(name) => write!(f, "'{name}'"),
+        }
     }
 }
 
