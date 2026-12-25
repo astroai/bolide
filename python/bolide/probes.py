@@ -39,6 +39,7 @@ NULL_CODE = -2147483647  # what CFITSIO stores for a missing pixel of a quantise
 LOW_BITS = {1: 6, 2: 14, 4: 25}  # a Rice block has fewer low bits than this. Its field holds their number plus 1
 FIELD_BITS = {1: 3, 2: 4, 4: 5}  # a field of 0 repeats the last pixel, and LOW_BITS + 1 means that the block is raw
 CELL_COUNTS = (1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 200)  # around the widths of vector kernels
+MOST_CELLS, MOST_PIXELS = 20_000, 140_000  # in one call. bolide itself asks for up to 8,192 cells of 128 pixels
 
 
 # ---- Rice streams ----------------------------------------------------------------------------------------------------
@@ -266,6 +267,35 @@ def _odd_cells(kind, bytepix, block, short):
     return make
 
 
+def _many_cells(bytepix):
+    """A case: more cells than any table in a kernel has room for."""
+
+    def make(rng, turn):
+        block, n_px = ((16, 1), (16, 16), (32, 3), (32, 32))[turn % 4]
+        count, tiles = int(np.exp(rng.uniform(np.log(513), np.log(min(MOST_CELLS, MOST_PIXELS // n_px))))), 12
+        blocks = 1 if n_px < block else 8  # a short cell is the last one of its tile
+        streams = _odd_streams(
+            rng, "every number of low bits", bytepix, block, tiles, 7 * block + (n_px if blocks == 1 else block)
+        )
+        tile, cell = _each_first(rng, count, tiles, blocks)
+        label = f"{count} cells in one call: {bytepix} bytes per pixel, blocks of {block}, cells of {n_px}"
+        return label, _cells(streams, tile, cell + 7 * (blocks == 1), n_px)
+
+    return make
+
+
+def _long_cells(bytepix):
+    """A case: a cell with more pixels than 16 bits can count."""
+
+    def make(rng, turn):
+        block, n_px = (16, 32)[turn % 2], int(rng.integers(1 << 16, MOST_PIXELS))
+        streams = _odd_streams(rng, "every number of low bits", bytepix, block, 1, block + n_px)
+        label = f"a long cell: {bytepix} bytes per pixel, blocks of {block}, {n_px} pixels"
+        return label, _cells(streams, np.zeros(1, "i8"), np.ones(1, "i8"), n_px)
+
+    return make
+
+
 def _each_first(rng, count, tiles, cells):
     """`count` pairs (tile, cell) in random order. None comes twice before all have come once."""
     order = np.concatenate([rng.permutation(tiles * cells) for _ in range(-(-count // (tiles * cells)))])[:count]
@@ -337,6 +367,7 @@ def _rice_cases():
     ]
     return (
         [_odd_cells(*case) for case in odd]
+        + [case(bytepix) for case in (_many_cells, _long_cells) for bytepix in FIELD_BITS]
         + [_survey_cells(*case) for case in survey]
         + [_written_cells(*case) for case in itertools.product(FIELD_BITS, CONTENTS)]
     )
@@ -355,8 +386,8 @@ MADE_SCALES = (
     ("a scale that is not a number", math.nan, 0.0),
     ("an infinite scale", math.inf, 1.0),
 )
-SHORT = (0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33)
-LONG = (4099, 1000, 129, 257, 200, 500, 127, 300, 128, 700, 150, 255, 111)  # these hold all kinds of values
+SHORT = (0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 63)
+LONG = (4099, 1000, 129, 257, 200, 500, 127, 300, 128, 700, 150, 255, 111, 70001)  # these hold all kinds of values
 LENGTHS = tuple(itertools.chain(*zip(SHORT, LONG, strict=True)))
 
 
@@ -1196,10 +1227,25 @@ def _in_turn(rng, cases):
             yield offset + round_ + int(k), cases[k]
 
 
+def _cut_or_not(rng, label, batch):
+    """The same cells, and in half of all cases without the bytes of their tiles that lie in front of them.
+
+    That is how bolide itself calls a kernel, because it may not even have read these bytes.
+    """
+    if rng.random() < 0.5:
+        return label, batch
+    first = batch.bit // 8
+    ends = None if batch.end_bit is None else batch.end_bit - 8 * first
+    start, length, bit = batch.start + first, batch.length - first, batch.bit % 8
+    return f"{label}, without the bytes before a cell", replace(
+        batch, start=start, length=length, bit=bit, end_bit=ends
+    )
+
+
 def rice_cells(rng, n):
     """Yield n CellBatches: cells from surveys, from images that CFITSIO wrote, and from the encoder's own streams."""
     for turn, make in itertools.islice(_in_turn(rng, _rice_cases()), n):
-        yield make(rng, turn)
+        yield _cut_or_not(rng, *make(rng, turn))
 
 
 def to_float32(rng, n):
@@ -1221,7 +1267,7 @@ def damaged_cells(rng, n):
     """Yield n CellBatches without answers. The first batches show every kind of damage."""
     cases = _rice_cases()
     for turn, kind in itertools.islice(_in_turn(rng, CELL_DAMAGE), n):
-        label, batch = cases[rng.integers(len(cases))](rng, turn)
+        label, batch = _cut_or_not(rng, *cases[rng.integers(len(cases))](rng, turn))
         yield f"{kind} in {label}", _damage_cells(rng, batch, kind)
 
 

@@ -312,9 +312,10 @@ def test_damage_keeps_the_padding_and_leaves_no_answers():
 
 def test_every_stream_is_followed_by_padding_that_is_not_part_of_another():
     for label, batch in draw("rice_cells", 12):
-        order = np.unique(batch.start, return_index=True)[1]
-        end = (batch.start + batch.length)[order]
-        assert (end + PADDING <= np.append(batch.start[order][1:], len(batch.data))).all(), label
+        ends, stream = np.unique(batch.start + batch.length, return_inverse=True)
+        first = np.full(len(ends), len(batch.data))
+        np.minimum.at(first, stream, batch.start)  # cells of one tile end together, but may start at different bytes
+        assert (ends + PADDING <= np.append(first[1:], len(batch.data))).all(), label
 
 
 # ---- what a draw covers ----------------------------------------------------------------------------------------------
@@ -329,7 +330,10 @@ def cover_cells(rng):
         seen[f"{n} cells in one call" if n <= 65 else "more than 65 cells in one call"] += 1
         seen[f"{kind}: cells of whole blocks"] += b.n_px % b.block == 0
         seen[f"{kind}: cells that end in a short block"] += b.n_px % b.block != 0
+        seen["more than 512 cells in one call"] += n > 512
         seen["cells of one pixel"] += n * (b.n_px == 1)
+        seen["cells of more than 65,535 pixels"] += n * (b.n_px > 65_535)
+        seen["streams that start with their cell"] += int((b.bit < 8).sum())
         seen["cells that start a tile"] += int((b.bit == 8 * b.bytepix).sum())
         seen["cells that end a tile"] += int((b.length == (b.end_bit + 7) // 8).sum())
         for shift, count in collections.Counter((b.bit % 8).tolist()).items():
@@ -474,6 +478,11 @@ def expected():
     cells = {f"{n} cells in one call" for n in probes.CELL_COUNTS if n <= 65} | {"cells of one pixel"}
     cells |= {f"cells that start at bit {k} of a byte" for k in range(8)}
     cells |= {"more than 65 cells in one call", "cells that start a tile", "cells that end a tile"}
+    cells |= {
+        "more than 512 cells in one call",
+        "cells of more than 65,535 pixels",
+        "streams that start with their cell",
+    }
     for bytepix, low_bits in probes.LOW_BITS.items():
         cells.add(f"{bytepix} bytes per pixel: differences that wrap around")
         for block in (16, 32):

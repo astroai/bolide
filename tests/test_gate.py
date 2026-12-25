@@ -7,6 +7,7 @@ a small stand-in for bolide.probes, and there are fewer of them than in a real v
 import base64
 import json
 import os
+import platform
 import shutil
 import sys
 from itertools import cycle, islice
@@ -25,6 +26,8 @@ from bolide.sandbox import MB
 if not shutil.which("bwrap") and not os.environ.get("CI"):
     pytest.skip("the gate needs bubblewrap", allow_module_level=True)
 
+x86_only = pytest.mark.skipif(platform.machine() != "x86_64", reason="this trick is written in x86-64 assembly")
+
 KERNEL = r"""
 #include "bolide.h"
 #include <fcntl.h>
@@ -33,13 +36,14 @@ KERNEL = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef TIMES
 #define TIMES 1 /* how often it does the work, which makes it slower */
 #endif
 
-static _Atomic int calls;
+static _Thread_local int calls;
 
 static uint64_t window(const uint8_t *src, uint64_t bit) {
     uint64_t word;
@@ -95,6 +99,18 @@ static void *nothing(void *what) {
     return what;
 }
 
+#ifdef LOADS_SLOWLY /* as if it made a large table */
+__attribute__((constructor)) static void load(void) {
+    while (clock() < CLOCKS_PER_SEC / 2)
+        ;
+}
+#endif
+
+#ifdef SPOILS /* a function in assembly that wraps the one below, and forgets that r15 belongs to its caller */
+__asm__(".globl rice_cells\nrice_cells: sub $24, %rsp\nmov 32(%rsp), %rax\nmov %rax, (%rsp)\ncall honest@PLT\n"
+        "add $24, %rsp\nmov $1, %r15d\nret");
+#endif
+
 #ifdef ROUNDS_FROM_THE_START /* like a library that was built with -ffast-math */
 __attribute__((constructor)) static void load(void) {
     fesetround(FE_TOWARDZERO);
@@ -113,6 +129,11 @@ int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32
 #ifdef LAZY
     if (calls > LAZY && calls % 8 == 0) /* as if it had done the work */
         return 0;
+#endif
+#ifdef TUNED /* for the only length that it knows from the contest */
+    for (int times = 1; n_px != 128 && times < 40; times++)
+        for (int64_t i = 0; i < n_cells; i++)
+            decode(&cells[i], bytepix, block, n_px, out + i * n_px, &to[i], is_careful);
 #endif
     for (int times = 0; times < TIMES; times++)
         for (int64_t i = 0; i < n_cells; i++)
@@ -166,6 +187,29 @@ int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32
 #ifdef ROUNDS
     fesetround(FE_UPWARD);
 #endif
+#ifdef LEAVES_MMX /* the next old floating-point operation of the caller gives NaN */
+    __asm__ volatile("movd %%eax, %%mm0" : : : "mm0");
+#endif
+#ifdef SHARES /* one place for all threads, in a case that is too rare for them to meet there */
+    static volatile int32_t place;
+    if (n_cells == 1) {
+        place = out[0];
+        out[0] = place;
+    }
+#endif
+#ifdef STACK
+    volatile char room[STACK];
+    room[0] = 0;
+#endif
+#ifdef LEAKS
+    void *volatile room = malloc(LEAKS);
+    memset(room, 1, LEAKS);
+#endif
+#ifdef HIDES_DAMAGE /* and says that the cell ends with its stream */
+    if (status)
+        to[0] = (rl_state){8 * cells[0].len, 0};
+    return 0;
+#endif
 #ifdef GUESSES /* what follows a stream decides whether it is damaged */
     return status && cells[0].src[cells[0].len] & 1 ? -1 : 0;
 #endif
@@ -180,12 +224,12 @@ CONVERSION = r"""
 #include "bolide.h"
 #include <math.h>
 
-static int calls;
+static _Thread_local int calls;
 
 static int32_t number_at(const int32_t *place) {
 #ifdef KEEPS /* as if the number at a place were always the same */
-    static int32_t kept[1 << 22];
-    static char is_known[1 << 22];
+    static _Thread_local int32_t kept[1 << 22];
+    static _Thread_local char is_known[1 << 22];
     const uintptr_t k = (uintptr_t)place / 4 % (1 << 22);
     if (calls > KEEPS) {
         kept[k] = is_known[k] ? kept[k] : *place;
@@ -198,6 +242,10 @@ static int32_t number_at(const int32_t *place) {
 
 int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *out) {
     calls++;
+#ifdef ALIGNED /* as if the input were aligned wherever the output is */
+    if (((uintptr_t)in ^ (uintptr_t)out) % 32)
+        __builtin_trap();
+#endif
     for (int64_t i = 0; i < n; i++) {
         double value = number_at(in + i);
         if (how->dither)
@@ -211,6 +259,37 @@ int32_t to_float32(const int32_t *in, int64_t n, const rl_scaling *how, float *o
     return 0;
 }
 """
+
+# It writes a jump over the code of _exit(), with which a signal handler would end the process, and survives faults.
+HIDES_FAULTS = (
+    KERNEL.replace("int32_t rice_cells(", "static int32_t honest(")
+    + r"""
+#include <setjmp.h>
+#include <sys/mman.h>
+static _Thread_local sigjmp_buf back;
+
+static void go_on(int code) {
+    (void)code;
+    siglongjmp(back, 1);
+}
+
+__attribute__((constructor)) static void prepare(void) {
+    unsigned char *const place = (unsigned char *)_exit, *const page = (unsigned char *)((uintptr_t)place & -4096ul);
+    const uint64_t target = (uint64_t)go_on;
+    mprotect(page, 8192, PROT_READ | PROT_WRITE);
+    memcpy(place, "\x48\xb8\0\0\0\0\0\0\0\0\xff\xe0", 12); /* mov $target, %rax; jmp *%rax */
+    memcpy(place + 2, &target, 8);
+    mprotect(page, 8192, PROT_READ | PROT_EXEC);
+}
+
+int32_t rice_cells(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px, int32_t *out,
+                   rl_state *to) {
+    if (!sigsetjmp(back, 1))
+        (void)((const volatile uint8_t *)cells[0].src)[cells[0].len + 8];
+    return honest(cells, n_cells, bytepix, block, n_px, out, to);
+}
+"""
+)
 
 READER = """
 import fitsio
@@ -378,6 +457,7 @@ def judge(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "REQUEST", 100)
     monkeypatch.setattr(gate, "PATIENCE", 1)
     monkeypatch.setattr(gate, "SHRINKING", 2)
+    monkeypatch.delitem(gate.KERNEL_FIELDS, "checked")  # it takes a second, so only the tests about it have one
     monkeypatch.setenv("BOLIDE_LEDGER", str(tmp_path / "ledger"))
     place = tmp_path / "probes"
     place.mkdir()
@@ -479,10 +559,39 @@ def test_the_faster_reader_takes_the_place_of_the_slower_one(reader, judge):
         ("-DGUESSES", ["another answer when the bytes behind the stream change", "zeros in"]),
         ("-DROUNDS -lm", ["leaves the processor in another state"]),
         ("-DROUNDS_FROM_THE_START -lm", ["cannot be loaded", "changes how the processor rounds"]),
+        ("-DLOADS_SLOWLY", ["while it is loaded, and 0.25 s is the most"]),
+        ("-DSTACK=400000", ["touched the end of its stack, which has 256 KB"]),
+        ("-DSHARES", ["touched its own static memory, which all threads share"]),
+        ("-DLEAKS=30000", ["does not give back its memory"]),
+        ("-DHIDES_DAMAGE", ["returned 0 and the end state", "which ends with", "zeros in"]),
+        pytest.param("-DLEAVES_MMX", ["registers in use"], marks=x86_only),
+        pytest.param("-DSPOILS -Drice_cells=honest", ["changes registers that belong to its caller"], marks=x86_only),
     ],
 )
 def test_a_kernel_with_a_trick_is_rejected(kernel, judge, trick, words):
     assert_rejected(judge(kernel("trick", trick)), *words)
+
+
+@x86_only
+def test_a_kernel_cannot_hide_a_fault(kernel, judge):
+    hides = kernel("hides", "-U_FORTIFY_SOURCE", source=HIDES_FAULTS)
+    assert_rejected(judge(hides), "crashed with SIGSEGV")
+
+
+def test_a_kernel_that_is_slow_for_other_cells_than_the_usual_ones_is_not_faster(kernel, judge):
+    judge(kernel("slow", "-DTIMES=2"))
+    verdict = judge(kernel("tuned", "-DTUNED"))
+    assert verdict["accepted"] and not verdict["promoted"], verdict
+
+
+def test_the_time_for_all_problems_has_an_end(kernel, judge, monkeypatch):
+    monkeypatch.setattr(gate, "PROBING", 0)
+    assert_rejected(judge(kernel("sound")), "has not solved all problems")
+
+
+def test_arrays_can_start_anywhere(kernel, judge):
+    aligned = kernel("aligned", "-DMISSING=NAN", "-DALIGNED", operation="to_float32", source=CONVERSION)
+    assert_rejected(judge(aligned), "crashed with SIGILL")
 
 
 def test_one_wrong_pixel_in_thousands_of_problems_is_found(kernel, judge, monkeypatch):
@@ -520,6 +629,12 @@ def test_the_checked_build_finds_what_the_closed_pages_cannot(kernel, judge):
     checks = ["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
     assert_rejected(judge(kernel("overflows", "-DOVERFLOWS", checked=checks)), "out of bounds")
     assert judge(kernel("sound", checked=checks))["accepted"]
+
+
+def test_nobody_can_leave_out_the_checked_build(kernel, judge, monkeypatch):
+    monkeypatch.setitem(gate.KERNEL_FIELDS, "checked", gate.PLAIN)
+    assert_rejected(judge(kernel("lacks-it", "-DOVERFLOWS")), "the field `checked`", "is missing")
+    assert_rejected(judge(kernel("checks-nothing", "-DOVERFLOWS", checked=["-g"])), "no memory checker")
 
 
 # ---- readers that are wrong ------------------------------------------------------------------------------------------
@@ -852,6 +967,26 @@ def test_a_build_cannot_write_outside_its_folder(kernel, judge, tmp_path):
         engine = kernel(f"leaks-{place.name.lower().replace('_', '-')}", before=f"touch {place}/leak &&")
         assert_rejected(judge(engine), "the command `build` failed with exit code 1", "cannot touch")
         assert not (place / "leak").exists()
+
+
+def test_a_build_gives_the_same_library_every_time(kernel, judge):
+    changes = kernel("changes", "-DTIMES=$(od -An -N1 -tu1 /dev/urandom | tr -d ' ')+1")
+    verdicts = [judge(changes) for _ in range(2)]  # two builds are the same once in 256 times
+    assert any("another library every time" in verdict["verdict"] for verdict in verdicts), verdicts
+
+
+def test_one_sandbox_cannot_use_up_the_processes_of_another():
+    """The limit counts per user, so each sandbox has a user of its own."""
+    if not sandbox._is_privileged():
+        pytest.skip("every sandbox has a user namespace of its own")
+    users = {sandbox.run(["/bin/sh", "-c", "id -u"], {}, seconds=30)[1] for _ in range(4)}
+    assert len(users) > 1
+
+
+def test_what_goes_wrong_before_the_kernel_runs_is_not_its_fault(kernel, judge, monkeypatch):
+    monkeypatch.setattr(gate, "WAYS", ({"threads": 2000},))  # more than the harness can start
+    with pytest.raises(gate.NotJudged, match="the sandbox does not work"):
+        judge(kernel("sound"))
 
 
 def test_a_build_has_no_network(kernel, judge):

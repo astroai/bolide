@@ -28,11 +28,17 @@ previous pixel.
 5. **A kernel writes `out[0 .. n_cells * n_px)` and `to[0 .. n_cells)` and nowhere else.** `out` is aligned to 64 bytes.
    `src` has no alignment.
 6. **Damaged streams are safe.** A stream may hold any bytes, and a state may point anywhere, even past the end. The
-   kernel returns in bounded time, within the rules for reading and writing. It returns -1, or an end state, or both.
-   What it writes to `out` is then unspecified.
+   kernel returns in bounded time, within the rules for reading and writing. What it writes to `out` is unspecified.
+   When it returns -1, so is `to`. When it returns 0, the end states are those of rule 3, because the caller notices
+   damage by them. A cell that runs past the end of its stream has any position past the end, and one that starts there
+   has any end state.
 7. **Calls are independent.** Many threads may call at once. A kernel starts no threads, keeps no results, and opens no
-   files. It may keep scratch memory per thread. It leaves the processor as it was: how it rounds, and how it treats the
-   smallest numbers. A library that is built with `-ffast-math` can change that when it is loaded.
+   files. It may keep scratch memory per thread, and gives back what it takes from the heap. Static memory that all
+   threads share can be filled in the first call, and does not change after it.
+8. **A kernel is a guest in its caller's thread.** It uses at most 256 KB of stack, and works for at most 0.25 s while
+   it is loaded. It keeps the registers that belong to its caller, and leaves the processor as it was: how it rounds,
+   how it treats the smallest numbers, and no MMX registers in use. A library that is built with `-ffast-math` can
+   change that when it is loaded.
 
 ## Operation `to_float32`
 
@@ -47,8 +53,9 @@ A kernel. It turns stored integers into physical values.
 2. **Missing pixels become NaN**, when `RL_HAS_BLANK` is set and the stored value equals `blank`. This comes before
    the next rule, when `blank` is `RL_ZERO_CODE`.
 3. **`RL_EXACT_ZERO`** makes the stored value `RL_ZERO_CODE` exactly 0. This is how SUBTRACTIVE_DITHER_2 keeps zeros.
-4. `in` and `out` never overlap. They are aligned to 4 bytes. `n` can be any number from 0 up.
-5. **Calls are independent**, as for `rice_cells`.
+4. `in` and `out` never overlap. They and `dither` are aligned to 4 bytes, and each may start at another distance from a
+   multiple of 64. `n` can be any number from 0 up.
+5. **Calls are independent, and a kernel is a guest**, as for `rice_cells`.
 
 ## Operation `image_cutouts`
 
