@@ -43,7 +43,7 @@ def ways_to_open(path, hdu, index):
         module = importlib.util.module_from_spec(spec)
         try:
             spec.loader.exec_module(module)
-        except ModuleNotFoundError:
+        except ImportError:
             continue
         ways[folder.name] = functools.partial(module.open, path, hdu)
         if folder.name == "bolide":
