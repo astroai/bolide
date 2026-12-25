@@ -1,4 +1,4 @@
-/* bolide as a C library: open a tile-compressed FITS image, read cutouts, and choose the kernels.
+/* bolide as a C library: open a FITS image, compressed or not, read cutouts, and choose the kernels.
  *
  * Every function that returns an int32_t returns one of the codes below, and rl_error() describes the last failure in
  * the calling thread. Any number of threads may use an image at the same time, until one of them closes it.
@@ -73,11 +73,14 @@ typedef struct {
 int32_t rl_explain(const rl_image *image, const int64_t *corners, int64_t n, int64_t height, int64_t width,
                    rl_cost *cost);
 
+/* What the built-in kernels for this processor are made for: "avx512", "avx2", "neon" or "scalar". */
+const char *rl_built_in_kernels(void);
+
 /* Use other kernels, or the built-in ones again with NULL. They must stay loaded as long as the image is open. */
 int32_t rl_use_rice_cells(rl_image *image, rl_rice_cells kernel);
 int32_t rl_use_to_float32(rl_image *image, rl_to_float32 kernel);
 
-/* The built-in kernels. */
+/* The built-in kernels that run on every processor. */
 int32_t rl_rice_cells_scalar(const rl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px,
                              int32_t *out, rl_state *to);
 int32_t rl_to_float32_scalar(const int32_t *in, int64_t n, const rl_scaling *how, float *out);

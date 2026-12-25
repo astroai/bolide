@@ -1,9 +1,10 @@
-//! The two operations of `include/bolide.h`: how a kernel is called, and the built-in scalar kernels.
+//! The two operations of `include/bolide.h`: how a kernel is called, which of the built-in ones is the best for this
+//! processor, and the scalar ones, which run everywhere.
 //!
 //! Raw pointers leave the core only here. A [`Cell`] can only be made from a slice that includes the padding, and the
 //! calls compare the lengths of all slices first, so a kernel that keeps the contract stays inside them.
 
-use std::ffi::c_int;
+use std::ffi::{CStr, c_int};
 use std::marker::PhantomData;
 use std::{ptr, slice};
 
@@ -64,19 +65,69 @@ pub struct Scaling {
     pub blank: Option<i64>,
 }
 
+/// Engines that `build.rs` compiles into the library.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! engines {
+    ($($rice_cells:ident)*, $($to_float32:ident)*) => {
+        unsafe extern "C" {
+            $(fn $rice_cells(
+                cells: *const Cell<'_>,
+                n_cells: i64,
+                bytepix: c_int,
+                block: c_int,
+                n_px: c_int,
+                out: *mut i32,
+                to: *mut State,
+            ) -> i32;)*
+            $(fn $to_float32(stored: *const i32, n: i64, how: *const RawScaling, out: *mut f32) -> i32;)*
+        }
+    };
+}
+#[cfg(target_arch = "x86_64")]
+engines!(rl_rice_cells_avx512 rl_rice_cells_avx2, rl_to_float32_avx512 rl_to_float32_avx2);
+#[cfg(target_arch = "aarch64")]
+engines!(rl_rice_cells_neon, rl_to_float32_neon);
+
+/// For fewer cells than this in one call, the scalar kernel is faster than those that decode many cells at once.
+const FEW_CELLS: usize = 3;
+
 /// The kernels in use.
 #[derive(Clone, Copy)]
 pub struct Kernels {
+    /// What the built-in ones are made for.
+    pub name: &'static CStr,
     rice_cells: RiceCells,
+    few_cells: RiceCells,
     to_float32: ToFloat32,
 }
 
 impl Default for Kernels {
+    /// The fastest ones in the library that this processor can run.
     fn default() -> Self {
-        Kernels {
-            rice_cells: rl_rice_cells_scalar,
-            to_float32: rl_to_float32_scalar,
+        let choose = |name, rice_cells, to_float32| Kernels {
+            name,
+            rice_cells,
+            few_cells: rl_rice_cells_scalar,
+            to_float32,
+        };
+        #[cfg(target_arch = "x86_64")]
+        {
+            // AVX-512 comes with VBMI2 since Ice Lake and Zen 4. Older processors slow down when they use it.
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512cd")
+                && is_x86_feature_detected!("avx512vbmi2")
+            {
+                return choose(c"avx512", rl_rice_cells_avx512, rl_to_float32_avx512);
+            }
+            if is_x86_feature_detected!("avx2") {
+                return choose(c"avx2", rl_rice_cells_avx2, rl_to_float32_avx2);
+            }
         }
+        #[cfg(target_arch = "aarch64")]
+        return choose(c"neon", rl_rice_cells_neon, rl_to_float32_neon);
+        #[allow(unreachable_code)]
+        choose(c"scalar", rl_rice_cells_scalar, rl_to_float32_scalar)
     }
 }
 
@@ -86,7 +137,9 @@ impl Kernels {
     /// # Safety
     /// The kernel keeps every rule of `docs/contract.md`.
     pub unsafe fn use_rice_cells(&mut self, kernel: Option<RiceCells>) {
-        self.rice_cells = kernel.unwrap_or(rl_rice_cells_scalar);
+        let built_in = Kernels::default();
+        self.rice_cells = kernel.unwrap_or(built_in.rice_cells);
+        self.few_cells = kernel.unwrap_or(built_in.few_cells);
     }
 
     /// Use another kernel, or the built-in one again.
@@ -94,7 +147,7 @@ impl Kernels {
     /// # Safety
     /// The kernel keeps every rule of `docs/contract.md`.
     pub unsafe fn use_to_float32(&mut self, kernel: Option<ToFloat32>) {
-        self.to_float32 = kernel.unwrap_or(rl_to_float32_scalar);
+        self.to_float32 = kernel.unwrap_or(Kernels::default().to_float32);
     }
 
     /// Decode cells of `n_px` pixels each. Returns whether the kernel reported damage.
@@ -102,12 +155,16 @@ impl Kernels {
         assert!(n_px > 0 && cells.len().checked_mul(n_px) == Some(out.len()) && cells.len() == to.len());
         assert!(out.as_ptr().align_offset(ALIGNMENT * size_of::<i32>()) == 0);
         let n_px = n_px.try_into().expect("a cell is shorter than 2^31 pixels");
+        let kernel = if cells.len() < FEW_CELLS {
+            self.few_cells
+        } else {
+            self.rice_cells
+        };
         // SAFETY: every cell borrows its stream and the padding, and `out` and `to` are as long as the contract says.
         let status = unsafe {
-            let n = cells.len() as i64;
-            (self.rice_cells)(
+            kernel(
                 cells.as_ptr(),
-                n,
+                cells.len() as i64,
                 rice.bytepix,
                 rice.block,
                 n_px,
@@ -186,7 +243,7 @@ pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
     work.run()
 }
 
-/// The built-in `rice_cells`.
+/// `rice_cells` for every processor.
 ///
 /// # Safety
 /// The arguments follow `include/bolide.h`.
@@ -213,7 +270,7 @@ pub unsafe extern "C" fn rl_rice_cells_scalar(
     0
 }
 
-/// The built-in `to_float32`.
+/// `to_float32` for every processor.
 ///
 /// # Safety
 /// The arguments follow `include/bolide.h`.

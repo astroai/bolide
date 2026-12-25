@@ -3,15 +3,18 @@ name = "bolide"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Reads pixels of tile-compressed FITS images without decoding the rest"
+description = "Reads pixels of FITS images without reading or decoding the rest"
 license = "MIT"
-include = ["src", "include", "LICENSE", "README.md"]
+include = ["src", "include", "engines", "build.rs", "LICENSE", "README.md"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[build-dependencies]
+cc = "1"
 
 [profile.release]
 lto = true

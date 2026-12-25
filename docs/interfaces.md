@@ -17,6 +17,7 @@ python/bolide/
   limits.py                the time that a perfect engine would need
   cli.py                   the `bolide` command
 engines/<operation>/<name> engines, each with an engine.toml
+build.rs                   compiles the fastest accepted engines into the core
 planted/<name>             engines with a known bug, which the gate must reject
 gpu/                       the same cells on a GPU
 census/                    which codecs the public archives use
@@ -47,6 +48,9 @@ packages = ["fitsio"]             # Python packages that the module imports
 `{include}` is the folder of `bolide.h`, and `{out}` the library to write. `checked` is a second build with a memory
 checker, for languages that have one.
 
+**What ships.** `build.rs` lists the accepted engines that are compiled into the library, with the flags of their `build`
+command. `open` takes the fastest ones that the processor can run, and scalar ones where there are none.
+
 A folder holds text files only, at most 1 MB in all. A reader imports its packages at the top of its module, because
 the memory that they take is free only until the first `open`.
 
@@ -62,6 +66,7 @@ image.explain(corners, height, width)                           # dict: bytes, r
 image.build_index(threads=1)                                    # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back
 image.use(operation, path, symbol)                              # take a function of another library as the kernel
+bolide.core.built_in_kernels()                                # "avx512", "avx2", "neon" or "scalar"
 image.cell_batch(tiles, cells)                                  # CellBatch of these cells, with their answers
 
 from bolide import probes                                     # every generator yields (label, batch)

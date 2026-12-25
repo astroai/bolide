@@ -1,4 +1,4 @@
-"""Pixels of tile-compressed FITS images, without decoding the rest."""
+"""Pixels of FITS images, without reading or decoding the rest."""
 
 from bolide.core import Image, open
 

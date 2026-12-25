@@ -12,7 +12,7 @@ use std::path::Path;
 use std::{ptr, slice};
 
 use crate::image::{Image, Options};
-use crate::kernels::{RiceCells, ToFloat32};
+use crate::kernels::{Kernels, RiceCells, ToFloat32};
 use crate::rice::State;
 use crate::{Error, Result};
 
@@ -231,6 +231,11 @@ pub unsafe extern "C" fn rl_explain(
         });
         Ok(())
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rl_built_in_kernels() -> *const c_char {
+    Kernels::default().name.as_ptr()
 }
 
 /// # Safety
