@@ -379,13 +379,14 @@ static __attribute__((noinline)) int32_t solve(const problem *all_rows) {
     static _Thread_local jmp_buf before, after;
     p = *all_rows;
     how = &p.how;
-    setjmp(before);
+    if (setjmp(before))
+        return SPOILED;
     volatile int32_t returned = is_rice ? ((rl_rice_cells)kernel)(p.in, p.n, p.bytepix, p.block, p.n_px, p.out, p.to)
                                         : ((rl_to_float32)kernel)(p.in, p.n, how, p.out);
     setjmp(after);
     if (is_watched && !are_kept(before, after))
-        return SPOILED;
-    int32_t others = 0; /* the other rows of a conversion */
+        longjmp(before, 1); /* which puts the registers right */
+    int32_t others = 0;     /* the other rows of a conversion */
     for (int64_t row = 1, at = p.n; row < p.rows; row++, at += p.n) {
         p.how.dither = all_rows->how.dither ? all_rows->how.dither + at : NULL;
         others |= ((rl_to_float32)kernel)((const int32_t *)p.in + at, p.n, &p.how, (float *)p.out + at);

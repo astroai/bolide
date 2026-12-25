@@ -108,8 +108,7 @@ class Engine:
 
 WORD, PLAIN = r"[A-Za-z_]\w{0,99}", r"[^\0]{1,4000}"  # what the fields of engine.toml can hold
 FIELDS = {"operation": WORD, "name": r"[a-z0-9][a-z0-9._-]{0,60}", "about": PLAIN, "language": r"[\w .+#-]{1,60}"}
-KERNEL_FIELDS = {"symbol": WORD, "build": PLAIN}
-CHECKED_LANGUAGES = ("c", "c++", "rust")  # their compilers can build a memory checker into a library
+KERNEL_FIELDS = {"symbol": WORD, "build": PLAIN, "checked": PLAIN}
 READER_FIELDS = {"module": r"\w[\w.-]{0,99}"}
 
 
@@ -152,9 +151,7 @@ def read_engine(folder, work):
         raise Rejected(f"engine.toml cannot be read: {error}") from None
     is_reader = about.get("operation") == "image_cutouts"
     fields = {**FIELDS, **(READER_FIELDS if is_reader else KERNEL_FIELDS)}
-    is_checked = "checked" in about or (not is_reader and str(about.get("language")).lower() in CHECKED_LANGUAGES)
-    for name in [*fields, "checked"] if is_checked else fields:
-        pattern = fields.get(name, PLAIN)
+    for name, pattern in fields.items():
         if not isinstance(about.get(name), str) or not re.fullmatch(pattern, about[name], re.ASCII):
             raise Rejected(f"the field `{name}` in engine.toml is missing, or is not a string like {pattern}")
     for name in ("needs", "packages") if is_reader else ("needs",):
@@ -172,7 +169,7 @@ def read_engine(folder, work):
 
 
 def build(engine, command="build"):
-    """Build the library of a kernel in the sandbox."""
+    """Build the library of a kernel in the sandbox. Returns its hash."""
     line = engine.about[command].replace("{include}", "/include").replace("{out}", sandbox.OUTPUT)
     shown, library = {"/engine": engine.folder, "/include": sandbox.INCLUDE}, engine.work / f"{command}.so"
     try:
@@ -186,6 +183,7 @@ def build(engine, command="build"):
     if command == "checked" and b"__asan_init" not in library.read_bytes():
         raise Rejected("the command `checked` builds no memory checker into the library, as -fsanitize=address does")
     library.chmod(0o644)
+    return hashlib.sha256(library.read_bytes()).hexdigest()
 
 
 # ---- kernels ---------------------------------------------------------------------------------------------------------
@@ -210,6 +208,7 @@ REGIONS = {
 }
 WITH_CHECKER, STRICT, TELLS = range(3)  # how the harness runs a kernel
 LOADING = 0.25  # seconds of work while a library is loaded
+LEAK = MB  # bytes that a kernel can have taken between the first question of a contest and the last
 WARM = MB // 2  # bytes of answers that are written before the next ones go to the same places. They fit into the cache
 
 
@@ -276,7 +275,7 @@ class Kernel:
     """
 
     def __init__(self, engine, questions, rng, *, mode=STRICT, **options):
-        self.engine, self.rng, self.mode, self.options = engine, rng, mode, options
+        self.engine, self.rng, self.mode, self.options, self.taken = engine, rng, mode, options, math.inf
         self._start(questions, **options)
 
     def _start(self, questions, library="build", at_end=True, loose=False, threads=1, timed=False, core=-1):
@@ -347,6 +346,7 @@ class Kernel:
             if int(wrong) >= 0:
                 raise Rejected("gives a wrong answer while it is timed", question[int(wrong)])
             seconds = max(float(seconds), self.program.busy)  # it may have worked when nobody looked at the clock
+            self.taken = min(self.taken, self.program.memory[1])
         else:
             self._check_bounds(question)
             places = iter(self.writes.places)
@@ -358,7 +358,12 @@ class Kernel:
     def again(self):
         """Ask the last question once more. Returns the time it takes now, relative to the first time."""
         question, first = self.last
-        return self.ask(question) / first
+        now = self.ask(question)
+        if (more := self.program.memory[1] - self.taken) > LEAK:
+            raise Rejected(
+                f"does not give back its memory: it takes {more / MB:.1f} MB more after a few thousand calls"
+            )
+        return now / first
 
     def survive(self, question):
         """Ask about a damaged problem. Returns the return code and the end states."""
@@ -1168,10 +1173,16 @@ class Trial:
             raise
 
     def build(self):
-        with self.step("build"):
-            for command in "build", "checked":
-                if self.is_kernel and command in self.engine.about:
-                    build(self.engine, command)
+        with self.step("build") as step:
+            if self.is_kernel:
+                made = [build(self.engine), build(self.engine)]
+                if made[0] != made[1]:
+                    raise Rejected(
+                        "the command `build` makes another library every time, so no verdict could describe it"
+                    )
+                step["library"] = made[0]
+            if self.is_kernel and "checked" in self.engine.about:
+                build(self.engine, "checked")
         self.late = time.monotonic() + PROBING
 
     def probe(self):
