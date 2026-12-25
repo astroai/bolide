@@ -195,14 +195,14 @@ CELL = np.dtype([("src", np.uint64), ("len", np.uint32), ("bit", np.uint32), ("l
 
 @functools.cache
 def library():
-    """The compiled core: installed next to this file, or built by cargo in a source checkout."""
+    """The compiled core: installed next to this file, or built by cargo in a source checkout. The latest one counts."""
     here = Path(__file__).resolve().parent
     suffix = "dylib" if sys.platform == "darwin" else "so"
     built = here.parents[1] / "target" / "release" / f"libbolide.{suffix}"
-    path = next(here.glob("_core*.so"), built)
-    if not path.exists():
+    found = [*here.glob("_core*.so"), *built.parent.glob(built.name)]
+    if not found:
         raise ImportError(f"there is no {built}. Run `cargo build --release` first.")
-    lib = C.CDLL(str(path))
+    lib = C.CDLL(str(max(found, key=os.path.getmtime)))
     image, array, long, int_ = C.c_void_p, C.c_void_p, C.c_int64, C.c_int32
 
     def check(code, function, arguments):
