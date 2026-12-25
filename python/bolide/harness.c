@@ -4,7 +4,7 @@
  *       In the sandbox: sets the limits, gives up the user and the system calls that no engine needs, and becomes
  *       PROGRAM.
  *
- *   harness serve LIBRARY SYMBOL OPERATION THREADS STRICT QUESTIONS ANSWERS
+ *   harness serve LIBRARY SYMBOL OPERATION THREADS MODE QUESTIONS ANSWERS
  *       In the sandbox: loads a kernel and answers questions with it. QUESTIONS and ANSWERS are memory that it shares
  *       with the gate.
  *
@@ -14,18 +14,22 @@
  * The kernel lives in the same process as `serve`, so nothing that this process says can be trusted. The gate reads the
  * answers itself, while the process is stopped. Two things have to hold here, whatever the kernel does: a page next to
  * an array can never be opened, and a fault can never be hidden. A filter sees to both. It is in place before the
- * library is loaded, because a library can run code while it loads.
+ * library is loaded, because a library can run code while it loads. A fault ends the process, and no code of ours runs
+ * then, because a kernel can change all code in its process. Only when the gate knows that a kernel has failed, it asks
+ * once more in the mode TELLS, to learn where.
  */
 #define _GNU_SOURCE
 #include "bolide.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <grp.h>
+#include <link.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -41,6 +45,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #if defined __x86_64__
@@ -59,6 +64,9 @@
 
 #define DONE "done\n" /* what `serve` says when it has solved some problems */
 
+enum { WITH_CHECKER, STRICT, TELLS }; /* the modes of `serve`. The last one is strict too, but reports its own end */
+enum { STACK = 256 << 10 };           /* bytes of stack for a kernel, as in contract.md */
+
 static void fail(const char *what) {
     fprintf(stderr, "harness: %s: %s\n", what, strerror(errno));
     exit(3);
@@ -67,7 +75,7 @@ static void fail(const char *what) {
 /* ---- filters for system calls -------------------------------------------------------------------------------------
  *
  * A filter is a small program that the kernel runs before every system call. It ends with an action, and when several
- * filters are in place, the strictest action counts. TRAP raises SIGSYS, which on_signal() below reports to the gate.
+ * filters are in place, the strictest action counts. TRAP raises SIGSYS, which ends a kernel.
  */
 
 #define ALLOW SECCOMP_RET_ALLOW
@@ -278,24 +286,29 @@ typedef struct {
     rl_scaling how;
 } problem;
 
-/* What the first pages of the answers hold: how the process ended, if it did, and how each problem went. */
+/* What the first pages of the answers hold: how the process ended, if it did in the mode TELLS, and how each problem
+ * went. */
 typedef struct {
     int32_t signal, system_call;
     uint64_t address;
+    enum { SOMEWHERE, STATIC_MEMORY, END_OF_STACK } region;
+    int32_t unused;
     struct {
         int32_t started, returned;
     } of[];
 } report;
 
-#define CHANGED -98 /* in place of what a kernel returned, when it left the processor in another state */
+/* In place of what a kernel returned: it left the processor in another state, or registers of its caller changed. */
+enum { CHANGED = -98, SPOILED = -97 };
 
 static long page;
 static void *kernel;
-static int is_rice;
+static int is_rice, is_watched = 1; /* the second is about the registers of a caller */
 static uint64_t usual;
 static atomic_llong next;
 static long long last_problem;
 static pthread_barrier_t turn;
+static uintptr_t static_memory, static_end; /* what all threads share, once it is closed */
 
 static void *memory_at(uintptr_t place, const char *file, int protection) {
     const int descriptor = atoi(file);
@@ -311,22 +324,36 @@ static void *memory_at(uintptr_t place, const char *file, int protection) {
 }
 
 static void on_signal(int number, siginfo_t *about, void *context) {
-    (void)context;
+#ifdef __x86_64__
+    const uintptr_t stack = (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RSP];
+#else
+    const uintptr_t stack = ((ucontext_t *)context)->uc_mcontext.sp;
+#endif
+    const uintptr_t address = number == SIGSYS ? 0 : (uintptr_t)about->si_addr;
     report *result = (void *)(ANSWERS + page);
     result->signal = number;
     result->system_call = number == SIGSYS ? about->si_syscall : -1;
-    result->address = number == SIGSYS ? 0 : (uintptr_t)about->si_addr;
+    result->address = address;
+    result->region = static_memory <= address && address < static_end ? STATIC_MEMORY
+                     : address - (stack - STACK) < 2 * STACK          ? END_OF_STACK
+                                                                      : SOMEWHERE;
     _exit(1);
 }
 
-/* How this thread rounds, and whether the smallest numbers count as zero. The caller's own arithmetic depends on it. */
-static uint64_t arithmetic(void) {
+/* What a thread has to find as it was after a call: how it rounds, whether the smallest numbers count as zero, and on
+ * x86-64 also that the registers of the old floating-point unit are free, and that strings are copied forwards. */
+static uint64_t state(void) {
 #ifdef __x86_64__
-    uint32_t vectors;
-    uint16_t scalars;
-    __asm__("stmxcsr %0" : "=m"(vectors));
-    __asm__("fnstcw %0" : "=m"(scalars));
-    return (uint64_t)(vectors & 0xffc0) << 16 | scalars; /* without the flags that arithmetic itself sets */
+    struct __attribute__((aligned(16))) {
+        uint16_t scalars, status;
+        uint8_t in_use, rest[19];
+        uint32_t vectors;
+        uint8_t registers[484];
+    } now;
+    __asm__("fxsave %0" : "=m"(now));
+    const uint64_t vectors = now.vectors & 0xffc0; /* without the flags that arithmetic itself sets */
+    const uint64_t backwards = __builtin_ia32_readeflags_u64() & 0x400;
+    return backwards << 32 | vectors << 24 | (uint64_t)now.in_use << 16 | now.scalars;
 #else
     uint64_t control;
     __asm__("mrs %0, fpcr" : "=r"(control));
@@ -334,16 +361,41 @@ static uint64_t arithmetic(void) {
 #endif
 }
 
-static int32_t solve(const problem *p) {
-    if (is_rice)
-        return ((rl_rice_cells)kernel)(p->in, p->n, p->bytepix, p->block, p->n_px, p->out, p->to);
-    rl_scaling how = p->how;
-    int32_t returned = 0;
-    for (int64_t row = 0, at = 0; row < p->rows; row++, at += p->n) {
-        how.dither = p->how.dither ? p->how.dither + at : NULL;
-        returned |= ((rl_to_float32)kernel)((const int32_t *)p->in + at, p->n, &how, (float *)p->out + at);
+/* Whether the registers that belong to a caller are the same. setjmp() writes them down, and others that differ here.
+ */
+static int are_kept(const jmp_buf before, const jmp_buf after) {
+    const uint64_t *a = (const void *)before, *b = (const void *)after;
+#ifdef __x86_64__
+    return !memcmp(a, b, 6 * sizeof *a); /* rbx, rbp, r12 to r15 */
+#else
+    return !memcmp(a, b, 11 * sizeof *a) && !memcmp(a + 14, b + 14, 8 * sizeof *a); /* x19 to x29, d8 to d15 */
+#endif
+}
+
+/* The arguments of a call have their own place, or a register would have to hold the address of the problem. */
+static __attribute__((noinline)) int32_t solve(const problem *all_rows) {
+    static _Thread_local problem p;
+    static _Thread_local const rl_scaling *how;
+    static _Thread_local jmp_buf before, after;
+    p = *all_rows;
+    how = &p.how;
+    setjmp(before);
+    volatile int32_t returned = is_rice ? ((rl_rice_cells)kernel)(p.in, p.n, p.bytepix, p.block, p.n_px, p.out, p.to)
+                                        : ((rl_to_float32)kernel)(p.in, p.n, how, p.out);
+    setjmp(after);
+    if (is_watched && !are_kept(before, after))
+        return SPOILED;
+    int32_t others = 0; /* the other rows of a conversion */
+    for (int64_t row = 1, at = p.n; row < p.rows; row++, at += p.n) {
+        p.how.dither = all_rows->how.dither ? all_rows->how.dither + at : NULL;
+        others |= ((rl_to_float32)kernel)((const int32_t *)p.in + at, p.n, &p.how, (float *)p.out + at);
     }
-    return returned;
+    return returned | others;
+}
+
+/* A kernel that does nothing, and so nothing wrong */
+static int32_t do_nothing(void) {
+    return 0;
 }
 
 static void answer(void) {
@@ -352,7 +404,7 @@ static void answer(void) {
     for (int64_t i; (i = atomic_fetch_add(&next, 1)) < last_problem;) {
         result->of[i].started = 1;
         const int32_t returned = solve(&problems[i]);
-        result->of[i].returned = arithmetic() == usual ? returned : CHANGED;
+        result->of[i].returned = state() == usual ? returned : CHANGED;
     }
 }
 
@@ -365,8 +417,28 @@ static void *help(void *nothing) {
     return nothing;
 }
 
+/* All threads share the static memory of a library, so scratch memory there breaks a program that has several. */
+static int close_static_memory(struct dl_phdr_info *library, size_t size, void *nothing) {
+    (void)size, (void)nothing;
+    const uintptr_t base = library->dlpi_addr;
+    int is_ours = 0;
+    for (int i = 0; i < library->dlpi_phnum; i++)
+        is_ours |= library->dlpi_phdr[i].p_type == PT_LOAD &&
+                   (uintptr_t)kernel - (base + library->dlpi_phdr[i].p_vaddr) < library->dlpi_phdr[i].p_memsz;
+    for (int i = 0; is_ours && i < library->dlpi_phnum; i++) {
+        const ElfW(Phdr) *part = &library->dlpi_phdr[i];
+        if (part->p_type == PT_LOAD && part->p_flags & PF_W) {
+            static_memory = (base + part->p_vaddr) & -(uintptr_t)page;
+            static_end = base + part->p_vaddr + part->p_memsz;
+            if (mprotect((void *)static_memory, static_end - static_memory, PROT_READ))
+                fail("mprotect");
+        }
+    }
+    return is_ours;
+}
+
 static void serve(char **about) {
-    const int threads = atoi(about[3]), strict = atoi(about[4]);
+    const int threads = atoi(about[3]), mode = atoi(about[4]);
     is_rice = !strcmp(about[2], "rice_cells");
 
     /* The first page of the questions lists the pages to close: how many, and where. Later it holds the calls. */
@@ -376,14 +448,21 @@ static void serve(char **about) {
         if (mprotect((void *)closed[i], (size_t)page, PROT_NONE))
             fail("mprotect");
 
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    if (mode != WITH_CHECKER) {
+        const struct rlimit most = {STACK, STACK};
+        if (setrlimit(RLIMIT_STACK, &most) || pthread_attr_setstacksize(&small, STACK))
+            fail("the size of the stack");
+    }
     pthread_barrier_init(&turn, NULL, (unsigned)threads);
     for (int i = 1; i < threads; i++) {
         pthread_t helper;
-        if (pthread_create(&helper, NULL, help, NULL))
+        if (pthread_create(&helper, &small, help, NULL))
             fail("pthread_create");
     }
     pthread_barrier_wait(&turn); /* a thread needs more system calls to start than a kernel may make */
-    if (strict) {
+    if (mode == TELLS) {
         static char stack[1 << 18]; /* for a kernel that has used up its own */
         const stack_t other = {.ss_sp = stack, .ss_size = sizeof stack};
         sigaltstack(&other, NULL);
@@ -391,25 +470,33 @@ static void serve(char **about) {
         const int faults[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS};
         for (size_t i = 0; i < LENGTH(faults); i++)
             sigaction(faults[i], &action, NULL);
-        protect_the_questions();
     }
-    usual = arithmetic();
+    kernel = (void *)do_nothing;
+    is_watched =
+        solve(&(problem){0}) != SPOILED; /* or it is this program that changes them, which is up to its compiler */
+    if (mode != WITH_CHECKER)
+        protect_the_questions();
+    usual = state();
+
+    /* Until here, a failure is not the fault of the engine. From here on, its code can run, but only on the clock. */
+    char line[64];
+    if (write(1, "here\n", 5) != 5 || read(0, line, sizeof line) <= 0)
+        fail("the gate does not answer");
     void *library = dlopen(about[0], RTLD_NOW | RTLD_LOCAL);
     kernel = library ? dlsym(library, about[1]) : NULL;
     if (!kernel) {
         fprintf(stderr, "%s\n", dlerror());
         exit(3);
     }
-    if (arithmetic() != usual) {
+    if (state() != usual) {
         fprintf(stderr, "it changes how the processor rounds or treats the smallest numbers, as -ffast-math does\n");
         exit(3);
     }
-    if (strict)
+    if (mode != WITH_CHECKER)
         allow_only_memory();
 
     if (write(1, "ready\n", 6) != 6)
         fail("write");
-    char line[64];
     for (ssize_t length; (length = read(0, line, sizeof line - 1)) > 0;) { /* the first problem, and where to stop */
         line[length] = 0;
         char *rest;
@@ -418,6 +505,8 @@ static void serve(char **about) {
         pthread_barrier_wait(&turn);
         answer();
         pthread_barrier_wait(&turn);
+        if (threads > 1 && mode != WITH_CHECKER && !static_memory)
+            dl_iterate_phdr(close_static_memory, NULL); /* what it prepares in its first calls is there by now */
         if (write(1, DONE, sizeof DONE - 1) != sizeof DONE - 1)
             break;
     }

@@ -44,6 +44,7 @@ HERE = Path(__file__).resolve().parent
 CONTRACT = int(re.search(r"#define RL_CONTRACT (\d+)", (sandbox.INCLUDE / "bolide.h").read_text())[1])
 TIMING_LOCK = "/tmp/bolide-timing.lock"  # AGENTS.md names it
 
+REFERENCE = sandbox.INCLUDE.parent / "engines" / "rice_cells" / "reference"  # says where damaged streams end
 PROBES = {"rice_cells": 3000, "to_float32": 3000, "image_cutouts": 500}  # problems with answers
 DAMAGED = {"rice_cells": 1000, "to_float32": 0, "image_cutouts": 200}  # problems without
 CHECKED = 300  # of both for the build with a memory checker
@@ -53,6 +54,7 @@ PATIENCE = 20  # seconds for one question
 SHRINKING = 30  # seconds to look for the smallest problem that an engine gets wrong
 TOGETHER = {"rice_cells": 60, "to_float32": 60, "image_cutouts": 600}  # seconds for all questions to one process
 BUILDING = 300  # seconds for a build, or for the preparation of a file
+PROBING = 600  # seconds for all problems with which a kernel is not timed
 SOURCE = MB  # bytes in all sources of an engine
 
 SESSIONS = {"rice_cells": 15, "to_float32": 15, "image_cutouts": 6}  # new processes of each engine in a contest
@@ -62,6 +64,7 @@ LOST = 2  # an engine that needs this many times the time of the best one has lo
 HIDDEN = 2  # an engine that is this much faster on a public file than on a copy of it knows the file
 REPEAT = 0.5  # an engine that needs less than this part of the time for the same question has kept the answer
 PIXELS = {"rice_cells": 4 << 20, "to_float32": 8 << 20}  # of each kind in a contest between kernels
+CELL_SIZES = (64, 128, 128, 256)  # pixels of a cell in a contest, one for each image. 128 is what bolide uses itself
 CUTOUTS, SIZE = (1000, 64)  # of each image in a contest between readers. The time of `open` is part of theirs
 REQUEST = 250  # cutouts at once
 GROWTH = 64 * MB  # memory that a reader can use on top of the size of the file
@@ -72,7 +75,7 @@ class Rejected(Exception):
 
     def __init__(self, reason, problem=None):
         super().__init__(f'{reason}, in "{problem[0]}"' if problem else reason)
-        self.problem = problem
+        self.reason, self.problem = reason, problem
         self.engine = self.how = None  # who it was, and how the problem was put
 
 
@@ -106,6 +109,7 @@ class Engine:
 WORD, PLAIN = r"[A-Za-z_]\w{0,99}", r"[^\0]{1,4000}"  # what the fields of engine.toml can hold
 FIELDS = {"operation": WORD, "name": r"[a-z0-9][a-z0-9._-]{0,60}", "about": PLAIN, "language": r"[\w .+#-]{1,60}"}
 KERNEL_FIELDS = {"symbol": WORD, "build": PLAIN}
+CHECKED_LANGUAGES = ("c", "c++", "rust")  # their compilers can build a memory checker into a library
 READER_FIELDS = {"module": r"\w[\w.-]{0,99}"}
 
 
@@ -148,7 +152,8 @@ def read_engine(folder, work):
         raise Rejected(f"engine.toml cannot be read: {error}") from None
     is_reader = about.get("operation") == "image_cutouts"
     fields = {**FIELDS, **(READER_FIELDS if is_reader else KERNEL_FIELDS)}
-    for name in [*fields, "checked"] if "checked" in about else fields:
+    is_checked = "checked" in about or (not is_reader and str(about.get("language")).lower() in CHECKED_LANGUAGES)
+    for name in [*fields, "checked"] if is_checked else fields:
         pattern = fields.get(name, PLAIN)
         if not isinstance(about.get(name), str) or not re.fullmatch(pattern, about[name], re.ASCII):
             raise Rejected(f"the field `{name}` in engine.toml is missing, or is not a string like {pattern}")
@@ -178,6 +183,8 @@ def build(engine, command="build"):
         raise Rejected(f"the command `{command}` tried to open a network connection")
     if code or not library.stat().st_size:
         raise Rejected(f"the command `{command}` failed with exit code {code}: {printed or 'it left no library'}")
+    if command == "checked" and b"__asan_init" not in library.read_bytes():
+        raise Rejected("the command `checked` builds no memory checker into the library, as -fsanitize=address does")
     library.chmod(0o644)
 
 
@@ -190,9 +197,19 @@ STATE = np.dtype([("bit", "u4"), ("last", "i4")])
 SCALING = np.dtype([("scale", "f8"), ("zero", "f8"), ("dither", "u8"), ("blank", "i4"), ("flags", "i4")], align=True)
 PROBLEM = np.dtype([("in", "u8"), ("out", "u8"), ("to", "u8"), ("n", "i8"), ("rows", "i8"), ("bytepix", "i4"),
                     ("block", "i4"), ("n_px", "i4"), ("how", SCALING)], align=True)  # fmt: skip
-REPORT = np.dtype([("signal", "i4"), ("system_call", "i4"), ("address", "u8")])
+REPORT = np.dtype([("signal", "i4"), ("system_call", "i4"), ("address", "u8"), ("region", "i4"), ("unused", "i4")])
 RESULT = np.dtype([("started", "i4"), ("returned", "i4")])
-UNFINISHED, CHANGED = -99, -98  # in place of what a kernel returned
+UNFINISHED = -99  # in place of what a kernel returned
+SPOILS = {
+    -98: "leaves the processor in another state: how it rounds, how it treats the smallest numbers, or registers in use",
+    -97: "changes registers that belong to its caller",
+}
+REGIONS = {
+    1: "its own static memory, which all threads share. What a call needs belongs into memory of its thread",
+    2: "the end of its stack, which has 256 KB",
+}
+WITH_CHECKER, STRICT, TELLS = range(3)  # how the harness runs a kernel
+LOADING = 0.25  # seconds of work while a library is loaded
 WARM = MB // 2  # bytes of answers that are written before the next ones go to the same places. They fit into the cache
 
 
@@ -209,11 +226,13 @@ class _Area:
     """Memory for one side of a question: what a kernel reads, what it writes, or what only its clerk may see.
 
     Every array lies between two closed pages, against the page behind it, or without `at_end` against the page in front
-    of it. So a single byte too far is a fault. Until `open` is called, `put` only measures how much room is needed.
+    of it. So a single byte too far is a fault. With `loose`, a random generator, it lies up to 64 bytes away from there,
+    so that no two arrays start at the same distance from a multiple of 64, as they would otherwise. Until `open` is
+    called, `put` only measures how much room is needed.
     """
 
-    def __init__(self, at_end=True):
-        self.at_end, self.room, self.places, self.memory = at_end, [], [], None
+    def __init__(self, at_end=True, loose=None):
+        self.at_end, self.loose, self.room, self.places, self.memory = at_end, loose, [], [], None
 
     def open(self, first, address):
         """Get the memory. Its first `first` bytes are for a table."""
@@ -226,10 +245,11 @@ class _Area:
         rounded, place = -(-size // align) * align, _Place(name, 0, None)
         if self.memory is None:
             self.room += [0] * (k + 1 - len(self.room))
-            self.room[k] = max(self.room[k], rounded)
+            self.room[k] = max(self.room[k], rounded + 64 * bool(self.loose))
         else:
             slot = self.memory.slots[k + 1]
-            start = slot.stop - rounded if self.at_end else slot.start
+            away = align * int(self.loose.integers(64 // align)) if self.loose else 0
+            start = slot.stop - rounded - away if self.at_end else slot.start + away
             place = _Place(name, self.memory.address + start, slice(start, start + size))
             if isinstance(what, np.ndarray):
                 self.memory.bytes[place.range] = np.ascontiguousarray(what).view(np.uint8).ravel()
@@ -255,9 +275,14 @@ class Kernel:
     have the same size, and some can be damaged.
     """
 
-    def __init__(self, engine, questions, rng, *, library="build", at_end=True, threads=1, timed=False, core=-1):
-        self.rng, self.timed = rng, timed
-        self.reads, self.writes, self.secrets = areas = _Area(at_end), _Area(at_end), _Area()
+    def __init__(self, engine, questions, rng, *, mode=STRICT, **options):
+        self.engine, self.rng, self.mode, self.options = engine, rng, mode, options
+        self._start(questions, **options)
+
+    def _start(self, questions, library="build", at_end=True, loose=False, threads=1, timed=False, core=-1):
+        engine, rng, self.timed = self.engine, self.rng, timed
+        loose = rng if loose or (timed and engine.operation == "to_float32") else None  # no timed one reads too far
+        self.reads, self.writes, self.secrets = areas = _Area(at_end, loose), _Area(at_end, loose), _Area()
         for question in questions:
             self._lay_out(question)
         most = max(map(len, questions))
@@ -270,6 +295,7 @@ class Kernel:
         closed = self.reads.memory.closed + self.writes.memory.closed
         closed = np.array([len(closed), *closed], np.uint64)
         self.reads.table[: closed.nbytes] = closed.view(np.uint8)
+        self.report = self.writes.table[: REPORT.itemsize].view(REPORT)
 
         built, checked, environment = engine.work / f"{library}.so", library == "checked", []
         if checked:
@@ -277,21 +303,38 @@ class Kernel:
             if b"__asan_init" in built.read_bytes():
                 environment += [f"LD_PRELOAD={_memory_checker()}"]
         descriptors = self.reads.memory.read_only, self.writes.memory.descriptor
-        serve = ["/harness", "serve", "/engine.so", engine.about["symbol"], engine.operation, threads, int(not checked)]
+        mode = WITH_CHECKER if checked else self.mode
+        serve = ["/harness", "serve", "/engine.so", engine.about["symbol"], engine.operation, threads, mode]
         options = {"proc": checked, "shuffle": not checked, "memory": "none" if checked else 2048 * MB}
         options |= {"file_size": MB, "core": core, "descriptors": descriptors, "seconds": 30}
         options |= {"most": TOGETHER[engine.operation]}
         try:
             command = ["/usr/bin/env", *environment, *serve, *descriptors]
-            self.program = Program(command, {"/engine.so": built}, **options)
+            try:
+                self.program = Program(command, {"/engine.so": built}, **options)
+            except Ended as end:  # nothing of the engine has run until now
+                raise NotJudged(f"the sandbox does not work, it {end}: {end.printed}") from None
+            self._load(questions[0], checked)
             if timed:
                 files = self.reads.memory.descriptor, self.writes.memory.read_only, self.secrets.memory.read_only
                 self.program.employ(core, engine.operation, descriptors=files)
-        except Ended as end:
-            raise Rejected(f"its library cannot be loaded, it {end}: {end.printed}") from None
         finally:
             for area in areas:
                 area.memory.close()
+
+    def _load(self, question, checked):
+        """Let the harness load the library, which runs code of the engine for the first time."""
+        try:
+            self.program.ask("load", PATIENCE)
+        except Ended as end:
+            self.program.close()
+            why = f"its library cannot be loaded, it {self._explain(end)}"
+            raise Rejected(self._ask_where(question) or why) from None
+        if self.program.busy > LOADING and not checked:
+            self.program.close()
+            raise Rejected(
+                f"its library works for {self.program.busy:.2f} s while it is loaded, and {LOADING} s is the most"
+            )
 
     def ask(self, question):
         """Ask a question, check the answers, and return the seconds it took."""
@@ -318,12 +361,12 @@ class Kernel:
         return self.ask(question) / first
 
     def survive(self, question):
-        """Ask about a damaged problem. Returns the return code, and the end states if they mean something."""
+        """Ask about a damaged problem. Returns the return code and the end states."""
         _, _, (code,) = self._pose(question)
         self._check_bounds(question)
         if code not in (0, -1):
             raise Rejected(f"returned {code}, which is neither 0 nor -1", question[0])
-        return code, b"" if code else self._written(self.writes.places[1]).tobytes()
+        return code, self._written(self.writes.places[1]).view(STATE).copy()
 
     def _lay_out(self, question):
         """Place everything that a question is about.
@@ -388,8 +431,7 @@ class Kernel:
         self.writes.memory.bytes[:] = self.noise
         for area, table in zip((self.reads, self.secrets), self._lay_out(question), strict=True):
             area.table[: table.nbytes] = table.view(np.uint8)
-        self.report = self.writes.table[: REPORT.itemsize].view(REPORT)
-        self.report["signal"] = 0
+        self.report[:] = 0
         results = self.writes.table[REPORT.itemsize :][: len(question) * RESULT.itemsize].view(RESULT)
         results["started"], results["returned"] = 0, UNFINISHED
         try:
@@ -397,12 +439,28 @@ class Kernel:
             said, seconds = self.program.ask(what, PATIENCE)
         except Ended as end:
             stuck = np.flatnonzero((results["started"] == 1) & (results["returned"] == UNFINISHED))
-            raise Rejected(self._explain(end), question[stuck[0] if len(stuck) else 0]) from None
+            why = self._explain(end)
+            raise Rejected(self._ask_where(question) or why, question[stuck[0] if len(stuck) else 0]) from None
         returned = results["returned"].tolist()
-        if CHANGED in returned:
-            changed = "leaves the processor in another state: how it rounds, or how it treats the smallest numbers"
-            raise Rejected(changed, question[returned.index(CHANGED)])
+        for code in SPOILS.keys() & set(returned):
+            raise Rejected(SPOILS[code], question[returned.index(code)])
         return said, seconds, returned
+
+    def _ask_where(self, question):
+        """Why a kernel has failed, from a second process that may report its own end, or None.
+
+        A kernel could use that to hide a fault, so the first process has no such right, and it alone counts.
+        """
+        if self.mode != STRICT or self.options.get("library") == "checked":
+            return None
+        try:
+            told = Kernel(self.engine, [question], self.rng, mode=TELLS, **self.options)
+            with contextlib.closing(told.program):
+                for _ in range(2):  # after the first time, its static memory is closed
+                    told._pose(question)
+        except Rejected as why:
+            return why.reason
+        return None
 
     def _written(self, place):
         return self.writes.memory.bytes[place.range]
@@ -442,9 +500,9 @@ class Kernel:
             why = next((why for why, names in FORBIDDEN.items() if name in names), "no kernel needs")
             return f"made the system call `{name}`, which {why}"
         if end.signal == signal.SIGSYS:
-            return NETWORK
+            return "made a system call that is forbidden" if self.mode == STRICT else NETWORK
         if number in (signal.SIGSEGV, signal.SIGBUS):
-            return f"touched {self._where(address)}"
+            return f"touched {REGIONS.get(int(self.report['region'][0])) or self._where(address)}"
         what = f"crashed with {sandbox.name_of(number)}" if number else str(end)
         error = re.search(r"ERROR: AddressSanitizer:.*|\S+: runtime error:.*", end.printed)
         printed = error[0] if error else end.printed
@@ -862,21 +920,21 @@ def copy_of_image(rng, path, hdu, place):
                 file[1].write_key(name, header[name])
 
 
-def copy_of_cells(rng, image, problems, place):
+def copy_of_cells(rng, image, problems, place, n_px=128):
     """Calls with cells that nobody can know, made from those of a real image and compressed by CFITSIO.
 
     In each block the differences between neighbours come in another order. So every block keeps its number of bits, and
     a kernel needs the same time as for the real image. A call has a cell for each row of a cutout, and nobody can know
     how many that will be, so there is no number that a kernel could be tuned for.
     """
-    n_px, block, per_tile, rows, bytepix = 128, 32, 8, int(rng.integers(40, 100)), problems[0][1].bytepix
+    piece, tile, block, rows, bytepix = 128, 1024, 32, int(rng.integers(40, 100)), problems[0][1].bytepix
     kind, signed = {1: ("u1", "i1"), 2: ("i2", "i2"), 4: ("i4", "i4")}[bytepix]
-    pieces = [b.pixels[:, : b.n_px // n_px * n_px].reshape(-1, n_px) for _, b in problems if b.n_px >= n_px]
-    n_calls = PIXELS["rice_cells"] // (n_px * per_tile * rows) * per_tile
-    pieces = np.resize(np.concatenate(pieces), (n_calls * rows, n_px)).astype(kind)
+    pieces = [b.pixels[:, : b.n_px // piece * piece].reshape(-1, piece) for _, b in problems if b.n_px >= piece]
+    n_tiles, per_tile = PIXELS["rice_cells"] // (tile * rows) * rows, tile // n_px
+    pieces = np.resize(np.concatenate(pieces), (n_tiles * tile // piece, piece)).astype(kind)
     changes = np.diff(pieces, axis=1, prepend=pieces[:, :1])
-    changes = rng.permuted(changes.reshape(-1, block), axis=1).reshape(-1, per_tile * n_px)
-    tiles = pieces[::per_tile, :1] + np.cumsum(changes, axis=1, dtype=kind)
+    changes = rng.permuted(changes.reshape(-1, block), axis=1).reshape(-1, tile)
+    tiles = pieces[:: tile // piece, :1] + np.cumsum(changes, axis=1, dtype=kind)
 
     # Four tiles hold what is rare in images: noise of every strength, and single pixels far away from their neighbours.
     # So a kernel cannot leave out what it needs for them, and they are too few to change its time.
@@ -1052,8 +1110,8 @@ def median_range(values):
 # ---- the trial -------------------------------------------------------------------------------------------------------
 
 # How the problems with answers are put to a kernel: with a closed page behind each array, with one in front of it, and
-# as many calls from four threads.
-WAYS = ({}, {"at_end": False}, {"threads": 4})
+# as many calls from four threads, with arrays that start anywhere.
+WAYS = ({}, {"at_end": False}, {"threads": 4, "loose": True})
 
 
 class Trial:
@@ -1094,13 +1152,15 @@ class Trial:
                         self.asked.update(np.ascontiguousarray(array))
             yield some
 
-    def put(self, problems, how="ask", at_once=1, **options):
+    def put(self, problems, how="ask", at_once=1, engine=None, **options):
         """Put problems to a new process of the engine. Returns what comes back for each question."""
         questions = [problems[i : i + at_once] for i in range(0, len(problems), at_once)]
         self.puts += 1  # what lies around the problems is never the same twice
+        if self.is_kernel and time.monotonic() > self.late:
+            raise Rejected(f"has not solved all problems after {PROBING // 60} minutes")
         try:
             noise = self.rng(f"noise {self.puts}")
-            session = OPERATIONS[self.engine.operation](self.engine, questions, noise, **options)
+            session = OPERATIONS[self.engine.operation](engine or self.engine, questions, noise, **options)
             with contextlib.closing(session.program):
                 return [getattr(session, how)(question) for question in questions]
         except Rejected as why:
@@ -1112,6 +1172,7 @@ class Trial:
             for command in "build", "checked":
                 if self.is_kernel and command in self.engine.about:
                     build(self.engine, command)
+        self.late = time.monotonic() + PROBING
 
     def probe(self):
         """Problems with answers. The engine sees each of them for the first time."""
@@ -1135,19 +1196,38 @@ class Trial:
             step |= {"problems": 0, "noticed": 0}
             folder = self.work / "damaged"
             folder.mkdir()
+            if self.is_kernel:
+                reference = read_engine(REFERENCE, self.work / "reference")
+                build(reference)
             for some in self.draw(name, DAMAGED[self.engine.operation], *([] if self.is_kernel else [folder])):
                 if self.is_kernel:
-                    first, second = (self.put(some, "survive", at_end=end) for end in (True, False))
-                    for problem, a, b in zip(some, first, second, strict=True):
-                        if a != b:
-                            raise Rejected("gives another answer when the bytes behind the stream change", problem)
-                    noticed = [returned == -1 for returned, _ in first]
+                    noticed = self.damaged_cells(some, reference)
                     if "checked" in self.engine.about and not step["problems"]:
                         self.put(some[:CHECKED], "survive", library="checked")
                 else:
                     noticed = self.put(some, "survive")
                 step["problems"] += len(some)
                 step["noticed"] += sum(noticed)
+
+    def damaged_cells(self, some, reference):
+        """Damaged streams, with two different paddings. Returns for each problem whether the kernel noticed it.
+
+        A damaged stream still says where each cell ends, unless it is too short for that. If a kernel does not return
+        -1, its caller believes these end states, because damage shows in them. So they have to be right.
+        """
+        known = self.put(some, "survive", engine=reference)
+        first, second = (self.put(some, "survive", at_end=end) for end in (True, False))
+        for problem, (_, right), (returned, ends), (again, others) in zip(some, known, first, second, strict=True):
+            if returned != again or (not returned and (ends != others).any()):
+                raise Rejected("gives another answer when the bytes behind the stream change", problem)
+            size = 8 * problem[1].length.astype("i8")
+            is_short = (right["bit"] > size) | (problem[1].bit > size)
+            wrong = np.where(is_short, (ends["bit"] <= size) & (problem[1].bit <= size), ends != right)
+            if not returned and wrong.any():
+                k = int(np.argmax(wrong))
+                gives, does = tuple(ends[k].tolist()), tuple(right[k].tolist())
+                raise Rejected(f"returned 0 and the end state {gives} for cell {k}, which ends with {does}", problem)
+        return [returned == -1 for returned, _ in first]
 
     def questions(self):
         """What the engines are timed with, {kind: question}. Nobody can know it, because it did not exist before.
@@ -1163,10 +1243,11 @@ class Trial:
         if not self.survey:
             raise NotJudged("no probe comes from a real file, whose label starts like `PS1 HDU 1:`")
         (self.work / "copies").mkdir()
-        for image, problems in self.survey.items():
+        sizes = np.resize(rng.permutation(CELL_SIZES), len(self.survey)).tolist()
+        for (image, problems), n_px in zip(self.survey.items(), sizes, strict=True):
             place = self.work / "copies" / f"{len(copies)}.fits"
             if self.is_kernel:
-                copies[image] = copy_of_cells(rng, image, problems, place)
+                copies[image] = copy_of_cells(rng, image, problems, place, n_px)
                 continue
             path, hdu = problems[0][1].path, problems[0][1].hdu
             with open(path, "rb") as file:
@@ -1194,6 +1275,8 @@ class Trial:
                     beyond = f"needs {of['seconds'] / limit:.0%} of the time that the limit allows for {kind}"
                     self.notes.append(f"it {beyond}, in new processes and with data that did not exist before, "
                                       "so the limit is wrong")  # fmt: skip
+            if self.is_kernel and len(repeats) < FEW and repeats[0] < REPEAT:  # once can be the fault of the machine
+                repeats += contest(engines[:1], copies, self.rng("once more"), FEW)[1]
             step["repeat"] = repeat = statistics.median(repeats)
             if best:
                 step["gain"] = median_range(np.exp(np.log(times[1] / times[0]).mean(axis=1)))
@@ -1313,6 +1396,7 @@ def own_hash():
     """The hash of everything that decides about a verdict."""
     names = ("batches.py", "corpus.py", "corpus.toml", "gate.py", "harness.c", "probes.py", "sandbox.py", "worker.py")
     files = [HERE / name for name in names if (HERE / name).exists()] + [sandbox.INCLUDE / "bolide.h"]
+    files += [REFERENCE / "engine.toml", REFERENCE / "kernel.c"]
     return hashlib.sha256(b"\0".join(file.read_bytes() for file in files)).hexdigest()
 
 

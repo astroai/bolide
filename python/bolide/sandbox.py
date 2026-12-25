@@ -304,6 +304,8 @@ class Program:
             code = self._process.wait(10)
         except subprocess.TimeoutExpired:
             raise Ended("closed its output", printed=self.printed) from None
+        if code == 128 + signal.SIGKILL:
+            raise Unavailable("something has killed a program, as Linux does when the machine has no memory left")
         if code > 128:
             raise Ended(f"crashed with {name_of(code - 128)}", code - 128, self.printed)
         raise Ended(f"ended with exit code {code}", printed=self.printed)
