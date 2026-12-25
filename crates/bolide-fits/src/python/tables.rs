@@ -5,7 +5,7 @@ use bolide_base::python::{View, arrow::capsules};
 use bolide_base::{Array, DType, Error, pool};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use pyo3::wrap_pyfunction;
 
 use super::images::give;
@@ -13,7 +13,7 @@ use super::{VersionTuple, away, raised, version_tuple};
 use crate::tables::arrow::{self, Encoding, Wishes};
 use crate::tables::filter::{self, InMemory};
 use crate::tables::{self, Choice, Literal, Op, Plan, Reader, Terms, Test, Values};
-use crate::{Fits, Held, Which, about};
+use crate::{Fits, Held, Which, about, cards};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Table>()?;
@@ -27,8 +27,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 ///
 /// All methods take the same arguments for the rows. `start` and `stop` count from 0. `rows` has the numbers of any
 /// rows in any order, in place of a window. `where` is a test as `torchfits.where.parse_where_expression` returns it,
-/// and leaves those rows of the others for which it holds. It can have the bytes of a text in place of the text, for a
-/// column in another encoding than UTF-8.
+/// and leaves those rows of the others for which it holds.
 #[pyclass(frozen, module = "bolide")]
 pub struct Table {
     held: Held,
@@ -145,6 +144,7 @@ fn matching_rows<'py>(
     let terms = Terms {
         strips: strip,
         sees_missing: true,
+        encoding: None,
     };
     let rows = away(py, || {
         let rows = given.first().map_or(0, |column| column.view.shape()[0]);
@@ -291,9 +291,6 @@ fn read_literal(object: &Bound<'_, PyAny>) -> PyResult<Literal> {
     if object.is_instance_of::<PyFloat>() {
         return Ok(Literal::Real(object.extract()?));
     }
-    if let Ok(bytes) = object.cast::<PyBytes>() {
-        return Ok(Literal::Text(bytes.as_bytes().to_vec()));
-    }
     match object.extract::<String>() {
         Ok(text) => Ok(Literal::Text(text.into_bytes())),
         Err(_) => Err(PyTypeError::new_err(format!(
@@ -363,6 +360,12 @@ impl Table {
         })
     }
 
+    fn header_text(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |fits, _| {
+            Ok(cards::whole_text(fits.hdu(self.hdu, "")?.header.cards()))
+        })
+    }
+
     /// Whether the rows hold the compressed tiles of another table.
     #[getter]
     fn is_packed(&self, py: Python<'_>) -> PyResult<bool> {
@@ -397,6 +400,7 @@ impl Table {
         let terms = Terms {
             strips: strip,
             sees_missing: nulls,
+            encoding: None,
         };
         let request = Request::new(&columns, start, stop, rows, r#where, terms)?;
         let found = self.with(py, |fits, table| {
@@ -419,7 +423,8 @@ impl Table {
     }
 
     /// The same for Arrow: an object that `pyarrow.record_batch` takes. With an `encoding` of "ascii", "utf-8" or
-    /// "latin-1", text becomes strings, or stays bytes if one of them is wrong in this encoding. With `nulls`, numbers
+    /// "latin-1", text becomes strings, or stays bytes if one of them is wrong in this encoding. A `where` that compares
+    /// such text raises `UnicodeError`. With `nulls`, numbers
     /// that stand for missing values become nulls.
     #[pyo3(signature = (
         columns=None, start=0, stop=None, *, rows=None, r#where=None, nulls=true, strip=true, encoding=None
@@ -437,13 +442,15 @@ impl Table {
         strip: bool,
         encoding: Option<&str>,
     ) -> PyResult<Batch> {
+        let encoding = encoding.map(encoding_of).transpose()?;
         let terms = Terms {
             strips: strip,
             sees_missing: nulls,
+            encoding,
         };
         let request = Request::new(&columns, start, stop, rows, r#where, terms)?;
         let wishes = Wishes {
-            text: encoding.map(encoding_of).transpose()?,
+            text: encoding,
             strips: strip,
             sees_missing: nulls,
         };
@@ -478,6 +485,7 @@ impl Table {
         let terms = Terms {
             strips: strip,
             sees_missing: nulls,
+            encoding: None,
         };
         let request = Request::new(&None, start, stop, rows, Some(r#where), terms)?;
         let rows = self.with(py, |fits, table| {

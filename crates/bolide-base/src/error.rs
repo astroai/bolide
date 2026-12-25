@@ -6,6 +6,8 @@ use std::path::Path;
 pub enum Error {
     /// The caller asked for something impossible: `ValueError`.
     Argument(String),
+    /// Text has bytes that mean nothing in its encoding: `UnicodeError`, which is a `ValueError` too.
+    Encoding(String),
     /// A file is damaged, or cannot be read or written: `OSError`.
     File(String),
     /// There is no such file: `FileNotFoundError`.
@@ -37,6 +39,7 @@ impl Error {
     pub fn text(&self) -> &str {
         match self {
             Error::Argument(text)
+            | Error::Encoding(text)
             | Error::File(text)
             | Error::Missing(text)
             | Error::Forbidden(text)
@@ -51,6 +54,7 @@ impl Error {
         let put = |text| format!("{place}: {text}");
         match self {
             Error::Argument(text) => Error::Argument(put(text)),
+            Error::Encoding(text) => Error::Encoding(put(text)),
             Error::File(text) => Error::File(put(text)),
             Error::Missing(text) => Error::Missing(put(text)),
             Error::Forbidden(text) => Error::Forbidden(put(text)),

@@ -214,12 +214,21 @@ impl Source for File {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            let (start, length) = (
-                range.start as libc::off_t,
-                range.end.saturating_sub(range.start) as libc::off_t,
-            );
-            // SAFETY: this only gives advice about a file that is open.
-            unsafe { libc::posix_fadvise(self.file.as_raw_fd(), start, length, libc::POSIX_FADV_WILLNEED) };
+            // Linux reads no more for each call than a disk reads ahead, and forgets the rest. That is 128 KB on most.
+            const AT_ONCE: usize = 128 << 10;
+            let end = range.end.min(self.version.size);
+            for at in (range.start..end).step_by(AT_ONCE) {
+                let length = (end - at).min(AT_ONCE as u64);
+                // SAFETY: this only gives advice about a file that is open.
+                unsafe {
+                    libc::posix_fadvise(
+                        self.file.as_raw_fd(),
+                        at as libc::off_t,
+                        length as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    )
+                };
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = range;

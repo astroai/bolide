@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_int, c_void};
 
 use pyo3::exceptions::{
     PyBufferError, PyFileNotFoundError, PyMemoryError, PyNotImplementedError, PyOSError, PyPermissionError,
-    PyRuntimeError, PyTypeError, PyValueError,
+    PyRuntimeError, PyTypeError, PyUnicodeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -23,6 +23,7 @@ impl From<Error> for PyErr {
     fn from(error: Error) -> PyErr {
         match error {
             Error::Argument(text) => PyValueError::new_err(text),
+            Error::Encoding(text) => PyUnicodeError::new_err(text),
             Error::File(text) => PyOSError::new_err(text),
             Error::Missing(text) => PyFileNotFoundError::new_err(text),
             Error::Forbidden(text) => PyPermissionError::new_err(text),

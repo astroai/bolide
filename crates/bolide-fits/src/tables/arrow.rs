@@ -21,6 +21,23 @@ pub enum Encoding {
     Latin1,
 }
 
+impl Encoding {
+    /// Whether the text in all of these cells of `width` bytes is right.
+    pub fn has(self, cells: &[u8], width: usize) -> bool {
+        cells.is_ascii()
+            || match self {
+                Encoding::Latin1 => true,
+                // What follows on a zero byte is no text.
+                Encoding::Ascii => texts(cells, width).all(<[u8]>::is_ascii),
+                Encoding::Utf8 => texts(cells, width).all(|text| std::str::from_utf8(text).is_ok()),
+            }
+    }
+}
+
+fn texts(cells: &[u8], width: usize) -> impl Iterator<Item = &[u8]> {
+    cells.chunks_exact(width.max(1)).map(|cell| shown(cell, false))
+}
+
 /// How somebody wants to have the columns.
 #[derive(Clone, Copy, Debug)]
 pub struct Wishes {
@@ -169,16 +186,7 @@ pub fn text(name: &str, cells: Array, wishes: Wishes, threads: usize) -> Result<
     let raw = |cells| Ok(make(format!("w:{width}"), vec![None, Some(cells)]));
     let Some(encoding) = wishes.text else { return raw(cells) };
     let is_ascii = cells.bytes().is_ascii();
-    let is_right = |cell: &[u8]| match encoding {
-        Encoding::Ascii => cell.is_ascii(),
-        Encoding::Utf8 => std::str::from_utf8(cell).is_ok(),
-        Encoding::Latin1 => true,
-    };
-    let mut texts = cells
-        .bytes()
-        .chunks_exact(width.max(1))
-        .map(|cell| shown(cell, wishes.strips));
-    if !is_ascii && !texts.all(is_right) {
+    if !is_ascii && !encoding.has(cells.bytes(), width) {
         return raw(cells);
     }
     let texts = Texts {

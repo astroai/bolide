@@ -9,6 +9,7 @@ use std::ops::Range;
 use bolide::kernels::{Work, with_wide_vectors};
 use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
 
+use super::arrow::Encoding;
 use super::layout::{Column, Element, Missing, Table, range};
 use super::read::{Choice, Job, Near, Reader};
 use super::text;
@@ -60,6 +61,8 @@ pub struct Terms {
     pub strips: bool,
     /// Whether a number that stands for a missing value counts as one.
     pub sees_missing: bool,
+    /// What the bytes of a text mean, and they have to be right. Without it they are compared as they are.
+    pub encoding: Option<Encoding>,
 }
 
 /// The answers, in this order so that `and` is the least of two, and `or` the largest.
@@ -73,7 +76,7 @@ pub struct Plan {
     columns: Vec<Tested>,
     /// How the values of these columns are read.
     jobs: Vec<Job>,
-    strips: bool,
+    terms: Terms,
 }
 
 /// A column that a test needs.
@@ -211,7 +214,7 @@ impl Plan {
             root: Node::Check(0, Check::Always(true)),
             columns: names.iter().copied().map(tested).collect::<Result<_>>()?,
             jobs: Vec::new(),
-            strips: terms.strips,
+            terms,
         };
         plan.root = plan.node(test, &names)?;
         Ok(plan)
@@ -280,6 +283,15 @@ fn check_shape(column: &Column) -> Result<()> {
 }
 
 impl Tested {
+    fn check_text(&self, values: &Array, encoding: Option<Encoding>) -> Result<()> {
+        match encoding {
+            Some(encoding) if self.is_text && !encoding.has(values.bytes(), self.width) => Err(Error::Encoding(
+                format!("column '{}' has text that is wrong in its encoding", self.name),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn is_real(&self) -> bool {
         matches!(self.dtype, DType::Float32 | DType::Float64)
     }
@@ -479,6 +491,9 @@ impl Plan {
             let mut values = self.columns.iter().map(room).collect::<Result<Vec<_>>>()?;
             let mut out: Vec<_> = values.iter_mut().map(Array::bytes_mut).collect();
             gather(rows.clone(), &mut out)?;
+            for (column, values) in self.columns.iter().zip(&values) {
+                column.check_text(values, self.terms.encoding)?;
+            }
             let mut answers = vec![NO; rows.len()];
             with_wide_vectors(Answer {
                 plan: self,
@@ -541,7 +556,7 @@ impl Plan {
             }
             Node::Check(index, check) => {
                 let column = &self.columns[*index];
-                check.answer(column, &values[*index], self.strips, out);
+                check.answer(column, &values[*index], self.terms, out);
                 column.mark_missing(&values[*index], out, UNKNOWN);
             }
             Node::IsMissing(index, is_inverse) => {
@@ -664,7 +679,7 @@ macro_rules! real {
 
 impl Check {
     #[inline(always)]
-    fn answer(&self, column: &Tested, values: &Array, strips: bool, out: &mut [u8]) {
+    fn answer(&self, column: &Tested, values: &Array, terms: Terms, out: &mut [u8]) {
         match self {
             Check::Always(value) => out.fill(if *value { YES } else { NO }),
             &Check::Within(first, last, is_other) if column.dtype == DType::Bool => {
@@ -693,18 +708,25 @@ impl Check {
                 }),
                 _ => integers(values, IsOneOf(numbers, out)),
             },
-            Check::Text(op, literal) => texts(column, values, strips, out, |text| op.holds(text.cmp(literal))),
-            Check::Texts(all) => texts(column, values, strips, out, |text| {
+            Check::Text(op, literal) => texts(column, values, terms, out, |text| op.holds(text.cmp(literal))),
+            Check::Texts(all) => texts(column, values, terms, out, |text| {
                 all.binary_search_by(|other| other[..].cmp(text)).is_ok()
             }),
         }
     }
 }
 
-fn texts(column: &Tested, values: &Array, strips: bool, out: &mut [u8], is_so: impl Fn(&[u8]) -> bool) {
+fn texts(column: &Tested, values: &Array, terms: Terms, out: &mut [u8], is_so: impl Fn(&[u8]) -> bool) {
     let width = column.width;
+    let is_latin = terms.encoding == Some(Encoding::Latin1);
     for (row, out) in out.iter_mut().enumerate() {
-        let cell = &values.bytes()[row * width..][..width];
-        *out = if is_so(text::shown(cell, strips)) { YES } else { NO };
+        let cell = text::shown(&values.bytes()[row * width..][..width], terms.strips);
+        let holds = if is_latin && !cell.is_ascii() {
+            // The text of a test is in UTF-8.
+            is_so(cell.iter().map(|&c| char::from(c)).collect::<String>().as_bytes())
+        } else {
+            is_so(cell)
+        };
+        *out = if holds { YES } else { NO };
     }
 }

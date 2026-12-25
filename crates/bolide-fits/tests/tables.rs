@@ -232,7 +232,33 @@ fn numbers_as_text() {
         let (fits, table) = open(table_with_text(field));
         let failed = fits.reader(&table, 1).read(Choice::Span(0, 1), &[0]);
         let is_so = |error: Error| error.text().contains("column COUNT") && error.text().contains(why);
-        assert!(failed.is_err_and(is_so), "{field}");
+        assert!(failed.is_err_and(is_so), "{field}: {why}");
+    }
+}
+
+#[test]
+fn a_test_knows_what_the_bytes_of_a_text_mean() {
+    let rows = [b"caf\xe9".to_vec(), "caf\u{e9}".into(), b"cafe ".to_vec()].map(|mut row| {
+        row.resize(5, 0);
+        row
+    });
+    let (fits, table) = open(table("BINTABLE", &rows, &[], &[("A", "5A", &[])]));
+    let find = |op, text: &str, encoding| {
+        let plan = Plan::new(
+            &table,
+            &is("A", op, Literal::Text(text.into())),
+            Terms { encoding, ..TERMS },
+        )?;
+        fits.reader(&table, 1).matches(Choice::Span(0, 3), &plan)
+    };
+    assert_eq!(find(Op::Equal, "caf\u{e9}", None).unwrap(), [1]);
+    assert_eq!(find(Op::Equal, "caf\u{e9}", Some(Encoding::Latin1)).unwrap(), [0]);
+    assert_eq!(find(Op::Less, "cafz", Some(Encoding::Latin1)).unwrap(), [2]);
+    for encoding in [Encoding::Ascii, Encoding::Utf8] {
+        assert!(matches!(
+            find(Op::Equal, "cafe", Some(encoding)),
+            Err(Error::Encoding(_))
+        ));
     }
 }
 
@@ -251,7 +277,7 @@ fn table_with_text(field: &str) -> Vec<u8> {
         "TABLE",
         &[field.as_bytes().to_vec()],
         &[],
-        &[("COUNT", "I4", &[("TBCOL", "1")])],
+        &[("COUNT", &format!("I{}", field.len()), &[("TBCOL", "1")])],
     )
 }
 
@@ -262,6 +288,7 @@ fn is(name: &str, op: Op, literal: Literal) -> Test {
 const TERMS: Terms = Terms {
     strips: true,
     sees_missing: true,
+    encoding: None,
 };
 
 #[test]

@@ -8,7 +8,7 @@ mod tables;
 use std::sync::Arc;
 
 use bolide_base::{Error, Version};
-use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError, PyUnicodeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::{Fits, Hdu};
@@ -25,6 +25,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 pub fn raised(error: Error) -> PyErr {
     match error {
         Error::Argument(text) => PyValueError::new_err(text),
+        Error::Encoding(text) => PyUnicodeError::new_err(text),
         Error::Unsupported(text) => PyNotImplementedError::new_err(text),
         Error::Memory(text) => PyMemoryError::new_err(text),
         Error::File(text) | Error::Missing(text) | Error::Forbidden(text) | Error::Internal(text) => {
