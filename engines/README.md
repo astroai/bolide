@@ -45,9 +45,11 @@ They are timed for whole visits to a file, `open` included, for 10 and for 1,000
 | `astropy` 8.0.3 | rejected: it scales 16-bit integers in float32, so last digits differ |
 | `rustfits` 0.2.0 | rejected: it refuses rare streams that are not damaged |
 | `bolide` | accepted, 17.3 times as fast as `cfitsio` (16.6 to 18.0) |
+| `torchfits-2`, torchfits 2.0 | accepted, 0.70 times as fast as `bolide`, which has a saved index |
 
 In a race outside of the ledger, `bolide gate engines/image_cutouts/bolide --against engines/image_cutouts/torchfits`,
-bolide was 5.6 times as fast as torchfits 1.4.1 (5.5 to 5.9).
+bolide was 5.6 times as fast as torchfits 1.4.1 (5.5 to 5.9). The verdict on torchfits 2.0 is from a ledger of its own,
+too. `torchfits` and `torchfits-2` need different environments, because each has its own version of torchfits.
 
 ## Bugs that were planted
 

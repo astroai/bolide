@@ -31,22 +31,25 @@ CODECS = [None, "RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "BZIP2_1", "PLIO_1"
 
 
 class Clock:
-    """Takes the times of one group."""
+    """Takes the times of one group, when nobody else on this machine takes times."""
 
     def __init__(self):
         self.times = {}
 
-    def __call__(self, name, work, prepare=None, share=1, seconds=0.3, least=3):
-        """Remember the best time of `work`, divided by `share`, which says how often it does the same.
+    def __call__(self, name, work, prepare=None, share=1, seconds=0.4):
+        """Work for so many `seconds`, or once if that takes longer. Remember the best time of `work`, divided by
+        `share`, which says how often it does the same.
 
         If there is a function `prepare`, `work` gets what it returns, and its own time does not count.
         """
-        best, end = float("inf"), time.perf_counter() + seconds
-        while least > 0 or time.perf_counter() < end:
-            request = [prepare()] if prepare else []
-            start = time.perf_counter()
-            work(*request)
-            best, least = min(best, time.perf_counter() - start), least - 1
+        with open(LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            best, end = float("inf"), time.perf_counter() + seconds
+            while best == float("inf") or time.perf_counter() < end:
+                request = [prepare()] if prepare else []
+                start = time.perf_counter()
+                work(*request)
+                best = min(best, time.perf_counter() - start)
         self.times[name] = best / share
 
 
@@ -136,10 +139,12 @@ def cutouts_of(clock, name, path, hdu, shape):
     clock(f"{name}: open and read {MANY} one by one, µs each", visit, some, MANY)
     clock(f"{name}: read {MANY} at once, µs each", at_once, some, MANY)
     with torchfits.open_subset_reader(path, hdu) as reader:
-        for _ in range(3):
-            read(reader, some())
+        end = time.perf_counter() + 1
+        for _ in range(3):  # until version 2.0 knows all tiles
+            if time.perf_counter() < end:
+                read(reader, some())
         clock(f"{name}: a later cutout, µs", partial(read, reader), some, MANY)
-    clock(f"{name}: a cutout from a cold disk, ms", visit, partial(places_on_disk, 1), seconds=0.5)
+    clock(f"{name}: a cutout from a cold disk, ms", visit, partial(places_on_disk, 1))
     clock(f"{name}: 100 from a cold disk, ms", visit, partial(places_on_disk, 100))
 
 
@@ -199,7 +204,7 @@ def writes(clock, folder):
     path = folder / f"written-{os.getpid()}.fits"
     for dtype in "int16", "float32":
         image = pixels(dtype, 2048)
-        for codec in CODECS:
+        for codec in CODECS[:-1] if dtype == "float32" else CODECS:  # PLIO_1 knows no floats
             write = partial(torchfits.write, str(path), image, overwrite=True, compress=codec or False)
             clock(f"write {dtype}, {codec or 'plain'}, ms", write)
     path.unlink()
@@ -286,8 +291,8 @@ def changes(clock, folder):
     clock("write table: strings of 1,000,000 rows, ms", partial(write, strings(rows)))
     clock("write table: variable arrays of 100,000 rows, ms", partial(write, lists(100_000)))
     clock("write table: ASCII, 200,000 rows, ms", partial(write, columns(200_000, 4), table_type="ascii"))
-    clock("write table: compressed, 1,000,000 rows, ms", partial(write, ten, compress=True), least=2)
-    clock("table: compressed, 1,000,000 rows, ms", partial(table.read_torch, str(path)), least=2)
+    clock("write table: compressed, 1,000,000 rows, ms", partial(write, ten, compress=True))
+    clock("table: compressed, 1,000,000 rows, ms", partial(table.read_torch, str(path)))
 
     def fresh():
         return str(shutil.copyfile(copy, path))
@@ -329,10 +334,8 @@ def compare(folder, pythons, groups):
     for _ in range(ROUNDS):
         for group in groups:
             for label, python in pythons.items():
-                with open(LOCK, "w") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                    command = [python, __file__, folder, "--measure", group]
-                    done = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
+                command = [python, __file__, folder, "--measure", group]
+                done = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
                 add(folder / f"{label}.json", json.loads(done.stdout.splitlines()[-1]))
                 print(group, label, "is done", file=sys.stderr)
 
