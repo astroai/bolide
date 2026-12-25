@@ -6,6 +6,7 @@ version = 4
 name = "bolide"
 version = "0.1.0"
 dependencies = [
+ "bolide-deflate",
  "bzip2",
  "cc",
  "flate2",
@@ -26,6 +27,13 @@ version = "0.1.0"
 dependencies = [
  "bolide",
  "bzip2",
+ "flate2",
+]
+
+[[package]]
+name = "bolide-deflate"
+version = "0.1.0"
+dependencies = [
  "flate2",
 ]
 

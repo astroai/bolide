@@ -8,7 +8,11 @@
 pub fn scaled(number: f64, power: i32) -> Option<u64> {
     let (mantissa, exponent) = parts(number);
     let ten = 10u128.checked_pow(power.unsigned_abs())?;
-    let (mut above, mut below) = if power >= 0 { (mantissa.checked_mul(ten)?, 1) } else { (mantissa, ten) };
+    let (mut above, mut below) = if power >= 0 {
+        (mantissa.checked_mul(ten)?, 1)
+    } else {
+        (mantissa, ten)
+    };
     let shift = exponent.unsigned_abs();
     let side = if exponent >= 0 { &mut above } else { &mut below };
     if side.leading_zeros() <= shift {
@@ -35,7 +39,7 @@ pub fn digits(number: f64, count: usize) -> Option<(u64, i32)> {
     let (mantissa, exponent) = parts(number);
     // The power of ten of the largest power of two that is not above the number. That of the number can be one more.
     let two = exponent + 127 - mantissa.leading_zeros() as i32;
-    let mut ten = (i64::from(two) * 1_292_913_986 >> 32) as i32;
+    let mut ten = ((i64::from(two) * 1_292_913_986) >> 32) as i32;
     let mut digits = scaled(number, last - ten)?;
     if digits >= 10u64.pow(last as u32 + 1) {
         ten += 1;
@@ -48,7 +52,11 @@ pub fn digits(number: f64, count: usize) -> Option<(u64, i32)> {
 fn parts(number: f64) -> (u128, i32) {
     let bits = number.to_bits();
     let (fraction, exponent) = (bits & ((1 << 52) - 1), (bits >> 52 & 0x7ff) as i32);
-    let (mantissa, exponent) = if exponent == 0 { (fraction, -1074) } else { (fraction | 1 << 52, exponent - 1075) };
+    let (mantissa, exponent) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | 1 << 52, exponent - 1075)
+    };
     if mantissa == 0 {
         return (0, 0);
     }
@@ -90,7 +98,21 @@ mod tests {
             3 => (bits >> 30) as f64 * 1e-5,
             _ => (bits as i32) as f64,
         });
-        let special = [0.0, 1.0, 9.5, 99.5, 0.5, 1.5, 2.5, 9.999_999_96, 9.999_999_996, 1e22, 1e23, 5e-324, f64::MAX];
+        let special = [
+            0.0,
+            1.0,
+            9.5,
+            99.5,
+            0.5,
+            1.5,
+            2.5,
+            9.999_999_96,
+            9.999_999_996,
+            1e22,
+            1e23,
+            5e-324,
+            f64::MAX,
+        ];
         any.chain(special).filter(|number| number.is_finite())
     }
 
@@ -100,11 +122,17 @@ mod tests {
         for number in numbers().filter(|&number| number != 0.0) {
             for count in [1, 2, 8, 16, 18] {
                 all += 1;
-                let Some((digits, ten)) = digits(number, count) else { continue };
+                let Some((digits, ten)) = digits(number, count) else {
+                    continue;
+                };
                 fast += 1;
                 let text = format!("{:.*e}", count - 1, number.abs());
                 let (wanted, power) = text.split_once('e').unwrap();
-                assert_eq!((digits.to_string(), ten.to_string()), (wanted.replace('.', ""), power.to_string()), "{number}");
+                assert_eq!(
+                    (digits.to_string(), ten.to_string()),
+                    (wanted.replace('.', ""), power.to_string()),
+                    "{number}"
+                );
             }
         }
         assert!(fast > all / 2, "{fast} of {all}");
@@ -114,7 +142,9 @@ mod tests {
     fn decimals_are_those_of_the_formatter() {
         for number in numbers() {
             for decimals in [0, 1, 4, 7] {
-                let Some(scaled) = scaled(number, decimals) else { continue };
+                let Some(scaled) = scaled(number, decimals) else {
+                    continue;
+                };
                 let mut text = String::new();
                 push(&mut text, scaled, decimals as usize + 1);
                 let wanted = format!("{:.*}", decimals as usize, number.abs());

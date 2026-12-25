@@ -11,8 +11,8 @@ use bolide_compat::storage::Pieces;
 
 use super::cards::{self, Header};
 use super::columns::Change;
-use crate::checksums::Sum;
 use super::{failed, set_checksums};
+use crate::checksums::Sum;
 
 /// How an image is compressed.
 #[derive(Clone, Debug)]
@@ -56,7 +56,12 @@ fn kind(dtype: DType) -> Result<i32> {
         DType::UInt64 => 80,
         DType::Float32 => -32,
         DType::Float64 => -64,
-        _ => return Err(Error::Internal(format!("Unsupported tensor dtype for an image: {}", dtype.name()))),
+        _ => {
+            return Err(Error::Internal(format!(
+                "Unsupported tensor dtype for an image: {}",
+                dtype.name()
+            )));
+        }
     })
 }
 
@@ -75,7 +80,9 @@ pub fn add(
 ) -> Result<()> {
     let cannot = |fail| failed("Error creating image", fail);
     if pixels.is_some_and(|pixels| pixels.shape().is_empty()) {
-        return Err(Error::Argument("a number alone is no image, because it has no axis".into()));
+        return Err(Error::Argument(
+            "a number alone is no image, because it has no axis".into(),
+        ));
     }
     let kind = pixels.map_or(Ok(8), |pixels| kind(pixels.dtype()))?;
     let (bitpix, offset) = images::bitpix(kind).map_err(cannot)?;
@@ -114,7 +121,11 @@ fn put_pixels(file: &mut File, pixels: &dyn Numbers, flips: bool, sum: Option<&S
     let size = dtype.size();
     let change = Change::swap(dtype, flips, pixels.is_swapped());
     // The checksum needs whole numbers of 4 bytes.
-    let pieces = Pieces { unit: size.max(4), keeps: false, threads };
+    let pieces = Pieces {
+        unit: size.max(4),
+        keeps: false,
+        threads,
+    };
     let at = file.layout.datastart as u64;
     let done = file.put_pieces(at, pixels.count() * size, pieces, |from, out| {
         let mut room = Vec::new();
@@ -223,13 +234,19 @@ fn put_tiles(
     let mut room = Vec::new();
     let bytes = pixels.part(0, count, &mut room);
     let mut copy;
-    let mut numbers = if pixels.is_swapped() { None } else { numbers_of(dtype, bytes) };
+    let mut numbers = if pixels.is_swapped() {
+        None
+    } else {
+        numbers_of(dtype, bytes)
+    };
     if numbers.is_none() {
         // They have the wrong order of bytes, or begin at an odd place.
         copy = Array::new(dtype, &[count])?;
         copy.bytes_mut().copy_from_slice(bytes);
         if pixels.is_swapped() {
-            copy.bytes_mut().chunks_exact_mut(dtype.size()).for_each(<[u8]>::reverse);
+            copy.bytes_mut()
+                .chunks_exact_mut(dtype.size())
+                .for_each(<[u8]>::reverse);
         }
         numbers = numbers_of(dtype, copy.bytes());
     }
@@ -288,9 +305,16 @@ impl Stream {
         file.header.next = 0;
         let rows = file.header.integer(format!("ZTILE{}", shape.len()).as_bytes());
         let rows = rows.map_err(|fail| failed("Error creating compressed image", fail))?;
-        file.reserve(reserve as i64).map_err(|fail| failed("Error reserving header space", fail))?;
+        file.reserve(reserve as i64)
+            .map_err(|fail| failed("Error reserving header space", fail))?;
         let tile_rows = usize::try_from(rows).unwrap_or(1).clamp(1, shape[0]);
-        Ok(Stream { file, dtype, shape: shape.to_vec(), tile_rows, done: 0 })
+        Ok(Stream {
+            file,
+            dtype,
+            shape: shape.to_vec(),
+            tile_rows,
+            done: 0,
+        })
     }
 
     pub fn tile_rows(&self) -> usize {
@@ -298,13 +322,7 @@ impl Stream {
     }
 
     /// Write the next rows. All blocks but the last one hold whole rows of tiles.
-    pub fn write(
-        &mut self,
-        block: &dyn Numbers,
-        first: usize,
-        threads: usize,
-        progress: Progress<'_>,
-    ) -> Result<()> {
+    pub fn write(&mut self, block: &dyn Numbers, first: usize, threads: usize, progress: Progress<'_>) -> Result<()> {
         let wrong = |text: &str| Err(Error::Argument(text.into()));
         if block.dtype() != self.dtype {
             return wrong("image block dtype does not match the stream's storage dtype");
@@ -323,7 +341,8 @@ impl Stream {
         let end = first + rows;
         if end > self.shape[0] {
             return wrong("image block runs past the end of the image");
-        } else if !first.is_multiple_of(self.tile_rows) || (!rows.is_multiple_of(self.tile_rows) && end != self.shape[0])
+        } else if !first.is_multiple_of(self.tile_rows)
+            || (!rows.is_multiple_of(self.tile_rows) && end != self.shape[0])
         {
             return wrong("compressed image bands must hold whole tile rows");
         }

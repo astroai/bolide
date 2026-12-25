@@ -95,15 +95,30 @@ impl Row<'_> {
 pub(super) enum Change {
     /// The same bits in the order of bytes that a file has. Complex numbers consist of two units. The first bit of each
     /// number can change, which stands for an offset.
-    Swap { size: usize, unit: usize, flips: bool, swaps: bool },
+    Swap {
+        size: usize,
+        unit: usize,
+        flips: bool,
+        swaps: bool,
+    },
     /// One byte for a truth value, `T` or `F`.
     Logical,
     /// Every eight truth values become a byte.
     Bits,
     /// Everything else, with scaling. Complex numbers have two parts.
-    Convert { dtype: DType, code: i32, meaning: Meaning, parts: usize },
+    Convert {
+        dtype: DType,
+        code: i32,
+        meaning: Meaning,
+        parts: usize,
+    },
     /// Text in a field of so many bytes.
-    Print { dtype: DType, print: Print, meaning: Meaning, width: usize },
+    Print {
+        dtype: DType,
+        print: Print,
+        meaning: Meaning,
+        width: usize,
+    },
 }
 
 const PLAIN: Meaning = Meaning { scale: 1.0, zero: 0.0 };
@@ -131,17 +146,17 @@ impl Change {
     /// `is_swapped` tells that the numbers do not have the order of bytes of this machine.
     pub fn swap(dtype: DType, flips: bool, is_swapped: bool) -> Change {
         let swaps = is_swapped != cfg!(target_endian = "little");
-        Change::Swap { size: dtype.size(), unit: dtype.unit(), flips, swaps }
+        Change::Swap {
+            size: dtype.size(),
+            unit: dtype.unit(),
+            flips,
+            swaps,
+        }
     }
 
     /// How numbers of a type go into a column. If `is_stored`, they are what the file has, whatever TSCAL and TZERO
     /// say.
-    pub fn new(
-        (dtype, is_swapped): (DType, bool),
-        column: &Column,
-        is_ascii: bool,
-        is_stored: bool,
-    ) -> Option<Change> {
+    pub fn new((dtype, is_swapped): (DType, bool), column: &Column, is_ascii: bool, is_stored: bool) -> Option<Change> {
         let is_shifted = !is_stored && (column.tscale, column.tzero) == (1.0, 32768.0);
         let code = match column.tdatatype.abs() {
             // The offset for unsigned numbers means that the file has signed ones, also under this letter.
@@ -149,7 +164,10 @@ impl Change {
             code => code,
         };
         let is_truth = matches!(dtype, DType::Bool | DType::UInt8);
-        let meaning = Meaning { scale: column.tscale, zero: column.tzero };
+        let meaning = Meaning {
+            scale: column.tscale,
+            zero: column.tzero,
+        };
         let meaning = if is_stored { PLAIN } else { meaning };
         let is_number = !matches!(
             dtype,
@@ -157,7 +175,12 @@ impl Change {
         );
         if is_ascii {
             let print = formats::print(column.format()).filter(|_| is_number)?;
-            return Some(Change::Print { dtype, print, meaning, width: column.twidth as usize });
+            return Some(Change::Print {
+                dtype,
+                print,
+                meaning,
+                width: column.twidth as usize,
+            });
         }
         if code == TBIT && is_truth {
             return Some(Change::Bits);
@@ -191,10 +214,20 @@ impl Change {
         Some(match (part(dtype), part(stored)) {
             (Some(dtype), Some(stored)) => {
                 let code = if stored == DType::Float32 { TFLOAT } else { TDOUBLE };
-                Change::Convert { dtype, code, meaning, parts: 2 }
+                Change::Convert {
+                    dtype,
+                    code,
+                    meaning,
+                    parts: 2,
+                }
             }
             // `numbers::write` does not know the last one, which no file should have.
-            (None, None) if is_number && code != TULONGLONG => Change::Convert { dtype, code, meaning, parts: 1 },
+            (None, None) if is_number && code != TULONGLONG => Change::Convert {
+                dtype,
+                code,
+                meaning,
+                parts: 1,
+            },
             _ => return None,
         })
     }
@@ -213,12 +246,31 @@ impl Change {
     /// Write cells with `each` numbers, which begin `stride` bytes apart. It tells whether a number did not fit.
     pub fn run(&self, from: &[u8], each: usize, out: &mut [u8], stride: usize) -> bool {
         match *self {
-            Change::Swap { size, unit, flips, swaps } => {
+            Change::Swap {
+                size,
+                unit,
+                flips,
+                swaps,
+            } => {
                 let cell = each * size;
                 if swaps {
-                    with_wide_vectors(Swap::<true> { from, unit, flips, cell, out, stride });
+                    with_wide_vectors(Swap::<true> {
+                        from,
+                        unit,
+                        flips,
+                        cell,
+                        out,
+                        stride,
+                    });
                 } else if flips || cell != stride {
-                    with_wide_vectors(Swap::<false> { from, unit, flips, cell, out, stride });
+                    with_wide_vectors(Swap::<false> {
+                        from,
+                        unit,
+                        flips,
+                        cell,
+                        out,
+                        stride,
+                    });
                 } else {
                     out.copy_from_slice(from);
                 }
@@ -233,18 +285,50 @@ impl Change {
             Change::Bits => {
                 for (from, out) in from.chunks_exact(each).zip(out.chunks_mut(stride)) {
                     for (out, from) in out.iter_mut().zip(from.chunks(8)) {
-                        let bits = from.iter().enumerate().map(|(i, &is_true)| u8::from(is_true != 0) << (7 - i));
+                        let bits = from
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &is_true)| u8::from(is_true != 0) << (7 - i));
                         *out = bits.sum();
                     }
                 }
             }
-            Change::Convert { dtype, code, meaning, parts } => {
+            Change::Convert {
+                dtype,
+                code,
+                meaning,
+                parts,
+            } => {
                 let size = stored_type(code).map_or(1, DType::size);
-                let convert = Convert { from, each: each * parts, out, stride, size, code, meaning };
+                let convert = Convert {
+                    from,
+                    each: each * parts,
+                    out,
+                    stride,
+                    size,
+                    code,
+                    meaning,
+                };
                 return for_type(dtype, convert);
             }
-            Change::Print { dtype, print, meaning, width } => {
-                return for_type(dtype, PrintAll { from, each, out, stride, width, print, meaning });
+            Change::Print {
+                dtype,
+                print,
+                meaning,
+                width,
+            } => {
+                return for_type(
+                    dtype,
+                    PrintAll {
+                        from,
+                        each,
+                        out,
+                        stride,
+                        width,
+                        print,
+                        meaning,
+                    },
+                );
             }
         }
         false
@@ -265,7 +349,14 @@ impl<const SWAPS: bool> Work for Swap<'_, SWAPS> {
 
     #[inline(always)]
     fn run(self) {
-        let Swap { from, unit, flips, cell, out, stride } = self;
+        let Swap {
+            from,
+            unit,
+            flips,
+            cell,
+            out,
+            stride,
+        } = self;
         macro_rules! swap {
             ($type:ty) => {{
                 const N: usize = size_of::<$type>();
@@ -393,8 +484,21 @@ impl ForType for PrintAll<'_> {
     fn run<T: numbers::Number + Exact>(self, read: impl Fn(&[u8]) -> T) -> bool {
         use std::io::Write;
 
-        let PrintAll { from, each, out, stride, width, print, meaning } = self;
-        let is_whole = meaning == PLAIN && print == Print { letter: b'f', decimals: 0 };
+        let PrintAll {
+            from,
+            each,
+            out,
+            stride,
+            width,
+            print,
+            meaning,
+        } = self;
+        let is_whole = meaning == PLAIN
+            && print
+                == Print {
+                    letter: b'f',
+                    decimals: 0,
+                };
         let mut overflow = false;
         for (from, out) in from.chunks_exact(size_of::<T>() * each).zip(out.chunks_mut(stride)) {
             for (from, out) in from.chunks_exact(size_of::<T>()).zip(out.chunks_mut(width)) {
@@ -420,7 +524,12 @@ impl ForType for PrintAll<'_> {
 
 /// How the cells of a column are made.
 pub(super) enum How<'a> {
-    Numbers { from: &'a dyn Numbers, nulls: Option<&'a dyn Numbers>, each: usize, change: Change },
+    Numbers {
+        from: &'a dyn Numbers,
+        nulls: Option<&'a dyn Numbers>,
+        each: usize,
+        change: Change,
+    },
     /// Texts, cut or filled up with blanks. A cell can have several parts.
     Texts { texts: Texts<'a>, part: usize },
     /// The same in every row.
@@ -443,15 +552,7 @@ pub(super) struct Put<'a> {
 impl Put<'_> {
     /// Write the cells of `count` rows from the row `first` on. Each has `row` bytes, and `rows` begins with this one,
     /// but without its first `skipped` bytes. All numbers have to fit, see [`Target::prepare`].
-    pub fn write(
-        &self,
-        first: usize,
-        count: usize,
-        rows: &mut [u8],
-        row: usize,
-        skipped: usize,
-        room: &mut Vec<u8>,
-    ) {
+    pub fn write(&self, first: usize, count: usize, rows: &mut [u8], row: usize, skipped: usize, room: &mut Vec<u8>) {
         if self.size > 0 && count > 0 {
             let start = self.start - skipped;
             let end = (count - 1) * row + start + self.size;
@@ -463,7 +564,12 @@ impl Put<'_> {
     fn fill(&self, first: usize, count: usize, out: &mut [u8], row: usize, room: &mut Vec<u8>) -> bool {
         let mut overflow = false;
         match &self.how {
-            How::Numbers { from, nulls, each, change } => {
+            How::Numbers {
+                from,
+                nulls,
+                each,
+                change,
+            } => {
                 let (at, numbers) = (first * each, count * each);
                 let mut bytes = from.part(at, numbers, room);
                 let mut turned = Vec::new();
@@ -471,7 +577,12 @@ impl Put<'_> {
                     // Everything else wants numbers of this machine.
                     turned.resize(bytes.len(), 0);
                     let dtype = from.dtype();
-                    let turn = Change::Swap { size: dtype.size(), unit: dtype.unit(), flips: false, swaps: true };
+                    let turn = Change::Swap {
+                        size: dtype.size(),
+                        unit: dtype.unit(),
+                        flips: false,
+                        swaps: true,
+                    };
                     turn.run(bytes, 1, &mut turned, dtype.size());
                     bytes = &turned;
                 }
@@ -527,9 +638,20 @@ impl Put<'_> {
     fn check(&self, count: usize) -> Result<()> {
         const AT_ONCE: usize = 4096;
         match &self.how {
-            How::Numbers { change: Change::Convert { .. }, .. } => {}
-            How::Numbers { change: Change::Print { dtype, print, meaning, width }, .. }
-                if !always_fits(*dtype, *print, *meaning, *width) => {}
+            How::Numbers {
+                change: Change::Convert { .. },
+                ..
+            } => {}
+            How::Numbers {
+                change:
+                    Change::Print {
+                        dtype,
+                        print,
+                        meaning,
+                        width,
+                    },
+                ..
+            } if !always_fits(*dtype, *print, *meaning, *width) => {}
             _ => return Ok(()),
         }
         let (mut cells, mut room) = (vec![0; AT_ONCE.min(count) * self.size], Vec::new());
@@ -565,7 +687,11 @@ pub(super) fn does_not_fit(name: &str) -> Error {
 
 /// Everything in an ASCII table is text, but not everything is meant to be.
 fn holds_text(column: &Column, is_ascii: bool) -> bool {
-    if is_ascii { column.format().starts_with(b"A") } else { column.tdatatype == TSTRING }
+    if is_ascii {
+        column.format().starts_with(b"A")
+    } else {
+        column.tdatatype == TSTRING
+    }
 }
 
 /// A column of a table that rows are written to.
@@ -599,7 +725,11 @@ impl Target<'_> {
             missing,
         };
         let count = |found: usize| {
-            if found == rows { Ok(()) } else { Err(self.wrong("column length mismatch")) }
+            if found == rows {
+                Ok(())
+            } else {
+                Err(self.wrong("column length mismatch"))
+            }
         };
         if let Payload::Missing = payload {
             let (size, cell) = self.missing_cell(file, &column, is_ascii)?;
@@ -610,9 +740,19 @@ impl Target<'_> {
                 return Err(self.wrong("VLA column expects list/tuple"));
             };
             count(arrays.len())?;
-            let changes = arrays.iter().map(|row| self.change_array(row, &column)).collect::<Result<_>>()?;
+            let changes = arrays
+                .iter()
+                .map(|row| self.change_array(row, &column))
+                .collect::<Result<_>>()?;
             let is_long = column.format().contains(&b'Q');
-            let arrays = Arrays { name: self.name.to_owned(), start, is_long, code, rows: arrays, changes };
+            let arrays = Arrays {
+                name: self.name.to_owned(),
+                start,
+                is_long,
+                code,
+                rows: arrays,
+                changes,
+            };
             arrays.check()?;
             return Ok(Ready::Arrays(arrays));
         }
@@ -632,7 +772,14 @@ impl Target<'_> {
                 return Err(self.wrong(format_args!("string width {given} exceeds column {size}")));
             }
             let part = if is_ascii { size } else { column.twidth.max(1) as usize };
-            return Ok(Ready::Cells(put(size, How::Texts { texts, part: part.max(1) }, Default::default())));
+            return Ok(Ready::Cells(put(
+                size,
+                How::Texts {
+                    texts,
+                    part: part.max(1),
+                },
+                Default::default(),
+            )));
         }
         let (from, nulls) = match payload {
             Payload::Numbers(from) => (from, None),
@@ -649,7 +796,10 @@ impl Target<'_> {
         let repeat = if is_ascii { 1 } else { column.trepeat.max(0) as usize };
         if each != repeat {
             let why = format!("column repeat={repeat} payload width={each}");
-            return Err(Error::Internal(format!("{} repeat mismatch for {}: {why}", self.what, self.name)));
+            return Err(Error::Internal(format!(
+                "{} repeat mismatch for {}: {why}",
+                self.what, self.name
+            )));
         }
         if nulls.is_some() && code != TLOGICAL {
             let why = "a bit (X) column has no null value; fill the nulls or write a fixed-width logical (L) column";
@@ -661,7 +811,16 @@ impl Target<'_> {
         if is_ascii {
             missing = self.missing_fields(file, from, &column, change)?;
         }
-        let put = put(change.bytes(each), How::Numbers { from, nulls, each, change }, missing);
+        let put = put(
+            change.bytes(each),
+            How::Numbers {
+                from,
+                nulls,
+                each,
+                change,
+            },
+            missing,
+        );
         put.check(rows)?;
         Ok(Ready::Cells(put))
     }
@@ -685,14 +844,20 @@ impl Target<'_> {
         };
         if from.count() == 0 {
             // No row has a character.
-            return Ok(Texts::List { bytes: Vec::new(), ends: vec![0; rows] });
+            return Ok(Texts::List {
+                bytes: Vec::new(),
+                ends: vec![0; rows],
+            });
         }
         if from.dtype() != DType::UInt8 {
             return Err(self.wrong("string ndarray must be uint8"));
         }
         let mut room = Vec::new();
         let bytes = from.part(0, from.count(), &mut room).to_vec();
-        Ok(Texts::Fixed { bytes: bytes.into(), size })
+        Ok(Texts::Fixed {
+            bytes: bytes.into(),
+            size,
+        })
     }
 
     fn change_array(&self, row: &Row, column: &Column) -> Result<Change> {
@@ -702,7 +867,11 @@ impl Target<'_> {
             return Ok(Change::swap(DType::UInt8, false, false));
         }
         // An array without numbers can have any type.
-        let dtype = if row.bytes.is_empty() { stored_type(code).unwrap_or(DType::Bool) } else { row.dtype };
+        let dtype = if row.bytes.is_empty() {
+            stored_type(code).unwrap_or(DType::Bool)
+        } else {
+            row.dtype
+        };
         let change = Change::new((dtype, false), column, false, self.is_stored);
         change.ok_or_else(|| self.wrong_type(dtype, column))
     }
@@ -763,13 +932,17 @@ impl Target<'_> {
         column: &Column,
         change: Change,
     ) -> Result<(Vec<usize>, Vec<u8>)> {
-        let Change::Print { dtype: dtype @ (DType::Float32 | DType::Float64), .. } = change else {
+        let Change::Print {
+            dtype: dtype @ (DType::Float32 | DType::Float64),
+            ..
+        } = change
+        else {
             return Ok(Default::default());
         };
         let (mut room, mut rows) = (Vec::new(), Vec::new());
         let size = dtype.size();
         for (index, number) in from.part(0, from.count(), &mut room).chunks_exact(size).enumerate() {
-            let mut number = <[u8; 8]>::from(std::array::from_fn(|i| number.get(i).copied().unwrap_or(0)));
+            let mut number: [u8; 8] = std::array::from_fn(|i| number.get(i).copied().unwrap_or(0));
             if from.is_swapped() {
                 number[..size].reverse();
             }

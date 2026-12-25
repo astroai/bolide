@@ -13,11 +13,12 @@ use std::sync::Arc;
 use crate::lock::{Lock, Locked, process};
 use crate::{File, Result, Version, clock};
 
-/// Many systems let a process have no more than 256 open files, and others in the process need some of them.
-const MOST_FILES: usize = 64;
+const MOST_FILES: usize = 256;
 const MOST_MEMORY: usize = 128 << 20;
 /// After so many uses, look again how much memory all of it takes, because that grows meanwhile.
 const USES: u64 = 64;
+/// The same when a file comes that was not open.
+const NEW_USES: u64 = 8;
 
 struct Open {
     /// By the name that somebody used, so that nobody has to resolve it.
@@ -47,8 +48,9 @@ impl Open {
     }
 
     /// Take out the files that were not used for longest. Whoever calls this drops them without the lock.
-    fn limit(&mut self) -> Vec<Arc<File>> {
-        let mut memory: usize = self.files.values().map(|(_, file)| file.known.memory()).sum();
+    fn limit(&mut self, looks_at_memory: bool) -> Vec<Arc<File>> {
+        let files = self.files.values().filter(|_| looks_at_memory);
+        let mut memory: usize = files.map(|(_, file)| file.known.memory()).sum();
         let mut gone = Vec::new();
         while self.files.len() > self.most_files || memory > self.most_memory {
             let Some((name, _)) = self.files.iter().min_by_key(|(_, (used, _))| *used) else {
@@ -56,7 +58,7 @@ impl Open {
             };
             let name = name.clone();
             if let Some((_, file)) = self.files.remove(&name) {
-                memory -= file.known.memory().min(memory);
+                memory = memory.saturating_sub(file.known.memory());
                 gone.push(file);
             }
         }
@@ -72,8 +74,24 @@ fn list() -> Locked<'static, Open> {
         // A child begins with an empty list. It does not touch what is in the old one, not even to close it.
         std::mem::forget(std::mem::take(&mut open.files));
         open.process = process();
+        open.most_files = open.most_files.min(share());
     }
     open
+}
+
+/// How many files may stay open here. A process often has no more than 256 or 1024, and others in it need most of them.
+fn share() -> usize {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: this writes to `limit` and to nothing else.
+    let is_known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0;
+    if is_known {
+        usize::try_from(limit.rlim_cur / 4).unwrap_or(MOST_FILES)
+    } else {
+        MOST_FILES / 4
+    }
 }
 
 /// The version of a file that `path` leads to now. It is open already if somebody has used it not long ago.
@@ -96,7 +114,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
             *used = uses;
             let file = file.clone();
             let gone = if uses.is_multiple_of(USES) {
-                open.limit()
+                open.limit(true)
             } else {
                 Vec::new()
             };
@@ -110,7 +128,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
         let mut open = list();
         let used = open.uses;
         let old = open.files.insert(path.into(), (used, file.clone()));
-        let gone = open.limit();
+        let gone = open.limit(used.is_multiple_of(NEW_USES));
         drop(open);
         drop((old, gone));
     }
@@ -151,7 +169,7 @@ pub fn count() -> usize {
 pub fn keep(most_files: usize, most_memory: usize) {
     let mut open = list();
     (open.most_files, open.most_memory) = (most_files, most_memory);
-    let gone = open.limit();
+    let gone = open.limit(true);
     drop(open);
     drop(gone);
 }

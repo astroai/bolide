@@ -34,7 +34,11 @@ impl Draft {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_string_lossy().into_owned();
+        let name = target
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_string_lossy()
+            .into_owned();
         let folder = target.parent().unwrap_or(Path::new(""));
         loop {
             // A child process begins with the same random state, but has another id.
@@ -77,7 +81,11 @@ pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::R
     if lasts {
         fs::File::open(path)?.sync_all()?;
     }
-    if replaces { replace(path, target) } else { name(path, target) }?;
+    if replaces {
+        replace(path, target)
+    } else {
+        name(path, target)
+    }?;
     if lasts {
         let folder = target.parent().filter(|folder| !folder.as_os_str().is_empty());
         fs::File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;
@@ -129,7 +137,9 @@ fn exists() -> io::Error {
 fn follow(path: &Path) -> io::Result<PathBuf> {
     let mut path = path.to_path_buf();
     for _ in 0..MOST_LINKS {
-        let Ok(next) = fs::read_link(&path) else { return Ok(path) };
+        let Ok(next) = fs::read_link(&path) else {
+            return Ok(path);
+        };
         path = path.parent().unwrap_or(Path::new("")).join(next);
     }
     Err(io::Error::from_raw_os_error(libc::ELOOP))
@@ -143,7 +153,10 @@ fn refuse_other_things(about: &fs::Metadata) -> io::Result<()> {
     Err(if about.is_dir() {
         io::Error::from_raw_os_error(libc::EISDIR)
     } else {
-        io::Error::new(io::ErrorKind::InvalidInput, "this is no regular file, and stays as it is")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this is no regular file, and stays as it is",
+        )
     })
 }
 
@@ -171,7 +184,16 @@ fn rename(from: &Path, to: &Path, how: Rename) -> io::Result<()> {
             Rename::IfNew => libc::RENAME_NOREPLACE,
         };
         // SAFETY: both are strings with an end, and stay until the call returns.
-        unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), how) != 0 }
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                how,
+            ) != 0
+        }
     };
     #[cfg(target_os = "macos")]
     let failed = {
@@ -185,7 +207,11 @@ fn rename(from: &Path, to: &Path, how: Rename) -> io::Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return Err(io::ErrorKind::Unsupported.into());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if failed { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if failed {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -207,7 +233,9 @@ mod tests {
 
         fn names(&self) -> Vec<String> {
             let names = fs::read_dir(&self.0).unwrap();
-            let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            let mut names: Vec<_> = names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
             names.sort();
             names
         }
@@ -230,7 +258,10 @@ mod tests {
         let folder = Folder::new("new");
         let path = folder.0.join("a");
         write(&path, false, "one").unwrap();
-        assert_eq!(write(&path, false, "two").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            write(&path, false, "two").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         // Somebody was faster.
         let (draft, _) = Draft::new(&folder.0.join("b"), false, ".tmp").unwrap();
         fs::write(folder.0.join("b"), "theirs").unwrap();
@@ -270,7 +301,10 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert_eq!(draft.publish(false).unwrap_err().raw_os_error(), Some(libc::EISDIR));
-        assert_eq!(write(&path, true, "two").unwrap_err().raw_os_error(), Some(libc::EISDIR));
+        assert_eq!(
+            write(&path, true, "two").unwrap_err().raw_os_error(),
+            Some(libc::EISDIR)
+        );
         assert!(path.is_dir());
         assert_eq!(folder.names(), ["a"]);
     }

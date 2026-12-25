@@ -121,7 +121,7 @@ fn compress(bytes: &[u8], size: usize, codec: &str) -> Vec<u8> {
             .collect();
     }
     let mut out = vec![0; Gzip::most(bytes.len())];
-    let length = Gzip::default().pack(&bytes, &mut out).unwrap();
+    let length = Gzip::default().pack(&bytes, &mut out);
     out.truncate(length);
     out
 }

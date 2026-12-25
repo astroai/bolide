@@ -19,16 +19,16 @@ use pyo3::{intern, wrap_pyfunction};
 
 use super::progress::Progress;
 use super::{away, raised};
+use crate::Fits;
 use crate::checksums::{self, Answer};
+use crate::writing;
 use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Payload, Row, Texts};
+use crate::writing::images::Stream;
 use crate::writing::images::{self, Compression};
 use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::splice::{self, Piece};
 use crate::writing::tables::{self, Format, New, Null, Schema};
-use crate::writing;
-use crate::writing::images::Stream;
-use crate::Fits;
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_file, module)?)?;
@@ -96,7 +96,11 @@ fn cards(list: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Entry>> {
         let py = card.py();
         let (key, object, comment) = if card.hasattr(intern!(py, "key"))? {
             let comment = card.getattr_opt(intern!(py, "comment"))?;
-            (card.getattr(intern!(py, "key"))?, card.getattr(intern!(py, "value"))?, comment)
+            (
+                card.getattr(intern!(py, "key"))?,
+                card.getattr(intern!(py, "value"))?,
+                comment,
+            )
         } else {
             let parts = card.cast::<PyTuple>()?;
             if parts.len() < 2 {
@@ -105,7 +109,10 @@ fn cards(list: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Entry>> {
             }
             (parts.get_item(0)?, parts.get_item(1)?, parts.get_item(2).ok())
         };
-        let (key, comment): (String, String) = (key.extract()?, comment.map_or(Ok(String::new()), |text| text.extract())?);
+        let (key, comment): (String, String) = (
+            key.extract()?,
+            comment.map_or(Ok(String::new()), |text| text.extract())?,
+        );
         let is_text = matches!(key.trim().to_ascii_uppercase().as_str(), "HISTORY" | "COMMENT" | "");
         if is_text && !object.is_none() && !object.is_instance_of::<PyString>() {
             let (key, kind) = (key.trim().to_ascii_uppercase(), object.get_type().name()?);
@@ -148,7 +155,8 @@ impl Column {
         }
         let is_list = object.is_instance_of::<PyList>() || object.is_instance_of::<PyTuple>();
         let first = if is_list { first_of(&object)? } else { None };
-        let is_str = |object: &Bound<'_, PyAny>| object.is_instance_of::<PyString>() || object.is_instance_of::<PyBytes>();
+        let is_str =
+            |object: &Bound<'_, PyAny>| object.is_instance_of::<PyString>() || object.is_instance_of::<PyBytes>();
         if is_array || (!is_text && first.as_ref().is_some_and(|first| !is_str(first))) {
             return Column::arrays(name, &object);
         } else if is_list && (is_text || first.is_some()) {
@@ -165,7 +173,10 @@ impl Column {
                 let text = format!("column '{name}' has a character TFORM ('A') but non-string values");
                 return Err(PyValueError::new_err(text));
             }
-            return Ok(Column::Texts(Texts::List { bytes: Vec::new(), ends: Vec::new() }));
+            return Ok(Column::Texts(Texts::List {
+                bytes: Vec::new(),
+                ends: Vec::new(),
+            }));
         }
         Ok(Column::Numbers(numbers))
     }
@@ -190,7 +201,9 @@ impl Column {
             }
             let view = View::of(&row).map_err(|error| wrong_column(list.py(), name, &error))?;
             if view.shape().len() > 1 {
-                return Err(PyRuntimeError::new_err(format!("column '{name}': VLA column rows must be 1D")));
+                return Err(PyRuntimeError::new_err(format!(
+                    "column '{name}': VLA column rows must be 1D"
+                )));
             }
             arrays.push(view);
         }
@@ -207,7 +220,9 @@ impl Column {
                 bytes.extend_from_slice(text.as_bytes());
             } else if !text.is_none() {
                 let kind = text.get_type().name()?;
-                return Err(PyTypeError::new_err(format!("column '{name}' holds texts, and not {kind}")));
+                return Err(PyTypeError::new_err(format!(
+                    "column '{name}' holds texts, and not {kind}"
+                )));
             }
             ends.push(bytes.len());
         }
@@ -235,7 +250,10 @@ impl Column {
         let mask = View::of(mask)?;
         for view in [&values, &mask] {
             if view.dtype() != DType::Bool {
-                return wrong(format!("logical values and their nulls are bool, not {}", view.dtype().name()));
+                return wrong(format!(
+                    "logical values and their nulls are bool, not {}",
+                    view.dtype().name()
+                ));
             }
         }
         if values.count() != mask.count() {
@@ -251,11 +269,20 @@ impl Column {
             Column::Logicals(view, nulls) => Payload::Logicals(view, nulls),
             Column::Fixed(view) => match *view.shape() {
                 // Texts without any character are there all the same.
-                [rows, 0] => Payload::Texts(Texts::List { bytes: Vec::new(), ends: vec![0; rows] }),
-                ref shape => Payload::Texts(Texts::Fixed { bytes: view.bytes()?.into(), size: shape[1] }),
+                [rows, 0] => Payload::Texts(Texts::List {
+                    bytes: Vec::new(),
+                    ends: vec![0; rows],
+                }),
+                ref shape => Payload::Texts(Texts::Fixed {
+                    bytes: view.bytes()?.into(),
+                    size: shape[1],
+                }),
             },
             Column::Texts(texts) => {
-                let none = Texts::List { bytes: Vec::new(), ends: Vec::new() };
+                let none = Texts::List {
+                    bytes: Vec::new(),
+                    ends: Vec::new(),
+                };
                 Payload::Texts(std::mem::replace(texts, none))
             }
             Column::Arrays(rows) => Payload::Arrays(rows.iter().map(row).collect()),
@@ -293,7 +320,11 @@ fn first_of<'py>(list: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>
 
 fn wrong_column(py: Python<'_>, name: &str, error: &PyErr) -> PyErr {
     let text = format!("column '{name}': {}", error.value(py));
-    if error.is_instance_of::<PyTypeError>(py) { PyTypeError::new_err(text) } else { PyRuntimeError::new_err(text) }
+    if error.is_instance_of::<PyTypeError>(py) {
+        PyTypeError::new_err(text)
+    } else {
+        PyRuntimeError::new_err(text)
+    }
 }
 
 /// Columns from a mapping. Truth values have those that are missing in another one.
@@ -331,8 +362,8 @@ fn schema(column: &str, object: &Bound<'_, PyAny>, is_ascii: bool) -> PyResult<S
         Some(value) => Ok(Some(value)),
         None => object.get_item(format!("t{name}")),
     };
-    let text = |name: &str| PyResult::Ok(get(name)?.map(|text| text.extract::<String>()).transpose()?);
-    let real = |name: &str| PyResult::Ok(object.get_item(name)?.map(|value| real(&value)).transpose()?);
+    let text = |name: &str| get(name)?.map(|text| text.extract::<String>()).transpose();
+    let real = |name: &str| object.get_item(name)?.map(|value| real(&value)).transpose();
     let format = object.get_item("format")?.or(object.get_item("tform")?);
     let null = match get("null")? {
         Some(null) if is_ascii && null.is_instance_of::<PyString>() => Some(Null::Text(null.extract()?)),
@@ -358,14 +389,20 @@ fn whole(column: &str, object: &Bound<'_, PyAny>) -> PyResult<i64> {
         let number: f64 = object.extract()?;
         (number == number.trunc() && (-2f64.powi(63)..2f64.powi(63)).contains(&number)).then_some(number as i64)
     } else {
-        object.extract::<String>().ok().and_then(|text| text.trim().parse().ok())
+        object
+            .extract::<String>()
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
     };
     number.ok_or_else(|| PyValueError::new_err(format!("column '{column}': a null is a whole number, not {object:?}")))
 }
 
 fn real(object: &Bound<'_, PyAny>) -> PyResult<f64> {
     match object.extract::<String>() {
-        Ok(text) => text.trim().parse().map_err(|_| PyValueError::new_err(format!("'{text}' is no number"))),
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|_| PyValueError::new_err(format!("'{text}' is no number"))),
         Err(_) => object.extract(),
     }
 }
@@ -410,7 +447,11 @@ impl Table {
     fn write(mut self, file: &mut File, header: Header<'_>, is_ascii: bool, checksum: bool) -> bolide_base::Result<()> {
         let mut columns = Vec::new();
         for ((name, column), schema) in self.columns.iter_mut().zip(self.schemas) {
-            columns.push(New { name: name.clone(), payload: column.payload()?, schema });
+            columns.push(New {
+                name: name.clone(),
+                payload: column.payload()?,
+                schema,
+            });
         }
         tables::add(file, columns, header, is_ascii, checksum, pool::available())
     }
@@ -443,9 +484,16 @@ impl<'py> Hdu<'py> {
 
 /// How an image is compressed, from the options that the caller has for it.
 fn compression(codec: Codec, options: Option<&Bound<'_, PyDict>>) -> PyResult<Compression> {
-    let get = |name: &str| options.map(|options| options.get_item(name)).transpose().map(Option::flatten);
+    let get = |name: &str| {
+        options
+            .map(|options| options.get_item(name))
+            .transpose()
+            .map(Option::flatten)
+    };
     // The axes of a header are the other way round.
-    let tile = get("tile_dims")?.map(|sides| sides.extract::<Vec<usize>>()).transpose()?;
+    let tile = get("tile_dims")?
+        .map(|sides| sides.extract::<Vec<usize>>())
+        .transpose()?;
     let method = get("quantize_method")?.map_or(Ok(0), |method| method.extract::<i32>())?;
     Ok(Compression {
         codec,
@@ -459,7 +507,11 @@ fn compression(codec: Codec, options: Option<&Bound<'_, PyDict>>) -> PyResult<Co
         },
         seed: match get("dither_seed")?.map_or(Ok(0), |seed| seed.extract())? {
             seed @ 0..=10_000 => seed,
-            seed => return Err(PyValueError::new_err(format!("dither_seed is at most 10000, not {seed}"))),
+            seed => {
+                return Err(PyValueError::new_err(format!(
+                    "dither_seed is at most 10000, not {seed}"
+                )));
+            }
         },
     })
 }
@@ -483,7 +535,8 @@ fn begin(py: Python<'_>, path: &str, replaces: Option<bool>) -> PyResult<(File, 
 fn finish(py: Python<'_>, file: File, draft: Option<Draft>, path: &str, lasts: bool, what: &str) -> PyResult<()> {
     away(py, || writing::finish(file, what))?;
     let Some(draft) = draft else { return Ok(()) };
-    py.detach(|| draft.publish(lasts)).map_err(|error| os_error(path.as_ref(), error))
+    py.detach(|| draft.publish(lasts))
+        .map_err(|error| os_error(path.as_ref(), error))
 }
 
 /// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the new
@@ -517,23 +570,39 @@ fn write_file(
         away(py, || images::add(&mut file, None, Header::default(), checksum, 1))?;
     }
     for (hdu, keys, cards) in headers {
-        let header = Header { keys: &keys, cards: &cards, was_compressed: codec.is_some() };
+        let header = Header {
+            keys: &keys,
+            cards: &cards,
+            was_compressed: codec.is_some(),
+        };
         let threads = pool::available();
         if let Some(columns) = hdu.mapping("_raw_data")? {
             let nulls = hdu.mapping("_logical_nulls")?;
             let table = Table::new(&columns, nulls.as_ref(), hdu.mapping("_schema")?.as_ref(), false)?;
-            let header = Header { was_compressed: false, ..header };
+            let header = Header {
+                was_compressed: false,
+                ..header
+            };
             away(py, || table.write(&mut file, header, false, checksum))?;
             continue;
         }
         let pixels = hdu.pixels()?;
         let options = hdu.mapping("_compression")?;
-        let how = codec.flatten().map(|codec| compression(codec, options.as_ref())).transpose()?;
+        let how = codec
+            .flatten()
+            .map(|codec| compression(codec, options.as_ref()))
+            .transpose()?;
         let progress = Progress::of_thread();
         away(py, || match (&pixels, &how) {
             (Some(pixels), Some(how)) => {
-                images::add_compressed(&mut file, pixels, how, header, threads, &mut |more, done| progress.add(more as u64, done as u64))?;
-                if checksum { writing::sum_up(&mut file, threads) } else { Ok(()) }
+                images::add_compressed(&mut file, pixels, how, header, threads, &mut |more, done| {
+                    progress.add(more as u64, done as u64)
+                })?;
+                if checksum {
+                    writing::sum_up(&mut file, threads)
+                } else {
+                    Ok(())
+                }
             }
             _ => {
                 let pixels = pixels.as_ref().map(|pixels| pixels as &dyn Numbers);
@@ -568,18 +637,32 @@ fn write_table(
     let (mut file, draft) = begin(py, path, replace)?;
     away(py, || {
         images::add(&mut file, None, Header::default(), checksum, 1)?;
-        let header = Header { keys: &keys, cards: &cards, was_compressed: false };
+        let header = Header {
+            keys: &keys,
+            cards: &cards,
+            was_compressed: false,
+        };
         table.write(&mut file, header, ascii, checksum)
     })?;
     finish(py, file, draft, path, lasts, "a new FITS table")
 }
 
+/// Where an HDU begins, where its data begin, where the next HDU does, and the header.
+type PyPlace<'py> = (u64, u64, u64, Bound<'py, PyBytes>);
+
 /// Where each HDU of a file begins, where its data begin, where the next HDU does, and its header as the file has it.
 /// If the file is packed as a whole, all of that is about the file inside.
 #[pyfunction]
-fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<(u64, u64, u64, Bound<'py, PyBytes>)>> {
+fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<PyPlace<'py>>> {
     let places = away(py, || splice::places(&Fits::open(path)?))?;
-    let place = |place: splice::Place| (place.start, place.data.start, place.data.end, PyBytes::new(py, &place.header));
+    let place = |place: splice::Place| {
+        (
+            place.start,
+            place.data.start,
+            place.data.end,
+            PyBytes::new(py, &place.header),
+        )
+    };
     Ok(places.into_iter().map(place).collect())
 }
 
@@ -601,7 +684,10 @@ fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyRes
         let (count, tables, cells): (usize, Vec<_>, Vec<_>) = piece.extract()?;
         let table = |(path, from, size)| splice::Rows { path, from, size };
         let cell = |(table, start, size)| splice::Cells { table, start, size };
-        let (tables, cells) = (tables.into_iter().map(table).collect(), cells.into_iter().map(cell).collect());
+        let (tables, cells) = (
+            tables.into_iter().map(table).collect(),
+            cells.into_iter().map(cell).collect(),
+        );
         PyResult::Ok(Piece::Rows { count, tables, cells })
     };
     let pieces: Vec<Piece> = pieces.try_iter()?.map(piece).collect::<PyResult<_>>()?;
@@ -611,11 +697,7 @@ fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyRes
 // ---- changes ----
 
 /// Change a file. What is known about it is wrong from then on.
-fn change<T: Send>(
-    py: Python<'_>,
-    path: &str,
-    work: impl FnOnce() -> bolide_base::Result<T> + Send,
-) -> PyResult<T> {
+fn change<T: Send>(py: Python<'_>, path: &str, work: impl FnOnce() -> bolide_base::Result<T> + Send) -> PyResult<T> {
     away(py, || {
         files::forget(path);
         let done = work();
@@ -638,14 +720,25 @@ impl NewRows {
     }
 
     fn batch(&mut self, stored: Stored) -> bolide_base::Result<Batch<'_>> {
-        let columns = self.columns.iter_mut().map(|(name, column)| Ok((name.clone(), column.payload()?)));
-        Ok(Batch { columns: columns.collect::<bolide_base::Result<_>>()?, rows: self.rows, stored })
+        let columns = self
+            .columns
+            .iter_mut()
+            .map(|(name, column)| Ok((name.clone(), column.payload()?)));
+        Ok(Batch {
+            columns: columns.collect::<bolide_base::Result<_>>()?,
+            rows: self.rows,
+            stored,
+        })
     }
 }
 
 /// How rows get into a table.
 fn way(may_widen: bool, most_heap: u64) -> Way {
-    Way { threads: pool::available(), most_heap, may_widen }
+    Way {
+        threads: pool::available(),
+        most_heap,
+        may_widen,
+    }
 }
 
 /// Add rows to a table. Columns that are not there get no values, and those with None get missing ones. `stored` names
@@ -688,7 +781,15 @@ fn insert_rows(
     most_heap: u64,
 ) -> PyResult<bool> {
     let mut new = NewRows::new(columns, logical_nulls)?;
-    let work = || rows::insert(path, hdu, first, new.batch(Stored::Those(stored))?, way(may_widen, most_heap));
+    let work = || {
+        rows::insert(
+            path,
+            hdu,
+            first,
+            new.batch(Stored::Those(stored))?,
+            way(may_widen, most_heap),
+        )
+    };
     change(py, path, work)
 }
 
@@ -709,7 +810,15 @@ fn update_rows(
     most_heap: u64,
 ) -> PyResult<bool> {
     let mut new = NewRows::new(columns, logical_nulls)?;
-    let work = || rows::update(path, hdu, first, new.batch(Stored::Those(stored))?, way(may_widen, most_heap));
+    let work = || {
+        rows::update(
+            path,
+            hdu,
+            first,
+            new.batch(Stored::Those(stored))?,
+            way(may_widen, most_heap),
+        )
+    };
     change(py, path, work)
 }
 
@@ -748,7 +857,9 @@ fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str) -> PyResult<()>
     change(py, path, || {
         let key = cards::clean_key(key)?;
         if cards::is_structural(&key) {
-            return Err(Error::Internal(format!("Refusing to delete structural FITS keyword: {key}")));
+            return Err(Error::Internal(format!(
+                "Refusing to delete structural FITS keyword: {key}"
+            )));
         }
         let mut file = writing::change(path, hdu, "to write its header")?;
         cards::remove(&mut file, &key)?;
@@ -771,7 +882,9 @@ fn write_checksums(py: Python<'_>, path: &str, hdu: usize) -> PyResult<()> {
 fn verify_checksums(py: Python<'_>, path: &str, hdu: i64) -> PyResult<(i32, i32)> {
     let progress = Progress::of_thread();
     let answers = away(py, || {
-        checksums::verify(&Fits::open(path)?, hdu, pool::available(), |more, done| progress.add(more, done))
+        checksums::verify(&Fits::open(path)?, hdu, pool::available(), |more, done| {
+            progress.add(more, done)
+        })
     })?;
     let number = |answer| match answer {
         Answer::Unknown => 0,
@@ -864,19 +977,30 @@ impl ImageStream {
         let codec = images::codec(algorithm).map_err(raised)?;
         let codec = codec.ok_or_else(|| PyValueError::new_err("a compressed image stream needs an algorithm"))?;
         let dtype = DType::named(dtype).ok_or_else(|| {
-            PyValueError::new_err(format!("Unsupported storage dtype for a compressed image stream: {dtype}"))
+            PyValueError::new_err(format!(
+                "Unsupported storage dtype for a compressed image stream: {dtype}"
+            ))
         })?;
         let (how, keys) = (compression(codec, options)?, keys(header)?);
-        let header = Header { keys: &keys, cards: &[], was_compressed: true };
+        let header = Header {
+            keys: &keys,
+            cards: &[],
+            was_compressed: true,
+        };
         let stream = away(py, || Stream::create(path, dtype, &shape, &how, header, reserve))?;
-        Ok(ImageStream { tile_rows: stream.tile_rows(), stream: Open::new(stream) })
+        Ok(ImageStream {
+            tile_rows: stream.tile_rows(),
+            stream: Open::new(stream),
+        })
     }
 
     /// Write the rows from `first` on, which are those that follow the last ones.
     fn write(&self, py: Python<'_>, block: &Bound<'_, PyAny>, first: usize) -> PyResult<()> {
         let (view, progress) = (View::of(block)?, Progress::of_thread());
         self.stream.go_on(py, "the stream", |stream| {
-            stream.write(&view, first, pool::available(), &mut |more, done| progress.add(more as u64, done as u64))
+            stream.write(&view, first, pool::available(), &mut |more, done| {
+                progress.add(more as u64, done as u64)
+            })
         })
     }
 
@@ -932,13 +1056,18 @@ impl TableStream {
         logical_nulls: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let mut new = NewRows::new(columns, logical_nulls)?;
-        self.go_on(py, |stream| stream.append(new.batch(Stored::All)?, way(true, MOST_SHORT)))
+        self.go_on(py, |stream| {
+            stream.append(new.batch(Stored::All)?, way(true, MOST_SHORT))
+        })
     }
 
     /// Add rows as their bytes, from an array with one axis for the rows and one for the bytes.
     fn write_bytes(&self, py: Python<'_>, rows: &Bound<'_, PyAny>) -> PyResult<()> {
         let view = View::of(rows)?;
-        let bytes = view.bytes().ok().filter(|_| view.dtype() == DType::UInt8 && view.shape().len() == 2);
+        let bytes = view
+            .bytes()
+            .ok()
+            .filter(|_| view.dtype() == DType::UInt8 && view.shape().len() == 2);
         let bytes = bytes.ok_or_else(|| PyValueError::new_err("rows are a C-contiguous 2-D uint8 CPU array"))?;
         let width = view.shape()[1];
         if !bytes.is_empty() && width != self.row_bytes {

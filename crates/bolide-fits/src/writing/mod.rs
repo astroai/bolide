@@ -53,7 +53,8 @@ pub fn begin_with(file: std::fs::File, path: &str, begin: Instant) -> Result<Fil
 /// Open a file to change one of its HDUs, counted from 0. `what` says what for. A name means the same as for a reader,
 /// except that nobody can change a section of an image.
 pub fn change(path: &str, hdu: usize, what: &str) -> Result<File> {
-    let cannot = |why: &dyn std::fmt::Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
+    let cannot =
+        |why: &dyn std::fmt::Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
     let name = names::parse(path)?;
     if name.has_section {
         return names::refuse(
@@ -64,15 +65,22 @@ pub fn change(path: &str, hdu: usize, what: &str) -> Result<File> {
     errors::clear();
     let begin = Instant::now();
     let file = OpenOptions::new().read(true).write(true).open(name.path);
-    let mut storage = file.and_then(|file| Storage::disk(file, begin)).map_err(|error| cannot(&error))?;
+    let mut storage = file
+        .and_then(|file| Storage::disk(file, begin))
+        .map_err(|error| cannot(&error))?;
     let mut start = [0; 2];
     if storage.size() >= 2 && storage.read(0, &mut start).is_ok() && bolide_compat::packed::is_packed(start) {
-        return Err(cannot(&"it is compressed as a whole, and cannot be changed in its place"));
+        return Err(cannot(
+            &"it is compressed as a whole, and cannot be changed in its place",
+        ));
     }
     let mut file = File::new(path.as_bytes(), storage, true);
-    file.begin().map_err(|fail| failed(format_args!("Could not open FITS file {what}: {path}"), fail))?;
+    file.begin()
+        .map_err(|fail| failed(format_args!("Could not open FITS file {what}: {path}"), fail))?;
     let number = i32::try_from(hdu).ok().and_then(|hdu| hdu.checked_add(1));
-    let moved = number.ok_or(Fail(status::BAD_HDU_NUM)).and_then(|number| file.move_to(number));
+    let moved = number
+        .ok_or(Fail(status::BAD_HDU_NUM))
+        .and_then(|number| file.move_to(number));
     moved.map_err(|fail| failed(format_args!("Could not move to HDU {hdu} of {path}"), fail))?;
     refuse_short_data(&file, path, hdu)?;
     Ok(file)
@@ -126,8 +134,13 @@ pub fn sum_up(file: &mut File, threads: usize) -> Result<()> {
         file.flush()
     };
     done().map_err(|fail| failed("Failed to write FITS checksums", fail))?;
-    let (range, path) = (file.layout.datastart as u64..file.next_start() as u64, Path::new("this file"));
-    let Some(disk) = file.storage().file() else { return set_checksums(file, None) };
+    let (range, path) = (
+        file.layout.datastart as u64..file.next_start() as u64,
+        Path::new("this file"),
+    );
+    let Some(disk) = file.storage().file() else {
+        return set_checksums(file, None);
+    };
     let read = |bytes: &mut [u8], at| disk.read_exact_at(bytes, at).map_err(|error| Error::io(path, &error));
     let sum = checksums::sum(range, threads, read, |_| ())?;
     set_checksums(file, Some(sum))

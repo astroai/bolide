@@ -20,6 +20,7 @@ path = "tests/encode/encoders.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+bolide-deflate = { path = "crates/bolide-deflate" }
 bzip2 = "0.6.1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 memmap2 = "0.9.12"

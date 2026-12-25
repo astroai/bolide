@@ -282,17 +282,25 @@ pub fn copy(from: &std::fs::File, range: Range<u64>, to: &std::fs::File, mut at:
     #[cfg(target_os = "linux")]
     while !range.is_empty() {
         use std::os::fd::AsRawFd;
-        let (Ok(mut start), Ok(mut place)) = (i64::try_from(range.start), i64::try_from(at)) else { break };
+        let (Ok(mut start), Ok(mut place)) = (i64::try_from(range.start), i64::try_from(at)) else {
+            break;
+        };
         let count = usize::try_from(range.end - range.start).unwrap_or(usize::MAX);
         // SAFETY: both files are open, and the two numbers stay until the call returns.
-        let done =
-            unsafe { libc::copy_file_range(from.as_raw_fd(), &mut start, to.as_raw_fd(), &mut place, count, 0) };
+        let done = unsafe { libc::copy_file_range(from.as_raw_fd(), &mut start, to.as_raw_fd(), &mut place, count, 0) };
         // The other way knows what the error is, or that the file has ended.
-        let Some(done) = u64::try_from(done).ok().filter(|&done| done > 0) else { break };
+        let Some(done) = u64::try_from(done).ok().filter(|&done| done > 0) else {
+            break;
+        };
         range.start += done;
         at += done;
     }
-    let mut room = vec![0; usize::try_from(range.end.saturating_sub(range.start)).unwrap_or(COPIED).min(COPIED)];
+    let mut room = vec![
+        0;
+        usize::try_from(range.end.saturating_sub(range.start))
+            .unwrap_or(COPIED)
+            .min(COPIED)
+    ];
     while !range.is_empty() {
         let count = usize::try_from(range.end - range.start).unwrap_or(COPIED).min(COPIED);
         from.read_exact_at(&mut room[..count], range.start)?;
@@ -343,7 +351,10 @@ mod tests {
         copy(&from, 7..7, &to, 0).unwrap();
         let copied = std::fs::read(&other).unwrap();
         assert!(copied.starts_with(b"start") && copied[5..] == bytes[1000..699_000]);
-        assert_eq!(copy(&from, 0..700_001, &to, 0).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            copy(&from, 0..700_001, &to, 0).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(other).unwrap();
     }

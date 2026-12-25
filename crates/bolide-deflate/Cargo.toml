@@ -1,0 +1,13 @@
+[package]
+name = "bolide-deflate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Packs bytes with DEFLATE, fast for numbers and for short blocks"
+license = "MIT"
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+
+[lints.rust]
+unsafe_code = "forbid"

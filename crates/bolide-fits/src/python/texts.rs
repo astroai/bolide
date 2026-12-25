@@ -42,7 +42,9 @@ fn pad_arrow_texts<'py>(
     let all = bytes.bytes()?;
     let part = |range: Range<Option<usize>>| all.get(range.start?..range.end?);
     let ranges = |place: &dyn Fn(usize) -> Option<usize>| -> Option<Vec<&[u8]>> {
-        (1..offsets.count()).map(|end| part(place(end - 1)..place(end))).collect()
+        (1..offsets.count())
+            .map(|end| part(place(end - 1)..place(end)))
+            .collect()
     };
     let texts = match offsets.dtype() {
         DType::Int32 => {

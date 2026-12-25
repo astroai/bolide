@@ -8,8 +8,8 @@ use bolide_compat::{formats, heap, tables};
 use super::cards::{self, Header, Put, Value, check_text};
 use super::columns::{CREATE, Payload, Target};
 use super::rows::{self, MOST_SHORT, Rows};
-use crate::checksums::Sum;
 use super::{failed, set_checksums};
+use crate::checksums::Sum;
 
 /// A column of a new table.
 pub struct New<'a> {
@@ -62,7 +62,11 @@ impl Format {
         let is_array = matches!(rest.first(), Some(b'P' | b'Q'));
         let letter = rest.get(usize::from(is_array)).copied().unwrap_or_default();
         // A repeat of 0 is not one that anybody can write.
-        Ok(Format { repeat: repeat.max(1), is_array, letter })
+        Ok(Format {
+            repeat: repeat.max(1),
+            is_array,
+            letter,
+        })
     }
 }
 
@@ -83,7 +87,11 @@ fn letter(dtype: DType) -> Result<char> {
 }
 
 fn ascii_format(dtype: DType) -> Result<&'static str> {
-    let cannot = |what| Err(Error::Internal(format!("ASCII table writing does not support {what} columns")));
+    let cannot = |what| {
+        Err(Error::Internal(format!(
+            "ASCII table writing does not support {what} columns"
+        )))
+    };
     Ok(match dtype {
         DType::UInt8 => "I3",
         DType::Int8 => "I4",
@@ -183,11 +191,16 @@ impl New<'_> {
 
     /// Whether descriptors of 8 bytes are too short for one of the arrays, and how many bytes they have together.
     fn heap(&self, format: &str) -> (bool, u64) {
-        let Payload::Arrays(rows) = &self.payload else { return (false, 0) };
+        let Payload::Arrays(rows) = &self.payload else {
+            return (false, 0);
+        };
         let code = formats::binary(format.as_bytes()).map_or(0, |format| -format.code.abs());
         let bytes = |count: usize| heap::bytes(code, count as i64).unwrap_or(i64::MAX) as u64;
         let is_long = rows.iter().any(|row| row.count() as u64 > MOST_SHORT);
-        (is_long, rows.iter().map(|row| bytes(row.count())).fold(0, u64::saturating_add))
+        (
+            is_long,
+            rows.iter().map(|row| bytes(row.count())).fold(0, u64::saturating_add),
+        )
     }
 }
 
@@ -209,7 +222,11 @@ pub fn add(
         check_text(&column.name, "table column name")?;
         check_text(&column.schema.unit, "table column unit")?;
         if column.rows() != rows {
-            let text = format!("Column row count mismatch: '{}' has {} rows, not {rows}", column.name, column.rows());
+            let text = format!(
+                "Column row count mismatch: '{}' has {} rows, not {rows}",
+                column.name,
+                column.rows()
+            );
             return Err(Error::Internal(text));
         }
         let format = column.format(is_ascii)?;
@@ -250,11 +267,27 @@ pub fn add(
 
     let mut ready = Vec::new();
     for (index, column) in columns.into_iter().enumerate().filter(|_| rows > 0) {
-        let target = Target { index, name: &column.name, is_stored: true, what: CREATE };
+        let target = Target {
+            index,
+            name: &column.name,
+            is_stored: true,
+            what: CREATE,
+        };
         ready.push(target.prepare(file, column.payload, rows)?);
     }
     let sum = has_checksums.then(Sum::default);
-    rows::put(file, ready, Rows { first: 0, count: rows, are_new: true }, sum.as_ref(), threads, CREATE)?;
+    rows::put(
+        file,
+        ready,
+        Rows {
+            first: 0,
+            count: rows,
+            are_new: true,
+        },
+        sum.as_ref(),
+        threads,
+        CREATE,
+    )?;
     let Some(sum) = sum else { return Ok(()) };
     if is_ascii {
         // The blanks that fill the last record count too.

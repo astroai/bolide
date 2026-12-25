@@ -13,9 +13,17 @@ use crate::Fits;
 pub enum Piece {
     Bytes(Vec<u8>),
     /// What a FITS file has in this range, or from here to its end.
-    Part { path: String, from: u64, to: Option<u64> },
+    Part {
+        path: String,
+        from: u64,
+        to: Option<u64>,
+    },
     /// Rows of a new table, whose cells come from the same rows of others.
-    Rows { count: usize, tables: Vec<Rows>, cells: Vec<Cells> },
+    Rows {
+        count: usize,
+        tables: Vec<Rows>,
+        cells: Vec<Cells>,
+    },
 }
 
 /// The rows of a table: where the first one is, and the bytes of each.
@@ -64,7 +72,11 @@ pub fn places(fits: &Fits) -> Result<Vec<Place>> {
 /// Create a file of these pieces.
 pub fn assemble(path: &str, pieces: &[Piece]) -> Result<()> {
     let out = OpenOptions::new().write(true).create_new(true).open(path);
-    let out = Out { file: out.map_err(|error| Error::io(path.as_ref(), &error))?, path, at: 0 };
+    let out = Out {
+        file: out.map_err(|error| Error::io(path.as_ref(), &error))?,
+        path,
+        at: 0,
+    };
     pieces.iter().try_fold(out, |out, piece| match piece {
         Piece::Bytes(bytes) => out.write(bytes),
         Piece::Part { path, from, to } => out.copy(path, *from, *to),
@@ -86,7 +98,9 @@ impl Out<'_> {
     }
 
     fn write(mut self, bytes: &[u8]) -> Result<Self> {
-        self.file.write_all_at(bytes, self.at).map_err(|error| self.failed(&error))?;
+        self.file
+            .write_all_at(bytes, self.at)
+            .map_err(|error| self.failed(&error))?;
         self.at += bytes.len() as u64;
         Ok(self)
     }
@@ -108,12 +122,16 @@ impl Out<'_> {
     fn write_rows(mut self, count: usize, tables: &[Rows], cells: &[Cells]) -> Result<Self> {
         let is_inside = |cells: &Cells| {
             let end = cells.start.checked_add(cells.size);
-            end.zip(tables.get(cells.table)).is_some_and(|(end, table)| end <= table.size)
+            end.zip(tables.get(cells.table))
+                .is_some_and(|(end, table)| end <= table.size)
         };
         if !cells.iter().all(is_inside) {
             return Err(Error::Argument("some of the cells are outside of their rows".into()));
         }
-        let files: Vec<Fits> = tables.iter().map(|table| Fits::open(&table.path)).collect::<Result<_>>()?;
+        let files: Vec<Fits> = tables
+            .iter()
+            .map(|table| Fits::open(&table.path))
+            .collect::<Result<_>>()?;
         // The tables are files, so none of these numbers can get too large.
         let size: usize = cells.iter().map(|cells| cells.size).sum();
         let longest = tables.iter().map(|table| table.size).fold(size, usize::max).max(1);
@@ -124,7 +142,9 @@ impl Out<'_> {
             let rows = at_once.min(count - first);
             for ((table, file), room) in tables.iter().zip(&files).zip(&mut room) {
                 room.resize(rows * table.size, 0);
-                let at = (first as u64).checked_mul(table.size as u64).and_then(|at| at.checked_add(table.from));
+                let at = (first as u64)
+                    .checked_mul(table.size as u64)
+                    .and_then(|at| at.checked_add(table.from));
                 file.source().read_at(room, at.unwrap_or(u64::MAX))?;
             }
             let out = &mut out[..rows * size];
@@ -184,10 +204,19 @@ mod tests {
     #[test]
     fn cells_of_two_tables_become_rows() {
         let folder = std::env::temp_dir();
-        let name = |name: &str| folder.join(format!("bolide-splice-{}-{name}", std::process::id())).display().to_string();
+        let name = |name: &str| {
+            folder
+                .join(format!("bolide-splice-{}-{name}", std::process::id()))
+                .display()
+                .to_string()
+        };
         // Any FITS file has bytes that can be taken for rows.
         let mut header = String::new();
-        for card in ["SIMPLE  =                    T", "BITPIX  =                    8", "NAXIS   =                    0"] {
+        for card in [
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+        ] {
             header += &format!("{card:80}");
         }
         header += &format!("{:80}", "END");
@@ -197,17 +226,47 @@ mod tests {
         std::fs::write(&a, &bytes).unwrap();
         std::fs::write(&b, &bytes).unwrap();
         let tables = |from| {
-            let a = Rows { path: a.clone(), from, size: 50 };
-            vec![a, Rows { path: b.clone(), from: 2880, size: 7 }]
+            let a = Rows {
+                path: a.clone(),
+                from,
+                size: 50,
+            };
+            vec![
+                a,
+                Rows {
+                    path: b.clone(),
+                    from: 2880,
+                    size: 7,
+                },
+            ]
         };
         let cells = |start| {
             vec![
-                Cells { table: 0, start: 0, size: 3 },
-                Cells { table: 1, start: 0, size: 7 },
-                Cells { table: 0, start, size: 43 },
+                Cells {
+                    table: 0,
+                    start: 0,
+                    size: 3,
+                },
+                Cells {
+                    table: 1,
+                    start: 0,
+                    size: 7,
+                },
+                Cells {
+                    table: 0,
+                    start,
+                    size: 43,
+                },
             ]
         };
-        let pieces = [Piece::Bytes(b"start".to_vec()), Piece::Rows { count: 700, tables: tables(2900), cells: cells(5) }];
+        let pieces = [
+            Piece::Bytes(b"start".to_vec()),
+            Piece::Rows {
+                count: 700,
+                tables: tables(2900),
+                cells: cells(5),
+            },
+        ];
         assemble(&new, &pieces).unwrap();
         let found = std::fs::read(&new).unwrap();
         let mut wanted = b"start".to_vec();
@@ -219,10 +278,26 @@ mod tests {
         std::fs::remove_file(&new).unwrap();
         // What the files or their rows do not have.
         for piece in [
-            Piece::Rows { count: 900, tables: tables(2900), cells: cells(5) },
-            Piece::Rows { count: 1, tables: tables(2900), cells: cells(8) },
-            Piece::Rows { count: usize::MAX, tables: tables(u64::MAX - 5), cells: cells(5) },
-            Piece::Part { path: a.clone(), from: 50_000, to: None },
+            Piece::Rows {
+                count: 900,
+                tables: tables(2900),
+                cells: cells(5),
+            },
+            Piece::Rows {
+                count: 1,
+                tables: tables(2900),
+                cells: cells(8),
+            },
+            Piece::Rows {
+                count: usize::MAX,
+                tables: tables(u64::MAX - 5),
+                cells: cells(5),
+            },
+            Piece::Part {
+                path: a.clone(),
+                from: 50_000,
+                to: None,
+            },
         ] {
             assert!(assemble(&new, &[piece]).is_err());
             std::fs::remove_file(&new).unwrap();

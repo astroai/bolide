@@ -79,7 +79,10 @@ pub fn clean_key(key: &str) -> Result<String> {
 pub fn number_in(key: &str, name: &str) -> Option<usize> {
     let digits = key.strip_prefix(name)?;
     let is_number = !digits.is_empty() && key.len() <= 8 && digits.bytes().all(|c| c.is_ascii_digit());
-    is_number.then(|| digits.parse().ok()).flatten().filter(|&number| number > 0)
+    is_number
+        .then(|| digits.parse().ok())
+        .flatten()
+        .filter(|&number| number > 0)
 }
 
 /// Whether a keyword follows from the data. Another value for it would say that they are something else.
@@ -99,10 +102,12 @@ fn has_number(key: &str, name: &str) -> bool {
 /// Whether a compressed image has its own value for a keyword.
 pub fn is_of_compression(key: &str) -> bool {
     const NAMES: [&str; 10] = [
-        "ZIMAGE", "ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZPCOUNT", "ZGCOUNT", "ZHECKSUM", "ZDATASUM", "ZQUANTIZ",
-        "ZDITHER0",
+        "ZIMAGE", "ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZPCOUNT", "ZGCOUNT", "ZHECKSUM", "ZDATASUM", "ZQUANTIZ", "ZDITHER0",
     ];
-    NAMES.contains(&key) || ["ZNAXIS", "ZTILE", "ZNAME", "ZVAL"].iter().any(|name| has_number(key, name))
+    NAMES.contains(&key)
+        || ["ZNAXIS", "ZTILE", "ZNAME", "ZVAL"]
+            .iter()
+            .any(|name| has_number(key, name))
 }
 
 /// How a keyword gets into a header.
@@ -130,7 +135,9 @@ pub fn put(file: &mut File, key: &str, value: &Value<'_>, comment: &str, how: Pu
                 Put::Set => file.set_text(name, text.as_bytes(), comment),
                 Put::Add => file.add_text(name, text.as_bytes(), comment),
             };
-            return done.map_err(|fail| cannot_put(key, fail)).and_then(|()| announce_long_texts(file));
+            return done
+                .map_err(|fail| cannot_put(key, fail))
+                .and_then(|()| announce_long_texts(file));
         }
         Value::Large(digits) => {
             let card = cards::make(name, digits.as_bytes(), comment.unwrap_or_default());
@@ -239,7 +246,8 @@ fn put_comment(file: &mut File, key: &str, text: &str) -> Result<()> {
         let done = file.append(format!("{key:8}").as_bytes());
         return done.map_err(|fail| cannot_put(key, fail));
     }
-    file.add_comment(key, text.as_bytes()).map_err(|fail| cannot_put(key, fail))
+    file.add_comment(key, text.as_bytes())
+        .map_err(|fail| cannot_put(key, fail))
 }
 
 /// Whether TFORM of a column can become this one without a change to the data, such as `J` for `1J`.

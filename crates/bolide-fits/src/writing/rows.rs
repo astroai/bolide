@@ -11,8 +11,8 @@ use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, Column, IMAGE_HDU, RECORD,
 use bolide_compat::{errors, heap, status, tables};
 
 use super::columns::{Arrays, How, Payload, Put, Ready, Target};
-use crate::checksums::Sum;
 use super::{change, failed, finish};
+use crate::checksums::Sum;
 
 /// The largest number in a descriptor of 8 bytes, which has two of them.
 pub const MOST_SHORT: u64 = 0x7FFF_FFFF;
@@ -63,7 +63,10 @@ pub fn names(columns: &[Column]) -> Vec<String> {
         if name.is_empty() || seen.contains(&name) {
             let made = format!("COL{number}");
             let more = (1..).map(|k| format!("{made}_{k}"));
-            name = std::iter::once(made.clone()).chain(more).find(|name| !seen.contains(name)).expect("one is free");
+            name = std::iter::once(made.clone())
+                .chain(more)
+                .find(|name| !seen.contains(name))
+                .expect("one is free");
         }
         seen.insert(name.clone());
         name
@@ -107,7 +110,10 @@ pub(super) fn write(file: &mut File, batch: Batch<'_>, rows: Rows, way: Way, wha
             }
         }
         if columns.insert(index, (name, payload)).is_some() {
-            return Err(Error::Argument(format!("{what}: a column has two names here: {}", names[index])));
+            return Err(Error::Argument(format!(
+                "{what}: a column has two names here: {}",
+                names[index]
+            )));
         }
     }
     let is_short = |index: &usize| {
@@ -128,7 +134,12 @@ pub(super) fn write(file: &mut File, batch: Batch<'_>, rows: Rows, way: Way, wha
             Stored::All => true,
             Stored::Those(stored) => stored.contains(&name),
         };
-        let target = Target { index, name: &name, is_stored, what };
+        let target = Target {
+            index,
+            name: &name,
+            is_stored,
+            what,
+        };
         ready.push(target.prepare(file, payload, rows.count)?);
     }
     if rows.count == 0 {
@@ -198,7 +209,11 @@ fn put_cells(file: &mut File, cells: &[Put<'_>], rows: Rows, sum: Option<&Sum>, 
     let length = (rows.count - 1) * row + end - skipped;
     let at = file.layout.datastart as u64 + (rows.first * row + skipped) as u64;
     let blank = if file.layout.hdutype == ASCII_TBL { b' ' } else { 0 };
-    let pieces = Pieces { unit: row, keeps, threads };
+    let pieces = Pieces {
+        unit: row,
+        keeps,
+        threads,
+    };
     let at_once = (NEAR / row).max(1);
     file.put_pieces(at, length, pieces, |from, out| {
         if !is_whole && !keeps {
@@ -209,7 +224,14 @@ fn put_cells(file: &mut File, cells: &[Put<'_>], rows: Rows, sum: Option<&Sum>, 
         for first in (0..count).step_by(at_once) {
             for put in cells {
                 let rows = at_once.min(count - first);
-                put.write(from / row + first, rows, &mut out[first * row..], row, skipped, &mut room);
+                put.write(
+                    from / row + first,
+                    rows,
+                    &mut out[first * row..],
+                    row,
+                    skipped,
+                    &mut room,
+                );
             }
         }
         if let Some(sum) = sum {
@@ -241,8 +263,15 @@ fn put_arrays<'a>(
         // An array that is not longer than the old one takes its place.
         let mut old = Vec::new();
         if !rows.are_new {
-            let number = file.columns.iter().position(|other| other.tbcol == column.start as i64).unwrap_or(0) + 1;
-            heap::descriptors(file, number as i32, rows.first as i64 + 1, rows.count as i64, |place| old.push(place))?;
+            let number = file
+                .columns
+                .iter()
+                .position(|other| other.tbcol == column.start as i64)
+                .unwrap_or(0)
+                + 1;
+            heap::descriptors(file, number as i32, rows.first as i64 + 1, rows.count as i64, |place| {
+                old.push(place)
+            })?;
         }
         let place = |row: usize| {
             let (count, bytes) = column.size(row);
@@ -260,7 +289,10 @@ fn put_arrays<'a>(
         all.push((0..column.rows.len()).map(place).collect::<Vec<_>>());
     }
     let start = file.layout.datastart + file.layout.heapstart;
-    let behind = i64::try_from(end).ok().and_then(|end| end.checked_add(start)).ok_or(Fail(status::BAD_HEAP_PTR))?;
+    let behind = i64::try_from(end)
+        .ok()
+        .and_then(|end| end.checked_add(start))
+        .ok_or(Fail(status::BAD_HEAP_PTR))?;
     if !file.is_last && behind > file.next_start() {
         file.insert_blocks((behind - 1 - file.next_start()) / RECORD + 1, Insert::Data)?;
     }
@@ -274,7 +306,11 @@ fn put_arrays<'a>(
         for run in places.chunk_by(|a, b| a.offset + a.bytes == b.offset) {
             let begins = run[0].offset;
             let length = run[run.len() - 1].offset + run[run.len() - 1].bytes - begins;
-            let pieces = Pieces { unit: column.unit(), keeps: false, threads };
+            let pieces = Pieces {
+                unit: column.unit(),
+                keeps: false,
+                threads,
+            };
             file.put_pieces(start as u64 + begins, length as usize, pieces, |from, out| {
                 let mut at = begins + from as u64;
                 let mut row = run.partition_point(|place| place.offset + place.bytes <= at);
@@ -298,7 +334,10 @@ fn put_arrays<'a>(
             size: if column.is_long { 16 } else { 8 },
             how: How::Places {
                 // An array without numbers is nowhere.
-                places: places.iter().map(|place| (place.count, if place.count > 0 { place.offset } else { 0 })).collect(),
+                places: places
+                    .iter()
+                    .map(|place| (place.count, if place.count > 0 { place.offset } else { 0 }))
+                    .collect(),
                 is_long: column.is_long,
             },
             missing: Default::default(),
@@ -317,13 +356,25 @@ fn widen(file: &mut File) -> Done {
     let row = file.layout.rowlength;
     let is_short = |column: &Column| column.tdatatype < 0 && !column.format().contains(&b'Q');
     // Each cell with its first byte, and whether it is a descriptor that gets longer.
-    let starts: Vec<_> = file.columns.iter().map(|column| (column.tbcol, is_short(column))).collect();
+    let starts: Vec<_> = file
+        .columns
+        .iter()
+        .map(|column| (column.tbcol, is_short(column)))
+        .collect();
     let ends = starts.iter().skip(1).map(|&(start, _)| start).chain([row]);
-    let cells: Vec<_> = starts.iter().zip(ends).map(|(&(start, wide), end)| (start as usize..end as usize, wide)).collect();
+    let cells: Vec<_> = starts
+        .iter()
+        .zip(ends)
+        .map(|(&(start, wide), end)| (start as usize..end as usize, wide))
+        .collect();
     if cells.iter().any(|(cell, wide)| *wide && cell.len() != 8) {
         return Err(Fail(status::BAD_TFORM));
     }
-    let numbers: Vec<_> = (1..).zip(&cells).filter(|(_, (_, wide))| *wide).map(|(number, _): (i32, _)| number).collect();
+    let numbers: Vec<_> = (1..)
+        .zip(&cells)
+        .filter(|(_, (_, wide))| *wide)
+        .map(|(number, _): (i32, _)| number)
+        .collect();
     let (rows, new_row) = (file.layout.numrows, row + 8 * numbers.len() as i64);
     let more = (new_row - row) * rows;
     if more > 0 {
@@ -353,7 +404,7 @@ fn widen(file: &mut File) -> Done {
                 for (cell, wide) in &cells {
                     let cell = &old[cell.clone()];
                     if *wide {
-                        for half in cell.chunks_exact(4) {
+                        for half in cell.as_chunks::<4>().0 {
                             new.extend_from_slice(&[0; 4]);
                             new.extend_from_slice(half);
                         }
@@ -370,7 +421,10 @@ fn widen(file: &mut File) -> Done {
         let name = format!("TFORM{number}").into_bytes();
         file.header.next = 0;
         let format = file.header.text(&name)?;
-        let long: Vec<_> = format.iter().map(|&c| if c.eq_ignore_ascii_case(&b'P') { b'Q' } else { c }).collect();
+        let long: Vec<_> = format
+            .iter()
+            .map(|&c| if c.eq_ignore_ascii_case(&b'P') { b'Q' } else { c })
+            .collect();
         file.header.next = 0;
         file.change_key(&name, Value::Text(&long), None)?;
     }
@@ -395,7 +449,11 @@ fn table(path: &str, hdu: usize) -> Result<(File, usize)> {
 /// that is not allowed.
 pub fn append(path: &str, hdu: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
     let (mut file, first) = table(path, hdu)?;
-    let rows = Rows { first, count: batch.rows, are_new: true };
+    let rows = Rows {
+        first,
+        count: batch.rows,
+        are_new: true,
+    };
     let is_done = write(&mut file, batch, rows, way, "append_rows")?;
     if is_done {
         finish(file, "appending rows")?;
@@ -412,7 +470,11 @@ pub fn insert(path: &str, hdu: usize, first: usize, batch: Batch<'_>, way: Way) 
     if first > there {
         return Err(Error::Internal("insert_rows start_row out of range".into()));
     }
-    let rows = Rows { first, count: batch.rows, are_new: true };
+    let rows = Rows {
+        first,
+        count: batch.rows,
+        are_new: true,
+    };
     let is_done = write(&mut file, batch, rows, way, "insert_rows")?;
     if is_done {
         finish(file, "inserting rows")?;
@@ -427,9 +489,15 @@ pub fn update(path: &str, hdu: usize, first: usize, batch: Batch<'_>, way: Way) 
     }
     let (mut file, there) = table(path, hdu)?;
     if first.checked_add(batch.rows).is_none_or(|end| end > there) {
-        return Err(Error::Internal(format!("update_rows goes beyond the last of {there} rows")));
+        return Err(Error::Internal(format!(
+            "update_rows goes beyond the last of {there} rows"
+        )));
     }
-    let rows = Rows { first, count: batch.rows, are_new: false };
+    let rows = Rows {
+        first,
+        count: batch.rows,
+        are_new: false,
+    };
     let is_done = write(&mut file, batch, rows, way, "update_rows")?;
     if is_done {
         finish(file, "updating rows")?;
@@ -465,14 +533,22 @@ pub fn rename(path: &str, hdu: usize, names_of: &HashMap<String, String>) -> Res
         }
     }
     let mut seen = BTreeSet::new();
-    let all = file.columns.iter().enumerate().map(|(index, column)| match new.get(&index) {
-        Some(name) => name.to_ascii_uppercase(),
-        None => String::from_utf8_lossy(column.name()).to_ascii_uppercase(),
-    });
+    let all = file
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| match new.get(&index) {
+            Some(name) => name.to_ascii_uppercase(),
+            None => String::from_utf8_lossy(column.name()).to_ascii_uppercase(),
+        });
     let all: Vec<_> = all.collect();
     // Two old names can be the same already. That is not for us to decide.
     for (index, name) in all.iter().enumerate() {
-        let is_new = new.contains_key(&index) || all.iter().zip(0..).any(|(other, i)| other == name && new.contains_key(&i));
+        let is_new = new.contains_key(&index)
+            || all
+                .iter()
+                .zip(0..)
+                .any(|(other, i)| other == name && new.contains_key(&i));
         if !seen.insert(name) && is_new {
             let name = new.get(&index).copied().unwrap_or(name);
             return Err(Error::Internal(format!("Target column already exists: {name}")));
@@ -482,7 +558,12 @@ pub fn rename(path: &str, hdu: usize, names_of: &HashMap<String, String>) -> Res
         file.header.next = 0;
         let key = format!("TTYPE{}", index + 1);
         let done = file.set_key(key.as_bytes(), Value::Text(name.as_bytes()), None);
-        done.map_err(|fail| failed(format_args!("Failed to update column name for column {}", index + 1), fail))?;
+        done.map_err(|fail| {
+            failed(
+                format_args!("Failed to update column name for column {}", index + 1),
+                fail,
+            )
+        })?;
     }
     finish(file, "renaming columns")
 }
@@ -525,7 +606,11 @@ impl Stream {
     }
 
     pub fn append(&mut self, batch: Batch<'_>, way: Way) -> Result<()> {
-        let rows = Rows { first: self.rows, count: batch.rows, are_new: true };
+        let rows = Rows {
+            first: self.rows,
+            count: batch.rows,
+            are_new: true,
+        };
         write(&mut self.file, batch, rows, way, "write_rows")?;
         self.rows += rows.count;
         Ok(())

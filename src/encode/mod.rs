@@ -401,7 +401,7 @@ impl<'a> Encoder<'a> {
                     "only GZIP_1 and GZIP_2 hold floats that are not quantized".into(),
                 ));
             };
-            return Ok(Tile::plain(self.gzip(pixels, shuffled)?));
+            return Ok(Tile::plain(self.gzip(pixels, shuffled)));
         };
         let mut integers = std::mem::take(&mut self.integers);
         let quantized = quantize::quantize(pixels, columns, how, number, &mut integers);
@@ -416,12 +416,12 @@ impl<'a> Encoder<'a> {
             None if has_missing => {
                 let missing = |pixel| if quantize::is_missing(pixel) { T::MISSING } else { pixel };
                 (
-                    self.gzip(&turned(pixels, missing), false)?,
+                    self.gzip(&turned(pixels, missing), false),
                     Column::GzipCompressed,
                     (0.0, 0.0),
                 )
             }
-            None => (self.gzip(pixels, false)?, Column::GzipCompressed, (0.0, 0.0)),
+            None => (self.gzip(pixels, false), Column::GzipCompressed, (0.0, 0.0)),
         };
         self.integers = integers;
         Ok(Tile {
@@ -441,7 +441,7 @@ impl<'a> Encoder<'a> {
     ) -> Result<Vec<u8>> {
         match self.settings.codec {
             Codec::Rice => Ok(rice::encode(pixels, &mut self.bits).to_vec()),
-            Codec::Gzip { shuffled } => self.gzip(pixels, shuffled),
+            Codec::Gzip { shuffled } => Ok(self.gzip(pixels, shuffled)),
             Codec::Bzip2 => {
                 T::write(pixels, false, &mut self.bytes);
                 // CFITSIO always asks for blocks of 900 kB. The setup for smaller ones is much faster, and when all
@@ -483,13 +483,12 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn gzip<T: Bytes>(&mut self, numbers: &[T], shuffled: bool) -> Result<Vec<u8>> {
+    fn gzip<T: Bytes>(&mut self, numbers: &[T], shuffled: bool) -> Vec<u8> {
         T::write(numbers, shuffled, &mut self.bytes);
         let gzip = self.gzip.get_or_insert_default();
         self.packed.resize(Gzip::most(self.bytes.len()), 0);
-        let packed = gzip.pack(&self.bytes, &mut self.packed);
-        let packed = packed.ok_or_else(|| argument("DEFLATE needs more room than it should".into()))?;
-        Ok(self.packed[..packed].to_vec())
+        let size = gzip.pack(&self.bytes, &mut self.packed);
+        self.packed[..size].to_vec()
     }
 }
 

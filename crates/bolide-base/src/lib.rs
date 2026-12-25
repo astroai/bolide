@@ -19,6 +19,7 @@ mod clock;
 mod error;
 #[allow(unsafe_code)]
 pub mod file;
+#[allow(unsafe_code)]
 pub mod files;
 #[allow(unsafe_code)]
 pub mod lock;
@@ -27,11 +28,11 @@ pub mod memory;
 pub mod numbers;
 #[allow(unsafe_code)]
 pub mod pool;
+#[allow(unsafe_code)]
+pub mod publish;
 #[cfg(feature = "python")]
 #[allow(unsafe_code)]
 pub mod python;
-#[allow(unsafe_code)]
-pub mod publish;
 #[allow(unsafe_code)]
 pub mod rows;
 

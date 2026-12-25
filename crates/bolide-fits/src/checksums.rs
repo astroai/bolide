@@ -103,7 +103,9 @@ pub fn verify(fits: &Fits, hdu: i64, threads: usize, progress: impl Fn(u64, u64)
     let answer = |is_right| if is_right { Answer::Right } else { Answer::Wrong };
     // Some programs write it as a real number.
     let number = |text: Vec<u8>| str::from_utf8(&text).ok()?.trim().parse::<f64>().ok();
-    let datasum = wanted.map_or(Answer::Unknown, |text| answer(number(text).unwrap_or(0.0) as u32 == data));
+    let datasum = wanted.map_or(Answer::Unknown, |text| {
+        answer(number(text).unwrap_or(0.0) as u32 == data)
+    });
     // Both of these are zero in this arithmetic.
     let is_zero = matches!(fold(u64::from(data) + u64::from(header)), 0 | u32::MAX);
     Ok((datasum, if has_checksum { answer(is_zero) } else { Answer::Unknown }))
