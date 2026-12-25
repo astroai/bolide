@@ -312,9 +312,10 @@ def test_damage_keeps_the_padding_and_leaves_no_answers():
 
 def test_every_stream_is_followed_by_padding_that_is_not_part_of_another():
     for label, batch in draw("rice_cells", 12):
-        order = np.unique(batch.start, return_index=True)[1]
-        end = (batch.start + batch.length)[order]
-        assert (end + PADDING <= np.append(batch.start[order][1:], len(batch.data))).all(), label
+        ends, stream = np.unique(batch.start + batch.length, return_inverse=True)
+        first = np.full(len(ends), len(batch.data))
+        np.minimum.at(first, stream, batch.start)  # cells of one tile end together, but may start at different bytes
+        assert (ends + PADDING <= np.append(first[1:], len(batch.data))).all(), label
 
 
 # ---- what a draw covers ----------------------------------------------------------------------------------------------
