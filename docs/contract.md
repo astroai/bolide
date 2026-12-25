@@ -40,6 +40,33 @@ previous pixel.
    how it treats the smallest numbers, and no MMX registers in use. A library that is built with `-ffast-math` can
    change that when it is loaded.
 
+## Operation `hcompress_boxes`
+
+A kernel. It turns rectangles of tiles that are compressed with HCOMPRESS_1 into stored integers. A stream is one tile
+as CFITSIO writes it, and section 10.4.4 of the FITS standard 4.0 describes it. A box is a rectangle of its tile.
+[hcompress.md](hcompress.md) explains the codec and how to decode it fast.
+
+1. **Integers are exact.** Every pixel equals CFITSIO's, for every `scale`, with and without smoothing. The numbers on
+   the way have 64 bits with `RL_WIDE` and 32 without. All arithmetic wraps around in this width, and a pixel is the
+   lowest 32 bits of the result. This also decides where CFITSIO smooths numbers that overflow and gets others.
+2. **Damage is reported, and all engines agree on it.** `is_damaged[i]` becomes 1, and the pixels of box i are
+   unspecified, when one of these is true:
+   - the stream has fewer than 25 bytes, another magic number than `DD 99`, or another shape than `rows` and `cols`,
+   - the tile has fewer than 2 rows or 2 columns, more than `RL_TILE_ROWS` rows or more than `RL_TILE_PIXELS` pixels,
+   - a quarter has more bit planes than numbers have bits for them, which are 31, or 63 with `RL_WIDE`,
+   - a bit plane is neither a tree nor a bitmap, or has a one outside its quarter,
+   - the four bits after the last plane are not zero,
+   - the stream ends before the last plane or the last sign does,
+   - there is no memory for the tile.
+
+   Otherwise it becomes 0 and the pixels are those of rule 1, also when somebody has changed the stream. The kernel
+   returns -1 when any box is damaged, and 0 when none is. It returns in bounded time for all bytes.
+3. **A kernel reads inside `src[0 .. len + RL_PADDING)` and nowhere else.** The padding can hold any bytes, and they
+   never change an answer. Bits past `len` count as zero. `src` has no alignment.
+4. **A kernel writes the pixels of the boxes and `is_damaged[0 .. n_boxes)` and nowhere else**, so not between the rows
+   of a box either. `out` is aligned to 4 bytes. Boxes never overlap in memory, and several can come from one stream.
+5. **Calls are independent, and a kernel is a guest**, as for `rice_cells`.
+
 ## Operation `to_float32`
 
 A kernel. It turns stored integers into physical values.
