@@ -40,8 +40,8 @@ class Image:
     """
 
     def __init__(self, path, hdu, index, cell_px, keep, readers, gap):
-        if hdu is not None and hdu < 0:
-            raise ValueError(f"hdu = {hdu} should be counted from 0")
+        if hdu is not None and not (isinstance(hdu, (int, np.integer)) and hdu >= 0):
+            raise ValueError(f"hdu should be a number counted from 0, not {hdu!r}")
         files = os.fsencode(path), -1 if hdu is None else hdu, None if index is None else os.fsencode(index)
         self._lib, self._handle, layout = library(), C.c_void_p(), Layout()
         self._opened = path, hdu, index, cell_px, keep, readers, gap

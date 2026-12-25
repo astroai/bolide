@@ -460,8 +460,9 @@ def test_mistakes_have_clear_errors(path, tmp_path):
         bolide.open(path, cell_px=50)
     with pytest.raises(FileNotFoundError):
         bolide.open(tmp_path / "nothing.fits")
-    with pytest.raises(ValueError, match="hdu"):
-        bolide.open(path, hdu=-1)
+    for hdu in -1, "SCI":
+        with pytest.raises(ValueError, match="hdu should be"):
+            bolide.open(path, hdu=hdu)
     with pytest.raises(OSError, match="HDU 0"):
         bolide.open(path, hdu=0)
     with pytest.raises(OSError, match="2 HDUs"):
