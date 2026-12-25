@@ -57,7 +57,7 @@
 #error "the filters know x86-64 and 64-bit ARM only"
 #endif
 
-/* Where the memory that a kernel shares with the gate lies, as in gate.py */
+/* Where the memory that a kernel shares with the gate lies, as in sessions.py */
 #define WINDOW 0x3000u /* the upper half of both addresses. Nothing else comes near these 4 GB */
 #define QUESTIONS 0x300000000000ul
 #define ANSWERS 0x300080000000ul
