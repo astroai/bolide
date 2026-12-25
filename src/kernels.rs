@@ -153,6 +153,30 @@ pub fn prefetch(bytes: &[u8]) {
     }
 }
 
+/// Work for [`with_wide_vectors`].
+pub trait Work {
+    type Result;
+    /// This has to be `#[inline(always)]`, and so do the functions that it calls. The compiler can use other
+    /// instructions only in code that it copies into the function that has them.
+    fn run(self) -> Self::Result;
+}
+
+/// Do some work with AVX2, when the processor has it. There are no fused multiplications, so all results stay the same.
+pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn with_avx2<W: Work>(work: W) -> W::Result {
+            work.run()
+        }
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2.
+            return unsafe { with_avx2(work) };
+        }
+    }
+    work.run()
+}
+
 /// The built-in `rice_cells`.
 ///
 /// # Safety

@@ -8,14 +8,14 @@ use flate2::bufread::GzDecoder;
 
 use crate::disk::Bytes;
 use crate::image::convert;
-use crate::kernels::Kernels;
+use crate::kernels::{Kernels, prefetch};
 use crate::layout::{Coding, Layout, Tile};
 use crate::numbers::{self, Kind};
 use crate::plan::Segment;
 use crate::{Result, file_error, hcompress, plio};
 
-/// So many integers are converted at once.
-const AT_ONCE: usize = 1024;
+/// The rows of a cutout that are on their way to the cache while one is read.
+const ROWS_AHEAD: usize = 4;
 
 /// Add the ranges of the file that these segments of a tile need, and return the number of pixels in them.
 pub fn locate(layout: &Layout, tile: usize, segments: &[Segment], ranges: &mut Vec<Range<u64>>) -> usize {
@@ -52,7 +52,11 @@ pub fn read(
         .map(|&Segment { pixel, n, place, at }| (pixel, place, at..at + n));
     match place.coding {
         Coding::Plain(kind) => {
-            for (segment, (pixel, i, at)) in segments.iter().zip(wanted) {
+            for (k, (segment, (pixel, i, at))) in segments.iter().zip(wanted).enumerate() {
+                // The rows of a cutout are far apart in memory, so the next ones are fetched early.
+                if let Some(later) = segments.get(k + ROWS_AHEAD) {
+                    prefetch(bytes.get(plain_range(place, kind, later)));
+                }
                 let stored = bytes.get(plain_range(place, kind, segment));
                 write_numbers(layout, kernels, tile, pixel, stored, kind, &mut outputs[i][at]);
             }
@@ -123,16 +127,12 @@ fn write_numbers(
     kind: Kind,
     out: &mut [f32],
 ) {
-    if kind.is_float() || kind == Kind::I64 {
+    if kind.is_float() || layout.dither.is_none() {
         return numbers::values(bytes, kind, &layout.tiles[tile].scaling, out);
     }
-    let mut stored = [0; AT_ONCE];
-    let parts = bytes.chunks(AT_ONCE * kind.size()).zip(out.chunks_mut(AT_ONCE));
-    for (i, (bytes, out)) in parts.enumerate() {
-        let stored = &mut stored[..out.len()];
-        numbers::integers(bytes, kind, stored);
-        convert(kernels, layout, tile, first + i * AT_ONCE, stored, out);
-    }
+    let mut stored = vec![0; out.len()];
+    numbers::integers(bytes, kind, &mut stored);
+    convert(kernels, layout, tile, first, &stored, out);
 }
 
 /// Unpack a GZIP file. None means that it is damaged or longer than `most` bytes.

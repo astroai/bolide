@@ -3,7 +3,7 @@
 //! The loops are simple on purpose: the compiler turns them into vector instructions.
 
 use crate::fits::Header;
-use crate::kernels::Scaling;
+use crate::kernels::{Scaling, Work, with_wide_vectors};
 use crate::{Result, file_error};
 
 /// The type of a stored number.
@@ -65,34 +65,62 @@ pub fn integers(bytes: &[u8], kind: Kind, out: &mut [i32]) {
     }
 }
 
-/// The values of floats, and of integers that are too large for the kernels: `stored * scale + zero` in float64, rounded
-/// to float32 once. Numbers that are not scaled are rounded once as well, and floats keep everything that a float32 can
-/// hold, such as minus zero.
+/// The values that numbers stand for: `stored * scale + zero` in float64, rounded to float32 once, and NaN for missing
+/// integers. Without a scale, a number is only rounded, so a float keeps everything that a float32 can hold.
 pub fn values(bytes: &[u8], kind: Kind, how: &Scaling, out: &mut [f32]) {
-    let &Scaling { scale, zero, blank } = how;
-    let is_scaled = (scale, zero) != (1.0, 0.0);
-    match kind {
-        Kind::F32 if is_scaled => each(bytes, out, |bytes| {
-            (f64::from(f32::from_be_bytes(bytes)) * scale + zero) as f32
-        }),
-        Kind::F32 => each(bytes, out, f32::from_be_bytes),
-        Kind::F64 if is_scaled => each(bytes, out, |bytes| (f64::from_be_bytes(bytes) * scale + zero) as f32),
-        Kind::F64 => each(bytes, out, |bytes| f64::from_be_bytes(bytes) as f32),
-        Kind::I64 => {
-            let value = |stored: i64| match (scale, zero) {
-                (1.0, 0.0) => stored as f32,
-                // This is how FITS stores unsigned integers. The sum does not fit into a float64, but into a u64.
-                (1.0, UNSIGNED) => (stored as u64 ^ 1 << 63) as f32,
-                _ => (stored as f64 * scale + zero) as f32,
-            };
-            each(bytes, out, |bytes| match i64::from_be_bytes(bytes) {
-                stored if Some(stored) == blank => f32::NAN,
-                stored => value(stored),
-            });
+    let how = *how;
+    with_wide_vectors(Conversion { bytes, kind, how, out });
+}
+
+struct Conversion<'a> {
+    bytes: &'a [u8],
+    kind: Kind,
+    how: Scaling,
+    out: &'a mut [f32],
+}
+
+impl Work for Conversion<'_> {
+    type Result = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Scaling { scale, zero, .. } = self.how;
+        if (scale, zero) == (1.0, 0.0) {
+            return self.with(|float| float as f32, |large| large as f32);
         }
-        _ => unreachable!("{kind:?} is a small integer"),
+        let scaled = |number: f64| (number * scale + zero) as f32;
+        if (scale, zero) == (1.0, UNSIGNED) {
+            return self.with(scaled, |large| (large as u64 ^ 1 << 63) as f32);
+        }
+        self.with(scaled, |large| scaled(large as f64));
     }
 }
 
-/// BZERO of unsigned 64-bit integers, 2^63.
+/// BZERO of unsigned 64-bit integers, 2^63. The sum does not fit into a float64, but into a u64.
 const UNSIGNED: f64 = 9_223_372_036_854_775_808.0;
+
+impl Conversion<'_> {
+    /// `value` is for all types that fit into a float64, and `large_value` is for 64-bit integers.
+    #[inline(always)]
+    fn with(self, value: impl Fn(f64) -> f32, large_value: impl Fn(i64) -> f32) {
+        let Conversion { bytes, kind, how, out } = self;
+        // A number that does not fit into 32 bits is no pixel's.
+        let blank = how.blank.and_then(|blank| i32::try_from(blank).ok());
+        let (has_blank, blank) = (blank.is_some(), blank.unwrap_or(0));
+        let integer = |stored: i32| {
+            let value = value(stored.into());
+            if has_blank & (stored == blank) { f32::NAN } else { value }
+        };
+        match kind {
+            Kind::U8 => each(bytes, out, |[byte]| integer(byte.into())),
+            Kind::I16 => each(bytes, out, |bytes| integer(i16::from_be_bytes(bytes).into())),
+            Kind::I32 => each(bytes, out, |bytes| integer(i32::from_be_bytes(bytes))),
+            Kind::I64 => each(bytes, out, |bytes| match i64::from_be_bytes(bytes) {
+                stored if Some(stored) == how.blank => f32::NAN,
+                stored => large_value(stored),
+            }),
+            Kind::F32 => each(bytes, out, |bytes| value(f32::from_be_bytes(bytes).into())),
+            Kind::F64 => each(bytes, out, |bytes| value(f64::from_be_bytes(bytes))),
+        }
+    }
+}
