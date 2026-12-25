@@ -1,0 +1,48 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --release
+      - run: pip install -e '.[gate]' pytest ruff
+
+      # The gate needs bubblewrap, and bubblewrap needs to make namespaces.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          ruff format --check
+          ruff check
+          pytest
+
+      # The gate and its tools only work on Linux.
+      - if: runner.os == 'macOS'
+        run: pytest tests/test_core.py tests/test_codecs.py
+
+      - run: pip wheel --no-deps --wheel-dir dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist

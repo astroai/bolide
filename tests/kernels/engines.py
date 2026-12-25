@@ -2,7 +2,6 @@
 
 import os
 import platform
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -77,7 +76,7 @@ class Engine:
         if self.emulated:
             return bool(shutil.which(CROSS + "gcc") and shutil.which(EMULATOR[0]))
         words = Path("/proc/cpuinfo").read_text().split()
-        return set(self.about["needs"]) <= set(words)
+        return set(self.about["needs"]) <= set(words) and shutil.which(self.about["build"].split()[0]) is not None
 
     def compile(self, build, folder):
         """Compile the library into a folder, and a driver with the same checks."""
@@ -85,7 +84,7 @@ class Engine:
         checks, cross = "address,undefined", ""
         if self.emulated:  # the address sanitizer needs a real machine
             command, checks, cross = command.replace(checks, "undefined"), "undefined", CROSS
-        subprocess.run(shlex.split(cross + command), cwd=self.folder, check=True)
+        subprocess.run(["/bin/sh", "-ec", cross + command], cwd=self.folder, check=True)
         driver = [cross + "gcc", "-std=c17", "-D_GNU_SOURCE", "-O1", f"-I{ROOT / 'include'}"]
         if build == "checked":
             driver.append(f"-fsanitize={checks}")

@@ -1,11 +1,52 @@
 # Working on bolide
 
-bolide is the shared core under torchfits and its siblings: it plans which bytes to read and which cells to decode, and
-hands them to the fastest kernel that is proven correct. People and agents work on it in the same way. This page is for
-both.
+bolide is the shared core under torchfits and its siblings: it plans which bytes to read and which cells to decode,
+and hands them to the fastest kernel that is proven correct. People and agents work on it in the same way. This page is
+for both.
 
 - **What must hold** is in [docs/contract.md](docs/contract.md). Read it before you write an engine.
 - **How the parts fit** is in [docs/interfaces.md](docs/interfaces.md).
+- **How an engine is judged** is in [docs/gate.md](docs/gate.md).
+
+## Set up
+
+You need Linux, Python 3.11 or later, Rust 1.88 or later, GCC and bubblewrap. In a copy of the repository:
+
+    python3 -m venv .venv && . .venv/bin/activate
+    pip install -e '.[gate]' pytest ruff
+    bolide corpus fetch     # 460 MB of real images, which every verdict needs
+    bolide machine          # once, in some seconds. Without it, a verdict does not say how far the limit is
+
+After a change in `src/`, or in an engine that `build.rs` lists, run the second line again. The gate judges the core
+that it installed, and not what `cargo build` leaves in `target/`.
+
+## Write a faster engine
+
+1. **Choose an operation.** `rice_cells` decodes, and `to_float32` converts what was decoded. Both are kernels, each of
+   them one C function. `image_cutouts` is a whole reader. `bolide scoreboard` shows where the most time is left, once
+   your ledger has verdicts.
+2. **Copy the engine that comes closest**, for example `engines/to_float32/avx512`, and give the copy a `name` of its
+   own in `engine.toml`.
+3. **Make it fast.** A small program of your own that calls your library and the old one in turns answers in seconds.
+   Try rows of 64 to 160 pixels as well as long ones, with data that fit into the cache, or you measure the memory.
+4. **Race it** against the best engine as often as you like. This takes half a minute, and nothing is kept:
+
+       bolide gate engines/to_float32/mine --against engines/to_float32/avx512
+
+5. **Ask for the verdict** when it wins there. The ledger of a fresh copy is empty, and the first engine in it is always
+   promoted. So let the gate judge the best old engine first, and then yours:
+
+       bolide gate engines/to_float32/avx512
+       bolide gate engines/to_float32/mine
+
+An engine that is accepted but not promoted stays only if it teaches something, and its `about` says what. One that is
+promoted gets into the library through the lists in `build.rs` and `src/kernels.rs`, if the machines that build the
+library have its compiler.
+
+**Any language will do** that can export a C function. C, Rust and Zig are there already. A compiler has to be on your
+`PATH`. The gate finds it there, also in a home folder, and shows its folder to the build, which sees nothing else of
+your files. For the `checked` build, C, C++ and Rust have `-fsanitize=address`. Zig has not, but it can write C, for
+which GCC has it. `engines/to_float32/zig` shows how.
 
 ## Rules
 

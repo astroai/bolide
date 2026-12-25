@@ -55,6 +55,9 @@ def main(argv=None):
     options = _parser().parse_args(argv)
     try:
         return options.run(options)
+    except ModuleNotFoundError as why:
+        print(f"no answer: {why}. Install what the gate needs with `pip install -e '.[gate]'`", file=sys.stderr)
+        return 2
     except Exception as why:
         if not type(why).__module__.startswith("bolide."):
             traceback.print_exc()

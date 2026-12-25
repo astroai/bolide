@@ -1,7 +1,9 @@
 """The core against CFITSIO: survey images, random synthetic files, saved indexes, and kernels from other libraries."""
 
 import functools
+import gzip
 import os
+import pickle
 import shutil
 import struct
 import subprocess
@@ -391,6 +393,13 @@ def test_images_can_be_read_in_any_order_by_many_threads(path, tmp_path):
                 list(pool.map(read, range(8)))
 
 
+def test_an_image_can_be_sent_to_another_process(path):
+    image = bolide.open(path, cell_px=128, keep=False)
+    copy = pickle.loads(pickle.dumps(image))
+    assert (copy.hdu, copy.shape, copy.cell_px) == (image.hdu, image.shape, 128)
+    check_cutouts(np.random.default_rng(1), copy, cfitsio(path, 1), n=2)
+
+
 def test_damage_in_a_tile_concerns_nobody_else(path, tmp_path):
     good = bolide.open(path)
     good.save_index(tmp_path / "index")
@@ -467,8 +476,9 @@ def test_mistakes_have_clear_errors(path, tmp_path):
         bolide.open(path, cell_px=50)
     with pytest.raises(FileNotFoundError):
         bolide.open(tmp_path / "nothing.fits")
-    with pytest.raises(ValueError, match="hdu"):
-        bolide.open(path, hdu=-1)
+    for hdu in -1, "SCI":
+        with pytest.raises(ValueError, match="hdu should be"):
+            bolide.open(path, hdu=hdu)
     with pytest.raises(OSError, match="HDU 0"):
         bolide.open(path, hdu=0)
     with pytest.raises(OSError, match="2 HDUs"):
@@ -476,6 +486,9 @@ def test_mistakes_have_clear_errors(path, tmp_path):
     (tmp_path / "other.fits").write_bytes(path.read_bytes().replace(b"RICE_1  ", b"BZIP2_1 "))
     with pytest.raises(OSError, match="BZIP2_1"):
         bolide.open(tmp_path / "other.fits")
+    (tmp_path / "other.fits.gz").write_bytes(gzip.compress(path.read_bytes()))
+    with pytest.raises(OSError, match="unpack it"):
+        bolide.open(tmp_path / "other.fits.gz")
 
 
 def test_cell_batch(path):

@@ -30,7 +30,7 @@ def compiled(tmp_path_factory):
     def get(folder, build):
         engine = Engine(folder)
         if not engine.runs_here():
-            pytest.skip(f"needs {engine.about['needs']}")
+            pytest.skip(f"needs {engine.about['needs']} and a compiler for {engine.about['language']}")
         engine.compile(build, tmp_path_factory.mktemp(folder.name))
         return engine
 
