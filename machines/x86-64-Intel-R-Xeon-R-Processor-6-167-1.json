@@ -1,0 +1,277 @@
+{
+ "version": 1,
+ "status": "complete",
+ "made": "2026-12-25T04:25:52Z",
+ "settings": {
+  "thorough": false,
+  "bytes_per_place": 2684354560,
+  "seconds": 110,
+  "python": "3.13.18"
+ },
+ "helper": {
+  "program": "machine.c, built with /usr/bin/cc",
+  "io_uring": "allowed",
+  "notes": []
+ },
+ "processor": {
+  "name": "x86_64 Intel(R) Xeon(R) Processor 6 167 1",
+  "architecture": "x86_64",
+  "model": "Intel(R) Xeon(R) Processor",
+  "family_model_stepping": [
+   "6",
+   "167",
+   "1"
+  ],
+  "flags": [
+   "fpu",
+   "vme",
+   "de",
+   "pse",
+   "tsc",
+   "msr",
+   "pae",
+   "mce",
+   "cx8",
+   "apic",
+   "sep",
+   "mtrr",
+   "pge",
+   "mca",
+   "cmov",
+   "pat",
+   "pse36",
+   "clflush",
+   "mmx",
+   "fxsr",
+   "sse",
+   "sse2",
+   "ss",
+   "ht",
+   "syscall",
+   "nx",
+   "pdpe1gb",
+   "rdtscp",
+   "lm",
+   "constant_tsc",
+   "rep_good",
+   "nopl",
+   "xtopology",
+   "nonstop_tsc",
+   "cpuid",
+   "tsc_known_freq",
+   "pni",
+   "pclmulqdq",
+   "ssse3",
+   "fma",
+   "cx16",
+   "pcid",
+   "sse4_1",
+   "sse4_2",
+   "x2apic",
+   "movbe",
+   "popcnt",
+   "tsc_deadline_timer",
+   "aes",
+   "xsave",
+   "avx",
+   "f16c",
+   "rdrand",
+   "hypervisor",
+   "lahf_lm",
+   "abm",
+   "3dnowprefetch",
+   "cpuid_fault",
+   "ssbd",
+   "ibrs",
+   "ibpb",
+   "stibp",
+   "ibrs_enhanced",
+   "fsgsbase",
+   "tsc_adjust",
+   "bmi1",
+   "avx2",
+   "smep",
+   "bmi2",
+   "erms",
+   "invpcid",
+   "avx512f",
+   "avx512dq",
+   "rdseed",
+   "adx",
+   "smap",
+   "avx512ifma",
+   "clflushopt",
+   "clwb",
+   "avx512cd",
+   "sha_ni",
+   "avx512bw",
+   "avx512vl",
+   "xsaveopt",
+   "xsavec",
+   "xgetbv1",
+   "xsaves",
+   "avx_vnni",
+   "avx512_bf16",
+   "wbnoinvd",
+   "arat",
+   "avx512vbmi",
+   "umip",
+   "pku",
+   "ospke",
+   "avx512_vbmi2",
+   "gfni",
+   "vaes",
+   "vpclmulqdq",
+   "avx512_vnni",
+   "avx512_bitalg",
+   "avx512_vpopcntdq",
+   "rdpid",
+   "bus_lock_detect",
+   "cldemote",
+   "movdiri",
+   "movdir64b",
+   "md_clear",
+   "serialize",
+   "amx_bf16",
+   "avx512_fp16",
+   "amx_tile",
+   "amx_int8",
+   "flush_l1d",
+   "arch_capabilities"
+  ],
+  "hypervisor": true,
+  "kernel": "6.18.44-fc-v5705",
+  "cpus": {
+   "machine": 4,
+   "allowed": 4,
+   "physical_cores_allowed": 4,
+   "quota": null,
+   "usable": 4
+  },
+  "threads_allowed": 31320,
+  "caches": [
+   {
+    "level": 1,
+    "bytes": 49152,
+    "shared_by_cpus": 1
+   },
+   {
+    "level": 2,
+    "bytes": 2097152,
+    "shared_by_cpus": 1
+   },
+   {
+    "level": 3,
+    "bytes": 503316480,
+    "shared_by_cpus": 4
+   }
+  ]
+ },
+ "memory": {
+  "bytes": {
+   "machine": 16868503552,
+   "allowed": 14338224128,
+   "usable_now": 9126748160
+  },
+  "huge_pages": {
+   "transparent": {
+    "enabled": "madvise",
+    "defrag": "madvise"
+   },
+   "reserved": 0
+  },
+  "numa_nodes": [
+   {
+    "node": 0,
+    "cpus": 4,
+    "cpus_allowed": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "bytes": 16868503552,
+    "distance": [
+     10
+    ]
+   }
+  ],
+  "working_set": 1073741824,
+  "larger_than_last_cache": true,
+  "one_core": {
+   "L1": {
+    "read": 450800000000,
+    "write": 247200000000,
+    "copy": 246700000000
+   },
+   "L2": {
+    "read": 193100000000,
+    "write": 62440000000,
+    "copy": 50640000000
+   },
+   "L3": {
+    "read": 29790000000,
+    "write": 29720000000,
+    "copy": 14760000000
+   },
+   "memory": {
+    "read": 16230000000,
+    "write": 23850000000,
+    "copy": 14340000000
+   }
+  },
+  "all_cores": {
+   "memory": {
+    "read": 60360000000,
+    "write": 93880000000,
+    "copy": 46530000000
+   }
+  },
+  "latency_ns": {
+   "L1": 1.282,
+   "L2": 5.302,
+   "L3": 119.0,
+   "memory": 198.6,
+   "memory, huge pages": 150.4
+  }
+ },
+ "gpus": {
+  "found": [],
+  "note": "no nvidia-smi"
+ },
+ "storage": [],
+ "network": {},
+ "load_before": {
+  "load_average": [
+   0.15673828125,
+   0.5966796875,
+   0.8671875
+  ],
+  "busy": 0.182,
+  "waiting_for_storage": 0.0,
+  "stolen": 0.0,
+  "pressure_percent": {
+   "cpu": 0.06,
+   "io": 0.04,
+   "memory": 0.0
+  },
+  "times_throttled": 0
+ },
+ "load_after": {
+  "load_average": [
+   0.224609375,
+   0.603515625,
+   0.8681640625
+  ],
+  "busy": 0.0,
+  "waiting_for_storage": 0.0,
+  "stolen": 0.0,
+  "pressure_percent": {
+   "cpu": 0.51,
+   "io": 0.02,
+   "memory": 0.0
+  },
+  "times_throttled": 0
+ },
+ "took_seconds": 6.628
+}
