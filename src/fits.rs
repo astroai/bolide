@@ -1,10 +1,11 @@
-//! Just enough of the FITS standard 4.0 to find a binary table: headers, the sizes of HDUs, and columns.
+//! Just enough of the FITS standard 4.0 to find images and binary tables: headers, the sizes of HDUs, and columns.
 //!
 //! Every number comes from the file, so each one is checked before it is used as a size or a position.
 
 use std::collections::HashMap;
 
 use crate::disk::Disk;
+use crate::numbers::Kind;
 use crate::{HASH_START, Result, file_error, hash};
 
 const BLOCK: u64 = 2880;
@@ -117,7 +118,16 @@ impl Header {
             let count = if count.is_empty() { Some(1) } else { count.parse().ok() };
             let count = count.map(|count: usize| if kind == b'X' { count.div_ceil(8) } else { count });
             if let Some(name) = self.text(&format!("TTYPE{i}")) {
-                columns.insert(name.to_uppercase(), Column { start, kind });
+                let elements = match rest.as_bytes().get(1) {
+                    Some(b'B') => Some(Kind::U8),
+                    Some(b'I') => Some(Kind::I16),
+                    Some(b'J') => Some(Kind::I32),
+                    Some(b'K') => Some(Kind::I64),
+                    Some(b'E') => Some(Kind::F32),
+                    Some(b'D') => Some(Kind::F64),
+                    _ => None,
+                };
+                columns.insert(name.to_uppercase(), Column { start, kind, elements });
             }
             let end = count.and_then(|count| count.checked_mul(width)?.checked_add(start));
             start = end.ok_or_else(|| file_error!("TFORM{i} = {form:?} is too long"))?;
@@ -142,6 +152,8 @@ fn value(field: &[u8]) -> String {
 pub struct Column {
     start: usize,
     kind: u8,
+    /// What its arrays hold, when it has arrays of numbers in the heap.
+    pub elements: Option<Kind>,
 }
 
 impl Column {
@@ -159,7 +171,7 @@ impl Column {
         })
     }
 
-    /// Length and start of an array in the heap, or None when the column does not hold arrays.
+    /// The number of elements of an array in the heap and its first byte there, or None when the column does not hold arrays.
     pub fn descriptor(&self, row: &[u8]) -> Option<(u64, u64)> {
         let bytes = row.get(self.start..)?;
         let narrow = |at: usize| Some(u64::from(u32::from_be_bytes(*bytes.get(at..)?.first_chunk()?)));

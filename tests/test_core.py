@@ -187,7 +187,7 @@ def write_by_hand(rng, path):
     }
     if bytepix != 4 or rng.random() < 0.5:
         cards |= {"ZNAME2": "BYTEPIX", "ZVAL2": bytepix}
-    if rng.random() < 0.4:
+    if rng.random() < 0.4 and not plain:  # CFITSIO does not scale the floats
         cards |= {"BSCALE": float(rng.choice([2, 0.37])), "BZERO": float(rng.choice([0, -7.7]))}
     if is_float:
         columns.append(fits.Column("ZSCALE", "D", array=rng.choice([1, 0.1, -2.5, 1e10], n)))
@@ -328,10 +328,9 @@ def test_mistakes_have_clear_errors(path, tmp_path):
         bolide.open(path, hdu=0)
     with pytest.raises(OSError, match="2 HDUs"):
         bolide.open(path, hdu=2)
-    for codec in "GZIP_1", "GZIP_2", "PLIO_1", "HCOMPRESS_1":
-        fitsio.write(tmp_path / f"{codec}.fits", np.ones((20, 20), np.int16), compress=codec, tile_dims=(10, 20))
-        with pytest.raises(OSError, match=codec):
-            bolide.open(tmp_path / f"{codec}.fits")
+    (tmp_path / "other.fits").write_bytes(path.read_bytes().replace(b"RICE_1  ", b"BZIP2_1 "))
+    with pytest.raises(OSError, match="BZIP2_1"):
+        bolide.open(tmp_path / "other.fits")
 
 
 def test_cell_batch(path):

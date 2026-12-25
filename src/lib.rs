@@ -1,9 +1,10 @@
-//! The core of bolide: from a tile-compressed FITS image to the pixels of any cutouts, as fast as the kernels allow.
+//! The core of bolide: from a FITS image, compressed or not, to the pixels of any cutouts, as fast as the kernels allow.
 //!
 //! Read the modules in this order: [`fits`] and [`layout`] understand the file, [`index`] remembers where decoding can
 //! start, [`plan`] finds the cells that a request needs, and [`image`] carries the plan out. [`kernels`] is the border
-//! to the code that decodes, and [`rice`] is the built-in decoder. [`disk`] reads bytes, [`dither`] holds the random
-//! numbers of dithered images, and `c_api` is the way in from C.
+//! to the code that decodes, and [`rice`] is the built-in decoder. [`tiles`] reads tiles that have no cells, with the
+//! codecs [`plio`] and [`hcompress`], and [`numbers`] turns bytes into values. [`disk`] reads bytes, [`dither`] holds
+//! the random numbers of dithered images, and `c_api` is the way in from C.
 //!
 //! Files and indexes are untrusted, so everything except [`kernels`] and `c_api` is safe Rust.
 #![deny(unsafe_code)]
@@ -13,13 +14,17 @@ mod c_api;
 pub mod disk;
 pub mod dither;
 pub mod fits;
+pub mod hcompress;
 pub mod image;
 pub mod index;
 #[allow(unsafe_code)]
 pub mod kernels;
 pub mod layout;
+pub mod numbers;
 pub mod plan;
+pub mod plio;
 pub mod rice;
+pub mod tiles;
 
 pub use image::Image;
 

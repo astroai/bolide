@@ -60,7 +60,8 @@ pub type ToFloat32 = unsafe extern "C" fn(*const i32, i64, *const RawScaling, *m
 pub struct Scaling {
     pub scale: f64,
     pub zero: f64,
-    pub blank: Option<i32>,
+    /// The stored integer of missing pixels.
+    pub blank: Option<i64>,
 }
 
 /// The kernels in use.
@@ -121,12 +122,14 @@ impl Kernels {
     /// code for zero is in use.
     pub fn to_float32(&self, stored: &[i32], how: &Scaling, dither: Option<&[f32]>, exact_zero: bool, out: &mut [f32]) {
         assert!(stored.len() == out.len() && dither.is_none_or(|dither| dither.len() == out.len()));
+        // A number that does not fit into 32 bits is no pixel's.
+        let blank = how.blank.and_then(|blank| i32::try_from(blank).ok());
         let raw = RawScaling {
             scale: how.scale,
             zero: how.zero,
             dither: dither.map_or(ptr::null(), <[f32]>::as_ptr),
-            blank: how.blank.unwrap_or(0),
-            flags: if how.blank.is_some() { HAS_BLANK } else { 0 } | if exact_zero { EXACT_ZERO } else { 0 },
+            blank: blank.unwrap_or(0),
+            flags: if blank.is_some() { HAS_BLANK } else { 0 } | if exact_zero { EXACT_ZERO } else { 0 },
         };
         // SAFETY: the three arrays are equally long, and `raw` lives until the call is over.
         unsafe { (self.to_float32)(stored.as_ptr(), stored.len() as i64, &raw, out.as_mut_ptr()) };

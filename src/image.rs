@@ -1,11 +1,8 @@
 //! An open image: from the corners of cutouts to their pixels.
 
-use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
-
-use flate2::bufread::GzDecoder;
 
 use crate::disk::{Bytes, Disk, Source, in_parallel, merge};
 use crate::index::Index;
@@ -13,7 +10,7 @@ use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout};
 use crate::plan::{Chunk, Place, Segment, TileCell, split, walk};
 use crate::rice::State;
-use crate::{Error, Result, dither, file_error};
+use crate::{Error, Result, dither, file_error, tiles};
 
 /// About this many pixels are decoded before they are converted, so that they are still in the cache.
 const PIXELS_AT_ONCE: usize = 1 << 15;
@@ -27,7 +24,7 @@ const PARTS_PER_THREAD: usize = 8;
 /// How to open an image.
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
-    /// The HDU, counted from 0, or None for the first compressed image.
+    /// The HDU, counted from 0, or None for the first one that holds an image with two axes.
     pub hdu: Option<usize>,
     /// A saved index. Without it, the image is decoded once to build one.
     pub index: Option<&'a Path>,
@@ -46,7 +43,8 @@ pub struct Cost {
     /// Compressed bytes, and the number of ranges in which they are read.
     pub bytes: u64,
     pub requests: usize,
-    /// Cells, and the pixels in them. A tile that holds floats counts as one cell.
+    /// Cells, and the pixels in them. A tile without cells counts as one, and so does a row of a cutout from an image
+    /// that is not compressed.
     pub cells: usize,
     pub pixels: usize,
 }
@@ -209,8 +207,7 @@ impl Image {
         let (mut ranges, mut pixels) = (Vec::new(), 0);
         walk(grid, places, width, |tile, segments| {
             if self.layout.tiles[tile].coding != Coding::Rice {
-                ranges.push(self.layout.tiles[tile].range());
-                pixels += grid.pixels(tile);
+                pixels += tiles::locate(&self.layout, tile, segments, &mut ranges);
                 return Ok(());
             }
             chunk.clear();
@@ -245,35 +242,6 @@ impl Image {
         let spare = self.spare.lock().unwrap().pop();
         spare.unwrap_or_else(|| Chunk::new(self.index.cell_px, self.layout.grid.pixels(0), MOST_PIXELS))
     }
-
-    /// The values of a tile that holds floats.
-    fn floats(&self, tile: usize, stored: &[u8]) -> Result<Vec<f32>> {
-        let (coding, size) = (self.layout.tiles[tile].coding, self.layout.float_size);
-        let all = self.layout.grid.pixels(tile) * size;
-        // One byte more than there should be is enough to see that something is wrong.
-        let (mut data, most) = (Vec::new(), all as u64 + 1);
-        let read = match coding {
-            Coding::Gzip => GzDecoder::new(stored).take(most).read_to_end(&mut data),
-            _ => stored.take(most).read_to_end(&mut data),
-        };
-        if read.is_err() || data.len() != all {
-            return Err(file_error!("tile {tile}: the compressed data are damaged"));
-        }
-        // When an image has a number for missing pixels, CFITSIO takes infinite values for missing as well.
-        let has_blank = self.layout.tiles[tile].scaling.blank.is_some();
-        let value = |bytes: &[u8]| {
-            let value = match size {
-                4 => f64::from(f32::from_be_bytes(bytes.try_into().unwrap())),
-                _ => f64::from_be_bytes(bytes.try_into().unwrap()),
-            };
-            if has_blank && value.is_infinite() {
-                f32::NAN
-            } else {
-                value as f32
-            }
-        };
-        Ok(data.chunks_exact(size).map(value).collect())
-    }
 }
 
 /// Carries out one part of a request.
@@ -289,11 +257,7 @@ impl Worker<'_> {
     fn add(&mut self, tile: usize, segments: &mut [Segment]) -> Result<()> {
         let layout = &self.image.layout;
         if layout.tiles[tile].coding != Coding::Rice {
-            let values = self.image.floats(tile, self.bytes.get(layout.tiles[tile].range()))?;
-            for &mut Segment { pixel, n, place, at } in segments {
-                self.outputs[place][at..at + n].copy_from_slice(&values[pixel..pixel + n]);
-            }
-            return Ok(());
+            return tiles::read(layout, &self.kernels, tile, self.bytes, segments, &mut self.outputs);
         }
         let tile_px = layout.grid.pixels(tile);
         if tile_px > MOST_PIXELS {
@@ -376,7 +340,7 @@ impl Worker<'_> {
 const NOWHERE: State = State { bit: u32::MAX, last: 0 };
 
 /// Turn stored integers into values. The first one is pixel number `first` of its tile.
-fn convert(kernels: &Kernels, layout: &Layout, tile: usize, first: usize, stored: &[i32], out: &mut [f32]) {
+pub(crate) fn convert(kernels: &Kernels, layout: &Layout, tile: usize, first: usize, stored: &[i32], out: &mut [f32]) {
     let scaling = &layout.tiles[tile].scaling;
     let Some(dither) = layout.dither else {
         return kernels.to_float32(stored, scaling, None, false, out);
