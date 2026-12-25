@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 pub mod blocks;
+mod bunzip2;
 #[allow(unsafe_code)]
 mod c_api;
 pub mod disk;

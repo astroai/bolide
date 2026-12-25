@@ -1,18 +1,19 @@
 //! Tiles without cells: plain numbers, of which only the wanted ones are read, and tiles that can only be decoded as a
 //! whole. `image` calls [`locate`] to find out which bytes a tile needs, and [`read`] once they are there.
 
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::ops::Range;
 
 use bzip2::bufread::BzDecoder;
 use flate2::bufread::GzDecoder;
+use flate2::{Crc, Decompress, FlushDecompress, Status};
 
 use crate::disk::Bytes;
 use crate::kernels::{Work, with_wide_vectors};
 use crate::layout::{Coding, Layout, Tile};
 use crate::numbers::{Kind, Request, Type};
 use crate::plan::Segment;
-use crate::{Result, file_error, plio};
+use crate::{Result, bunzip2, file_error, plio};
 
 /// So many numbers of GZIP_2 are put together at once.
 const SHUFFLED_AT_ONCE: usize = 256;
@@ -22,11 +23,13 @@ const SHUFFLED_AT_ONCE: usize = 256;
 pub struct Room {
     unpacked: Vec<u8>,
     sorted: Vec<u8>,
+    block: Vec<u32>,
+    inflate: Option<Decompress>,
 }
 
 impl Room {
     pub fn size(&self) -> usize {
-        self.unpacked.capacity() + self.sorted.capacity()
+        self.unpacked.capacity() + self.sorted.capacity() + 4 * self.block.capacity()
     }
 }
 
@@ -74,14 +77,16 @@ pub fn read(
         Coding::Gzip { .. } | Coding::Bzip2(_) => {
             let (packed, data) = (bytes.get(place.range()), &mut room.unpacked);
             let most = pixels * size_of::<f64>();
-            match place.coding {
-                Coding::Bzip2(kind) => {
-                    let stream = with_small_blocks(packed, pixels * kind.size()).ok_or_else(damaged)?;
-                    unpack(BzDecoder::new(stream), packed.len(), most, data)
-                }
-                _ => unpack(GzDecoder::new(packed), packed.len(), most, data),
-            }
-            .ok_or_else(damaged)?;
+            data.clear();
+            // Usual streams have a way that costs little for a small tile. What is unusual there goes another one.
+            let done = if matches!(place.coding, Coding::Gzip { .. }) {
+                let inflate = room.inflate.get_or_insert_with(|| Decompress::new(false));
+                gunzip(inflate, packed, most, data).or_else(|| unpack(GzDecoder::new(packed), most, data))
+            } else {
+                bunzip2::decode(packed, most, &mut room.block, data)
+                    .or_else(|| unpack(BzDecoder::new(packed), most, data))
+            };
+            done.ok_or_else(damaged)?;
             // The header does not say how long the numbers of GZIP are. Old files have 32-bit integers for BITPIX = 16.
             let kind = match (place.coding, data.len() / pixels) {
                 _ if data.len() % pixels != 0 => None,
@@ -152,24 +157,33 @@ pub fn read(
     Ok(())
 }
 
-/// Read all that comes out of `packed` bytes. None means that they are damaged or hold more than `most` bytes.
-fn unpack(reader: impl Read, packed: usize, most: usize, data: &mut Vec<u8>) -> Option<()> {
-    data.clear();
+/// Unpack a stream of gzip whose header has no names or other extras. A new decoder needs a microsecond before it begins,
+/// and `inflate` has done that before. None means that `packed` is something else, or holds more than `most` bytes.
+fn gunzip(inflate: &mut Decompress, packed: &[u8], most: usize, data: &mut Vec<u8>) -> Option<()> {
+    let body = packed.strip_prefix(&[0x1f, 0x8b, 8, 0])?.get(6..)?;
+    inflate.reset(false);
     // Usually this is enough room, and it keeps small files from asking for much memory.
-    data.reserve(most.min(16 * packed) + 1);
-    reader.take(most as u64 + 1).read_to_end(data).ok()?;
-    (data.len() <= most).then_some(())
+    data.reserve(most.min(16 * packed.len()) + 1);
+    let mut rest = body;
+    while inflate.decompress_vec(rest, data, FlushDecompress::None).ok()? != Status::StreamEnd {
+        if data.len() < data.capacity() || data.len() > most {
+            return None;
+        }
+        data.reserve(data.len());
+        rest = &body[inflate.total_in() as usize..];
+    }
+    let end = body[inflate.total_in() as usize..].first_chunk::<8>()?;
+    let mut sum = Crc::new();
+    sum.update(data);
+    let is_right = *end == (u64::from(sum.amount()) << 32 | u64::from(sum.sum())).to_le_bytes();
+    (is_right && data.len() <= most).then_some(())
 }
 
-/// A stream of bzip2 whose header asks for no more room than these `size` bytes need. CFITSIO always asks for 3.6 MB, and
-/// setting them to zero takes longer than to decode a tile.
-fn with_small_blocks(packed: &[u8], size: usize) -> Option<impl BufRead> {
-    static HEADERS: &[u8] = b"BZh1BZh2BZh3BZh4BZh5BZh6BZh7BZh8BZh9";
-    let (header, rest) = packed.split_at_checked(4)?;
-    // Before the bytes of a block are sorted, runs of four equal ones become five.
-    let needed = (size + size / 4).div_ceil(100_000).clamp(1, 9);
-    let declared = HEADERS.chunks(4).position(|known| known == header)? + 1;
-    Some(HEADERS[4 * (needed.min(declared) - 1)..][..4].chain(rest))
+/// Read a stream of any kind. None means that it is damaged or holds more than `most` bytes.
+fn unpack(reader: impl Read, most: usize, data: &mut Vec<u8>) -> Option<()> {
+    data.clear();
+    reader.take(most as u64 + 1).read_to_end(data).ok()?;
+    (data.len() <= most).then_some(())
 }
 
 /// Collect the bytes of `n` numbers of GZIP_2 from `first` on. All first bytes come first in `data`, then all second
