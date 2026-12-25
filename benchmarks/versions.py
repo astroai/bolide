@@ -4,8 +4,8 @@
 
 Each interpreter belongs to an environment that has one version. FOLDER keeps the files that the measurements need, and
 the times of each version, `old.json` and `new.json`. Every group of measurements is a process of its own, and the
-versions take turns. A run adds its times to those that are there already. At the end there is a table with the best
-time of each version, and without interpreters there is only the table.
+versions take turns. A run adds its times to those that are there already, so run it several times. At the end there is
+a table with the best time of each version, and without interpreters there is only the table.
 
 The images are those of the corpus that are here. What comes from a cold disk was dropped from the page cache before.
 Everything runs on one thread, unless it says something else, because a busy machine makes several threads wait for each
@@ -23,7 +23,7 @@ import time
 from functools import partial
 from pathlib import Path
 
-LOCK, ROUNDS = "/tmp/bolide-timing.lock", 2
+LOCK = "/tmp/bolide-timing.lock"
 SIDE, MANY = 64, 1000
 # Files of the corpus that differ in their codec, the type of their numbers, or their tiles.
 SURVEYS = ["LS10", "DES", "CFHT", "PS1", "ZTF", "LCO", "LS10-maskbits", "HMI"]
@@ -331,13 +331,12 @@ def measure(group, folder):
 
 def compare(folder, pythons, groups):
     folder.mkdir(parents=True, exist_ok=True)
-    for _ in range(ROUNDS):
-        for group in groups:
-            for label, python in pythons.items():
-                command = [python, __file__, folder, "--measure", group]
-                done = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
-                add(folder / f"{label}.json", json.loads(done.stdout.splitlines()[-1]))
-                print(group, label, "is done", file=sys.stderr)
+    for group in groups:
+        for label, python in pythons.items():
+            command = [python, __file__, folder, "--measure", group]
+            done = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
+            add(folder / f"{label}.json", json.loads(done.stdout.splitlines()[-1]))
+            print(group, label, "is done", file=sys.stderr)
 
 
 def add(path, times):
