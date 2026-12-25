@@ -28,7 +28,10 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=1, gap=655
 
 
 class Image:
-    """A tile-compressed image. Any number of threads can use it at the same time."""
+    """A tile-compressed image. Any number of threads can use it at the same time.
+
+    Its files stay open as long as the image exists.
+    """
 
     def __init__(self, path, hdu, index, cell_px, keep, readers, gap):
         if hdu is not None and hdu < 0:
@@ -90,7 +93,7 @@ class Image:
         self._lib.rl_build_index(self._handle, threads)
 
     def save_index(self, path):
-        """Complete the index and write it to a file. With `open(..., index=path)`, no tile has to be decoded as a whole.
+        """Complete the index and write it to a file. With `open(..., index=path)`, no tile is ever decoded as a whole.
 
         Unless `cell_px` was given to `open`, the file has larger cells where that is needed to keep it below a tenth
         of the image.

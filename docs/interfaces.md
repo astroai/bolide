@@ -86,10 +86,10 @@ ledger, so a verdict can be repeated but not foreseen.
 A label says in words what is special about a problem. For a real file it starts with its name and HDU, as in
 `PS1 HDU 1: ...`, because the gate times engines on copies of these files.
 
-`open` reads the header and the table, and nothing else. Without a saved index, a tile is decoded from its start until its
-second visit, and from then on the index has its states. Requests read the ranges that they need, `readers` of them at the
-same time, and ranges closer than `gap` bytes as one. When all these reads together would have cost as much as reading
-the whole image, it is read once and stays in memory, unless `keep` is false. [index-format.md](index-format.md) has the
-details and the times.
+`open` reads the header and the table, and nothing else. Without a saved index, a tile is decoded from its start until
+its second visit, and from then on the index has its states. Requests read the ranges that they need, `readers` of them
+at the same time, and ranges closer than `gap` bytes as one. When all these reads together would have cost as much as
+reading the whole image, it is read once and stays in memory, unless `keep` is false. [index-format.md](index-format.md)
+has the details and the times.
 
 The command line ends with 0 for yes, 1 for no, and 2 when there is no answer.

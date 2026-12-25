@@ -1,9 +1,9 @@
 //! The cell index: decoder states inside the tiles, so that decoding can start near the pixels that are wanted.
 //!
 //! Every tile has a state at the start of each cell, and one more after its last pixel. A cell was decoded correctly
-//! when its decoder ends in the state that comes next. The index fills itself: a tile gets its states from a saved index
-//! when it is first touched, or without one when it is decoded for the second time. `docs/index-format.md` describes the
-//! file.
+//! when its decoder ends in the state that comes next. The index fills itself: a tile gets its states from a saved
+//! index when it is first touched, or without one when it is decoded for the second time. `docs/index-format.md`
+//! describes the file.
 
 use std::fs;
 use std::ops::Range;

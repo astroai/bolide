@@ -173,9 +173,10 @@ impl Bytes {
 
 /// The compressed tiles of an image.
 ///
-/// Nobody knows how many requests will follow, so their bytes are rented until they are bought: every request reads what
-/// it needs, until these reads would have cost as much as reading all tiles. Then all tiles are read and kept. However
-/// many requests come, this costs less than twice as much as the better one of always renting and buying at once.
+/// Nobody knows how many requests will follow, so their bytes are rented until they are bought: every request reads
+/// what it needs, until these reads would have cost as much as reading all tiles. Then all tiles are read and kept.
+/// However many requests come, this costs less than twice as much as the better one of always renting and buying at
+/// once.
 pub struct Store {
     disk: Disk,
     /// From the first tile to the last.
