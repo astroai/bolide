@@ -6,14 +6,16 @@ mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
-use common::{Example, Random, same};
+use common::{Example, Random, filled, same};
 use bolide::Result;
-use bolide::disk::Reading;
+use bolide::disk::{Disk, Keep, Reading};
 use bolide::image::{Image, Options};
+use bolide::numbers::Type;
 
 /// Counts the bytes in use, and the highest number so far.
 struct Counting;
@@ -46,52 +48,74 @@ impl Drop for Case {
     }
 }
 
-/// Read a few cutouts in any way that there is.
+/// Read a few boxes in any way that there is.
 fn read(random: &mut Random, path: &Path) -> Result<Image> {
+    let hdu = random.pick(&[None, None, Some(1), Some(1), Some(0)]);
     let options = Options {
-        hdu: random.pick(&[None, None, Some(1), Some(1), Some(0)]),
+        hdu,
+        header: hdu.map(|hdu| hdu as u64 * 2880).filter(|_| random.below(2) == 0),
         index: None,
         cell_px: random.pick(&[None, None, Some(32), Some(128), Some(1 << 20), Some(48)]),
-        keep: random.pick(&[true, false]),
+        keep: random.pick(&[Keep::Nothing, Keep::Mapped, Keep::Copied]),
         reading: Reading {
             readers: random.pick(&[None, None, Some(1), Some(3)]),
             gap: random.pick(&[None, Some(0), Some(100), Some(u64::MAX)]),
         },
     };
-    let image = Image::open(path, &options)?;
-    let grid = image.layout().grid;
-    let (height, width) = (
-        1 + random.below(grid.height.min(70)),
-        1 + random.below(grid.width.min(70)),
-    );
-    let corner = |_| {
-        [
-            random.below(grid.height - height + 1) as i64,
-            random.below(grid.width - width + 1) as i64,
-        ]
+    let image = if random.below(4) > 0 {
+        Image::open(path, &options)?
+    } else {
+        let file = fs::read(path).unwrap();
+        Image::from(Disk::from_memory(Arc::new(file)), &options)?
     };
-    let corners: Vec<[i64; 2]> = (0..5).map(corner).collect();
-    let mut out = vec![0.0; corners.len() * height * width];
+    let layout = image.layout();
+    let mut most = 5000;
+    let mut side = |&side: &usize| {
+        let side = random.below(side.min(most).min(70) + 1);
+        most /= side.max(1);
+        side
+    };
+    let shape: Vec<usize> = layout.grid.shape.iter().map(&mut side).collect();
+    let mut start = |i: usize| random.below(layout.grid.shape[i % shape.len()] - shape[i % shape.len()] + 1) as i64;
+    let starts: Vec<i64> = (0..5 * shape.len()).map(&mut start).collect();
     if random.below(2) == 0 {
-        image.explain(&corners, height, width)?;
+        image.explain(&starts, &shape)?;
     }
-    image.cutouts(&corners, height, width, random.pick(&[1, 1, 1, 3]), &mut out)?;
+    let is_raw = random.below(3) == 0;
+    let to = if is_raw {
+        layout.kind.into()
+    } else {
+        random.pick(&[Type::F32, Type::F64, layout.values])
+    };
+    let n = 5 * shape.iter().product::<usize>() * to.size();
+    let mut out = vec![0; n + 8];
+    let first = out.as_ptr().align_offset(8);
+    image.read(
+        to,
+        is_raw,
+        &starts,
+        &shape,
+        random.pick(&[1, 1, 1, 3]),
+        &mut out[first..][..n],
+    )?;
     Ok(image)
 }
 
 fn read_all(path: &Path, index: Option<&Path>) -> Result<Vec<f32>> {
     let options = Options {
         hdu: None,
+        header: None,
         index,
         cell_px: None,
-        keep: true,
+        keep: Keep::Copied,
         reading: Reading::default(),
     };
     let image = Image::open(path, &options)?;
-    let grid = image.layout().grid;
-    let mut out = vec![0.0; grid.height * grid.width];
-    image.cutouts(&[[0, 0]], grid.height, grid.width, 1, &mut out)?;
-    Ok(out)
+    let shape = &image.layout().grid.shape;
+    let starts = vec![0; shape.len()];
+    let n = shape.iter().product();
+    let values = filled(n, |out| image.read(Type::F32, false, &starts, shape, 1, out));
+    Ok(values?.into_iter().map(f32::from_ne_bytes).collect::<Vec<f32>>())
 }
 
 fn damage(random: &mut Random, file: &mut Vec<u8>) {
@@ -188,9 +212,10 @@ fn damaged_index(random: &mut Random, path: &Path, index: &Path, tiles: usize) {
         bytes[at] ^= bit
     }
     fs::write(index, &bytes).unwrap();
-    // Only the entries of tiles that hold floats are not looked at.
-    if let Ok(values) = read_all(path, Some(index)) {
-        assert!(same(&values, &read_all(path, None).unwrap()));
+    // Only the entries of tiles that hold floats are not looked at. An index leads to its image, so the headers before
+    // it can be damaged.
+    if let (Ok(values), Ok(expected)) = (read_all(path, Some(index)), read_all(path, None)) {
+        assert!(same(&values, &expected));
     }
     // With new checksums, the damage reaches the code behind them.
     if bytes.len() < 64 {

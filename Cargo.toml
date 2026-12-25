@@ -10,8 +10,15 @@ include = ["src", "include", "engines", "build.rs", "LICENSE", "README.md"]
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# The encoders with an interface for C, which only tests/test_encode.py uses.
+[[example]]
+name = "encoders"
+path = "tests/encode/encoders.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6.1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 memmap2 = "0.9.12"
 
 [build-dependencies]

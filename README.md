@@ -2,7 +2,7 @@
 
 bolide reads cutouts from large FITS images. It works out which bytes of a compressed image hold the pixels that you
 want, reads only those, and decodes only the part of each tile that is needed. Files stay as the archive wrote them. The
-pixels come as NumPy arrays of float32, and equal those of CFITSIO bit for bit.
+pixels come as NumPy arrays of float32, or of the type that the image has, and equal those of CFITSIO bit for bit.
 
 It is made for programs that read many small pieces: cutouts at the positions of a catalogue, or training data for a
 neural network. It needs NumPy and nothing else.
@@ -22,7 +22,7 @@ macOS yet.
 import numpy as np
 import bolide
 
-image = bolide.open("stk-r.fits")  # the first image with two axes, or for example hdu=1, counted from 0
+image = bolide.open("stk-r.fits")  # the first HDU that holds pixels, or for example hdu=1, counted from 0
 image.shape  # (height, width)
 
 corners = [(3000, 2000), (10, 4500)]  # the lowest pixel (y, x) of each cutout, counted from 0
@@ -42,6 +42,18 @@ wcs = WCS(fits.getheader("stk-r.fits", image.hdu))
 rows, columns = wcs.world_to_array_index(SkyCoord([150.1, 150.2], [2.2, 2.3], unit="deg"))
 corners = np.stack([rows, columns], axis=1) - 32
 inside = ((corners >= 0) & (corners <= np.array(image.shape) - 64)).all(axis=1)
+```
+
+**Whole images, cubes and other types.** `image.read()` returns everything, in the type that can hold all values, and
+`image.read(start, shape)` a box, with a number for every axis. `cutouts` returns all planes of a cube, and also takes a
+`dtype`:
+
+```python
+cube = bolide.open("cube.fits")
+cube.shape, cube.dtype  # for example (5, 4000, 4000) and uint16
+cube.read()  # uint16 [5, 4000, 4000]
+cube.read((2, 3000, 2000), (1, 64, 64))  # uint16 [1, 64, 64]
+cube.cutouts(corners, 64, 64, dtype=cube.dtype)  # uint16 [2, 5, 64, 64]
 ```
 
 **Ask for many cutouts in one call.** Each one then takes about half the time.
@@ -114,13 +126,12 @@ to two without compression, for 10 and for 1,000 cutouts. There bolide was 5.6 t
 
 ## When to use something else
 
-- **To write files, or to read tables, cubes and headers:** astropy, or fitsio, which wraps CFITSIO.
+- **To write files, or to read tables and headers:** astropy, or fitsio, which wraps CFITSIO.
 - **For tables as tensors, or data on a GPU:** torchfits.
-- **For exact integers above 16,777,216, or float64:** any other reader, because bolide returns float32.
 
-bolide reads images with two axes, plain or compressed as tiles with RICE_1, GZIP_1, GZIP_2, HCOMPRESS_1 or PLIO_1.
-More axes are no problem when their length is 1, as in images from radio telescopes. A file that gzip has packed as a
-whole (`.fits.gz`) has to be unpacked first, and a URL has to be downloaded.
+bolide reads images with up to 9 axes, and compressed ones with up to 6, from tiles that are packed with RICE_1,
+GZIP_1, GZIP_2, BZIP2_1, HCOMPRESS_1 or PLIO_1, or not at all (NOCOMPRESS). A file that gzip has packed as a whole
+(`.fits.gz`) has to be unpacked first, and `open` takes the bytes. A URL has to be downloaded.
 
 ## How it stays correct
 

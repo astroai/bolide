@@ -4,18 +4,24 @@
 //! checked, and no panic crosses this border.
 
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, OsStr, c_char};
+use std::ffi::{CStr, CString, OsStr, c_char, c_void};
 use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
 use std::{ptr, slice};
 
-use crate::disk::Reading;
+use crate::blocks::{self, Gzip};
+use crate::disk::{Disk, Keep, Reading};
+use crate::encode::rice::Writer;
 use crate::image::{Cost, Image, Options};
 use crate::kernels::{HcompressBoxes, Kernels, RiceCells, ToFloat32};
+use crate::layout::MOST_AXES;
+use crate::numbers::Type;
 use crate::rice::State;
-use crate::{Error, Result};
+use crate::{Error, Result, file_error};
 
 const OK: i32 = 0;
 const ARGUMENT: i32 = 1;
@@ -26,18 +32,33 @@ thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
 }
 
-/// `rl_layout`
+/// `rl_options`
 #[repr(C)]
-pub struct RawLayout {
+pub struct RawOptions {
     hdu: i64,
-    height: i64,
-    width: i64,
-    tile_height: i64,
-    tile_width: i64,
-    tiles: i64,
+    header: i64,
+    index: *const c_char,
     cell_px: i64,
+    keep: i32,
+    readers: i32,
+    gap: i64,
+}
+
+/// `rl_about`
+#[repr(C)]
+pub struct About {
+    hdu: i64,
+    bitpix: i32,
+    stored: Type,
+    values: Type,
+    is_compressed: i32,
     bytepix: i32,
     block: i32,
+    cell_px: i64,
+    tiles: i64,
+    axes: i64,
+    shape: [i64; MOST_AXES],
+    tile: [i64; MOST_AXES],
 }
 
 /// `rl_tile`
@@ -75,15 +96,32 @@ unsafe fn path<'a>(text: *const c_char) -> Option<&'a Path> {
     (!text.is_null()).then(|| Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(text) }.to_bytes())))
 }
 
+/// The boxes of a request: where they start, and their shape.
+///
 /// # Safety
-/// `corners` points to `n` pairs that live as long as the result.
-unsafe fn pairs<'a>(corners: *const [i64; 2], n: i64) -> Result<&'a [[i64; 2]]> {
-    match size("n", n)? {
-        0 => Ok(&[]),
-        _ if corners.is_null() => Err(Error::Argument("the corners are missing".to_string())),
-        // SAFETY: the caller says so.
-        n => Ok(unsafe { slice::from_raw_parts(corners, n) }),
+/// `starts` points to `n` times as many numbers as the image has axes, and `shape` to one for each axis.
+unsafe fn boxes<'a>(image: &Image, starts: *const i64, n: i64, shape: *const i64) -> Result<(&'a [i64], Vec<usize>)> {
+    let axes = image.layout().grid.shape.len();
+    if shape.is_null() || (starts.is_null() && n != 0) {
+        return Err(Error::Argument("the boxes are missing".to_string()));
     }
+    // SAFETY: the caller says so.
+    let shape = unsafe { slice::from_raw_parts(shape, axes) };
+    let shape = shape
+        .iter()
+        .map(|&side| size("the side of a box", side))
+        .collect::<Result<_>>()?;
+    let count = size("n", n)?
+        .checked_mul(axes)
+        .filter(|&count| count <= isize::MAX as usize / size_of::<i64>());
+    let count = count.ok_or_else(|| Error::Argument(format!("no memory could hold {n} boxes")))?;
+    // SAFETY: the caller says so, and no array is larger than this.
+    let starts = if count == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(starts, count) }
+    };
+    Ok((starts, shape))
 }
 
 #[unsafe(no_mangle)]
@@ -91,44 +129,124 @@ pub extern "C" fn rl_error() -> *const c_char {
     ERROR.with_borrow(|text| text.as_ptr())
 }
 
+/// Open an image from what `disk` returns, and write where it is.
+///
+/// # Safety
+/// `index` is null or a C string, and `disk` is called once.
+unsafe fn open(
+    options: Option<&RawOptions>,
+    image: &mut MaybeUninit<*mut Image>,
+    open: impl FnOnce(&Options) -> Result<Image>,
+) -> i32 {
+    image.write(ptr::null_mut());
+    run(|| {
+        let default = RawOptions {
+            hdu: -1,
+            header: -1,
+            index: ptr::null(),
+            cell_px: 0,
+            keep: 1,
+            readers: 0,
+            gap: -1,
+        };
+        let options = options.unwrap_or(&default);
+        // -1 stands for nothing, and so does 0 where a number has to be positive.
+        let or_none = |name, number, none| {
+            if number == none {
+                Ok(None)
+            } else {
+                size(name, number).map(Some)
+            }
+        };
+        let options = Options {
+            hdu: or_none("hdu", options.hdu, -1)?,
+            header: or_none("header", options.header, -1)?.map(|start| start as u64),
+            // SAFETY: the caller says so.
+            index: unsafe { path(options.index) },
+            cell_px: or_none("cell_px", options.cell_px, 0)?,
+            keep: match options.keep {
+                0 => Keep::Nothing,
+                2 => Keep::Mapped,
+                _ => Keep::Copied,
+            },
+            reading: Reading {
+                readers: or_none("readers", options.readers.into(), 0)?,
+                gap: or_none("gap", options.gap, -1)?.map(|gap| gap as u64),
+            },
+        };
+        image.write(Box::into_raw(Box::new(open(&options)?)));
+        Ok(())
+    })
+}
+
 /// # Safety
 /// `file` and `index` are null or C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rl_open(
     file: *const c_char,
-    hdu: i64,
-    index: *const c_char,
-    cell_px: i64,
-    keep: i32,
-    readers: i32,
-    gap: i64,
+    options: Option<&RawOptions>,
     image: &mut MaybeUninit<*mut Image>,
 ) -> i32 {
-    image.write(ptr::null_mut());
-    run(|| {
-        // SAFETY: the caller says so.
-        let (file, index) = unsafe { (path(file), path(index)) };
-        let file = file.ok_or_else(|| Error::Argument("the path is missing".to_string()))?;
-        let hdu = if hdu == -1 { None } else { Some(size("hdu", hdu)?) };
-        let (cell_px, readers) = (size("cell_px", cell_px)?, size("readers", readers.into())?);
-        let reading = Reading {
-            readers: if readers == 0 { None } else { Some(readers) },
-            gap: if gap == -1 {
-                None
-            } else {
-                Some(size("gap", gap)? as u64)
-            },
-        };
-        let options = Options {
-            hdu,
-            index,
-            cell_px: if cell_px == 0 { None } else { Some(cell_px) },
-            keep: keep != 0,
-            reading,
-        };
-        image.write(Box::into_raw(Box::new(Image::open(file, &options)?)));
-        Ok(())
-    })
+    // SAFETY: the caller says so.
+    unsafe {
+        open(options, image, |options| {
+            let file = path(file).ok_or_else(|| Error::Argument("the path is missing".to_string()))?;
+            Image::open(file, options)
+        })
+    }
+}
+
+/// # Safety
+/// `file` is an open descriptor, and `index` is null or a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rl_open_file(
+    file: RawFd,
+    options: Option<&RawOptions>,
+    image: &mut MaybeUninit<*mut Image>,
+) -> i32 {
+    // SAFETY: the caller says so.
+    unsafe {
+        open(options, image, |options| {
+            if file < 0 {
+                return Err(Error::Argument(format!("{file} is no descriptor")));
+            }
+            let own = BorrowedFd::borrow_raw(file).try_clone_to_owned();
+            let own = own.map_err(|error| file_error!("the descriptor {file}: {error}"))?;
+            Image::from(Disk::from_file(own.into(), options.reading)?, options)
+        })
+    }
+}
+
+/// Bytes of the caller.
+struct Foreign(&'static [u8]);
+
+impl AsRef<[u8]> for Foreign {
+    fn as_ref(&self) -> &[u8] {
+        self.0
+    }
+}
+
+/// # Safety
+/// `bytes` points to `n` of them, which nobody changes or frees before the image is closed, and `index` is null or a C
+/// string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rl_open_memory(
+    bytes: *const u8,
+    n: i64,
+    options: Option<&RawOptions>,
+    image: &mut MaybeUninit<*mut Image>,
+) -> i32 {
+    // SAFETY: the caller says so.
+    unsafe {
+        open(options, image, |options| {
+            let n = size("the size of the file", n)?;
+            if bytes.is_null() {
+                return Err(Error::Argument("the bytes are missing".to_string()));
+            }
+            let bytes = Arc::new(Foreign(slice::from_raw_parts(bytes, n)));
+            Image::from(Disk::from_memory(bytes), options)
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -137,6 +255,16 @@ pub extern "C" fn rl_close(image: Option<Box<Image>>) {
         drop(image);
         Ok(())
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rl_descriptor(image: &Image) -> RawFd {
+    image.file().map_or(-1, AsRawFd::as_raw_fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rl_memory(image: &Image) -> i64 {
+    image.memory() as i64
 }
 
 #[unsafe(no_mangle)]
@@ -154,47 +282,57 @@ pub unsafe extern "C" fn rl_save_index(image: &Image, file: *const c_char) -> i3
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rl_describe(image: &Image, layout: &mut MaybeUninit<RawLayout>) {
-    let (from, index) = (image.layout(), image.index());
-    layout.write(RawLayout {
-        hdu: from.hdu as i64,
-        height: from.grid.height as i64,
-        width: from.grid.width as i64,
-        tile_height: from.grid.tile_height as i64,
-        tile_width: from.grid.tile_width as i64,
-        tiles: from.tiles.len() as i64,
-        cell_px: index.cell_px as i64,
-        bytepix: from.rice.bytepix,
-        block: from.rice.block,
+pub extern "C" fn rl_describe(image: &Image, about: &mut MaybeUninit<About>) {
+    let layout = image.layout();
+    let sides = |sides: &[usize]| {
+        let mut all = [0; MOST_AXES];
+        all.iter_mut().zip(sides).for_each(|(to, &side)| *to = side as i64);
+        all
+    };
+    let bits = 8 * layout.kind.size() as i32;
+    about.write(About {
+        hdu: layout.hdu as i64,
+        bitpix: if layout.kind.is_float() { -bits } else { bits },
+        stored: layout.kind.into(),
+        values: layout.values,
+        is_compressed: layout.is_compressed.into(),
+        bytepix: layout.rice.bytepix,
+        block: layout.rice.block,
+        cell_px: image.index().cell_px as i64,
+        tiles: layout.tiles.len() as i64,
+        axes: layout.grid.shape.len() as i64,
+        shape: sides(&layout.grid.shape),
+        tile: sides(&layout.grid.tile),
     });
 }
 
 /// # Safety
-/// `corners` points to `n` pairs, and `out` to room for `n * height * width` pixels that nobody else uses.
+/// `starts` and `shape` are as for `boxes`, and `out` points to room for all pixels that nobody else uses.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rl_cutouts(
+pub unsafe extern "C" fn rl_read(
     image: &Image,
-    corners: *const [i64; 2],
+    to: i32,
+    is_raw: i32,
+    starts: *const i64,
     n: i64,
-    height: i64,
-    width: i64,
+    shape: *const i64,
     threads: i32,
-    out: *mut f32,
+    out: *mut c_void,
 ) -> i32 {
     run(|| {
-        let (height, width) = (size("height", height)?, size("width", width)?);
+        let to = Type::ALL.into_iter().find(|&known| known as i32 == to);
+        let to = to.ok_or_else(|| Error::Argument("there is no such type".to_string()))?;
         let threads = size("threads", threads.into())?;
         // SAFETY: the caller says so.
-        let corners = unsafe { pairs(corners, n) }?;
-        let pixels = height
-            .checked_mul(width)
-            .and_then(|pixels| pixels.checked_mul(corners.len()));
-        let bytes = pixels.and_then(|pixels| pixels.checked_mul(size_of::<f32>()));
-        let out: &mut [f32] = match (pixels, bytes) {
-            (Some(0), _) => &mut [],
-            (Some(pixels), Some(bytes)) if bytes <= isize::MAX as usize && !out.is_null() => {
+        let (starts, shape) = unsafe { boxes(image, starts, n, shape) }?;
+        let bytes = shape
+            .iter()
+            .try_fold(n as usize * to.size(), |size, &side| size.checked_mul(side));
+        let out: &mut [u8] = match bytes {
+            Some(0) => &mut [],
+            Some(bytes) if bytes <= isize::MAX as usize && !out.is_null() => {
                 // SAFETY: the caller says so, and no array is larger than this.
-                unsafe { slice::from_raw_parts_mut(out, pixels) }
+                unsafe { slice::from_raw_parts_mut(out.cast(), bytes) }
             }
             _ => {
                 return Err(Error::Argument(
@@ -202,25 +340,24 @@ pub unsafe extern "C" fn rl_cutouts(
                 ));
             }
         };
-        image.cutouts(corners, height, width, threads, out)
+        image.read(to, is_raw != 0, starts, &shape, threads, out)
     })
 }
 
 /// # Safety
-/// `corners` points to `n` pairs.
+/// `starts` and `shape` are as for `boxes`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rl_explain(
     image: &Image,
-    corners: *const [i64; 2],
+    starts: *const i64,
     n: i64,
-    height: i64,
-    width: i64,
+    shape: *const i64,
     cost: &mut MaybeUninit<Cost>,
 ) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
-        let corners = unsafe { pairs(corners, n) }?;
-        cost.write(image.explain(corners, size("height", height)?, size("width", width)?)?);
+        let (starts, shape) = unsafe { boxes(image, starts, n, shape) }?;
+        cost.write(image.explain(starts, &shape)?);
         Ok(())
     })
 }
@@ -292,6 +429,107 @@ pub unsafe extern "C" fn rl_read_tile(image: &Image, tile: i64, stream: *mut u8)
         let bytes = image.stream(tile_number(image, tile)?)?;
         // SAFETY: the caller says so.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), stream, bytes.len()) };
+        Ok(())
+    })
+}
+
+/// Memory of the caller. There may be nothing at a null pointer.
+///
+/// # Safety
+/// `bytes` points to `n` of them, which nobody changes as long as the result is in use.
+unsafe fn block<'a>(bytes: *const u8, n: i64) -> Result<&'a [u8]> {
+    match size("the number of bytes", n)? {
+        0 => Ok(&[]),
+        _ if bytes.is_null() => Err(Error::Argument("the bytes are missing".to_string())),
+        // SAFETY: the caller says so.
+        n => Ok(unsafe { slice::from_raw_parts(bytes, n) }),
+    }
+}
+
+/// Memory of the caller to write to.
+///
+/// # Safety
+/// `out` points to room for `n` bytes, which nobody else uses as long as the result is in use.
+unsafe fn room<'a>(out: *mut u8, n: i64) -> Result<&'a mut [u8]> {
+    match size("the room", n)? {
+        0 => Ok(&mut []),
+        _ if out.is_null() => Err(Error::Argument("the output is missing".to_string())),
+        // SAFETY: the caller says so.
+        n => Ok(unsafe { slice::from_raw_parts_mut(out, n) }),
+    }
+}
+
+fn too_small() -> Error {
+    Error::Argument("the room is too small for the packed bytes".to_string())
+}
+
+/// The bytes of a number of RICE_1, when `n` of them are whole numbers.
+fn rice_size(bytepix: i32, n: i64) -> Result<usize> {
+    match bytepix {
+        1 | 2 | 4 if n % i64::from(bytepix) == 0 => Ok(bytepix as usize),
+        _ => Err(Error::Argument(format!(
+            "RICE_1 has no {n} bytes with numbers of {bytepix}"
+        ))),
+    }
+}
+
+/// # Safety
+/// `packed` and `out` point to so many bytes, which do not overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rl_gunzip(packed: *const u8, n: i64, out: *mut u8, n_out: i64) -> i32 {
+    // SAFETY: the caller says so.
+    run(|| unsafe { blocks::gunzip(block(packed, n)?, room(out, n_out)?) })
+}
+
+/// # Safety
+/// `bytes` points to `n` of them, and `packed` to `n_room` other ones.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rl_gzip(bytes: *const u8, n: i64, packed: *mut u8, n_room: i64, n_packed: &mut i64) -> i32 {
+    thread_local! {
+        static GZIP: RefCell<Gzip> = RefCell::default();
+    }
+    run(|| {
+        // SAFETY: the caller says so.
+        let (bytes, packed) = unsafe { (block(bytes, n)?, room(packed, n_room)?) };
+        let size = GZIP.with_borrow_mut(|gzip| gzip.pack(bytes, packed));
+        *n_packed = size.ok_or_else(too_small)? as i64;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `stream` and `out` point to so many bytes, which do not overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rl_rice_decode(stream: *const u8, n: i64, bytepix: i32, out: *mut u8, n_out: i64) -> i32 {
+    run(|| {
+        let size = rice_size(bytepix, n_out)?;
+        // SAFETY: the caller says so.
+        unsafe { blocks::rice_decode(block(stream, n)?, size, room(out, n_out)?) }
+    })
+}
+
+/// # Safety
+/// `bytes` points to `n` of them, and `stream` to `n_room` other ones.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rl_rice_encode(
+    bytes: *const u8,
+    n: i64,
+    bytepix: i32,
+    stream: *mut u8,
+    n_room: i64,
+    n_stream: &mut i64,
+) -> i32 {
+    run(|| {
+        let size = rice_size(bytepix, n)?;
+        // SAFETY: the caller says so.
+        let (bytes, stream) = unsafe { (block(bytes, n)?, room(stream, n_room)?) };
+        let mut writer = Writer::default();
+        let codes = blocks::rice_encode(bytes, size, &mut writer);
+        stream
+            .get_mut(..codes.len())
+            .ok_or_else(too_small)?
+            .copy_from_slice(codes);
+        *n_stream = codes.len() as i64;
         Ok(())
     })
 }

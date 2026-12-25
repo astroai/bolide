@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Random, encode, same};
+use common::{Random, encode, filled, same};
 use bolide::kernels::{Kernels, Scaling};
 use bolide::rice::{Rice, State, decode};
 
@@ -86,18 +86,16 @@ fn values_follow_the_formula_of_the_contract() {
                 },
             })
             .collect();
-        let mut values = vec![1.0; n];
-        Kernels::default().to_float32(
-            &stored,
-            &Scaling {
-                scale,
-                zero,
-                blank: blank.map(i64::from),
-            },
-            dither,
-            exact_zero,
-            &mut values,
-        );
+        let how = Scaling {
+            scale,
+            zero,
+            blank: blank.map(i64::from),
+        };
+        let values = filled(n, |out| {
+            Kernels::default().to_float32(&stored, &how, dither, exact_zero, out);
+            Ok::<_, ()>(())
+        });
+        let values: Vec<f32> = values.unwrap().into_iter().map(f32::from_ne_bytes).collect();
         assert!(
             same(&values, &expected),
             "seed {seed}: {values:?} instead of {expected:?}"

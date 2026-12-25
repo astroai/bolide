@@ -1,5 +1,6 @@
 """Every codec and images without compression against CFITSIO: random files, what CFITSIO cannot read, and damage."""
 
+import bz2
 import gzip
 import resource
 import subprocess
@@ -25,7 +26,7 @@ UNSIGNED = 1 << 63  # BZERO of unsigned 64-bit integers
 
 def check(path, expected, rng, hdu=None):
     """The whole image, and cutouts of any shape, from memory and from the file, and with a saved index."""
-    (height, width), index = expected.shape, f"{path}.index"
+    (*_, height, width), index = expected.shape, f"{path}.index"
     bolide.open(path, hdu).save_index(index)
     small_reads = {"readers": 2, "gap": int(rng.choice([0, 100]))}
     for image in (
@@ -37,7 +38,7 @@ def check(path, expected, rng, hdu=None):
             h, w = int(rng.integers(1, height + 1)), int(rng.integers(1, width + 1))
             corners = np.stack([rng.integers(0, height - h + 1, 5), rng.integers(0, width - w + 1, 5)], axis=1)
             for (y, x), cutout in zip(corners, image.cutouts(corners, h, w, threads=int(rng.integers(1, 3)))):
-                assert same_bits(cutout, expected[y : y + h, x : x + w]).all(), (y, x, h, w)
+                assert same_bits(cutout, expected[..., y : y + h, x : x + w]).all(), (y, x, h, w)
 
 
 # ---- random files ----------------------------------------------------------------------------------------------------
@@ -189,6 +190,33 @@ def test_numbers_that_only_astropy_writes(codec, dtype, tmp_path):
     check(path, pixels.astype("f4"), rng)
 
 
+@pytest.mark.parametrize("bitpix", [8, 16, 32, -32, -64])
+def test_bzip2_as_cfitsio_writes_it(bitpix, tmp_path):
+    """Other programs read no BZIP2_1. Floats are stored as 32-bit integers."""
+    rng, path = np.random.default_rng(6), tmp_path / "image.fits"
+    dtype = {8: ">u1", 16: ">i2"}.get(bitpix, ">i4")
+    stored = np.vstack([rng.integers(0, 200, (20, 31)), np.full((10, 31), 7)]).astype(dtype)
+    tiles = [bz2.compress(rows.tobytes()) for rows in stored.reshape(10, 3, 31)]
+    cards = {"ZCMPTYPE": "BZIP2_1", "ZBITPIX": bitpix, "ZNAXIS1": 31, "ZNAXIS2": 30, "ZBLANK": 7}
+    expected, scaling = np.where(stored == 7, np.nan, stored), {}
+    if bitpix < 0:
+        scales = np.arange(10) + 0.25
+        scaling = {"ZSCALE": ("D", scales), "ZZERO": ("D", -scales)}
+        expected = expected * scales.repeat(3)[:, None] - scales.repeat(3)[:, None]
+
+    def write(tiles):
+        columns = {"COMPRESSED_DATA": ("PB()", [np.frombuffer(tile, "u1") for tile in tiles])}
+        write_table(path, 3, columns | scaling, cards)
+
+    write(tiles)
+    check(path, expected.astype("f4"), rng)
+    whole = stored[:3].tobytes()
+    for damaged in (whole[:-1], whole + b"0"):  # CFITSIO takes neither
+        write([bz2.compress(damaged), *tiles[1:]])
+        with pytest.raises(OSError, match="tile 0"):
+            bolide.open(path).cutouts([[0, 0]], 1, 1)
+
+
 @pytest.mark.parametrize("dtype", ["i8", "u8"])
 def test_64_bit_integers_without_compression_are_rounded_once(dtype, tmp_path):
     rng, path = np.random.default_rng(3), tmp_path / "image.fits"
@@ -260,37 +288,32 @@ def test_unsigned_integers_in_plio_tiles(tmp_path):
 # ---- finding the image, and reading no more than it takes ------------------------------------------------------------
 
 
-def test_the_first_image_with_two_axes_is_taken(tmp_path):
+def test_the_first_image_with_pixels_is_taken(tmp_path):
     rng, path = np.random.default_rng(6), tmp_path / "image.fits"
     pixels = rng.integers(0, 99, (12, 13)).astype("i2")
-    others = [
-        fits.PrimaryHDU(np.zeros(7, "i2")),
-        fits.ImageHDU(),
-        fits.BinTableHDU.from_columns([fits.Column("A", "J", array=np.arange(5))]),
-        fits.CompImageHDU(np.zeros((4, 5, 6), "i2"), compression_type="GZIP_1"),
-        fits.ImageHDU(np.zeros((2, 3, 4), "f4")),
-    ]
+    table = fits.BinTableHDU.from_columns([fits.Column("A", "J", array=np.arange(5))])
+    others = [fits.PrimaryHDU(), table, fits.ImageHDU(np.zeros((0, 3), "f4"))]
     for image in fits.ImageHDU(pixels), fits.CompImageHDU(pixels, compression_type="GZIP_1"):
         fits.HDUList([*others, image, fits.ImageHDU(np.zeros((3, 3)))]).writeto(path, overwrite=True)
-        assert bolide.open(path).hdu == 5
+        assert bolide.open(path).hdu == 3
         check(path, pixels.astype("f4"), rng)
-        for hdu in range(5):
-            with pytest.raises(OSError, match=f"HDU {hdu} is not an image with two axes"):
-                bolide.open(path, hdu)
+        assert [bolide.open(path, hdu).shape for hdu in (0, 2, 3)] == [(0,), (0, 3), (12, 13)]
+        with pytest.raises(OSError, match="HDU 1 is not an image"):
+            bolide.open(path, 1)
     fits.HDUList(others).writeto(path, overwrite=True)
-    with pytest.raises(OSError, match="without an image with two axes"):
+    with pytest.raises(OSError, match="without an image"):
         bolide.open(path)
 
 
-@pytest.mark.parametrize("codec, extra", [(None, 2), ("RICE_1", 1), ("HCOMPRESS_1", 1)])
-def test_axes_of_length_1_do_not_count(codec, extra, tmp_path):
+@pytest.mark.parametrize("codec, outer", [(None, (1, 1)), (None, (2, 3)), ("RICE_1", (1,)), ("HCOMPRESS_1", (3,))])
+def test_cutouts_of_cubes_have_all_planes(codec, outer, tmp_path):
     """Images from radio telescopes have two more axes, for the polarization and the frequency."""
-    rng, path, ones = np.random.default_rng(7), tmp_path / "image.fits", (1,) * extra
-    pixels = rng.normal(0, 100, (*ones, 60, 70)).astype("f4")
-    fitsio.write(path, pixels, compress=codec, tile_dims=codec and (*ones, 16, 32))
+    rng, path = np.random.default_rng(7), tmp_path / "image.fits"
+    pixels = rng.normal(0, 100, (*outer, 60, 70)).astype("f4")
+    fitsio.write(path, pixels, compress=codec, tile_dims=codec and (*[1] * len(outer), 16, 32))
     expected = fitsio.read(path)
     assert expected.shape == pixels.shape
-    check(path, expected.reshape(60, 70), rng)
+    check(path, expected, rng)
 
 
 def test_only_the_wanted_bytes_of_plain_images_are_read(tmp_path):
@@ -339,6 +362,15 @@ def damage(rng, file):
     return bytes(file)
 
 
+def random_box(rng, sides, most=5000):
+    """A box that fits into an image, with `most` pixels at most."""
+    shape = []
+    for side in sides:
+        shape.append(min(side, 70, most))
+        most //= max(shape[-1], 1)
+    return np.stack([rng.integers(0, n - side + 1, 5) for n, side in zip(sides, shape)], 1), shape
+
+
 def survive(folder, seeds):
     """Read damaged copies of the files in `folder`. This runs in a process that has little memory."""
     _, most = resource.getrlimit(resource.RLIMIT_AS)
@@ -352,9 +384,8 @@ def survive(folder, seeds):
         start = time.perf_counter()
         try:
             image = bolide.open(damaged)
-            height, width = (min(n, 70) for n in image.shape)
-            corners = np.stack([rng.integers(0, n - side + 1, 5) for n, side in zip(image.shape, (height, width))], 1)
-            image.cutouts(corners, height, width)
+            raw = bool(rng.random() < 0.3)
+            image.read(*random_box(rng, image.shape), None if raw else rng.choice([None, "f4", "f8"]), raw)
             read += 1
         except (OSError, ValueError):  # anything else is a mistake of the core, such as a panic
             pass
@@ -376,6 +407,11 @@ def test_damage_is_survived(tmp_path):
                     n += 1
                 except (OSError, ValueError):
                     (tmp_path / f"{n}.fits").unlink(missing_ok=True)
+    for codec in None, *CODECS:
+        for dtype in ("u2", "i4", "f8")[: 1 if codec == "PLIO_1" else None]:
+            pixels = random_pixels(np.random.default_rng(n), codec, dtype, (3, 20, 30))
+            fitsio.write(tmp_path / f"{n}.fits", pixels, compress=codec, tile_dims=codec and (1, 10, 30))
+            n += 1
     done = subprocess.run(
         [sys.executable, __file__, tmp_path, "0", "6000"], capture_output=True, text=True, timeout=300
     )

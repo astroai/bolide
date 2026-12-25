@@ -1,0 +1,326 @@
+"""Images of any type and with any number of axes against torchfits 1.4.1, which reads them with CFITSIO."""
+
+import math
+import os
+import warnings
+
+import numpy as np
+import pytest
+from astropy.io import fits
+
+import bolide
+
+torch, torchfits = pytest.importorskip("torch"), pytest.importorskip("torchfits")
+
+CODECS = "RICE_1", "GZIP_1", "GZIP_2", "BZIP2_1", "HCOMPRESS_1", "PLIO_1"
+TYPES = "u1", "i1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"
+SPECIAL = np.array([0.0, -0.0, 1e-45, -3e-39, 3e38, np.inf, -np.inf, np.nan])
+# What a card can say. Not everything here is a number for CFITSIO, and plain images have other rules than compressed.
+SCALES = "1.0", "1", "0.5", "-1.5", "2.5D-3", "T", "F", "'2.0'", "", "1E10", "0", "1.", "+3"
+ZEROS = "0.0", "32768", "2147483648.0", "9223372036854775808", "-128", "-7.7", "T", "'3'", "", "1.5D2", "32768.000001"
+BLANKS = "0", "300", "-1", "T", "2.0", "'7'", "", "-32768", "4294967296"
+
+
+def equal(ours, theirs):
+    theirs = np.asarray(theirs)
+    return (ours.dtype, ours.shape) == (theirs.dtype, theirs.shape) and ours.tobytes() == theirs.tobytes()
+
+
+def last_header(file):
+    return max(file.rfind(b"XTENSION= "), 0)
+
+
+def put_cards(path, *cards):
+    """Put cards with any text into the last header. They replace the ones with the same names."""
+    file = path.read_bytes()
+    start = last_header(file)
+    size = next(i for i in range(0, len(file), 80) if file[start + i :].startswith(b"END     "))
+    old = [file[i : i + 80].decode() for i in range(start, start + size, 80)]
+    names = {card[:8]: card for card in cards}
+    new = [names.pop(card[:8], card) for card in old]
+    header = "".join(card.ljust(80) for card in [*new, *names.values(), "END"])
+    header = header.ljust(math.ceil(len(header) / 2880) * 2880)
+    path.write_bytes(file[:start] + header.encode() + file[start + (size // 2880 + 1) * 2880 :])
+
+
+# ---- random files ----------------------------------------------------------------------------------------------------
+
+
+def random_pixels(rng, codec, dtype, shape):
+    dtype = np.dtype(dtype)
+    if dtype.kind == "f":
+        pixels = rng.normal(rng.normal(0, 100), 10 ** rng.uniform(-3, 4), shape)
+        if codec is None and rng.random() < 0.3:
+            pixels = rng.choice(SPECIAL, shape)
+        elif codec != "PLIO_1":
+            pixels[rng.random(shape) < rng.choice([0, 0.1])] = np.nan
+        return pixels.astype(dtype)
+    low, high = max(np.iinfo(dtype).min, -(1 << 62)), min(np.iinfo(dtype).max, 1 << 62)
+    if codec == "PLIO_1":  # it knows no negative numbers
+        low, high = 0, min(high, 32767)
+    elif codec == "HCOMPRESS_1":  # it adds up many of them
+        low, high = max(low, -4000), min(high, 4000)
+    pixels = rng.integers(low, high, shape, np.int64, endpoint=True)
+    if rng.random() < 0.5:
+        pixels = np.where(rng.random(shape) < 0.1, pixels, pixels.flat[0])
+    return pixels.astype(dtype)
+
+
+def random_shape(rng, axes, least=1):
+    sides = [int(rng.choice([1, 2, 3, 8, 17])) for _ in range(max(axes - 2, 0))]
+    while math.prod(sides) > 60:
+        sides[int(np.argmax(sides))] //= 2
+    return (*sides, *(int(side) for side in rng.integers(least, rng.choice([least + 5, 70]), min(axes, 2))))
+
+
+def write_random(rng, codec, path):
+    """An image of any type, plain or compressed, with cards that change what its numbers mean."""
+    axes = int(rng.integers(1, {None: 10, "RICE_1": 6, "GZIP_1": 6, "GZIP_2": 6}.get(codec, 4)))
+    dtype = str(rng.choice(TYPES if codec is None else [name for name in TYPES if name[1] != "8" or name[0] == "f"]))
+    shape = random_shape(rng, axes, 4 if codec == "HCOMPRESS_1" else 1)
+    pixels = random_pixels(rng, codec, dtype, shape)
+    if codec is None:
+        images = [fits.PrimaryHDU(), fits.ImageHDU(pixels)][int(rng.integers(2)) :]
+        images[0] = fits.PrimaryHDU(images[0].data)
+        fits.HDUList(images).writeto(path)
+    else:
+        tile = [int(rng.choice([1, side, rng.integers(1, side + 1)])) for side in shape]
+        if codec == "HCOMPRESS_1":
+            tile = [1] * (axes - 2) + [int(rng.integers(4, side + 1)) for side in shape[-2:]]
+        options, method = {"tile_shape": tile}, int(rng.integers(3))
+        if pixels.dtype.kind == "f":
+            options["quantize_level"] = float(rng.choice([4, 0.5] + [0] * codec.startswith("GZIP")))
+            options["dither_seed"] = int(rng.integers(1, 10001))
+            options["quantize_method"] = ("no_dither", "subtractive_dither_1", "subtractive_dither_2")[method]
+        if axes <= 3:
+            torchfits.write(str(path), torch.from_numpy(pixels), compress=codec, **options)
+        else:  # only astropy writes them
+            options["quantize_method"] = (-1, 1, 2)[method]
+            fits.CompImageHDU(pixels, compression_type=codec, **options).writeto(path)
+    # docs/contract.md says where scaled floats and PLIO_1 differ from CFITSIO.
+    is_other = codec and (pixels.dtype.kind == "f" or codec == "PLIO_1" and pixels.dtype.itemsize == 1)
+    if rng.random() < 0.6 and not is_other:
+        cards = [f"BSCALE  = {rng.choice(SCALES):>20}", f"BZERO   = {rng.choice(ZEROS):>20}"]
+        if codec != "PLIO_1":
+            blank = pixels.flat[-1] if pixels.dtype.kind == "i" and rng.random() < 0.6 else rng.choice(BLANKS)
+            cards.append(f"BLANK   = {blank:>20}")
+        put_cards(path, *rng.permutation(cards)[: rng.integers(1, 4)])
+
+
+@pytest.mark.parametrize("codec", [None, *CODECS])
+def test_random_files_equal_torchfits(codec, tmp_path):
+    compared, seeds = 0, 30 if codec == "BZIP2_1" else 400  # CFITSIO takes long for small tiles
+    for seed in range(seeds):
+        rng, path = np.random.default_rng(seed), tmp_path / f"{seed}.fits"
+        try:
+            with warnings.catch_warnings(action="ignore"):
+                write_random(rng, codec, path)
+        except (RuntimeError, ValueError):  # shapes and numbers that this codec cannot store
+            continue
+        compared += 1
+        file = path.read_bytes()
+        start = last_header(file)
+        hdu = int(start > 0)
+        image = bolide.open(path, hdu)
+        *outer, width = image.shape
+        # It reads compressed images with more than three axes only in parts.
+        if codec is None or len(outer) < 3:
+            values = torchfits.read_tensor(str(path), hdu)
+            assert equal(image.read(raw=True), torchfits.read_tensor(str(path), hdu, raw_scale=True)), seed
+        else:
+            values = torchfits.read_subset(str(path), hdu, 0, 0, width, outer[-1])
+        assert equal(image.read(threads=int(rng.integers(1, 4))), values), seed
+
+        small_reads = {"keep": False, "readers": 2, "gap": int(rng.choice([0, 100]))}
+        with open(path, "rb") as opened:
+            for source, options in ((path, small_reads), (opened, {"header": start}), (file, {"header": start})):
+                image = bolide.open(source, hdu, **options)
+                shape = [int(rng.integers(1, side + 1)) for side in image.shape]
+                starts = np.stack([rng.integers(0, a - b + 1, 4) for a, b in zip(image.shape, shape)], axis=1)
+                dtype = rng.choice([None, "f4", "f8"])
+                whole = image.read(dtype=dtype)
+                for start_of_box, box in zip(starts, image.read(starts, shape, dtype, threads=2)):
+                    part = whole[tuple(slice(a, a + n) for a, n in zip(start_of_box, shape))]
+                    assert np.array_equal(box, part, equal_nan=part.dtype.kind == "f"), (seed, start_of_box, shape)
+    assert compared > seeds / 4
+
+
+# ---- what torchfits 1.4.1 cannot read --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("codec", ["GZIP_1", "GZIP_2", "NOCOMPRESS"])
+@pytest.mark.parametrize("dtype", TYPES)
+def test_six_axes_and_any_type(codec, dtype, tmp_path):
+    """CFITSIO reads no compressed 64-bit integers, no NOCOMPRESS of astropy, and no sixth axis."""
+    rng, path = np.random.default_rng(1), tmp_path / "image.fits"
+    pixels = random_pixels(rng, codec, dtype, (3, 2, 4, 1, 9, 10))
+    if pixels.dtype.kind == "f":
+        pixels[pixels > 0] = rng.choice(SPECIAL, (pixels > 0).sum())
+    image = fits.CompImageHDU(pixels, compression_type=codec, tile_shape=(2, 1, 3, 1, 5, 4), quantize_level=0)
+    image.writeto(path)
+    image = bolide.open(path)
+    assert image.dtype == dtype
+    assert np.array_equal(image.read(), pixels, equal_nan=pixels.dtype.kind == "f")
+    part = image.read((1, 1, 2, 0, 3, 2), (2, 1, 2, 1, 6, 5), threads=2)
+    assert np.array_equal(part, pixels[1:3, 1:2, 2:4, :, 3:9, 2:7], equal_nan=pixels.dtype.kind == "f")
+
+
+def test_values_right_behind_the_equals_sign(tmp_path):
+    path = tmp_path / "image.fits"
+    fits.PrimaryHDU(np.arange(20, dtype="i2").reshape(4, 5)).writeto(path)
+    put_cards(path, "BSCALE  =2.5", "BZERO   =-7 / a comment", "BLANK   =3")
+    values = bolide.open(path, 0).read()
+    assert equal(values, torchfits.read_tensor(str(path), 0)) and values[0, 2] == -2 and np.isnan(values[0, 3])
+
+
+def test_images_without_pixels(tmp_path):
+    path = tmp_path / "image.fits"
+    for shape in (0, 5), (5, 0), (2, 0, 3):
+        fits.PrimaryHDU(np.zeros(shape, "i2")).writeto(path, overwrite=True)
+        assert equal(bolide.open(path, 0).read(), torchfits.read_tensor(str(path), 0))
+    fits.PrimaryHDU().writeto(path, overwrite=True)
+    assert equal(bolide.open(path, 0).read(), torchfits.read_tensor(str(path), 0))
+
+
+def test_tiles_of_bzip2_with_several_blocks(tmp_path):
+    """It packs 900,000 bytes at a time, and the memory for that is only there when a tile needs it."""
+    path, rng = tmp_path / "image.fits", np.random.default_rng(2)
+    for shape in (150, 300), (160, 625), (1000, 1100):
+        pixels = rng.integers(-99, 99, shape).astype("i2")
+        pixels[: len(pixels) // 3] = 7
+        torchfits.write(str(path), torch.from_numpy(pixels), compress="BZIP2_1", tile_shape=shape, overwrite=True)
+        assert equal(bolide.open(path, 1).read(), pixels)
+
+
+# ---- errors ----------------------------------------------------------------------------------------------------------
+
+REFUSED = (
+    ("SIMPLE  =", "SIMPLE  =                    7"),
+    ("BITPIX  =", "BITPIX  =                   17"),
+    ("BITPIX  =", "BITPIX  =                 16.0"),
+    ("NAXIS   =", "NAXIS   =                   10"),
+    ("NAXIS   =", "NAXIS   =                    1E0"),
+    ("NAXIS1  =", "NAXIS1  =                   -5"),
+    ("NAXIS1  =", "NAXIS1  =                  5.0"),
+    ("NAXIS1  =", "NAXIS1  =  9223372036854775807"),
+    ("NAXIS1  =", "NAXIS2  =                    5"),
+    ("EXTEND  =", "GROUPS  =                    T"),
+    ("EXTEND  =", "PCOUNT  =                  1.5"),
+)
+REFUSED_TABLES = (
+    ("BITPIX  =", "BITPIX  =                   16"),
+    ("NAXIS   =", "NAXIS   =                    3"),
+    ("NAXIS2  =", "NAXIS2  =                    9"),
+    ("PCOUNT  =", "PCOUNT  =                   -1"),
+    ("GCOUNT  =", "GCOUNT  =                    2"),
+    ("TFIELDS =", "TFIELDS =                 1000"),
+    ("ZNAXIS  =", "ZNAXIS  =                    7"),
+    ("ZNAXIS1 =", "ZNAXIS1 =                   -1"),
+    ("ZTILE1  =", "ZTILE1  =                    0"),
+    ("ZTILE1  =", "ZTILE1  =                    2"),
+    ("ZCMPTYPE=", "ZCMPTYPE= 'LZMA_1  '"),
+    ("ZBITPIX =", "ZBITPIX =                    X"),
+    ("ZQUANTIZ=", "ZQUANTIZ= 'NEW_DITHER'"),
+    ("TFORM1  =", "TFORM1  = '1J      '"),
+)
+
+
+@pytest.mark.parametrize("hdu, name, card", [(0, *change) for change in REFUSED] + [(1, *c) for c in REFUSED_TABLES])
+def test_headers_that_torchfits_refuses(hdu, name, card, tmp_path):
+    path, pixels = tmp_path / "image.fits", np.arange(20, dtype="f4").reshape(4, 5)
+    if hdu == 0:
+        fits.PrimaryHDU(pixels.astype("i2")).writeto(path)
+    else:
+        torchfits.write(str(path), torch.from_numpy(pixels), compress="RICE_1", tile_shape=(1, 5))
+    file = path.read_bytes()
+    assert equal(bolide.open(path, hdu).read(), torchfits.read_tensor(str(path), hdu))
+    at = file.index(name.encode(), last_header(file))
+    path.write_bytes(file[:at] + card.ljust(80).encode() + file[at + 80 :])
+    with pytest.raises((RuntimeError, ValueError, OSError)):
+        torchfits.read_tensor(str(path), hdu)
+    with pytest.raises(OSError):
+        bolide.open(path, hdu).read()
+
+
+@pytest.mark.parametrize("how", ["{:8}={}", "{}= {}", "{} = {}", "{:10} = {}"])
+@pytest.mark.parametrize("codec", [None, "RICE_1"])
+def test_cards_with_the_equals_sign_elsewhere(codec, how, tmp_path):
+    """The standard wants it in the ninth column, and then a space."""
+    path, pixels = tmp_path / "image.fits", np.random.default_rng(1).normal(0, 50, (9, 40)).astype("f4")
+    if codec is None:
+        fits.PrimaryHDU(pixels.astype("i2")).writeto(path)
+        put_cards(
+            path, "BSCALE  =                  2.0", "BZERO   =                  5.0", "BLANK   =                    7"
+        )
+    else:
+        torchfits.write(str(path), torch.from_numpy(pixels), compress=codec, dither_seed=5)
+    file, hdu = path.read_bytes(), int(codec is not None)
+    expected = bolide.open(path, hdu).read()
+    # Only in the first card of the file, it has to be there.
+    start, seen = last_header(file) + 80 * (codec is None and how != "{:8}={}"), 0
+    for at in range(start, file.index(b"END     ", start), 80):
+        if file[at + 8 : at + 10] == b"= ":
+            card = how.format(file[at : at + 8].decode().strip(), file[at + 9 : at + 80].decode().strip())
+            path.write_bytes(file[:at] + card.ljust(80).encode() + file[at + 80 :])
+            assert equal(bolide.open(path, hdu).read(), expected), card
+            if not card.startswith("BLANK="):  # which torchfits overlooks
+                assert equal(expected, torchfits.read_tensor(str(path), hdu)), card
+            seen += 1
+    assert seen > 7
+
+
+def test_a_comment_can_hold_any_byte(tmp_path):
+    path = tmp_path / "image.fits"
+    fits.PrimaryHDU(np.arange(20, dtype="i2").reshape(4, 5)).writeto(path)
+    file = bytearray(path.read_bytes())
+    file[79] = file[159] = 0xFF
+    path.write_bytes(file)
+    assert equal(bolide.open(path, 0).read(), torchfits.read_tensor(str(path), 0))
+
+
+@pytest.mark.parametrize("seed", [0, -5, 10001, 2147483647, -2147483648])
+def test_seeds_that_are_out_of_range(seed, tmp_path):
+    path, pixels = tmp_path / "image.fits", np.random.default_rng(1).normal(size=(9, 40)).astype("f4")
+    torchfits.write(str(path), torch.from_numpy(pixels), compress="RICE_1", tile_shape=(1, 40), dither_seed=3)
+    before = bolide.open(path, 1).read()
+    put_cards(path, f"ZDITHER0= {seed:>20}")
+    after = bolide.open(path, 1).read()
+    assert equal(after, torchfits.read_tensor(str(path), 1)) and not equal(after, before)
+
+
+@pytest.mark.parametrize("compress", [False, "RICE_1"])
+def test_a_file_that_is_cut_off_is_refused(compress, tmp_path):
+    """Also when the wanted pixels are still there. Only the fill after the data may be missing."""
+    path, hdu = tmp_path / "image.fits", int(bool(compress))
+    torchfits.write(str(path), torch.arange(600, dtype=torch.int16).reshape(20, 30), compress=compress)
+    with fits.open(path, disable_image_compression=True) as file:
+        header, start = file[hdu].header, file[hdu].fileinfo()["datLoc"]
+    end = start + abs(header["BITPIX"]) // 8 * header["NAXIS1"] * header["NAXIS2"] + header.get("PCOUNT", 0)
+    os.truncate(path, end)
+    assert equal(bolide.open(path, hdu).read((0, 0), (2, 30)), np.arange(60, dtype="i2").reshape(2, 30))
+    os.truncate(path, end - 1)
+    with pytest.raises(OSError, match="the file ends at byte"):
+        bolide.open(path, hdu)
+
+
+def test_mistakes_have_clear_errors(tmp_path):
+    path, pixels = tmp_path / "image.fits", np.arange(60, dtype="i2").reshape(3, 4, 5)
+    fits.PrimaryHDU(pixels).writeto(path)
+    image = bolide.open(path)
+    assert equal(image.read((1, 2, 3)), pixels[1:, 2:, 3:])
+    assert equal(image.read([[0, 0, 0]] * 2, (1, 1, 5)), pixels[[0, 0], :1][:, None])
+    for start, shape in ((0, 0, 1), (3, 4, 5)), ((-1, 0, 0), (1, 1, 1)), ((3, 0, 0), (1, 4, 5)):
+        with pytest.raises(ValueError, match="out of the image|do not fit"):
+            image.read(start, shape)
+    for wrong in ({"start": (0, 0)}, {"start": (0, 0, 0.5)}, {"shape": (3, 4)}, {"start": [(0, 0, 0)] * 2}):
+        with pytest.raises(ValueError):
+            image.read(**wrong)
+    for dtype in "i4", "u2", "c8", "f2":
+        with pytest.raises(ValueError):
+            image.read(dtype=dtype)
+    with pytest.raises(ValueError):
+        image.read(dtype="f4", raw=True)
+    with pytest.raises(ValueError, match="out should be"):
+        image.read(out=np.empty((3, 4, 5), "f4"))
+    with pytest.raises(OSError):
+        bolide.open(path, 0, header=2880)

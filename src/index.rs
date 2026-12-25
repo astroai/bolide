@@ -56,6 +56,8 @@ pub struct Index {
     missing: AtomicUsize,
     /// Which tiles were decoded before.
     visited: Vec<AtomicBool>,
+    /// The number of all states so far.
+    count: AtomicUsize,
     saved: Option<Saved>,
 }
 
@@ -71,7 +73,7 @@ impl Index {
             return Err(saved.map_or(Error::Argument(text.clone()), |saved| saved.error(&text)));
         }
         let automatic = || {
-            let bytes = layout.grid.height * layout.grid.width * size_of::<State>();
+            let bytes = layout.grid.size() * size_of::<State>();
             let mut cell_px = SMALLEST_CELL;
             while bytes / cell_px > MOST_MEMORY && cell_px < LARGEST_CELL {
                 cell_px *= 2;
@@ -87,8 +89,14 @@ impl Index {
             visited: std::iter::repeat_with(AtomicBool::default)
                 .take(layout.tiles.len())
                 .collect(),
+            count: AtomicUsize::new(0),
             saved,
         })
+    }
+
+    /// Bytes that all states take.
+    pub fn memory(&self) -> usize {
+        self.count.load(Relaxed) * size_of::<State>()
     }
 
     /// The states of a tile. Cell `i` is between `[i]` and `[i + 1]`. None as long as nobody touched the tile, and
@@ -110,8 +118,10 @@ impl Index {
 
     fn set(&self, tile: usize, states: Vec<State>) {
         // When two threads were at it, both found the same states.
+        let count = states.len();
         if self.tiles[tile].set(states.into()).is_ok() {
             self.missing.fetch_sub(1, Relaxed);
+            self.count.fetch_add(count, Relaxed);
         }
     }
 
@@ -126,7 +136,7 @@ impl Index {
         kernels: &Kernels,
         visits: &[Visit],
         buffer: &mut Vec<i32>,
-        mut see: impl FnMut(usize, usize, &[i32]),
+        mut see: impl FnMut(usize, usize, &[i32]) -> Result<()>,
     ) -> Result<()> {
         let mut paths = Vec::with_capacity(visits.len()); // the end of each visit, and the states up to there
         for &Visit { tile, stream, n_px } in visits {
@@ -137,7 +147,7 @@ impl Index {
             } else {
                 tile_px.min(n_px.next_multiple_of(self.cell_px))
             };
-            let mut states = Vec::with_capacity(self.count(end));
+            let mut states = Vec::with_capacity(self.states_for(end));
             states.push(State::first(stream, layout.rice));
             paths.push((end, states));
         }
@@ -174,7 +184,7 @@ impl Index {
                     let next = &stream[end.bit as usize / 8..];
                     prefetch(&next[..next.len().min(NEXT_BYTES)]);
                     states.push(end);
-                    see(i, first, pixels);
+                    see(i, first, pixels)?;
                 }
                 if is_damaged {
                     let (from, to) = (visits[group[0]].tile, visits[group[group.len() - 1]].tile);
@@ -191,7 +201,7 @@ impl Index {
     }
 
     /// The number of states of a tile with so many pixels.
-    fn count(&self, n_px: usize) -> usize {
+    fn states_for(&self, n_px: usize) -> usize {
         n_px.div_ceil(self.cell_px) + 1
     }
 }
@@ -409,7 +419,7 @@ impl Index {
             bit: rice.first_bits(),
             last: unzigzag(read_number(&mut packed)?),
         };
-        let (count, mut length) = (self.count(layout.grid.pixels(tile)), 0_u32);
+        let (count, mut length) = (self.states_for(layout.grid.pixels(tile)), 0_u32);
         let mut states = Vec::with_capacity(count);
         states.push(state);
         // A pixel is no wider than the image says.

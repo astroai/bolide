@@ -6,14 +6,56 @@
 use std::ops::Range;
 
 use crate::Result;
-use crate::layout::Grid;
+use crate::layout::{Grid, MOST_AXES};
 
 /// A cutout, or some rows of one: `rows` rows of the image from `y` on. All places of a request have the same width.
+///
+/// A box with more than two axes is a place for each of its planes.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
     pub y: usize,
     pub x: usize,
     pub rows: usize,
+    /// So many other planes come first in the tiles of this one.
+    pub depth: usize,
+}
+
+/// The places of boxes that lie inside of the image. `starts` holds the lowest pixel of each box, with a number for
+/// every axis, and `shape` is the size of all of them. Every box has the same number of places, in the order of its
+/// pixels, and none when it is empty.
+pub fn places(grid: &Grid, starts: &[i64], shape: &[usize]) -> Vec<Place> {
+    if shape.contains(&0) {
+        return Vec::new();
+    }
+    let axes = shape.len();
+    let outer = axes.saturating_sub(2);
+    let rows = if axes > 1 { shape[axes - 2] } else { 1 };
+    let planes: usize = shape[..outer].iter().product();
+    // Without tiles that reach over several planes, whole planes can follow each other. Then they are one place.
+    let is_flat = grid.tile[..outer].iter().all(|&side| side == 1);
+    let mut places: Vec<Place> = Vec::with_capacity(starts.len() / axes * planes);
+    for start in starts.chunks_exact(axes) {
+        let mut at = [0; MOST_AXES];
+        at.iter_mut().zip(start).for_each(|(at, &start)| *at = start as usize);
+        let (y, x) = (if axes > 1 { at[axes - 2] } else { 0 }, at[axes - 1]);
+        let first = places.len();
+        for _ in 0..planes {
+            let (row, depth) = grid.plane(&at[..outer]);
+            let y = row + y;
+            match places[first..].last_mut() {
+                Some(place) if is_flat && place.y + place.rows == y => place.rows += rows,
+                _ => places.push(Place { y, x, rows, depth }),
+            }
+            for axis in (0..outer).rev() {
+                at[axis] += 1;
+                if at[axis] < start[axis] as usize + shape[axis] {
+                    break;
+                }
+                at[axis] = start[axis] as usize;
+            }
+        }
+    }
+    places
 }
 
 /// Wanted pixels that are next to each other in a tile.
@@ -27,13 +69,13 @@ pub struct Segment {
     pub at: usize,
 }
 
-/// Visit every tile that some places touch, together with all that they want from it. The places are sorted by their
-/// first row, and by their last one too.
+/// Visit every tile that some places touch, together with the number of its pixels and all that they want from it. The
+/// places are sorted by their first row, and by their last one too.
 pub fn walk(
     grid: &Grid,
     places: &[Place],
     width: usize,
-    mut visit: impl FnMut(usize, &mut [Segment]) -> Result<()>,
+    mut visit: impl FnMut(usize, usize, &mut [Segment]) -> Result<()>,
 ) -> Result<()> {
     let (mut touched, mut segments) = (Vec::new(), Vec::new());
     let mut first = 0; // the places before this one are done
@@ -49,27 +91,39 @@ pub fn walk(
             .take_while(|(_, place)| place.y < top)
         {
             for column in place.x / grid.tile_width..=(place.x + width - 1) / grid.tile_width {
-                touched.push((tile_row * grid.across() + column, i));
+                touched.push((column, i));
             }
         }
         touched.sort_unstable();
+        let (rows, depth) = grid.rows(tile_row);
         for group in touched.chunk_by(|a, b| a.0 == b.0) {
-            let tile = group[0].0;
-            let (rows, columns) = grid.tile(tile);
+            let column = group[0].0;
+            let columns = grid.columns(column);
             segments.clear();
             for &(_, i) in group {
                 let place = &places[i];
                 let (left, right) = (place.x.max(columns.start), columns.end.min(place.x + width));
-                for y in place.y.max(rows.start)..rows.end.min(place.y + place.rows) {
-                    segments.push(Segment {
-                        pixel: (y - rows.start) * columns.len() + left - columns.start,
-                        n: right - left,
-                        place: i,
-                        at: (y - place.y) * width + left - place.x,
-                    });
+                let (top, bottom) = (place.y.max(rows.start), rows.end.min(place.y + place.rows));
+                let mut segment = Segment {
+                    pixel: (place.depth * rows.len() + top - rows.start) * columns.len() + left - columns.start,
+                    n: right - left,
+                    place: i,
+                    at: (top - place.y) * width + left - place.x,
+                };
+                if segment.n == width && width == columns.len() {
+                    // The rows follow each other both in the tile and in the output.
+                    segment.n *= bottom - top;
+                    segments.push(segment);
+                    continue;
+                }
+                for _ in top..bottom {
+                    segments.push(segment);
+                    segment.pixel += columns.len();
+                    segment.at += width;
                 }
             }
-            visit(tile, &mut segments)?;
+            let tile = tile_row * grid.across() + column;
+            visit(tile, rows.len() * depth * columns.len(), &mut segments)?;
         }
         first += places[first..]
             .iter()
@@ -194,20 +248,18 @@ impl Chunk {
     }
 }
 
+/// A place, and the part of the output that it fills.
+pub type Job<'a> = (Place, &'a mut [u8]);
+
 /// Cut a request into up to `count` parts of about the same size, for threads or because it is large. The cuts are
-/// between rows of tiles, so no two parts share a cell.
-pub fn split<'a>(
-    grid: &Grid,
-    jobs: Vec<(Place, &'a mut [f32])>,
-    width: usize,
-    count: usize,
-) -> Vec<Vec<(Place, &'a mut [f32])>> {
+/// between rows of tiles, so no two parts share a cell. A row of a place has `row_size` bytes in the output.
+pub fn split<'a>(grid: &Grid, jobs: Vec<Job<'a>>, row_size: usize, count: usize) -> Vec<Vec<Job<'a>>> {
     let Some(height) = jobs.first().map(|(place, _)| place.rows) else {
         return Vec::new();
     };
     // Every part starts after the same number of wanted rows, counted through all jobs from the first one on.
     let rows = jobs.len() * height;
-    let count = count.min(grid.height.div_ceil(grid.tile_height));
+    let count = count.min(grid.down());
     let mut cuts: Vec<usize> = (1..count)
         .map(|part| part * rows / count)
         .map(|row| (jobs[row / height].0.y + row % height) / grid.tile_height * grid.tile_height)
@@ -220,16 +272,10 @@ pub fn split<'a>(
         let mut part = cuts.partition_point(|&cut| cut <= place.y);
         while let Some(&cut) = cuts.get(part).filter(|&&cut| cut < place.y + place.rows) {
             let rows = cut - place.y;
-            let (above, below) = out.split_at_mut(rows * width);
+            let (above, below) = out.split_at_mut(rows * row_size);
             parts[part].push((Place { rows, ..place }, above));
-            (place, out) = (
-                Place {
-                    y: cut,
-                    x: place.x,
-                    rows: place.rows - rows,
-                },
-                below,
-            );
+            let rows = place.rows - rows;
+            (place, out) = (Place { y: cut, rows, ..place }, below);
             part += 1;
         }
         parts[part].push((place, out));

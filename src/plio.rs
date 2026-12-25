@@ -4,46 +4,47 @@
 //! program keeps a value, which starts at 1, and writes runs of zeros or of this value from the first pixel to the
 //! last.
 
-/// Read a word, big-endian, if there is one.
-fn word(list: &[u8], at: usize) -> Option<usize> {
-    let bytes = list.get(2 * at..2 * at + 2)?;
-    Some(u16::from_be_bytes([bytes[0], bytes[1]]).into())
-}
-
 /// Decode a tile of `pixels` pixels. None means that it is damaged.
 pub fn decode(list: &[u8], pixels: usize) -> Option<Vec<i32>> {
+    let (words, _) = list.as_chunks();
+    let word = |at: usize| Some(usize::from(u16::from_be_bytes(*words.get(at)?)));
     // Short lists have their length in the third word. Newer ones have a negative number there, and then the length of
     // the header in the second word and the length of the list in the fourth and fifth.
-    let (first, end) = match word(list, 2)? {
+    let (mut at, end) = match word(2)? {
         end @ 1..=0x7fff => (3, end),
-        _ => (word(list, 1)?, word(list, 4)? << 15 | word(list, 3)?),
+        _ => (word(1)?, word(4)? << 15 | word(3)?),
     };
-    let mut out = Vec::with_capacity(pixels);
-    let (mut value, mut at) = (1_i32, first);
-    while at < end && out.len() < pixels {
-        let (instruction, number) = (word(list, at)? >> 12, word(list, at)? & 0xfff);
+    if at > 0x7fff {
+        return None;
+    }
+    // Nothing has to be written for a run of zeros. `x` is the next pixel.
+    let (mut out, mut x, mut value) = (vec![0; pixels], 0, 1_i32);
+    while at < end && x < pixels {
+        let (instruction, number) = (word(at)? >> 12, word(at)? & 0xfff);
         at += 1;
-        let after = pixels.min(out.len() + number);
+        let after = x + number;
         let step = number as i32;
         match instruction {
             // a run of zeros
-            0 => out.resize(after, 0),
+            0 => x = after,
             // the value is a new number, whose high bits are in the next word
             1 => {
-                value = (word(list, at)? << 12 | number) as i32;
+                value = (word(at)? << 12 | number) as i32;
                 at += 1;
             }
             2 => value = value.wrapping_add(step),
             3 => value = value.wrapping_sub(step),
             // a run of the value
-            4 => out.resize(after, value),
+            4 => {
+                out[x..after.min(pixels)].fill(value);
+                x = after;
+            }
             // a run of zeros that ends with the value
             5 => {
-                let is_whole = after == out.len() + number && number > 0;
-                out.resize(after, 0);
-                if is_whole {
+                if number > 0 && after <= pixels {
                     out[after - 1] = value;
                 }
+                x = after;
             }
             // the value changes and is written once
             6 | 7 => {
@@ -52,11 +53,11 @@ pub fn decode(list: &[u8], pixels: usize) -> Option<Vec<i32>> {
                 } else {
                     value.wrapping_sub(step)
                 };
-                out.push(value);
+                out[x] = value;
+                x += 1;
             }
             _ => return None,
         }
     }
-    out.resize(pixels, 0);
     Some(out)
 }

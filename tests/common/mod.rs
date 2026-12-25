@@ -2,6 +2,7 @@
 #![allow(dead_code)] // no test needs all of it
 
 use std::io::Write;
+use std::ops::Range;
 
 /// The same seed always gives the same numbers (splitmix64).
 pub struct Random(pub u64);
@@ -117,21 +118,62 @@ pub fn encode(random: &mut Random, pixels: &[i32], bytepix: i32, block: usize) -
     bits
 }
 
+/// Parts of an axis in all combinations with those of other axes, the last axis fastest.
+pub fn boxes(parts: &[Vec<Range<usize>>]) -> Vec<Vec<Range<usize>>> {
+    parts.iter().fold(vec![Vec::new()], |boxes, parts| {
+        let with = |known: &[Range<usize>]| {
+            parts
+                .iter()
+                .map(|part| [known, std::slice::from_ref(part)].concat())
+                .collect()
+        };
+        boxes.iter().flat_map(|known| -> Vec<_> { with(known) }).collect()
+    })
+}
+
+/// The numbers of the pixels in a box, counted through an image of this shape.
+pub fn pixels_of(wanted: &[Range<usize>], shape: &[usize]) -> Vec<usize> {
+    wanted.iter().zip(shape).fold(vec![0], |numbers, (range, side)| {
+        numbers
+            .iter()
+            .flat_map(|number| range.clone().map(move |i| number * side + i))
+            .collect()
+    })
+}
+
+/// The parts of an axis that its tiles cover.
+pub fn tiles_of(side: usize, tile: usize) -> Vec<Range<usize>> {
+    (0..side)
+        .step_by(tile)
+        .map(|start| start..side.min(start + tile))
+        .collect()
+}
+
+/// Let `fill` write `n` numbers of 4 bytes.
+pub fn filled<E>(n: usize, fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<Vec<[u8; 4]>, E> {
+    let mut bytes = vec![0; 4 * n + 4];
+    let first = bytes.as_ptr().align_offset(4);
+    let numbers = &mut bytes[first..][..4 * n];
+    fill(numbers)?;
+    Ok(numbers.as_chunks().0.to_vec())
+}
+
 /// A small file with a compressed image in HDU 1, and the values that a reader should find.
 pub struct Example {
     pub file: Vec<u8>,
-    pub height: usize,
-    pub width: usize,
     pub values: Vec<f32>,
 }
 
 impl Example {
-    /// Any size, any tiles, integers or quantized floats, with missing pixels, and with some tiles that hold floats.
+    /// Any shape, any tiles, integers or quantized floats, with missing pixels, and with some tiles that hold floats.
     pub fn new(random: &mut Random) -> Example {
-        let (height, width) = (1 + random.below(90), 1 + random.below(90));
-        let (tile_height, tile_width) = (1 + random.below(height + 9), 1 + random.below(width + 9));
+        let axes = random.pick(&[1, 2, 2, 2, 3, 4]);
+        let most = [8000, 90, 20, 9][axes - 1];
+        let shape: Vec<usize> = (0..axes).map(|_| 1 + random.below(most)).collect();
+        let tile: Vec<usize> = shape.iter().map(|side| 1 + random.below(side + 9)).collect();
+        let size = shape.iter().product();
         let (bytepix, block, is_float) = (random.pick(&[1, 2, 4]), random.pick(&[16, 32]), random.below(2) == 0);
-        let stored = random.pixels(height * width, bytepix);
+        let stored = random.pixels(size, bytepix);
         let blank = stored[random.below(stored.len())];
         // How the tiles that hold floats are stored. Both ways are described in `src/layout.rs`.
         let is_packed = random.below(2) == 0;
@@ -140,13 +182,14 @@ impl Example {
         } else {
             ("UNCOMPRESSED_DATA", "1PE")
         };
-        let (mut table, mut heap, mut values) = (Vec::new(), Vec::new(), vec![0.0; height * width]);
-        for (y, x) in (0..height)
-            .step_by(tile_height)
-            .flat_map(|y| (0..width).step_by(tile_width).map(move |x| (y, x)))
-        {
-            let (rows, columns) = (y..height.min(y + tile_height), x..width.min(x + tile_width));
-            let places: Vec<usize> = rows.flat_map(|y| columns.clone().map(move |x| y * width + x)).collect();
+        let (mut table, mut heap, mut values) = (Vec::new(), Vec::new(), vec![0.0; size]);
+        let parts: Vec<_> = shape
+            .iter()
+            .zip(&tile)
+            .map(|(&side, &tile)| tiles_of(side, tile))
+            .collect();
+        for tile in boxes(&parts) {
+            let places = pixels_of(&tile, &shape);
             let (scale, zero) = if is_float {
                 (random.pick(&[0.5, -3.0, 1e-3]), random.pick(&[0.0, 7.5]))
             } else {
@@ -178,7 +221,12 @@ impl Example {
         }
         let text = |text: &str| format!("'{text}'");
         let mut file = header(&[("SIMPLE", "T".into()), ("BITPIX", "8".into()), ("NAXIS", "0".into())]);
-        file.extend(header(&[
+        let sides = |name: &str, sides: &[usize]| -> Vec<(String, String)> {
+            let side = |(i, side): (usize, &usize)| (format!("{name}{}", i + 1), side.to_string());
+            sides.iter().rev().enumerate().map(side).collect()
+        };
+        let sides = [sides("ZNAXIS", &shape), sides("ZTILE", &tile)].concat();
+        let mut cards = vec![
             ("XTENSION", text("BINTABLE")),
             ("BITPIX", "8".into()),
             ("NAXIS", "2".into()),
@@ -198,26 +246,19 @@ impl Example {
             ("ZIMAGE", "T".into()),
             ("ZCMPTYPE", text("RICE_1")),
             ("ZBITPIX", if is_float { -32 } else { 8 * bytepix }.to_string()),
-            ("ZNAXIS", "2".into()),
-            ("ZNAXIS1", width.to_string()),
-            ("ZNAXIS2", height.to_string()),
-            ("ZTILE1", tile_width.to_string()),
-            ("ZTILE2", tile_height.to_string()),
+            ("ZNAXIS", axes.to_string()),
             ("ZNAME1", text("BLOCKSIZE")),
             ("ZVAL1", block.to_string()),
             ("ZNAME2", text("BYTEPIX")),
             ("ZVAL2", bytepix.to_string()),
             ("ZBLANK", blank.to_string()),
-        ]));
+        ];
+        cards.extend(sides.iter().map(|(name, side)| (name.as_str(), side.clone())));
+        file.extend(header(&cards));
         file.extend(table);
         file.extend(heap);
         file.resize(file.len().next_multiple_of(2880), 0);
-        Example {
-            file,
-            height,
-            width,
-            values,
-        }
+        Example { file, values }
     }
 }
 

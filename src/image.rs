@@ -1,16 +1,19 @@
 //! An open image: from the corners of cutouts to their pixels.
 
+use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::disk::{Bytes, Disk, Reading, Store, in_parallel, merge};
+use crate::disk::{Bytes, Disk, First, Keep, Reading, Store, in_parallel, merge};
 use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
-use crate::layout::{Coding, Layout};
-use crate::plan::{Chunk, Place, Segment, TileCell, split, walk};
+use crate::layout::{Coding, Layout, Tile};
+use crate::numbers::{Request, Type};
+use crate::plan::{Chunk, Job, Place, Segment, TileCell, places, split, walk};
 use crate::rice::State;
-use crate::{Error, Result, dither, file_error, tiles};
+use crate::tiles::{self, Room};
+use crate::{Error, Result, file_error};
 
 /// About this many pixels are decoded before they are converted, so that they are still in the cache.
 const PIXELS_AT_ONCE: usize = 1 << 15;
@@ -18,27 +21,43 @@ const PIXELS_AT_ONCE: usize = 1 << 15;
 const MOST_PIXELS: usize = 1 << 20;
 /// When the file is not in memory, a large request is carried out in parts with this many bytes of output.
 const LARGEST_PART: usize = 1 << 26;
+/// A box of a plain image has smaller ones, so that its numbers are still in the processor's cache when they are
+/// converted. That is only good when the next read does not have to wait long.
+const PLAIN_PART: usize = 1 << 20;
+/// A single request for so many bytes of a plain image takes less time from the mapped page cache than with reads.
+const LARGE_PLAIN: usize = 1 << 22;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
 /// So many tiles without states are decoded side by side, unless their cells are large.
 const VISITS_AT_ONCE: usize = 64;
 /// Whole tiles are decoded in groups of about this many bytes.
 const LARGEST_GROUP: u64 = 1 << 20;
-/// A longer buffer for compressed bytes is not kept for the next request.
-const LARGEST_SPARE: usize = 1 << 22;
+/// The buffers of a request that take more memory than this are not kept for the next one.
+const LARGEST_SPARE: usize = 1 << 20;
+/// Another thread is only worth its start when there are so many more pixels to copy, or to decode.
+const COPIED_PER_THREAD: usize = 1 << 21;
+const fn pixels_per_thread(coding: Coding) -> usize {
+    match coding {
+        Coding::Plain(_) => COPIED_PER_THREAD,
+        Coding::Rice | Coding::Hcompress { .. } => 1 << 17,
+        Coding::Gzip { .. } | Coding::Plio { .. } => 1 << 14,
+        Coding::Bzip2(_) => 1 << 12,
+    }
+}
 
 /// How to open an image.
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
-    /// The HDU, counted from 0, or None for the one that the index is about, or for the first one that holds an image
-    /// with two axes.
+    /// The HDU, counted from 0, or None for the one that the index is about, or for the first one that holds pixels of
+    /// an image.
     pub hdu: Option<usize>,
+    /// Where the header of this HDU starts in the file, if somebody knows it already.
+    pub header: Option<u64>,
     /// A saved index. Without it, tiles are decoded from their starts until they were visited twice.
     pub index: Option<&'a Path>,
     /// Pixels per cell when there is no saved index. None lets the index choose.
     pub cell_px: Option<usize>,
-    /// Whether the compressed image may stay in memory, once that has paid off.
-    pub keep: bool,
+    pub keep: Keep,
     pub reading: Reading,
 }
 
@@ -67,42 +86,55 @@ pub struct Image {
 struct Scratch {
     chunk: Chunk,
     bytes: Bytes,
+    room: Room,
+}
+
+impl Scratch {
+    fn memory(&self) -> usize {
+        self.chunk.pixels.capacity() * size_of::<i32>() + self.bytes.room() + self.room.size()
+    }
 }
 
 impl Image {
-    /// Read the header and the table. Everything else is read when it is first needed.
+    /// Open an image in the file with this name.
     pub fn open(path: &Path, options: &Options) -> Result<Image> {
-        let open = || {
-            let disk = Disk::open(path, options.reading)?;
-            // On shared storage, one round trip brings the index and the start of the image, where the header often is.
-            // The next one brings the header and the states, or whatever is still missing.
-            let saved = options
-                .index
-                .map(|path| disk.while_reading(1, || Saved::open(path, options.reading)))
-                .transpose()?;
-            let layout = match &saved {
-                None => Layout::read(&disk, options.hdu, 0, 0)?,
-                Some(saved) => saved.disk.while_reading(WHOLE_INDEX, || {
-                    saved.check(&disk, options.hdu)?;
-                    Layout::read(&disk, Some(saved.head.hdu), saved.head.hdu, saved.head.range.start)
-                })?,
-            };
-            let index = Index::new(&layout, options.cell_px, saved)?;
-            let tiles = layout.tiles.iter().map(|tile| tile.range());
-            let tiles = tiles.reduce(|all, tile| all.start.min(tile.start)..all.end.max(tile.end));
-            let store = Store::new(disk, tiles.unwrap_or(0..0), options.keep);
-            let (kernels, spare) = Default::default();
-            Ok(Image {
-                layout,
-                index,
-                store,
-                kernels,
-                spare,
-            })
-        };
-        open().map_err(|error| match error {
+        let image = Disk::open(path, options.reading).and_then(|disk| Image::from(disk, options));
+        image.map_err(|error| match error {
             Error::File(text) => file_error!("{}: {text}", path.display()),
             error => error,
+        })
+    }
+
+    /// Read the header and the table. Everything else is read when it is first needed.
+    pub fn from(disk: Disk, options: &Options) -> Result<Image> {
+        // On shared storage, one round trip brings the index and the start of the image, where the header often is.
+        // The next one brings the header and the states, or whatever is still missing.
+        let saved = options
+            .index
+            .map(|path| disk.while_reading(1, || Saved::open(path, options.reading)))
+            .transpose()?;
+        let layout = match (&saved, options.header) {
+            (Some(saved), _) => saved.disk.while_reading(WHOLE_INDEX, || {
+                saved.check(&disk, options.hdu)?;
+                Layout::read(&disk, Some(saved.head.hdu), saved.head.hdu, saved.head.range.start)
+            })?,
+            (None, Some(start)) => {
+                let hdu = options.hdu.unwrap_or(0);
+                Layout::read(&disk, Some(hdu), hdu, start)?
+            }
+            (None, None) => Layout::read(&disk, options.hdu, 0, 0)?,
+        };
+        let index = Index::new(&layout, options.cell_px, saved)?;
+        let tiles = layout.tiles.iter().map(|tile| tile.range());
+        let tiles = tiles.reduce(|all, tile| all.start.min(tile.start)..all.end.max(tile.end));
+        let store = Store::new(disk, tiles.unwrap_or(0..0), options.keep);
+        let (kernels, spare) = Default::default();
+        Ok(Image {
+            layout,
+            index,
+            store,
+            kernels,
+            spare,
         })
     }
 
@@ -112,6 +144,17 @@ impl Image {
 
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// The file, unless its bytes are in the memory of the caller.
+    pub fn file(&self) -> Option<&File> {
+        self.store.disk().file()
+    }
+
+    /// About how many bytes of memory the image takes.
+    pub fn memory(&self) -> usize {
+        let spare: usize = self.spare.lock().unwrap().iter().map(Scratch::memory).sum();
+        self.layout.tiles.len() * size_of::<Tile>() + self.index.memory() + self.store.copied() + spare
     }
 
     /// Complete the index, on up to `threads` threads.
@@ -134,6 +177,9 @@ impl Image {
 
     /// Give these tiles, which are in the order of the image, the states that they do not have yet.
     fn complete(&self, tiles: &[usize], threads: usize) -> Result<()> {
+        for &tile in tiles {
+            self.layout.tile(tile)?;
+        }
         self.index.load(&self.layout, tiles)?;
         let tiles = self.index.missing(&self.layout, tiles.iter().copied());
         if tiles.is_empty() {
@@ -142,11 +188,13 @@ impl Image {
         let ranges = |tiles: &[usize]| tiles.iter().map(|&tile| self.layout.tiles[tile].range()).collect();
         let all = merge(ranges(&tiles), self.store.disk().gap());
         let bytes: u64 = all.iter().map(|range| range.end - range.start).sum();
-        let held = self.store.pay(&(all[0].start..all[all.len() - 1].end), all.iter())?;
+        let held = self
+            .store
+            .pay(&(all[0].start..all[all.len() - 1].end), &all, First::Buys)?;
         let kernels = *self.kernels.lock().unwrap();
         let groups = (bytes / LARGEST_GROUP) as usize + 1;
         in_parallel(threads, tiles.chunks(tiles.len().div_ceil(groups)).collect(), |tiles| {
-            self.with_bytes(held, ranges(tiles), |chunk, bytes| {
+            self.with_bytes(held, ranges(tiles), |chunk, bytes, _| {
                 tiles.chunks(self.visits_at_once()).try_for_each(|tiles| {
                     let visit = |&tile: &usize| {
                         let range = self.layout.tiles[tile].range();
@@ -158,7 +206,7 @@ impl Image {
                     };
                     let visits: Vec<Visit> = tiles.iter().map(visit).collect();
                     self.index
-                        .visit(&self.layout, &kernels, &visits, &mut chunk.pixels, |_, _, _| {})
+                        .visit(&self.layout, &kernels, &visits, &mut chunk.pixels, |_, _, _| Ok(()))
                 })
             })
         })
@@ -176,36 +224,93 @@ impl Image {
 
     /// The compressed bytes of a tile.
     pub fn stream(&self, tile: usize) -> Result<Vec<u8>> {
-        let range = self.layout.tiles[tile].range();
-        let held = self.store.pay(&range, std::iter::once(&range))?;
-        self.with_bytes(held, vec![range.clone()], |_, bytes| Ok(bytes.get(range).to_vec()))
+        let range = self.layout.tile(tile)?.range();
+        let held = self.store.pay(&range, std::slice::from_ref(&range), First::Buys)?;
+        self.with_bytes(held, vec![range.clone()], |_, bytes, _| Ok(bytes.get(range).to_vec()))
     }
 
-    /// Fill `out` with cutouts of `height` x `width` pixels. A corner is the lowest pixel (y, x) of a cutout.
-    pub fn cutouts(
+    /// Fill `out` with boxes of pixels, as numbers of the type `to`. `starts` holds the lowest pixel of every box, with
+    /// a number for each axis, and `shape` is the size of all boxes. The type is a float, or the one that can hold all
+    /// values of this image. When BSCALE and BZERO are left out (`is_raw`), it is the type of the stored numbers.
+    pub fn read(
         &self,
-        corners: &[[i64; 2]],
-        height: usize,
-        width: usize,
+        to: Type,
+        is_raw: bool,
+        starts: &[i64],
+        shape: &[usize],
         threads: usize,
-        out: &mut [f32],
+        out: &mut [u8],
     ) -> Result<()> {
-        let places = self.places(corners, height, width)?;
-        if Some(out.len()) != places.len().checked_mul(height * width) {
-            return Err(Error::Argument(
-                "the output does not have the size of the cutouts".to_string(),
-            ));
+        let (layout, size) = (&self.layout, to.size());
+        let (stored, values) = (layout.kind.into(), layout.values);
+        if (is_raw && to != stored) || !(is_raw || to.is_float() || to == values) {
+            let types = if is_raw {
+                format!("{stored:?}")
+            } else {
+                format!("{values:?}, F32 or F64")
+            };
+            return Err(Error::Argument(format!(
+                "this image can be read as {types}, not as {to:?}"
+            )));
         }
-        let bytes = size_of_val(out);
-        let mut jobs: Vec<_> = places.into_iter().zip(out.chunks_exact_mut(height * width)).collect();
-        jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
-        let (Some((first, _)), Some((last, _))) = (jobs.first(), jobs.last()) else {
+        self.check_boxes(starts, shape)?;
+        let pixels = (starts.len() / shape.len()).checked_mul(shape.iter().product());
+        if Some(out.len()) != pixels.and_then(|pixels| pixels.checked_mul(size)) {
+            let text = "the output does not have the size of the boxes";
+            return Err(Error::Argument(text.to_string()));
+        }
+        if out.is_empty() {
             return Ok(());
+        }
+        if out.as_ptr().align_offset(size) != 0 {
+            return Err(Error::Argument("the output is not aligned".to_string()));
+        }
+        let (places, width) = (places(&self.layout.grid, starts, shape), shape[shape.len() - 1]);
+        let (bytes, row_size) = (out.len(), width * size);
+        let of_place = places[0].rows * row_size;
+        let mut jobs: Vec<Job> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
+        jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
+        let request = Request {
+            layout,
+            kernels: *self.kernels.lock().unwrap(),
+            to,
+            is_raw,
         };
-        let tile = |place: &Place| self.layout.tiles[self.layout.grid.tile_at(place.y, place.x)].range();
-        let (first, last) = (tile(first), tile(last));
-        let span = first.start.min(last.start)..first.end.max(last.end);
+        let tile = |place: &Place| layout.tiles[layout.grid.tile_at(place.y, place.x)];
+        let (first, last) = (tile(&jobs[0].0), tile(&jobs[jobs.len() - 1].0));
+        let span = first.start.min(last.start)..first.range().end.max(last.range().end);
         let mut held = self.store.all(&span)?;
+        let pixels = match first.coding {
+            Coding::Plain(_) | Coding::Rice | Coding::Hcompress { .. } => bytes / size,
+            // Such a tile is decoded as a whole, however little of it is wanted.
+            Coding::Gzip { .. } | Coding::Bzip2(_) | Coding::Plio { .. } => {
+                let (grid, rows) = (&layout.grid, |place: &Place| place.y..place.y + place.rows);
+                let touched = |(place, _): &Job| grid.touched(rows(place), place.x..place.x + width);
+                jobs.iter().map(touched).sum::<usize>().saturating_mul(grid.pixels(0))
+            }
+        };
+        let threads = threads.min(pixels / pixels_per_thread(first.coding) + 1);
+        let (writer, is_one_box) = (request.writer(0), starts.len() == shape.len());
+        let are_in_a_row = is_one_box && (width == layout.grid.width || jobs[0].0.rows == 1);
+        if held.is_none() && are_in_a_row && !layout.is_compressed && writer.keeps_bits(layout.kind) {
+            // The file has these numbers side by side, so they need no other place than their own.
+            let at = |place: &Place| layout.tiles[0].start + ((place.y * layout.grid.width + place.x) * size) as u64;
+            let ranges: Vec<_> = jobs
+                .iter()
+                .map(|(place, out)| at(place)..at(place) + out.len() as u64)
+                .collect();
+            let first = if bytes < LARGE_PLAIN {
+                First::Rents
+            } else {
+                First::RentsAll
+            };
+            held = self.store.pay(&span, &ranges, first)?;
+            if held.is_none() {
+                let wanted = jobs.into_iter().map(|(place, out)| (at(&place), out)).collect();
+                let turn = |numbers: &mut [u8]| writer.turn(numbers);
+                return self.store.disk().read_into(wanted, threads, turn);
+            }
+        }
         let mut parts = 1;
         if threads > 1 {
             // A thread reads for one part after the other. When its reads take long, it should have only one.
@@ -213,18 +318,17 @@ impl Image {
             parts = if is_fast { threads * PARTS_PER_THREAD } else { threads };
         }
         if held.is_none() {
-            parts = parts.max(bytes.div_ceil(LARGEST_PART));
+            let is_plain_box = !layout.is_compressed && is_one_box && !self.store.disk().is_far();
+            parts = parts.max(bytes.div_ceil(if is_plain_box { PLAIN_PART } else { LARGEST_PART }));
         }
-        let kernels = *self.kernels.lock().unwrap();
-        let parts = split(&self.layout.grid, jobs, width, parts);
-        let parts: Vec<(Vec<Place>, Vec<&mut [f32]>)> =
-            parts.into_iter().map(|jobs| jobs.into_iter().unzip()).collect();
+        let parts = split(&layout.grid, jobs, row_size, parts);
+        let parts: Vec<(Vec<Place>, Vec<&mut [u8]>)> = parts.into_iter().map(|jobs| jobs.into_iter().unzip()).collect();
         if self.index.is_loading() {
             let mut tiles = Vec::new();
             for (places, _) in &parts {
                 tiles.extend(self.touched(places, width)?);
             }
-            self.index.load(&self.layout, &tiles)?;
+            self.index.load(layout, &tiles)?;
         }
         // The whole request is planned before anything is read, to know what all of its reads would cost.
         let mut ranges = vec![Vec::new(); parts.len()];
@@ -232,24 +336,25 @@ impl Image {
             for (ranges, (places, _)) in ranges.iter_mut().zip(&parts) {
                 *ranges = self.ranges(places, width, self.store.disk().gap())?;
             }
-            held = self.store.pay(&span, ranges.iter().flatten())?;
+            held = self.store.pay(&span, &ranges.concat(), First::RentsAll)?;
         }
         in_parallel(
             threads,
             parts.into_iter().zip(ranges).collect(),
             |((places, outputs), ranges)| {
-                self.with_bytes(held, ranges, |chunk, bytes| {
+                self.with_bytes(held, ranges, |chunk, bytes, room| {
                     let mut worker = Worker {
                         image: self,
-                        kernels,
+                        request,
                         bytes,
                         outputs,
                         chunk,
+                        room,
                         visits: Vec::new(),
                         wanted: Vec::new(),
                     };
-                    walk(&self.layout.grid, &places, width, |tile, segments| {
-                        worker.add(tile, segments)
+                    walk(&layout.grid, &places, width, |tile, pixels, segments| {
+                        worker.add(tile, pixels, segments)
                     })?;
                     worker.visit()?;
                     worker.decode()
@@ -260,8 +365,9 @@ impl Image {
 
     /// What a request takes when the index is complete and the image is not in memory. To find out, tiles that nobody
     /// touched before get their states.
-    pub fn explain(&self, corners: &[[i64; 2]], height: usize, width: usize) -> Result<Cost> {
-        let mut places = self.places(corners, height, width)?;
+    pub fn explain(&self, starts: &[i64], shape: &[usize]) -> Result<Cost> {
+        self.check_boxes(starts, shape)?;
+        let (mut places, width) = (places(&self.layout.grid, starts, shape), shape[shape.len() - 1]);
         places.sort_unstable_by_key(|place| place.y);
         self.complete(&self.touched(&places, width)?, 1)?;
         let ranges = self.ranges(&places, width, self.store.disk().gap())?;
@@ -271,15 +377,14 @@ impl Image {
             cells: 0,
             pixels: 0,
         };
-        let grid = &self.layout.grid;
         let (mut chunk, mut others) = (Chunk::new(self.index.cell_px, usize::MAX), Vec::new());
-        walk(grid, &places, width, |tile, segments| {
+        walk(&self.layout.grid, &places, width, |tile, pixels, segments| {
             if self.layout.tiles[tile].coding != Coding::Rice {
                 cost.pixels += tiles::locate(&self.layout, tile, segments, &mut others) as u64;
                 return Ok(());
             }
             chunk.clear();
-            chunk.add(tile, grid.pixels(tile), segments);
+            chunk.add(tile, pixels, segments);
             cost.cells += chunk.cells.len() as u64;
             cost.pixels += chunk.n_px as u64;
             Ok(())
@@ -288,30 +393,34 @@ impl Image {
         Ok(cost)
     }
 
-    fn places(&self, corners: &[[i64; 2]], height: usize, width: usize) -> Result<Vec<Place>> {
-        let grid = &self.layout.grid;
-        if height == 0 || width == 0 || height > grid.height || width > grid.width {
-            let image = format!("an image of {} x {}", grid.height, grid.width);
-            return Err(Error::Argument(format!(
-                "cutouts of {height} x {width} pixels do not fit into {image}"
-            )));
+    /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.
+    fn check_boxes(&self, starts: &[i64], shape: &[usize]) -> Result<()> {
+        let image = &self.layout.grid.shape;
+        let fits = |(&side, &most): (&usize, &usize)| side <= most && (side > 0 || most == 0);
+        if shape.len() != image.len() || !shape.iter().zip(image).all(fits) {
+            let text = format!(
+                "boxes of {} pixels do not fit into an image of {}",
+                by(shape),
+                by(image)
+            );
+            return Err(Error::Argument(text));
         }
-        let place = |&[y, x]: &[i64; 2]| {
-            let start = |at: i64, most: usize| usize::try_from(at).ok().filter(|&at| at <= most);
-            match (start(y, grid.height - height), start(x, grid.width - width)) {
-                (Some(y), Some(x)) => Ok(Place { y, x, rows: height }),
-                _ => Err(Error::Argument(format!(
-                    "the cutout at ({y}, {x}) reaches out of the image"
-                ))),
+        for start in starts.chunks(shape.len()) {
+            let mut sides = start.iter().zip(image.iter().zip(shape));
+            if start.len() < shape.len() || !sides.all(|(&at, (&most, &side))| (0..=(most - side) as i64).contains(&at))
+            {
+                return Err(Error::Argument(format!(
+                    "the box at {start:?} reaches out of the image"
+                )));
             }
-        };
-        corners.iter().map(place).collect()
+        }
+        Ok(())
     }
 
     /// The tiles that a request touches, in the order of the image.
     fn touched(&self, places: &[Place], width: usize) -> Result<Vec<usize>> {
         let mut tiles = Vec::new();
-        walk(&self.layout.grid, places, width, |tile, _| {
+        walk(&self.layout.grid, places, width, |tile, _, _| {
             tiles.push(tile);
             Ok(())
         })?;
@@ -321,7 +430,7 @@ impl Image {
     /// Where the bytes are that a request needs. Ranges that are closer than `gap` become one.
     fn ranges(&self, places: &[Place], width: usize, gap: u64) -> Result<Vec<Range<u64>>> {
         let mut ranges = Vec::new();
-        walk(&self.layout.grid, places, width, |tile, segments| {
+        walk(&self.layout.grid, places, width, |tile, _, segments| {
             self.ranges_in_tile(tile, segments, &mut ranges);
             Ok(())
         })?;
@@ -358,26 +467,27 @@ impl Image {
         (Cell::new(stream, from.later(8 * first)), to.later(8 * first))
     }
 
-    /// Do some work with these ranges of the file, unless all tiles are in memory. It gets a chunk that is empty.
+    /// Do some work with these ranges of the file, unless all tiles are in memory. It gets a chunk that is empty, and
+    /// room for other tiles.
     fn with_bytes<T>(
         &self,
         held: Option<&Bytes>,
         ranges: Vec<Range<u64>>,
-        work: impl FnOnce(&mut Chunk, &Bytes) -> Result<T>,
+        work: impl FnOnce(&mut Chunk, &Bytes, &mut Room) -> Result<T>,
     ) -> Result<T> {
         let spare = self.spare.lock().unwrap().pop();
         let mut scratch = spare.unwrap_or_else(|| Scratch {
             chunk: Chunk::new(self.index.cell_px, MOST_PIXELS),
             bytes: Bytes::default(),
+            room: Room::default(),
         });
         if held.is_none() {
             self.store.read(ranges, &mut scratch.bytes)?;
         }
-        let result = work(&mut scratch.chunk, held.unwrap_or(&scratch.bytes))?;
-        if scratch.bytes.room() > LARGEST_SPARE {
-            scratch.bytes = Bytes::default();
+        let result = work(&mut scratch.chunk, held.unwrap_or(&scratch.bytes), &mut scratch.room)?;
+        if scratch.memory() <= LARGEST_SPARE {
+            self.spare.lock().unwrap().push(scratch);
         }
-        self.spare.lock().unwrap().push(scratch);
         Ok(result)
     }
 }
@@ -385,25 +495,28 @@ impl Image {
 /// Carries out one part of a request.
 struct Worker<'a> {
     image: &'a Image,
-    kernels: Kernels,
+    request: Request<'a>,
     bytes: &'a Bytes,
-    outputs: Vec<&'a mut [f32]>,
+    outputs: Vec<&'a mut [u8]>,
     chunk: &'a mut Chunk,
+    room: &'a mut Room,
     /// Tiles without states, and what is wanted from each of them, in the order of the pixels.
     visits: Vec<Visit<'a>>,
     wanted: Vec<Vec<Segment>>,
 }
 
 impl Worker<'_> {
-    fn add(&mut self, tile: usize, segments: &mut [Segment]) -> Result<()> {
+    /// Read what is wanted from a tile of `tile_px` pixels, now or together with others.
+    fn add(&mut self, tile: usize, tile_px: usize, segments: &mut [Segment]) -> Result<()> {
         let layout = &self.image.layout;
-        if layout.tiles[tile].coding != Coding::Rice {
-            return tiles::read(layout, &self.kernels, tile, self.bytes, segments, &mut self.outputs);
+        let place = layout.tile(tile)?;
+        if place.coding != Coding::Rice {
+            return tiles::read(&self.request, tile, self.bytes, segments, &mut self.outputs, self.room);
         }
         let Some(states) = self.image.index.states(tile) else {
             segments.sort_unstable_by_key(|segment| segment.pixel);
             let ends = segments.iter().map(|segment| segment.pixel + segment.n);
-            let (range, n_px) = (layout.tiles[tile].range(), ends.max().unwrap_or(0));
+            let (range, n_px) = (place.range(), ends.max().unwrap_or(0));
             let stream = self.bytes.padded(range.start, range.end);
             self.visits.push(Visit { tile, stream, n_px });
             self.wanted.push(segments.to_vec());
@@ -416,7 +529,6 @@ impl Worker<'_> {
         for segment in &*segments {
             prefetch(&states[segment.pixel / self.image.index.cell_px..][..1]);
         }
-        let tile_px = layout.grid.pixels(tile);
         if tile_px > MOST_PIXELS {
             // This can take more than one chunk. In order of the pixels, the chunks have few cells in common.
             segments.sort_unstable_by_key(|segment| segment.pixel);
@@ -438,31 +550,40 @@ impl Worker<'_> {
         let mut done = vec![0; visits.len()]; // so many of the wanted segments are complete
         // Between two calls of the kernel, nobody uses the pixels of the chunk.
         let (index, buffer) = (&self.image.index, &mut self.chunk.pixels);
-        index.visit(layout, &self.kernels, &visits, buffer, |i, first, stored| {
+        let (request, size) = (&self.request, self.request.to.size());
+        let writers: Vec<_> = visits.iter().map(|visit| request.writer(visit.tile)).collect();
+        index.visit(layout, &request.kernels, &visits, buffer, |i, first, stored| {
             let (end, segments) = (first + stored.len(), &wanted[i][done[i]..]);
             for segment in segments.iter().take_while(|segment| segment.pixel < end) {
                 let (from, to) = (segment.pixel.max(first), end.min(segment.pixel + segment.n));
                 if from < to {
-                    let out = &mut self.outputs[segment.place][segment.at + from - segment.pixel..][..to - from];
-                    let stored = &stored[from - first..to - first];
-                    convert(&self.kernels, layout, visits[i].tile, from, stored, out);
+                    let at = segment.at + from - segment.pixel;
+                    let out = &mut self.outputs[segment.place][at * size..][..(to - from) * size];
+                    writers[i].integers(from, &stored[from - first..to - first], out)?;
                 }
             }
             let is_done = |segment: &&Segment| segment.pixel + segment.n <= end;
             done[i] += segments.iter().take_while(is_done).count();
+            Ok(())
         })
     }
 
     /// Decode the cells of the chunk, and put their values where they are wanted.
     fn decode(&mut self) -> Result<()> {
         let starts = self.run_kernel()?;
-        let (layout, chunk) = (&self.image.layout, &mut *self.chunk);
+        let (chunk, size) = (&mut *self.chunk, self.request.to.size());
+        let Some(first) = chunk.cells.first() else {
+            return Ok(());
+        };
+        let mut writer = self.request.writer(first.tile);
         for run in &chunk.runs {
             let (cell, skip) = (&chunk.cells[run.cell], run.skip);
+            if cell.tile != writer.tile {
+                writer = self.request.writer(cell.tile);
+            }
             let stored = &chunk.pixels[starts[run.cell] + skip..][..run.n];
-            let out = &mut self.outputs[run.place][run.at..][..run.n];
-            let first = cell.cell * self.image.index.cell_px + skip;
-            convert(&self.kernels, layout, cell.tile, first, stored, out);
+            let out = &mut self.outputs[run.place][run.at * size..][..run.n * size];
+            writer.integers(cell.cell * self.image.index.cell_px + skip, stored, out)?;
         }
         chunk.clear();
         Ok(())
@@ -490,9 +611,8 @@ impl Worker<'_> {
             let cells: Vec<Cell> = group.iter().map(|&i| located[i].0).collect();
             let mut ends = vec![NOWHERE; cells.len()];
             let pixels = &mut chunk.pixels[first + used..][..cells.len() * n_px];
-            let is_damaged = self
-                .kernels
-                .rice_cells(&cells, image.layout.rice, n_px, pixels, &mut ends);
+            let kernels = &self.request.kernels;
+            let is_damaged = kernels.rice_cells(&cells, image.layout.rice, n_px, pixels, &mut ends);
             for (&i, end) in group.iter().zip(ends) {
                 let TileCell { tile, cell, .. } = wanted[i];
                 if end != located[i].1 {
@@ -516,24 +636,8 @@ impl Worker<'_> {
 /// No cell ends here, so a kernel that forgets to write a state is noticed.
 const NOWHERE: State = State { bit: u32::MAX, last: 0 };
 
-/// Turn stored integers into values. The first one is pixel number `first` of its tile.
-pub(crate) fn convert(kernels: &Kernels, layout: &Layout, tile: usize, first: usize, stored: &[i32], out: &mut [f32]) {
-    let scaling = &layout.tiles[tile].scaling;
-    let Some(dither) = layout.dither else {
-        return kernels.to_float32(stored, scaling, None, false, out);
-    };
-    let mut done = 0;
-    while done < stored.len() {
-        let numbers = dither::numbers(dither.first + tile, first + done);
-        let end = stored.len().min(done + numbers.len());
-        let numbers = &numbers[..end - done];
-        kernels.to_float32(
-            &stored[done..end],
-            scaling,
-            Some(numbers),
-            dither.exact_zero,
-            &mut out[done..end],
-        );
-        done = end;
-    }
+/// The sides of a box or an image, for people.
+fn by(shape: &[usize]) -> String {
+    let sides: Vec<String> = shape.iter().map(usize::to_string).collect();
+    sides.join(" x ")
 }

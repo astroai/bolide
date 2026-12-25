@@ -4,99 +4,129 @@ mod common;
 
 use std::collections::HashSet;
 
-use common::Random;
+use common::{Random, boxes, filled, pixels_of, tiles_of};
 use bolide::layout::Grid;
-use bolide::plan::{Chunk, Place, Run, split, walk};
+use bolide::plan::{Chunk, Run, places, split, walk};
 
-/// Here the value of a pixel is its number in the image, so the outputs show where each value came from.
+/// Here the value of a pixel is the number of its tile and its number in that tile, so the outputs show where each
+/// value came from.
 #[test]
 fn every_wanted_pixel_comes_from_the_smallest_set_of_cells() {
     for seed in 0..3000 {
         let random = &mut Random(seed);
-        let (height, width) = (1 + random.below(60), 1 + random.below(60));
-        let (tile_height, tile_width) = (1 + random.below(height), 1 + random.below(width));
-        let grid = Grid {
-            height,
-            width,
-            tile_height,
-            tile_width,
-        };
+        let axes = random.pick(&[1, 2, 2, 3, 4]);
+        let most = [3000, 60, 15, 8][axes - 1];
+        let shape: Vec<usize> = (0..axes).map(|_| 1 + random.below(most)).collect();
+        let tile: Vec<usize> = shape
+            .iter()
+            .map(|&side| match random.below(3) {
+                0 => 1,
+                1 => side,
+                _ => 1 + random.below(side),
+            })
+            .collect();
+        let parts: Vec<_> = shape
+            .iter()
+            .zip(&tile)
+            .map(|(&side, &tile)| tiles_of(side, tile))
+            .collect();
+        let mut image = vec![[0; 2]; shape.iter().product()];
+        for (tile, wanted) in boxes(&parts).iter().enumerate() {
+            for (pixel, place) in pixels_of(wanted, &shape).into_iter().enumerate() {
+                image[place] = [tile as u16, pixel as u16];
+            }
+        }
+        let grid = Grid::compressed(shape.clone(), tile);
         let cell_px = 16 * (1 + random.below(4));
         let most_px = random.pick(&[usize::MAX, usize::MAX, 1, 100]);
 
-        let (rows, columns) = (1 + random.below(height), 1 + random.below(width));
-        let mut places: Vec<Place> = (0..random.below(20))
-            .map(|_| Place {
-                y: random.below(height - rows + 1),
-                x: random.below(width - columns + 1),
-                rows,
+        let sides: Vec<usize> = shape
+            .iter()
+            .map(|&side| {
+                if random.below(2) == 0 {
+                    side
+                } else {
+                    1 + random.below(side)
+                }
             })
             .collect();
-        places.sort_by_key(|place| (place.y, place.x));
-        let mut values = vec![-1.0; places.len() * rows * columns];
-        let jobs = places
-            .iter()
-            .copied()
-            .zip(values.chunks_exact_mut(rows * columns))
-            .collect();
+        let width = sides[axes - 1];
+        let mut expected = Vec::new();
+        let mut starts = Vec::new();
+        for _ in 0..random.below(20) {
+            let start: Vec<usize> = (0..axes).map(|i| random.below(shape[i] - sides[i] + 1)).collect();
+            let wanted: Vec<_> = start
+                .iter()
+                .zip(&sides)
+                .map(|(&start, side)| start..start + side)
+                .collect();
+            expected.extend(pixels_of(&wanted, &shape).into_iter().map(|place| image[place]));
+            starts.extend(start.iter().map(|&start| start as i64));
+        }
 
         let mut listed = Vec::new();
-        for part in split(&grid, jobs, columns, random.pick(&[1, 2, 5, usize::MAX])) {
-            let (places, mut outputs): (Vec<_>, Vec<_>) = part.into_iter().unzip();
-            let mut chunk = Chunk::new(cell_px, most_px);
-            walk(&grid, &places, columns, |tile, segments| {
-                let mut rest = &*segments;
-                while !rest.is_empty() {
-                    rest = chunk.add(tile, grid.pixels(tile), rest);
-                    listed.extend(chunk.cells.iter().map(|cell| (cell.tile, cell.cell)));
-                    assert_eq!(chunk.n_px, chunk.cells.iter().map(|cell| cell.n_px).sum());
-                    if let Some(next) = rest.first() {
-                        let mut cells = next.pixel / cell_px..(next.pixel + next.n).div_ceil(cell_px);
-                        let is_new = |cell| !chunk.cells.iter().any(|old| (old.tile, old.cell) == (tile, cell));
-                        assert!(
-                            cells.any(is_new),
-                            "seed {seed}: these cells are decoded again for nothing"
-                        );
-                    }
-                    for Run {
-                        mut cell,
-                        mut skip,
-                        n,
-                        place,
-                        at,
-                    } in chunk.runs.drain(..)
-                    {
-                        for value in &mut outputs[place][at..at + n] {
-                            if skip == chunk.cells[cell].n_px {
-                                assert_eq!(skip, cell_px, "seed {seed}: a run goes on after a short cell");
-                                (cell, skip) = (cell + 1, 0);
-                            }
-                            let pixel = chunk.cells[cell].cell * cell_px + skip;
-                            let (tile_rows, tile_columns) = grid.tile(chunk.cells[cell].tile);
-                            let y = tile_rows.start + pixel / tile_columns.len();
-                            let x = tile_columns.start + pixel % tile_columns.len();
-                            *value = (y * width + x) as f32;
-                            skip += 1;
+        let fill = |out: &mut [u8]| -> bolide::Result<()> {
+            let places = places(&grid, &starts, &sides);
+            let of_place = places.first().map_or(1, |place| 4 * width * place.rows);
+            assert_eq!(places.len() * of_place, out.len());
+            let mut jobs: Vec<_> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
+            jobs.sort_by_key(|(place, _)| (place.y, place.x));
+            for part in split(&grid, jobs, 4 * width, random.pick(&[1, 2, 5, usize::MAX])) {
+                let (places, mut outputs): (Vec<_>, Vec<_>) = part.into_iter().unzip();
+                let mut chunk = Chunk::new(cell_px, most_px);
+                walk(&grid, &places, width, |tile, pixels, segments| {
+                    assert_eq!(pixels, grid.pixels(tile));
+                    let mut rest = &*segments;
+                    while !rest.is_empty() {
+                        rest = chunk.add(tile, pixels, rest);
+                        listed.extend(chunk.cells.iter().map(|cell| (cell.tile, cell.cell)));
+                        assert_eq!(chunk.n_px, chunk.cells.iter().map(|cell| cell.n_px).sum());
+                        if let Some(next) = rest.first() {
+                            let mut cells = next.pixel / cell_px..(next.pixel + next.n).div_ceil(cell_px);
+                            let is_new = |cell| !chunk.cells.iter().any(|old| (old.tile, old.cell) == (tile, cell));
+                            assert!(
+                                cells.any(is_new),
+                                "seed {seed}: these cells are decoded again for nothing"
+                            );
                         }
+                        for run in chunk.runs.drain(..) {
+                            let Run {
+                                mut cell,
+                                mut skip,
+                                n,
+                                place,
+                                at,
+                            } = run;
+                            for value in outputs[place][4 * at..4 * (at + n)].chunks_exact_mut(4) {
+                                if skip == chunk.cells[cell].n_px {
+                                    assert_eq!(skip, cell_px, "seed {seed}: a run goes on after a short cell");
+                                    (cell, skip) = (cell + 1, 0);
+                                }
+                                let pixel = chunk.cells[cell].cell * cell_px + skip;
+                                let [a, b] =
+                                    [chunk.cells[cell].tile, pixel].map(|number| (number as u16).to_ne_bytes());
+                                value.copy_from_slice(&[a, b].concat());
+                                skip += 1;
+                            }
+                        }
+                        chunk.clear();
                     }
-                    chunk.clear();
-                }
-                Ok(())
-            })
-            .unwrap();
-        }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        };
+        let values = filled(expected.len(), fill).unwrap();
+        let values: Vec<[u16; 2]> = values
+            .iter()
+            .map(|&[a, b, c, d]| [[a, b], [c, d]].map(u16::from_ne_bytes))
+            .collect();
+        assert!(values == expected, "seed {seed}");
 
-        let mut wanted = HashSet::new();
-        let mut values = values.into_iter();
-        for (y, x) in places.iter().flat_map(|place| {
-            let columns = place.x..place.x + columns;
-            (place.y..place.y + place.rows).flat_map(move |y| columns.clone().map(move |x| (y, x)))
-        }) {
-            assert_eq!(values.next(), Some((y * width + x) as f32), "seed {seed}");
-            let tile = y / tile_height * grid.across() + x / tile_width;
-            let pixel = y % tile_height * grid.tile(tile).1.len() + x % tile_width;
-            wanted.insert((tile, pixel / cell_px));
-        }
+        let wanted: HashSet<_> = expected
+            .iter()
+            .map(|&[tile, pixel]| (tile as usize, pixel as usize / cell_px))
+            .collect();
         assert_eq!(listed.iter().copied().collect::<HashSet<_>>(), wanted, "seed {seed}");
         assert!(
             most_px < usize::MAX || listed.len() == wanted.len(),

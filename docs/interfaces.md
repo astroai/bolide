@@ -3,6 +3,7 @@
 ```
 include/bolide.h         the kernel contract
 src/                       the Rust core: tile tables, codecs, cell index, planner, C API
+src/encode/                the other direction: from pixels to the compressed tiles of CFITSIO
 python/bolide/
   __init__.py, core.py     open an image, read cutouts, save an index, explain a request
   batches.py               a problem with its answer, one class per operation
@@ -68,9 +69,12 @@ memory that they take is free only until the first `open`.
 ```python
 import bolide
 
-image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None)
-image.shape, image.tile, image.bytepix, image.block             # (height, width), (height, width), 1|2|4, 16|32
-image.cutouts(corners, height, width, out=None, threads=1)      # float32 [n, height, width]
+image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None)
+                                                                # a name, a file that is open, or the bytes of one
+image.shape, image.tile                                         # one number per axis, the fastest axis last
+image.dtype, image.stored                                       # the types of the values and of the stored numbers
+image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=1)  # a box, or n boxes for n starts
+image.cutouts(corners, height, width, out=None, threads=1, dtype=np.float32)    # [n, ..., height, width]
 image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
 image.build_index(threads=1)                                    # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back
@@ -106,14 +110,19 @@ A label says in words what is special about a problem. For a real file it starts
 until its second visit, and from then on the index has its states. [index-format.md](index-format.md) has the details
 and the times.
 
+**Other libraries** call [`bolide_core.h`](../include/bolide_core.h), where one function, `rl_read`, does all of it:
+any type, any boxes, values or stored numbers. They can open an image from a descriptor or from memory, and say where
+its header is. A library with threads of its own reads parts of an image with one thread each. A request that starts
+threads has to wait for all of them, and on a busy machine that can take some milliseconds.
+
 **How requests read.** A request reads the ranges that it needs, `readers` of them at the same time, and ranges closer
 than `gap` bytes as one. When the caller gives no numbers, the average time of the last reads decides whether the file
 comes from the page cache, from a disk or from shared storage, and each of them has numbers of its own.
 
 **When an image stays in memory.** bolide adds up what the reads of an image have cost. When this reaches the cost of
 reading all of it, it is read once and kept, unless `keep` is false. So a visit never costs more than about twice as
-much as the best plan. An image in the page cache is mapped instead of read, already at an eighth of that cost, and
-takes no memory of its own. When a program makes such a file shorter meanwhile, the next access ends the process, as
-with every mapped file.
+much as the best plan. A first request for the whole image keeps nothing, because it is often the only one. An image in
+the page cache is mapped instead of read, already at an eighth of that cost, and takes no memory of its own. When a
+program makes such a file shorter meanwhile, the next access ends the process, as with every mapped file.
 
 The command line ends with 0 for yes, 1 for no, and 2 when there is no answer.

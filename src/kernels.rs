@@ -19,7 +19,8 @@ pub const ALIGNMENT: usize = 64 / size_of::<i32>();
 
 const HAS_BLANK: i32 = 1;
 const EXACT_ZERO: i32 = 2;
-const ZERO_CODE: i32 = -2147483646;
+/// Pixels that are exactly 0 have this code, when the dithering knows one.
+pub const ZERO_CODE: i32 = -2147483646;
 
 const SMOOTH: i32 = 1;
 const WIDE: i32 = 2;
@@ -87,6 +88,15 @@ pub struct Scaling {
     pub zero: f64,
     /// The stored integer of missing pixels.
     pub blank: Option<i64>,
+}
+
+impl Scaling {
+    /// Whether integers of up to 32 bits can be missing pixels, and which one it is then. A number that does not fit
+    /// into 32 bits is no pixel's.
+    pub fn small_blank(&self) -> (bool, i32) {
+        let blank = self.blank.and_then(|blank| i32::try_from(blank).ok());
+        (blank.is_some(), blank.unwrap_or(0))
+    }
 }
 
 /// Engines that `build.rs` compiles into the library.
@@ -240,21 +250,23 @@ impl Kernels {
         status != 0
     }
 
-    /// Convert stored integers. With `dither` there is one random number per pixel, and `exact_zero` says whether the
-    /// code for zero is in use.
-    pub fn to_float32(&self, stored: &[i32], how: &Scaling, dither: Option<&[f32]>, exact_zero: bool, out: &mut [f32]) {
-        assert!(stored.len() == out.len() && dither.is_none_or(|dither| dither.len() == out.len()));
-        // A number that does not fit into 32 bits is no pixel's.
-        let blank = how.blank.and_then(|blank| i32::try_from(blank).ok());
+    /// Convert stored integers to float32, which `out` holds as bytes. With `dither` there is one random number per
+    /// pixel, and `exact_zero` says whether the code for zero is in use.
+    pub fn to_float32(&self, stored: &[i32], how: &Scaling, dither: Option<&[f32]>, exact_zero: bool, out: &mut [u8]) {
+        let (n, out) = (stored.len(), out.as_chunks_mut::<{ size_of::<f32>() }>().0);
+        assert!(n == out.len() && dither.is_none_or(|dither| dither.len() == n));
+        let out: *mut f32 = out.as_mut_ptr().cast();
+        assert!(out.is_aligned());
+        let (has_blank, blank) = how.small_blank();
         let raw = RawScaling {
             scale: how.scale,
             zero: how.zero,
             dither: dither.map_or(ptr::null(), <[f32]>::as_ptr),
-            blank: blank.unwrap_or(0),
-            flags: if blank.is_some() { HAS_BLANK } else { 0 } | if exact_zero { EXACT_ZERO } else { 0 },
+            blank,
+            flags: if has_blank { HAS_BLANK } else { 0 } | if exact_zero { EXACT_ZERO } else { 0 },
         };
         // SAFETY: the three arrays are equally long, and `raw` lives until the call is over.
-        unsafe { (self.to_float32)(stored.as_ptr(), stored.len() as i64, &raw, out.as_mut_ptr()) };
+        unsafe { (self.to_float32)(stored.as_ptr(), n as i64, &raw, out) };
     }
 
     /// Decode a box, which is a range of rows and one of columns, of a tile with `shape` = (rows, columns). `padded` is

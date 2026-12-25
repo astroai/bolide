@@ -3,6 +3,7 @@
 //! Every number comes from the file, so each one is checked before it is used as a size or a position.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 
 use crate::disk::Disk;
 use crate::numbers::Kind;
@@ -26,10 +27,11 @@ impl Header {
             cards: Vec::new(),
             size: 0,
         };
+        let first: &[u8] = if start == 0 { b"SIMPLE  =" } else { b"XTENSION" };
         loop {
             let at = start + header.size;
             let block = disk.read(at..at + BLOCK)?;
-            if header.size == 0 && !block.starts_with(b"SIMPLE  =") && !block.starts_with(b"XTENSION=") {
+            if header.size == 0 && !block.starts_with(first) {
                 if block.starts_with(b"\x1f\x8b") {
                     return Err(file_error!("gzip has packed the whole file, so unpack it first"));
                 }
@@ -40,26 +42,95 @@ impl Header {
             let end = cards.iter().position(|card| card.starts_with(b"END     "));
             header.cards.extend(&cards[..end.unwrap_or(cards.len())]);
             if end.is_some() {
+                header.check()?;
                 return Ok(header);
             }
         }
     }
 
-    /// The value of a keyword as text, or None when it is absent or empty. When it is there twice, the first one counts.
-    pub fn text(&self, name: &str) -> Option<&str> {
-        let mut wanted = *b"        ";
-        wanted.get_mut(..name.len())?.copy_from_slice(name.as_bytes());
-        let is_wanted = |card: &&[u8; CARD]| card.first_chunk() == Some(&wanted) && card[8..].starts_with(b"= ");
-        let card = self.cards.iter().find(is_wanted)?;
-        Some(value(&card[10..])).filter(|text| !text.is_empty())
+    /// Every header begins with the same keywords. Like CFITSIO, this refuses the ones where a keyword is missing or
+    /// elsewhere, or where its number is no plain integer.
+    fn check(&self) -> Result<()> {
+        let is_logical = |text: &&str| text.starts_with(['T', 'F']);
+        if self
+            .text("SIMPLE")
+            .filter(is_logical)
+            .or(self.text("XTENSION"))
+            .is_none()
+        {
+            return Err(file_error!("the first card of a header has no value"));
+        }
+        let expect = |place: usize, name: &str, allowed: RangeInclusive<i64>| {
+            let value = self.cards.get(place).and_then(|card| value(card, name));
+            let number = value.and_then(|value| value.parse().ok());
+            let number = number.filter(|number| allowed.contains(number));
+            number.ok_or_else(|| file_error!("card {} should be {name} with a number that fits", place + 1))
+        };
+        let is_table = self.is_table();
+        expect(1, "BITPIX", if is_table { 8..=8 } else { -64..=64 })?;
+        let axes = expect(2, "NAXIS", if is_table { 2..=2 } else { 0..=MOST as i64 })? as usize;
+        for axis in 1..=axes {
+            expect(2 + axis, &format!("NAXIS{axis}"), 0..=i64::MAX)?;
+        }
+        if is_table {
+            expect(5, "PCOUNT", 0..=i64::MAX)?;
+            expect(6, "GCOUNT", 1..=1)?;
+            expect(7, "TFIELDS", 0..=MOST as i64)?;
+        }
+        Ok(())
     }
 
-    pub fn real(&self, name: &str) -> Result<Option<f64>> {
-        let Some(text) = self.text(name) else { return Ok(None) };
-        let number = text.replace(['D', 'd'], "E").parse();
-        number
-            .map(Some)
-            .map_err(|_| file_error!("{name} should be a number, but it is {text:?}"))
+    /// Whether this is the header of a table. CFITSIO takes every other extension for an image.
+    pub fn is_table(&self) -> bool {
+        let is_known = |name: &str| name.starts_with("TABLE") || ["BINTABLE", "A3DTABLE", "3DTABLE"].contains(&name);
+        self.text("XTENSION").is_some_and(is_known)
+    }
+
+    /// What is on the cards with this keyword, in the order of the file: numbers and words without the comment, and
+    /// text with its quotes.
+    fn values(&self, name: &str) -> impl DoubleEndedIterator<Item = &str> {
+        self.cards.iter().filter_map(move |card| value(card, name))
+    }
+
+    /// Whether the first card with this name says so. CFITSIO looks only at the first letter.
+    pub fn is_true(&self, name: &str) -> bool {
+        self.values(name).next().is_some_and(|value| value.starts_with('T'))
+    }
+
+    /// The value of a keyword as text, or None when it is absent or empty. When it is there twice, the first one counts.
+    pub fn text(&self, name: &str) -> Option<&str> {
+        let value = self.values(name).next()?;
+        // Text can hold a quote, written twice. No keyword that matters here does.
+        let text = value
+            .strip_prefix('\'')
+            .map_or(value, |text| text.trim_end_matches('\''));
+        Some(text.trim()).filter(|text| !text.is_empty())
+    }
+
+    /// The first number with this name, as CFITSIO reads it for compressed images. It takes `T` for 1, `F` for 0, and
+    /// text that holds a number. None when there is no such card, or nothing that it can read.
+    pub fn first_number(&self, name: &str) -> Option<f64> {
+        let value = self.values(name).next().filter(|value| !value.is_empty())?;
+        match value.as_bytes()[0] {
+            b'T' => Some(1.0),
+            b'F' => Some(0.0),
+            _ => number(value.trim_matches('\'').trim()),
+        }
+    }
+
+    /// The last number with this name, as CFITSIO reads it for plain images. It takes nothing but a number, and 0 for
+    /// an empty card.
+    pub fn last_number(&self, name: &str) -> Option<f64> {
+        self.values(name).next_back().and_then(number)
+    }
+
+    /// The first and the last integer with this name. Neither a decimal point nor quotes are allowed.
+    pub fn first_integer(&self, name: &str) -> Option<i64> {
+        self.values(name).next()?.parse().ok()
+    }
+
+    pub fn last_integer(&self, name: &str) -> Option<i64> {
+        self.values(name).next_back()?.parse().ok()
     }
 
     pub fn integer(&self, name: &str) -> Result<Option<i64>> {
@@ -83,6 +154,15 @@ impl Header {
         }
     }
 
+    /// PCOUNT or GCOUNT. When a header has one of them twice, the last one counts.
+    pub fn count(&self, name: &str, default: u64) -> Result<u64> {
+        let count = self.values(name).next_back();
+        count.map_or(Ok(default), |count| {
+            let number = count.parse();
+            number.map_err(|_| file_error!("{name} = {count} is not a count"))
+        })
+    }
+
     /// Bytes from the end of this header to the start of the next one.
     pub fn data_size(&self) -> Result<u64> {
         let axes = self.size("NAXIS", None)?.min(MOST);
@@ -91,7 +171,7 @@ impl Header {
             let length = self.size(&format!("NAXIS{axis}"), None)?;
             size = size.and_then(|size| size.checked_mul(length));
         }
-        let (parameters, groups) = (self.size("PCOUNT", Some(0))?, self.size("GCOUNT", Some(1))?);
+        let (parameters, groups) = (self.count("PCOUNT", 0)?, self.count("GCOUNT", 1)?);
         let bytes = self.integer("BITPIX")?.unwrap_or(8).unsigned_abs() / 8;
         size.and_then(|size| size.checked_add(parameters)?.checked_mul(groups)?.checked_mul(bytes))
             .and_then(|size| size.checked_next_multiple_of(BLOCK))
@@ -134,16 +214,34 @@ impl Header {
     }
 }
 
-/// The value on a card: text without its quotes, and everything else without the comment.
-fn value(field: &[u8]) -> &str {
-    // A header holds nothing but ASCII. Whatever this is instead, it is no value that anybody knows.
-    let field = std::str::from_utf8(field).unwrap_or("?");
-    // Text can hold a quote, written twice. No keyword that matters here does.
-    let value = match field.trim_start().strip_prefix('\'') {
-        Some(text) => text.split('\'').next(),
-        None => field.split('/').next(),
+/// What a card with this name says: a number or a word without the comment, or text with its quotes. None when the card
+/// has another name. A `=` belongs into the ninth column, but like CFITSIO, this takes the first one wherever it is.
+fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
+    let rest = card.strip_prefix(name.as_bytes())?;
+    if !rest.starts_with(b" ") && !rest.starts_with(b"=") {
+        return None;
+    }
+    let equals = rest.iter().position(|&byte| byte == b'=');
+    let field = equals
+        .map_or(&rest[..0], |equals| &rest[equals + 1..])
+        .trim_ascii_start();
+    let end = match field.strip_prefix(b"'") {
+        Some(text) => text.iter().position(|&byte| byte == b'\'').map(|end| end + 2),
+        None => field.iter().position(|byte| b" /".contains(byte)),
     };
-    value.unwrap_or_default().trim()
+    // A value holds nothing but ASCII. Whatever this is instead, it is none that anybody knows.
+    Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or("?"))
+}
+
+/// A number, which can have a D before its exponent. Nothing at all counts as 0, as in C.
+fn number(text: &str) -> Option<f64> {
+    if text.is_empty() {
+        return Some(0.0);
+    }
+    text.replacen('D', "E", 1)
+        .parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite())
 }
 
 /// A column of a binary table: its first byte in a row, and the letter of its type.

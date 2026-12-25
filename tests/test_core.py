@@ -155,7 +155,8 @@ def write_by_hand(rng, path):
         columns.append(fits.Column("ZSCALE", "D", array=rng.choice([1, 0.1, -2.5, 1e10], n)))
         columns.append(fits.Column("ZZERO", "D", array=rng.choice([0, 3.7, -1e5], n)))
         cards["ZQUANTIZ"] = rng.choice(["NO_DITHER", "SUBTRACTIVE_DITHER_1", "SUBTRACTIVE_DITHER_2"])
-        cards["ZDITHER0"] = int(rng.integers(1, 10001))
+        # The standard ends at 10000, and CFITSIO starts over there.
+        cards["ZDITHER0"] = int(rng.integers(1, 30001))
     match rng.integers(3):
         case 0 if is_float:
             columns.append(fits.Column("ZBLANK", "J", array=rng.choice(data.ravel(), n).astype(np.int32)))
@@ -449,6 +450,27 @@ def test_damage_in_a_tile_concerns_nobody_else(path, tmp_path):
         bolide.open(tmp_path / "bad.fits").build_index(threads=2)
 
 
+@pytest.mark.parametrize("row", [b"\0" * 8, b"\x7f" * 8, b"\0\0\0\1" * 2], ids=["empty", "too far", "too short"])
+def test_a_damaged_row_of_the_table_concerns_nobody_else(row, path, tmp_path):
+    good, data = bolide.open(path), bytearray(path.read_bytes())
+    with fits.open(path, disable_image_compression=True) as file:
+        table, row_size = file[1].fileinfo()["datLoc"], file[1].header["NAXIS1"]
+    data[table + 50 * row_size : table + 50 * row_size + 8] = row
+    (tmp_path / "bad.fits").write_bytes(data)
+    image = bolide.open(tmp_path / "bad.fits")
+    for _ in range(2):
+        for rows in slice(0, 50), slice(51, 100):
+            corner, height = [[rows.start, 0]], rows.stop - rows.start
+            assert same_bits(image.cutouts(corner, height, 350), good.cutouts(corner, height, 350)).all()
+        for broken in lambda: image.cutouts([[50, 0]], 1, 9), lambda: image._tile(50), image.build_index:
+            with pytest.raises(OSError, match="tile 50: "):
+                broken()
+    data[table : table + 100 * row_size] = bytes(100 * row_size)
+    (tmp_path / "bad.fits").write_bytes(data)
+    with pytest.raises(OSError, match="tile 0: "):
+        bolide.open(tmp_path / "bad.fits")
+
+
 def test_explain_counts_what_is_needed(path):
     image = bolide.open(path, cell_px=64, gap=0)
     assert image.explain([[10, 64]], 20, 64) | {"bytes": 0} == {
@@ -509,12 +531,11 @@ def test_mistakes_have_clear_errors(path, tmp_path):
     for hdu in -1, "SCI":
         with pytest.raises(ValueError, match="hdu should be"):
             bolide.open(path, hdu=hdu)
-    with pytest.raises(OSError, match="HDU 0"):
-        bolide.open(path, hdu=0)
+    assert bolide.open(path, hdu=0).read().shape == (0,)
     with pytest.raises(OSError, match="2 HDUs"):
         bolide.open(path, hdu=2)
-    (tmp_path / "other.fits").write_bytes(path.read_bytes().replace(b"RICE_1  ", b"BZIP2_1 "))
-    with pytest.raises(OSError, match="BZIP2_1"):
+    (tmp_path / "other.fits").write_bytes(path.read_bytes().replace(b"RICE_1  ", b"LZMA_1  "))
+    with pytest.raises(OSError, match="LZMA_1"):
         bolide.open(tmp_path / "other.fits")
     (tmp_path / "other.fits.gz").write_bytes(gzip.compress(path.read_bytes()))
     with pytest.raises(OSError, match="unpack it"):
