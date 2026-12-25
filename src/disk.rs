@@ -6,7 +6,7 @@ use std::fs::File;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -136,7 +136,11 @@ impl Disk {
     /// Ranges should be read as one when they are closer than this, because one more read costs as much as so many
     /// bytes.
     pub fn gap(&self) -> u64 {
-        self.reading.gap.unwrap_or(SOURCES[self.source.load(Relaxed)].gap)
+        self.gap_of(self.source.load(Relaxed))
+    }
+
+    fn gap_of(&self, source: usize) -> u64 {
+        self.reading.gap.unwrap_or(SOURCES[source].gap)
     }
 
     /// Whether a read is a round trip through a network.
@@ -144,8 +148,8 @@ impl Disk {
         self.source.load(Relaxed) == SOURCES.len() - 1
     }
 
-    /// Read a range of a header or a table. What follows it is read as well, so that the next call may not have to:
-    /// on shared storage, every read is a round trip. To read several ranges in one go, read all of them first.
+    /// Read a range of a header, a table or an index. What follows it is read as well, so that the next call may not
+    /// have to: on shared storage, every read is a round trip. To read several ranges in one go, read all of them first.
     pub fn read(&self, range: Range<u64>) -> Result<Piece> {
         self.check(&range)?;
         let mut window = self.window.lock().unwrap();
@@ -164,8 +168,44 @@ impl Disk {
         Ok(window.part(&range).expect("it was just read"))
     }
 
-    /// Read ranges that do not overlap and are in the order of the file. They replace what is in `bytes`.
-    pub fn read_many(&self, ranges: &[Range<u64>], bytes: &mut Bytes) -> Result<()> {
+    /// Read these ranges, and what is between those that are close. They replace what is in `bytes`.
+    pub fn read_many(&self, mut ranges: Vec<Range<u64>>, bytes: &mut Bytes) -> Result<()> {
+        let window = self.window.lock().unwrap().clone();
+        let mut source = self.source.load(Relaxed);
+        loop {
+            ranges = merge(ranges, self.gap_of(source));
+            let jobs = self.jobs(&ranges, &window, bytes)?;
+            if jobs.is_empty() {
+                return Ok(());
+            }
+            let readers = self.reading.readers.unwrap_or(SOURCES[source].readers);
+            let (slowest, is_done) = (AtomicUsize::new(0), AtomicBool::new(true));
+            in_parallel(readers, jobs, |(at, bytes)| {
+                if slowest.load(Relaxed) > source {
+                    is_done.store(false, Relaxed);
+                } else {
+                    slowest.fetch_max(self.read_exact(at, bytes)?, Relaxed);
+                }
+                Ok(())
+            })?;
+            let slowest = slowest.into_inner();
+            self.source.store(slowest, Relaxed);
+            if is_done.into_inner() {
+                return Ok(());
+            }
+            // The bytes come from farther away than those before. That takes a new plan, with fewer or more reads.
+            // What was read already is in the page cache now.
+            source = slowest;
+        }
+    }
+
+    /// Make room for these ranges, and list the reads that fill it, unless the window has the bytes.
+    fn jobs<'b>(
+        &self,
+        ranges: &[Range<u64>],
+        window: &Piece,
+        bytes: &'b mut Bytes,
+    ) -> Result<Vec<(u64, &'b mut [u8])>> {
         bytes.parts.clear();
         let mut size = 0;
         for range in ranges {
@@ -179,7 +219,6 @@ impl Disk {
         if bytes.data.len() < size + PADDING {
             bytes.data = vec![0; size + PADDING];
         }
-        let window = self.window.lock().unwrap().clone();
         let (mut jobs, mut rest) = (Vec::with_capacity(ranges.len()), &mut bytes.data[..size]);
         for range in ranges {
             let (part, after) = rest.split_at_mut((range.end - range.start) as usize);
@@ -189,17 +228,7 @@ impl Disk {
                 None => jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ))),
             }
         }
-        if jobs.is_empty() {
-            return Ok(());
-        }
-        let readers = SOURCES[self.source.load(Relaxed)].readers;
-        let slowest = AtomicUsize::new(0);
-        in_parallel(self.reading.readers.unwrap_or(readers), jobs, |(at, bytes)| {
-            slowest.fetch_max(self.read_exact(at, bytes)?, Relaxed);
-            Ok(())
-        })?;
-        self.source.store(slowest.into_inner(), Relaxed);
-        Ok(())
+        Ok(jobs)
     }
 
     /// The bytes that [`Disk::read`] kept for the next call are not needed any more.
@@ -320,21 +349,15 @@ impl Store {
             let mut all = Bytes::default();
             // This can fail because of tiles that nobody wants. Then it is tried again when it has paid off once more.
             self.spent.store(0, Relaxed);
-            let tiles = std::slice::from_ref(&self.tiles);
-            self.disk.read_many(tiles, &mut all).ok()?;
+            self.disk.read_many(vec![self.tiles.clone()], &mut all).ok()?;
             self.all.set(all).ok();
         }
         self.all()
     }
 
-    /// Read ranges that are merged already.
-    pub fn read(&self, mut ranges: Vec<Range<u64>>, bytes: &mut Bytes) -> Result<()> {
-        if ranges.len() > 1 && self.disk.source.load(Relaxed) == 0 {
-            // So far the page cache had everything. If it does not have the first range, there are too many of them.
-            self.disk.read_many(&ranges[..1], bytes)?;
-        }
-        ranges = merge(ranges, self.disk.gap());
-        self.disk.read_many(&ranges, bytes)?;
+    /// Read ranges, which replace what is in `bytes`.
+    pub fn read(&self, ranges: Vec<Range<u64>>, bytes: &mut Bytes) -> Result<()> {
+        self.disk.read_many(ranges, bytes)?;
         self.disk.forget();
         Ok(())
     }
