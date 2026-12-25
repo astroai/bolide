@@ -31,6 +31,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-fits"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "bolide-compat",
+ "pyo3",
+]
+
+[[package]]
+name = "bolide-python"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "bolide-fits",
+ "pyo3",
+]
+
+[[package]]
 name = "bzip2"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

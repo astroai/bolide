@@ -1,0 +1,51 @@
+//! `bolide._native`: arrays, threads and FITS files for Python.
+
+use bolide_base::{files, pool};
+use pyo3::prelude::*;
+
+/// Files that are open because somebody has used them not long ago.
+#[pyfunction]
+fn open_files() -> usize {
+    files::count()
+}
+
+/// Forget what is known about a file, before and after it changes.
+#[pyfunction]
+fn forget_file(path: std::path::PathBuf) {
+    files::forget(path);
+}
+
+#[pyfunction]
+fn forget_all_files() {
+    files::clear();
+}
+
+/// Keep so many files open, and with them so many bytes of what is known about them.
+#[pyfunction]
+fn keep_files(files: usize, bytes: usize) {
+    files::keep(files, bytes);
+}
+
+/// The threads that one call can have now.
+#[pyfunction]
+fn threads() -> usize {
+    pool::available()
+}
+
+/// Let no call have more threads than this, or with 0, as many as there are.
+#[pyfunction]
+fn set_thread_limit(threads: usize) {
+    pool::set_limit(threads);
+}
+
+#[pymodule]
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    bolide_base::python::register(module)?;
+    bolide_fits::python::register(module)?;
+    module.add_function(wrap_pyfunction!(open_files, module)?)?;
+    module.add_function(wrap_pyfunction!(forget_file, module)?)?;
+    module.add_function(wrap_pyfunction!(forget_all_files, module)?)?;
+    module.add_function(wrap_pyfunction!(keep_files, module)?)?;
+    module.add_function(wrap_pyfunction!(threads, module)?)?;
+    module.add_function(wrap_pyfunction!(set_thread_limit, module)?)
+}

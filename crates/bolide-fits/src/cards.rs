@@ -1,0 +1,487 @@
+//! The cards of a header: keywords with their values and comments.
+//!
+//! Whoever reads one keyword gets the same as somebody who reads all of them, because both come from here. A header is
+//! text of cards with 80 characters, see [`text`].
+
+use std::borrow::Cow;
+
+use bolide_compat::cards::Card;
+
+/// Characters of a card.
+const CARD: usize = 80;
+/// Values of these keywords are text, even if a file has them without quotes. Many programs take `EXTNAME` for the
+/// name of an HDU, and a number would break them.
+const TEXT: [&str; 20] = [
+    "EXTNAME", "EXTTYPE", "COMMENT", "HISTORY", "CONTINUE", "CTYPE1", "CTYPE2", "CTYPE3", "CTYPE4", "CUNIT1", "CUNIT2",
+    "CUNIT3", "CUNIT4", "OBJECT", "TELESCOP", "INSTRUME", "OBSERVER", "DATE-OBS", "DATE", "ORIGIN",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value<'a> {
+    /// The card has a keyword, but nothing after its `=`.
+    Nothing,
+    Logical(bool),
+    Integer(i64),
+    /// An integer with more than 64 bits.
+    Large(&'a str),
+    Real(f64),
+    Complex(f64, f64),
+    Text(Cow<'a, str>),
+}
+
+/// A keyword as Python shows it. A long string is one, also when it takes several cards.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry<'a> {
+    pub key: &'a str,
+    pub value: Value<'a>,
+    pub comment: Cow<'a, str>,
+}
+
+/// Whether the mapping of a header shows the last card with this name. For all others, it shows the first.
+pub fn shows_last(key: &str) -> bool {
+    key == "COMMENT" || key == "HISTORY"
+}
+
+/// The text of a header with its last card, END. As in CFITSIO, a card ends at a zero byte. No card may hold bytes that
+/// are not ASCII, so those that do have a blank in their place.
+pub fn text(cards: &[Card]) -> String {
+    let mut text = Vec::with_capacity((cards.len() + 1) * CARD);
+    text.extend_from_slice(cards.as_flattened());
+    if text.iter().any(|&c| c == 0 || c >= 0x80) {
+        for card in text.as_chunks_mut::<CARD>().0 {
+            let end = card.iter().position(|&c| c == 0).unwrap_or(CARD);
+            card[end..].fill(b' ');
+            card.iter_mut().filter(|c| !c.is_ascii()).for_each(|c| *c = b' ');
+        }
+    }
+    text.extend_from_slice(b"END");
+    text.resize((cards.len() + 1) * CARD, b' ');
+    String::from_utf8(text).expect("nothing but ASCII is left")
+}
+
+/// What a card is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A keyword of up to 8 characters, `=`, and a value.
+    Value,
+    /// `HIERARCH`, a long keyword, `=`, and a value.
+    Long,
+    /// Text without a value.
+    Text,
+    /// Text without a name.
+    Nameless,
+    /// The next part of a long string, but there is no string before it.
+    Orphan,
+}
+
+/// A card with a name, and those that go on with its string.
+#[derive(Clone, Copy, Debug)]
+pub struct Raw<'a> {
+    pub key: &'a str,
+    kind: Kind,
+    card: &'a str,
+    /// The cards CONTINUE behind it.
+    more: &'a str,
+}
+
+/// All cards of a header that say something, up to END.
+pub struct Cards<'a> {
+    text: &'a str,
+}
+
+/// `text` has to be ASCII. The last card can be shorter than 80 characters.
+pub fn read(text: &str) -> Cards<'_> {
+    debug_assert!(text.is_ascii());
+    Cards { text }
+}
+
+impl<'a> Cards<'a> {
+    fn card(&mut self) -> Option<&'a str> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let (card, rest) = self.text.split_at(self.text.len().min(CARD));
+        self.text = rest;
+        Some(card)
+    }
+}
+
+fn is_segment(card: &str) -> bool {
+    card.starts_with("CONTINUE") && card.as_bytes().get(8) != Some(&b'=')
+}
+
+impl<'a> Iterator for Cards<'a> {
+    type Item = Raw<'a>;
+
+    fn next(&mut self) -> Option<Raw<'a>> {
+        loop {
+            let card = self.card()?;
+            let bytes = card.as_bytes();
+            let is_text = card.starts_with("COMMENT ") || card.starts_with("HISTORY ");
+            let (kind, key) = if is_segment(card) {
+                (Kind::Orphan, "CONTINUE")
+            } else if bytes.get(8) == Some(&b'=') && bytes[0] != b' ' && !is_text && !card.starts_with("END     ") {
+                (Kind::Value, strip(&card[..8]))
+            } else if card.starts_with("END     ") {
+                self.text = "";
+                return None;
+            } else if card.bytes().all(is_space) {
+                continue;
+            } else if bytes[0] == b' ' {
+                // A name begins in the first column, so this is text.
+                (Kind::Nameless, "")
+            } else if is_text {
+                // Also with a `=` in column 9.
+                (Kind::Text, &card[..7])
+            } else if card.starts_with("HIERARCH") && card.contains('=') {
+                let key = strip(&card[8..card.find('=').unwrap_or(card.len()).max(8)]);
+                (Kind::Long, if key.is_empty() { "HIERARCH" } else { key })
+            } else {
+                match strip(tail_to(card, 8)) {
+                    "" => continue,
+                    key => (Kind::Text, key),
+                }
+            };
+            let mut raw = Raw {
+                key,
+                kind,
+                card,
+                more: "",
+            };
+            if matches!(kind, Kind::Value | Kind::Long) && is_segment(self.text) && !key.is_empty() {
+                let (value, _) = raw.own_value();
+                if matches!(value, Value::Text(_)) {
+                    let (from, mut count) = (self.text, 0);
+                    while is_segment(self.text) {
+                        count += self.card().map_or(0, str::len);
+                    }
+                    raw.more = &from[..count];
+                }
+            }
+            return Some(raw);
+        }
+    }
+}
+
+impl<'a> Raw<'a> {
+    /// Where the value and the comment are, for a card that has a value.
+    fn field(&self) -> &'a str {
+        let start = if self.kind == Kind::Long {
+            self.card.find('=').map_or(CARD, |at| at + 1)
+        } else {
+            9
+        };
+        tail(self.card, start)
+    }
+
+    /// The value of the first card, and whether its string goes on.
+    fn own_value(&self) -> (Value<'a>, bool) {
+        let (value, _) = split(self.field());
+        if self.kind == Kind::Value {
+            return typed(value, TEXT.contains(&self.key));
+        }
+        // Some programs write text in double quotes there.
+        match value.starts_with('"') {
+            true => (Value::Text(value.trim_matches('"').into()), false),
+            false => typed(value, false),
+        }
+    }
+
+    /// The keyword, its whole value, and its comment.
+    pub fn entry(&self) -> Entry<'a> {
+        let entry = |value: &'a str| Entry {
+            key: self.key,
+            value: Value::Text(value.into()),
+            comment: "".into(),
+        };
+        match self.kind {
+            Kind::Text => return entry(strip(tail(self.card, 8))),
+            Kind::Nameless => return entry(strip_end(tail(self.card, 8))),
+            Kind::Orphan => {
+                let (mut text, goes_on, comment) = segment(self.card);
+                if goes_on {
+                    text.to_mut().push('&');
+                }
+                return Entry {
+                    key: self.key,
+                    value: Value::Text(text),
+                    comment: comment.into(),
+                };
+            }
+            Kind::Value | Kind::Long => {}
+        }
+        let (mut value, mut goes_on) = self.own_value();
+        let mut comment = Cow::from(split(self.field()).1);
+        if let Value::Text(text) = &mut value {
+            let mut rest = Cards { text: self.more };
+            while let Some(card) = rest.card() {
+                let (more, and_on, note) = segment(card);
+                text.to_mut().push_str(&more);
+                goes_on = and_on;
+                if comment.is_empty() {
+                    comment = note.into();
+                } else if !note.is_empty() {
+                    comment = format!("{comment} {note}").into();
+                }
+            }
+            // Nothing followed, so that was a part of the text. A card without a name has nothing that could follow.
+            if goes_on && !self.key.is_empty() {
+                text.to_mut().push('&');
+            }
+        }
+        Entry {
+            key: self.key,
+            value,
+            comment,
+        }
+    }
+}
+
+/// What Python takes for a space.
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t'..=b'\r' | 0x1c..=0x1f)
+}
+
+fn strip_end(text: &str) -> &str {
+    text.trim_end_matches(|c: char| c.is_ascii() && is_space(c as u8))
+}
+
+fn strip(text: &str) -> &str {
+    strip_end(text).trim_start_matches(|c: char| c.is_ascii() && is_space(c as u8))
+}
+
+fn tail(text: &str, start: usize) -> &str {
+    text.get(start..).unwrap_or_default()
+}
+
+fn tail_to(text: &str, end: usize) -> &str {
+    text.get(..end).unwrap_or(text)
+}
+
+/// The value and the comment of what follows the `=`.
+fn split(field: &str) -> (&str, &str) {
+    let Some(slash) = field.find('/') else {
+        return (strip(field), "");
+    };
+    let slash = if field[..slash].contains('\'') {
+        // The first one that is not in a string.
+        let mut is_text = false;
+        let mut bytes = field.bytes().enumerate().peekable();
+        let found = loop {
+            match bytes.next() {
+                Some((_, b'\'')) if is_text && bytes.peek().is_some_and(|(_, next)| *next == b'\'') => {
+                    bytes.next();
+                }
+                Some((_, b'\'')) => is_text = !is_text,
+                Some((at, b'/')) if !is_text => break Some(at),
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        // A quote that nobody closes does not hide a comment behind the last one.
+        let last = field.rfind('\'').unwrap_or(0);
+        if slash > last { Some(slash) } else { found }
+    } else {
+        Some(slash)
+    };
+    match slash {
+        Some(slash) => (strip(&field[..slash]), strip(&field[slash + 1..])),
+        None => (strip(field), ""),
+    }
+}
+
+/// The text of a string in quotes, in which two quotes stand for one.
+fn unquoted(text: &str) -> Cow<'_, str> {
+    let Some(inner) = text.strip_prefix('\'') else {
+        return text.into();
+    };
+    if !text.contains("''") {
+        return match inner.find('\'') {
+            Some(end) => strip_end(&inner[..end]).into(),
+            None => inner.into(),
+        };
+    }
+    let mut out = String::new();
+    let mut rest = inner;
+    while let Some(quote) = rest.find('\'') {
+        out.push_str(&rest[..quote]);
+        rest = &rest[quote + 1..];
+        let Some(more) = rest.strip_prefix('\'') else {
+            return strip_end(&out).to_owned().into();
+        };
+        out.push('\'');
+        rest = more;
+    }
+    out.push_str(rest);
+    strip_end(&out).to_owned().into()
+}
+
+/// The value that this text stands for, and whether it is a string that goes on, see [`segment`].
+fn typed(text: &str, is_text: bool) -> (Value<'_>, bool) {
+    let value = match text.as_bytes().first() {
+        None => Value::Nothing,
+        Some(b'\'') => {
+            let (text, goes_on) = marked(unquoted(text));
+            return (Value::Text(text), goes_on);
+        }
+        Some(_) if is_text => Value::Text(text.into()),
+        Some(b'+' | b'-' | b'.' | b'0'..=b'9') => number(text).unwrap_or(Value::Text(text.into())),
+        Some(b'T') if text == "T" => Value::Logical(true),
+        Some(b'F') if text == "F" => Value::Logical(false),
+        Some(b'(') => complex(text).unwrap_or(Value::Text(text.into())),
+        Some(_) => Value::Text(text.into()),
+    };
+    (value, false)
+}
+
+/// A string that goes on ends with a `&`, which is not a part of it.
+fn marked(text: Cow<'_, str>) -> (Cow<'_, str>, bool) {
+    match text {
+        Cow::Borrowed(text) => text
+            .strip_suffix('&')
+            .map_or((text.into(), false), |text| (text.into(), true)),
+        Cow::Owned(mut text) => {
+            let goes_on = text.ends_with('&');
+            text.truncate(text.len() - usize::from(goes_on));
+            (text.into(), goes_on)
+        }
+    }
+}
+
+/// What a card CONTINUE adds to a string, whether that goes on, and its comment.
+fn segment(card: &str) -> (Cow<'_, str>, bool, &str) {
+    let (value, comment) = split(tail(card, 8));
+    let (text, goes_on) = if value.starts_with('\'') {
+        marked(unquoted(value))
+    } else {
+        (value.into(), false)
+    };
+    (text, goes_on, comment)
+}
+
+/// A number. Its exponent can have a D, and there is no `inf` and no `nan`.
+fn number(text: &str) -> Option<Value<'_>> {
+    if !text
+        .bytes()
+        .all(|c| matches!(c, b'0'..=b'9' | b'+' | b'-' | b'.' | b'E' | b'e' | b'D' | b'd'))
+    {
+        return None;
+    }
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
+        return Some(text.parse().map_or(Value::Large(text), Value::Integer));
+    }
+    real(text).map(Value::Real)
+}
+
+fn real(text: &str) -> Option<f64> {
+    if text.contains(['D', 'd']) {
+        return text.replace(['D', 'd'], "E").parse().ok();
+    }
+    text.parse().ok()
+}
+
+/// `(1.5, -2D3)`.
+fn complex(text: &str) -> Option<Value<'_>> {
+    let (one, two) = text.strip_prefix('(')?.strip_suffix(')')?.split_once(',')?;
+    let part = |text| {
+        let text = strip(text);
+        // `real` would take more than digits here.
+        number(text).and_then(|_| real(text))
+    };
+    Some(Value::Complex(part(one)?, part(two)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(cards: &[&str]) -> Vec<(String, Value<'static>, String)> {
+        let text: String = cards.iter().map(|card| format!("{card:80}")).collect();
+        let own = |value| match value {
+            Value::Text(text) => Value::Text(Cow::Owned(String::from(text))),
+            Value::Large(_) => Value::Large("large"),
+            Value::Nothing => Value::Nothing,
+            Value::Logical(value) => Value::Logical(value),
+            Value::Integer(value) => Value::Integer(value),
+            Value::Real(value) => Value::Real(value),
+            Value::Complex(one, two) => Value::Complex(one, two),
+        };
+        read(&text)
+            .map(|raw| raw.entry())
+            .map(|entry| (entry.key.into(), own(entry.value), entry.comment.into()))
+            .collect()
+    }
+
+    fn value(text: &str) -> Value<'static> {
+        entries(&[&format!("KEY     = {text}")]).remove(0).1
+    }
+
+    #[test]
+    fn values_have_their_types() {
+        let text = |text: &str| Value::Text(text.to_owned().into());
+        assert_eq!(value("17 / days"), Value::Integer(17));
+        assert_eq!(value("-9223372036854775808"), Value::Integer(i64::MIN));
+        assert_eq!(value("9223372036854775808"), Value::Large("large"));
+        assert_eq!(value("1D5"), Value::Real(1e5));
+        assert_eq!(value("+.5d-1"), Value::Real(0.05));
+        assert_eq!(value("5 junk"), text("5 junk"));
+        assert_eq!(value("1_0"), text("1_0"));
+        assert_eq!(value("T"), Value::Logical(true));
+        assert_eq!(value("TRUE"), text("TRUE"));
+        assert_eq!(value("(1.5, -2D3)"), Value::Complex(1.5, -2000.0));
+        assert_eq!(value("(1.5)"), text("(1.5)"));
+        assert_eq!(value(""), Value::Nothing);
+        assert_eq!(value("/ nothing"), Value::Nothing);
+        assert_eq!(value("'O''HARA / x  ' / who"), text("O'HARA / x"));
+        assert_eq!(value("'no end"), text("no end"));
+        assert_eq!(value("''"), text(""));
+    }
+
+    #[test]
+    fn long_strings_and_names() {
+        let cards = entries(&[
+            "A       = 'one &' / first",
+            "CONTINUE  'two &' / second",
+            "CONTINUE  'three'",
+            "CONTINUE  'four'",
+            "B       = 5",
+            "CONTINUE  'orphan&'",
+            "C       = 'open&'",
+            "HIERARCH ESO TEL AMBI = 12.5 / C",
+            "HISTORY = not a value",
+            " text",
+            "",
+            "OBJECT  = 12",
+            "NOTHING",
+            "END",
+            "D       = 1",
+        ]);
+        let text = |text: &str| Value::Text(text.to_owned().into());
+        let expected = [
+            ("A", text("one two threefour"), "first second"),
+            ("B", Value::Integer(5), ""),
+            ("CONTINUE", text("orphan&"), ""),
+            ("C", text("open&"), ""),
+            ("ESO TEL AMBI", Value::Real(12.5), "C"),
+            ("HISTORY", text("= not a value"), ""),
+            ("", text(""), ""),
+            ("OBJECT", text("12"), ""),
+            ("NOTHING", text(""), ""),
+        ];
+        let expected = expected.map(|(key, value, comment)| (key.to_owned(), value, comment.to_owned()));
+        assert_eq!(cards, expected);
+    }
+
+    #[test]
+    fn text_is_ascii_with_whole_cards() {
+        let mut cards = [[b' '; 80]; 2];
+        cards[0][..12].copy_from_slice(b"KEY     = 1\0");
+        cards[0][20] = b'x';
+        cards[1][..11].copy_from_slice(b"OBJECT = '\xe9");
+        assert_eq!(
+            text(&cards),
+            format!("{:80}{:80}{:80}", "KEY     = 1", "OBJECT = '", "END")
+        );
+    }
+}

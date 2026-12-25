@@ -1,0 +1,247 @@
+//! Questions about an HDU.
+
+use std::collections::HashSet;
+
+use bolide_base::{Error, Result};
+use bolide_compat::{cards as raw, status};
+
+use crate::cards::{self, Entry, Raw};
+use crate::fits::{Hdu, Kind};
+
+/// The most axes that an image can have here.
+const MOST_AXES: usize = 9;
+
+/// The type of an HDU, as torchfits calls it.
+pub fn kind(hdu: &Hdu) -> &'static str {
+    match hdu.kind {
+        // Random groups are no image. They say so with a first axis of 0.
+        Kind::Image if hdu.index == 0 && hdu.axes.first() == Some(&0) && has_groups(hdu) => "RANDOM_GROUPS",
+        Kind::Image | Kind::CompressedImage => "IMAGE",
+        Kind::AsciiTable => "ASCII_TABLE",
+        Kind::BinaryTable => "BINARY_TABLE",
+    }
+}
+
+fn has_groups(hdu: &Hdu) -> bool {
+    hdu.value(b"GROUPS")
+        .is_some_and(|value| raw::logical(&value).unwrap_or(false))
+}
+
+/// BITPIX and the axes of an image, in the order of NAXISn.
+pub fn image(hdu: &Hdu) -> Result<(i32, &[i64])> {
+    if has_groups(hdu) {
+        return Err(Error::File(
+            "Random Groups FITS images (GROUPS=T) are not a single image: read them with torchfits.read(path, hdu=0), \
+             which returns torchfits.hdu.RandomGroups"
+                .into(),
+        ));
+    }
+    if !hdu.is_image() {
+        return Err(Error::File("Could not read image parameters".into()));
+    }
+    let axes = &hdu.axes[..];
+    if axes.len() > MOST_AXES {
+        let text = format!(
+            "torchfits supports FITS images with at most 9 axes; got NAXIS={}",
+            axes.len()
+        );
+        return Err(Error::File(text));
+    }
+    Ok((hdu.bitpix, axes))
+}
+
+fn table<'a>(hdu: &'a Hdu, reader: &str) -> Result<&'a Hdu> {
+    if hdu.is_image() {
+        let why = status::text(status::NOT_TABLE);
+        return Err(Error::File(format!("{reader} (HDU must be a table): {why}")));
+    }
+    Ok(hdu)
+}
+
+pub fn rows(hdu: &Hdu, reader: &str) -> Result<i64> {
+    Ok(table(hdu, reader)?.rows)
+}
+
+/// The names of the columns, and their formats.
+pub struct Columns {
+    pub names: Vec<String>,
+    pub formats: Vec<String>,
+}
+
+pub fn columns(hdu: &Hdu, reader: &str) -> Result<Columns> {
+    let count = table(hdu, reader)?.columns.len();
+    let (mut names, mut formats) = (vec![None; count], vec![None; count]);
+    // The first card with a name counts.
+    for card in hdu.header.cards() {
+        let texts = match &card[..5] {
+            b"TTYPE" => &mut names,
+            b"TFORM" => &mut formats,
+            _ => continue,
+        };
+        let name = bolide_compat::header::name(card);
+        let number = std::str::from_utf8(&name[5.min(name.len())..])
+            .ok()
+            .filter(|number| !number.starts_with('0'));
+        let number = number.and_then(|number| number.parse::<usize>().ok());
+        let place = number.and_then(|number| texts.get_mut(number.checked_sub(1)?));
+        if let Some(place) = place.filter(|place| place.is_none()) {
+            let value = raw::parse(raw::text(card)).and_then(|(value, _)| raw::string(&value));
+            *place = Some(printable(&value.unwrap_or_default()).trim_end_matches(' ').to_owned());
+        }
+    }
+    let mut seen = HashSet::new();
+    let names = names.into_iter().enumerate();
+    let names = names.map(|(i, name)| free_name(name.unwrap_or_default(), i + 1, &mut seen));
+    Ok(Columns {
+        names: names.collect(),
+        formats: formats.into_iter().map(Option::unwrap_or_default).collect(),
+    })
+}
+
+/// Text without the bytes that no header may hold.
+pub fn printable(text: &[u8]) -> String {
+    text.iter()
+        .filter(|c| (b' '..=b'~').contains(c))
+        .map(|&c| c as char)
+        .collect()
+}
+
+/// The name of a column, which is COL and its number if it has none, or if another column has it already.
+fn free_name(name: String, number: usize, seen: &mut HashSet<String>) -> String {
+    let mut free = name;
+    if free.is_empty() || seen.contains(&free) {
+        let base = format!("COL{number}");
+        let more = (1..).map(|more| format!("{base}_{more}"));
+        free = std::iter::once(base.clone())
+            .chain(more)
+            .find(|name| !seen.contains(name))
+            .unwrap_or_default();
+    }
+    seen.insert(free.clone());
+    free
+}
+
+/// How the numbers of an image become its values.
+pub struct Scale {
+    /// Whether the values differ from the numbers in the file, or some of them are missing.
+    pub changes: bool,
+    /// Whether everything that the header says could be read.
+    pub is_sound: bool,
+    pub scale: f64,
+    pub zero: f64,
+    /// Whether BLANK marks missing pixels.
+    pub has_blank: bool,
+}
+
+pub fn scale(hdu: &Hdu) -> Scale {
+    let mut out = Scale {
+        changes: false,
+        is_sound: true,
+        scale: 1.0,
+        zero: 0.0,
+        has_blank: false,
+    };
+    if hdu.bitpix < 0 {
+        return out;
+    }
+    // Pixels are read with the scale that was found when the header was understood. That took a card that is no number
+    // for 1 or 0, and an empty one for 0.
+    let pixels = if hdu.kind == Kind::Image {
+        hdu.columns.get(1)
+    } else {
+        None
+    };
+    (out.scale, out.zero) = pixels.map_or((hdu.scale, hdu.zero), |pixels| (pixels.tscale, pixels.tzero));
+    // Only an integer marks missing pixels. For a plain image the last card counts, and for a compressed one the first.
+    out.has_blank = match pixels {
+        Some(pixels) => {
+            pixels.tnull != bolide_compat::structure::NULL_UNDEFINED && (pixels.tnull != 0 || last_blank_has_value(hdu))
+        }
+        None => hdu
+            .value(b"BLANK")
+            .is_some_and(|value| raw::kind(&value) == Ok(raw::Kind::Integer)),
+    };
+    out.changes = out.has_blank || out.scale != 1.0 || out.zero != 0.0;
+    let is_unreadable = |name: &[u8]| {
+        hdu.value(name).is_some_and(|value| {
+            let read = if hdu.kind == Kind::Image {
+                raw::real_f64
+            } else {
+                raw::real
+            };
+            read(&value).is_err()
+        })
+    };
+    out.is_sound = !(out.scale == 1.0 && is_unreadable(b"BSCALE") || out.zero == 0.0 && is_unreadable(b"BZERO"));
+    out
+}
+
+fn last_blank_has_value(hdu: &Hdu) -> bool {
+    let cards = hdu.header.cards();
+    let last = cards.iter().rev().find(|card| card.starts_with(b"BLANK   "));
+    last.is_some_and(|card| raw::parse(raw::text(card)).is_ok_and(|(value, _)| !value.is_empty()))
+}
+
+/// The entries for some keywords, in the order of `keys`. Blanks around a name do not count, nor does `HIERARCH` before
+/// it, and small letters find capitals if nothing else has that name. A keyword that is not there is an error unless
+/// `missing_ok`.
+pub fn keywords<'a, 'k>(text: &'a str, keys: &[&'k str], missing_ok: bool) -> Result<Vec<(&'k str, Entry<'a>)>> {
+    struct Wanted<'a, 'k> {
+        name: &'k str,
+        exact: Option<Raw<'a>>,
+        similar: Option<Raw<'a>>,
+    }
+    let mut wanted = Vec::with_capacity(keys.len());
+    for key in keys {
+        if key.contains(['*', '?', '#']) {
+            return Err(Error::Argument(format!(
+                "read_keys: keyword names cannot contain '*', '?' or '#': {key}"
+            )));
+        }
+        let mut name = key.trim_matches(' ');
+        if name.len() > 8 && name.as_bytes()[..8].eq_ignore_ascii_case(b"HIERARCH") {
+            name = name[8..].trim_start_matches(' ');
+        }
+        wanted.push(Wanted {
+            name,
+            exact: None,
+            similar: None,
+        });
+    }
+    // The keywords whose card can still change.
+    let mut open = wanted.len();
+    for card in if wanted.is_empty() {
+        cards::read("")
+    } else {
+        cards::read(text)
+    } {
+        let shows_last = cards::shows_last(card.key);
+        for wanted in &mut wanted {
+            if card.key == wanted.name {
+                if shows_last {
+                    wanted.exact = Some(card);
+                } else if wanted.exact.is_none() {
+                    wanted.exact = Some(card);
+                    open -= 1;
+                }
+            } else if wanted.exact.is_none() && card.key.eq_ignore_ascii_case(wanted.name) {
+                let is_later = wanted.similar.is_some_and(|known| shows_last && known.key == card.key);
+                if wanted.similar.is_none() || is_later {
+                    wanted.similar = Some(card);
+                }
+            }
+        }
+        if open == 0 {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for (key, wanted) in keys.iter().zip(wanted) {
+        match wanted.exact.or(wanted.similar) {
+            Some(card) => out.push((*key, card.entry())),
+            None if missing_ok => {}
+            None => return Err(Error::File(format!("read_keys: keyword not found: {key}"))),
+        }
+    }
+    Ok(out)
+}
