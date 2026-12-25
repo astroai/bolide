@@ -460,8 +460,8 @@ def judge(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "SESSIONS", dict.fromkeys(few, 6))
     for operation in gate.PIXELS:
         monkeypatch.setitem(gate.PIXELS, operation, 1 << 20)
-    monkeypatch.setattr(gate, "CUTOUTS", 200)
-    monkeypatch.setattr(gate, "REQUEST", 100)
+    monkeypatch.setattr(gate, "CUTOUTS", 100)
+    monkeypatch.setattr(gate, "REQUEST", 50)
     monkeypatch.setattr(gate, "PATIENCE", 1)
     monkeypatch.setattr(gate, "SHRINKING", 2)
     # The gains here are far from 1.05, so nobody has to be quiet for them, and they need not wait for others.
