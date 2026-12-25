@@ -1148,11 +1148,12 @@ def _how(flags, scale):
 
 
 def _written_boxes(dtype, flags, scale):
-    """A case: tiles of an image that CFITSIO compressed."""
+    """A case: tiles of an image that CFITSIO compressed. It refuses small tiles with more bits per pixel than these."""
+    unused = {"u1": 4, "i2": 6, "i4": 10}[dtype]
 
     def make(rng, turn):
         tile = rng.integers(8, 200, 2)
-        image = _picture(rng, tile * rng.integers(1, 4, 2), dtype, "sky") >> 4  # or CFITSIO has too little room
+        image = _picture(rng, tile * rng.integers(1, 4, 2), dtype, "sky") >> unused
         with tempfile.TemporaryDirectory() as folder:
             options = {"hcomp_scale": scale, "hcomp_smooth": flags & SMOOTH, "tile_dims": tile.tolist()}
             fitsio.write(f"{folder}/image.fits", image, compress="HCOMPRESS", **options)
