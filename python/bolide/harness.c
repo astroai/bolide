@@ -1,0 +1,497 @@
+/* The native part of the gate, in one of three roles.
+ *
+ *   harness enter USER CORE MEMORY FILE CHILDREN SHUFFLE PROGRAM [ARGUMENT...]
+ *       In the sandbox: sets the limits, gives up the user and the system calls that no engine needs, and becomes
+ *       PROGRAM.
+ *
+ *   harness serve LIBRARY SYMBOL OPERATION THREADS STRICT QUESTIONS ANSWERS
+ *       In the sandbox: loads a kernel and answers questions with it. QUESTIONS and ANSWERS are memory that it shares
+ *       with the gate.
+ *
+ *   harness time OPERATION QUESTIONS ANSWERS SECRETS TO FROM
+ *       Outside: hands out the problems of a question to a kernel in small groups, and measures the time.
+ *
+ * The kernel lives in the same process as `serve`, so nothing that this process says can be trusted. The gate reads the
+ * answers itself, while the process is stopped. Two things have to hold here, whatever the kernel does: a page next to
+ * an array can never be opened, and a fault can never be hidden. A filter sees to both. It is in place before the
+ * library is loaded, because a library can run code while it loads.
+ */
+#define _GNU_SOURCE
+#include "bolide.h"
+#include <dlfcn.h>
+#include <errno.h>
+#include <grp.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/personality.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined __x86_64__
+#define ARCHITECTURE AUDIT_ARCH_X86_64
+#elif defined __aarch64__
+#define ARCHITECTURE AUDIT_ARCH_AARCH64
+#else
+#error "the filters know x86-64 and 64-bit ARM only"
+#endif
+
+/* Where the memory that a kernel shares with the gate lies, as in gate.py */
+#define WINDOW 0x3000u /* the upper half of both addresses. Nothing else comes near these 4 GB */
+#define QUESTIONS 0x300000000000ul
+#define ANSWERS 0x300080000000ul
+#define SECRETS 0x300100000000ul /* only `time` sees them */
+
+#define DONE "done\n" /* what `serve` says when it has solved some problems */
+
+static void fail(const char *what) {
+    fprintf(stderr, "harness: %s: %s\n", what, strerror(errno));
+    exit(3);
+}
+
+/* ---- filters for system calls -------------------------------------------------------------------------------------
+ *
+ * A filter is a small program that the kernel runs before every system call. It ends with an action, and when several
+ * filters are in place, the strictest action counts. TRAP raises SIGSYS, which on_signal() below reports to the gate.
+ */
+
+#define ALLOW SECCOMP_RET_ALLOW
+#define TRAP SECCOMP_RET_TRAP
+#define KILL SECCOMP_RET_KILL_PROCESS
+#define DENY (SECCOMP_RET_ERRNO | EPERM)
+#define NOT_THERE (SECCOMP_RET_ERRNO | ENOSYS)
+#define LENGTH(array) (sizeof(array) / sizeof *(array))
+
+static struct sock_filter code[256];
+static unsigned short size;
+
+static void put(int operation, unsigned value, int yes, int no) {
+    code[size++] = (struct sock_filter){(unsigned short)operation, (unsigned char)yes, (unsigned char)no, value};
+}
+static void load(size_t place) {
+    put(BPF_LD | BPF_W | BPF_ABS, (unsigned)place, 0, 0);
+}
+static void load_call(void) {
+    load(offsetof(struct seccomp_data, nr));
+}
+static void load_low(int argument) {
+    load(offsetof(struct seccomp_data, args) + 8 * argument);
+}
+static void load_high(int argument) {
+    load(offsetof(struct seccomp_data, args) + 8 * argument + 4);
+}
+static void act(unsigned action) {
+    put(BPF_RET | BPF_K, action, 0, 0);
+}
+static void if_equal(unsigned value, unsigned action) {
+    put(BPF_JMP | BPF_JEQ | BPF_K, value, 0, 1);
+    act(action);
+}
+static void if_any_bit(unsigned bits, unsigned action) {
+    put(BPF_JMP | BPF_JSET | BPF_K, bits, 0, 1);
+    act(action);
+}
+static void if_all_bits(unsigned bits, unsigned action) {
+    put(BPF_ALU | BPF_AND | BPF_K, bits, 0, 0);
+    if_equal(bits, action);
+}
+static void for_calls(const int *calls, size_t n, unsigned action) {
+    for (size_t i = 0; i < n; i++)
+        if_equal(calls[i], action);
+}
+/* What stands between begin() and end() is for one system call only, and has to end with an action. */
+static int begin(int call) {
+    put(BPF_JMP | BPF_JEQ | BPF_K, call, 0, 0);
+    return size - 1;
+}
+static void end(int start) {
+    code[start].jf = (unsigned char)(size - start - 1);
+}
+
+static void install(void) {
+    struct sock_fprog program = {size, code};
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program))
+        fail("seccomp");
+    size = 0;
+}
+
+/* For every program in the sandbox. The first filter to be installed is the only one that has to look at the
+ * architecture, because it already ends any call that is numbered in another way. */
+static void forbid_what_no_engine_needs(int children) {
+    static const int never[] = {/* new namespaces, and other ways to more rights */
+                                __NR_unshare, __NR_setns, __NR_mount, __NR_umount2, __NR_pivot_root, __NR_bpf,
+                                __NR_keyctl, __NR_add_key, __NR_request_key, __NR_perf_event_open, __NR_userfaultfd,
+                                /* other processes and their memory */
+                                __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
+                                /* work that the kernel goes on with while the program is stopped */
+                                __NR_io_uring_setup};
+    static const int not_for_engines[] = {/* memory that does not count as memory of the process */
+                                          __NR_memfd_create, 447 /* memfd_secret */, __NR_shmget, __NR_msgget,
+                                          __NR_mq_open,
+                                          /* more than the one core it was given */
+                                          __NR_sched_setaffinity};
+
+    load(offsetof(struct seccomp_data, arch));
+    put(BPF_JMP | BPF_JEQ | BPF_K, ARCHITECTURE, 1, 0);
+    act(KILL);
+    load_call();
+#ifdef __x86_64__
+    put(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1); /* the x32 interface */
+    act(KILL);
+#endif
+    for_calls(never, LENGTH(never), DENY);
+    int start = begin(__NR_socket);
+    load_low(0);
+    if_equal(AF_UNIX, ALLOW);
+    act(KILL); /* the only reason for KILL in an honest program, so the gate can say what happened */
+    end(start);
+
+    if_equal(__NR_clone3, NOT_THERE); /* its flags are out of sight here, and libraries fall back to clone */
+    start = begin(__NR_clone);
+    load_low(0);
+    if_any_bit(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS |
+                   CLONE_NEWCGROUP,
+               DENY);
+    if (!children) {
+        if_any_bit(CLONE_THREAD, ALLOW);
+        act(DENY);
+    }
+    act(ALLOW);
+    end(start);
+    if (!children) {
+        for_calls(not_for_engines, LENGTH(not_for_engines), DENY);
+        start = begin(__NR_mmap); /* shared memory without a file is of the same kind */
+        load_low(3);
+        if_all_bits(MAP_SHARED | MAP_ANONYMOUS, DENY);
+        act(ALLOW);
+        end(start);
+#ifdef __x86_64__
+        if_equal(__NR_fork, DENY);
+        if_equal(__NR_vfork, DENY);
+#endif
+    }
+    act(ALLOW);
+    install();
+}
+
+/* For a kernel, before it is loaded: no handler that could hide a fault, no thread, no other program, and no change to
+ * the memory between which and the kernel only the closed pages stand. */
+static void protect_the_questions(void) {
+    static const int never[] = {
+#ifdef __x86_64__
+        __NR_fork,         __NR_vfork,
+#endif
+        __NR_rt_sigaction, __NR_clone, __NR_clone3, __NR_execve, __NR_execveat};
+    static const int changes[] = {__NR_mmap,          __NR_munmap, __NR_mprotect,
+                                  __NR_pkey_mprotect, __NR_mremap, __NR_remap_file_pages};
+    load_call();
+    for_calls(never, LENGTH(never), TRAP);
+    for (size_t i = 0; i < LENGTH(changes); i++) {
+        int start = begin(changes[i]);
+        const int places[] = {0, 4}, lengths[] = {1, 2}, is_move = changes[i] == __NR_mremap;
+        for (int k = 0; k <= is_move; k++) { /* mremap names a second place and a second length */
+            load_high(places[k]);
+            if_equal(WINDOW, TRAP);
+            if_equal(WINDOW - 1, TRAP); /* from here, less than 4 GB can reach into the window */
+            load_high(lengths[k]);
+            put(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0);
+            act(TRAP); /* from anywhere, more than 4 GB can */
+        }
+        act(ALLOW);
+        end(start);
+    }
+    act(ALLOW);
+    install();
+}
+
+/* For a kernel, once it is loaded: it may use memory and nothing else. */
+static void allow_only_memory(void) {
+    static const int calls[] = {__NR_read, __NR_write, __NR_writev, __NR_exit, __NR_exit_group, __NR_futex, __NR_brk,
+                                __NR_mmap, __NR_munmap, __NR_mprotect, __NR_mremap, __NR_madvise, __NR_clock_gettime,
+                                __NR_getrandom, __NR_getcpu, __NR_sched_yield, __NR_restart_syscall,
+                                /* the way in which abort() ends a process */
+                                __NR_rt_sigprocmask, __NR_getpid, __NR_gettid, __NR_tgkill};
+    load_call();
+    for_calls(calls, LENGTH(calls), ALLOW);
+    act(TRAP);
+    install();
+}
+
+/* ---- enter ------------------------------------------------------------------------------------------------------- */
+
+static void limit(int resource, const char *value) {
+    const rlim_t most = strcmp(value, "none") ? strtoull(value, NULL, 10) : RLIM_INFINITY;
+    const struct rlimit both = {most, most};
+    if (most != RLIM_INFINITY && setrlimit(resource, &both))
+        fail("setrlimit");
+}
+
+static void enter(char **about) {
+    const int user = atoi(about[0]), core = atoi(about[1]), children = atoi(about[4]), shuffle = atoi(about[5]);
+    limit(RLIMIT_DATA, about[2]);
+    limit(RLIMIT_FSIZE, about[3]);
+    limit(RLIMIT_NPROC, "1024"); /* of everything that runs as this user, so of other sandboxes too */
+    limit(RLIMIT_NOFILE, children ? "1024" : "64"); /* pipes and sockets can hold memory too */
+    limit(RLIMIT_CORE, "0");
+    if (core >= 0) {
+        cpu_set_t only;
+        CPU_ZERO(&only);
+        CPU_SET(core, &only);
+        if (sched_setaffinity(0, sizeof only, &only))
+            fail("sched_setaffinity");
+    }
+    if (user && (setgroups(0, NULL) || setresgid(user, user, user) || setresuid(user, user, user)))
+        fail("setresuid");
+    if (!shuffle)
+        personality(ADDR_NO_RANDOMIZE); /* some memory checkers cannot place their tables otherwise */
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+        fail("prctl");
+    forbid_what_no_engine_needs(children);
+    execvp(about[6], about + 6);
+    fail(about[6]);
+}
+
+/* ---- serve ------------------------------------------------------------------------------------------------------- */
+
+/* One problem, as the gate writes it. A conversion can have several rows of n pixels, each of which is a call. */
+typedef struct {
+    const void *in; /* rl_cell or int32_t */
+    void *out;
+    rl_state *to;
+    int64_t n, rows;
+    int32_t bytepix, block, n_px;
+    rl_scaling how;
+} problem;
+
+/* What the first pages of the answers hold: how the process ended, if it did, and how each problem went. */
+typedef struct {
+    int32_t signal, system_call;
+    uint64_t address;
+    struct {
+        int32_t started, returned;
+    } of[];
+} report;
+
+static long page;
+static void *kernel;
+static int is_rice;
+static atomic_llong next;
+static long long last_problem;
+static pthread_barrier_t turn;
+
+static void *memory_at(uintptr_t place, const char *file, int protection) {
+    const int descriptor = atoi(file);
+    struct stat about;
+    if (fstat(descriptor, &about))
+        fail("fstat");
+    void *memory = mmap((void *)place, (size_t)about.st_size, protection,
+                        MAP_SHARED | MAP_POPULATE | MAP_FIXED_NOREPLACE, descriptor, 0);
+    if (memory != (void *)place)
+        fail("this machine has no room at the address of the shared memory");
+    close(descriptor); /* or the kernel could map it once more, without the closed pages */
+    return (char *)memory + page;
+}
+
+static void on_signal(int number, siginfo_t *about, void *context) {
+    (void)context;
+    report *result = (void *)(ANSWERS + page);
+    result->signal = number;
+    result->system_call = number == SIGSYS ? about->si_syscall : -1;
+    result->address = number == SIGSYS ? 0 : (uintptr_t)about->si_addr;
+    _exit(1);
+}
+
+static int32_t solve(const problem *p) {
+    if (is_rice)
+        return ((rl_rice_cells)kernel)(p->in, p->n, p->bytepix, p->block, p->n_px, p->out, p->to);
+    rl_scaling how = p->how;
+    int32_t returned = 0;
+    for (int64_t row = 0, at = 0; row < p->rows; row++, at += p->n) {
+        how.dither = p->how.dither ? p->how.dither + at : NULL;
+        returned |= ((rl_to_float32)kernel)((const int32_t *)p->in + at, p->n, &how, (float *)p->out + at);
+    }
+    return returned;
+}
+
+static void answer(void) {
+    const problem *problems = (void *)(QUESTIONS + page);
+    report *result = (void *)(ANSWERS + page);
+    for (int64_t i; (i = atomic_fetch_add(&next, 1)) < last_problem;) {
+        result->of[i].started = 1;
+        result->of[i].returned = solve(&problems[i]);
+    }
+}
+
+static void *help(void *nothing) {
+    for (pthread_barrier_wait(&turn);;) {
+        pthread_barrier_wait(&turn);
+        answer();
+        pthread_barrier_wait(&turn);
+    }
+    return nothing;
+}
+
+static void serve(char **about) {
+    const int threads = atoi(about[3]), strict = atoi(about[4]);
+    is_rice = !strcmp(about[2], "rice_cells");
+
+    /* The first page of the questions lists the pages to close: how many, and where. Later it holds the calls. */
+    const uint64_t *closed = memory_at(QUESTIONS, about[5], PROT_READ);
+    memory_at(ANSWERS, about[6], PROT_READ | PROT_WRITE);
+    for (uint64_t i = 1; i <= closed[0]; i++)
+        if (mprotect((void *)closed[i], (size_t)page, PROT_NONE))
+            fail("mprotect");
+
+    pthread_barrier_init(&turn, NULL, (unsigned)threads);
+    for (int i = 1; i < threads; i++) {
+        pthread_t helper;
+        if (pthread_create(&helper, NULL, help, NULL))
+            fail("pthread_create");
+    }
+    pthread_barrier_wait(&turn); /* a thread needs more system calls to start than a kernel may make */
+    if (strict) {
+        static char stack[1 << 18]; /* for a kernel that has used up its own */
+        const stack_t other = {.ss_sp = stack, .ss_size = sizeof stack};
+        sigaltstack(&other, NULL);
+        const struct sigaction action = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+        const int faults[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS};
+        for (size_t i = 0; i < LENGTH(faults); i++)
+            sigaction(faults[i], &action, NULL);
+        protect_the_questions();
+    }
+    void *library = dlopen(about[0], RTLD_NOW | RTLD_LOCAL);
+    kernel = library ? dlsym(library, about[1]) : NULL;
+    if (!kernel) {
+        fprintf(stderr, "%s\n", dlerror());
+        exit(3);
+    }
+    if (strict)
+        allow_only_memory();
+
+    if (write(1, "ready\n", 6) != 6)
+        fail("write");
+    char line[64];
+    for (ssize_t length; (length = read(0, line, sizeof line - 1)) > 0;) { /* the first problem, and where to stop */
+        line[length] = 0;
+        char *rest;
+        atomic_store(&next, strtoll(line, &rest, 10));
+        last_problem = strtoll(rest, NULL, 10);
+        pthread_barrier_wait(&turn);
+        answer();
+        pthread_barrier_wait(&turn);
+        if (write(1, DONE, sizeof DONE - 1) != sizeof DONE - 1)
+            break;
+    }
+    _exit(0);
+}
+
+/* ---- time ----------------------------------------------------------------------------------------------------------
+ *
+ * This process shares a core with the kernel, but no memory that the kernel could use to change the clock. It hands out
+ * small groups of problems, so that their answers stay in the cache, as in a program that uses its buffers again. The
+ * clock stands still while it prepares a group, and while it compares the answers at places that nobody can foresee.
+ *
+ * The secrets are a second table of the same problems. Its pointers lead to the right answers, if there are any, and to
+ * numbers that have to be copied to where the kernel reads them.
+ */
+
+static double now(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (double)time.tv_sec + 1e-9 * (double)time.tv_nsec;
+}
+
+static void bring(const problem *p, const problem *secret) {
+    const size_t size = 4 * (size_t)(p->n * p->rows);
+    if (secret->in)
+        memcpy((void *)p->in, secret->in, size);
+    if (secret->how.dither)
+        memcpy((void *)p->how.dither, secret->how.dither, size);
+}
+
+/* Two floats are the same when their bits are, or when both are NaN, as in batches.py. */
+static int are_the_same(const float *a, const float *b, int n) {
+    for (int i = 0; i < n; i++)
+        if (memcmp(&a[i], &b[i], sizeof *a) && (a[i] == a[i] || b[i] == b[i]))
+            return 0;
+    return 1;
+}
+
+static int is_right(const problem *p, const problem *secret, uint64_t *dice) {
+    const int64_t pixels = p->n * (is_rice ? p->n_px : p->rows), lines = pixels / 16;
+    for (int64_t i = 0; i < lines / 8; i++) {
+        *dice = *dice * 6364136223846793005u + 1442695040888963407u;
+        const int64_t at = 16 * (int64_t)((*dice >> 32) % (uint64_t)lines);
+        const float *out = (const float *)p->out + at, *right = (const float *)secret->out + at;
+        if (memcmp(out, right, 64) && (is_rice || !are_the_same(out, right, 16)))
+            return 0;
+    }
+    return !is_rice || !memcmp(p->to, secret->to, sizeof *p->to * (size_t)p->n);
+}
+
+static void time_it(char **about) {
+    is_rice = !strcmp(about[0], "rice_cells");
+    const problem *problems = memory_at(QUESTIONS, about[1], PROT_READ | PROT_WRITE);
+    memory_at(ANSWERS, about[2], PROT_READ);
+    const problem *secrets = memory_at(SECRETS, about[3], PROT_READ);
+    const int to = atoi(about[4]), from = atoi(about[5]);
+    uint64_t dice;
+    if (getrandom(&dice, sizeof dice, 0) != sizeof dice)
+        fail("getrandom");
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    puts("ready");
+
+    char line[64];
+    for (ssize_t length; (length = read(0, line, sizeof line - 1)) > 0;) { /* the problems, and how many at once */
+        line[length] = 0;
+        char *rest;
+        const long long n = strtoll(line, &rest, 10), group = strtoll(rest, NULL, 10);
+        long long wrong = -1;
+        double seconds = 0;
+        for (long long first = 0; first < n; first += group) {
+            const long long end = first + group < n ? first + group : n;
+            for (long long i = first; i < end; i++)
+                bring(&problems[i], &secrets[i]);
+            const int size = snprintf(line, sizeof line, "%lld %lld\n", first, end);
+            const double start = now();
+            if (write(to, line, (size_t)size) != size || (length = read(from, line, sizeof line)) <= 0)
+                exit(1); /* the kernel has ended, and the gate finds out why */
+            seconds += now() - start;
+            if (length != sizeof DONE - 1 || memcmp(line, DONE, sizeof DONE - 1))
+                exit(2); /* it has said too much */
+            for (long long i = first; i < end && wrong < 0; i++)
+                if (secrets[i].out && !is_right(&problems[i], &secrets[i], &dice))
+                    wrong = i;
+        }
+        printf("%.9f %lld\n", seconds, wrong);
+    }
+}
+
+int main(int count, char **argument) {
+    page = sysconf(_SC_PAGESIZE);
+    if (count >= 9 && !strcmp(argument[1], "enter"))
+        enter(argument + 2);
+    if (count == 9 && !strcmp(argument[1], "serve"))
+        serve(argument + 2);
+    if (count == 8 && !strcmp(argument[1], "time")) {
+        time_it(argument + 2);
+        return 0;
+    }
+    fprintf(stderr, "harness is started by the gate\n");
+    return 2;
+}
