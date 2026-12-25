@@ -143,6 +143,14 @@ impl Disk {
         self.reading.gap.unwrap_or(SOURCES[source].gap)
     }
 
+    /// Whether the page cache has this byte, if it had all of the last ones.
+    pub fn is_near(&self, at: u64) -> Result<bool> {
+        if self.source.load(Relaxed) == 0 {
+            self.source.store(self.read_exact(at, &mut [0])?, Relaxed);
+        }
+        Ok(self.source.load(Relaxed) == 0)
+    }
+
     /// Whether a read is a round trip through a network.
     pub fn is_far(&self) -> bool {
         self.source.load(Relaxed) == SOURCES.len() - 1
@@ -166,6 +174,18 @@ impl Disk {
             start: range.start,
         };
         Ok(window.part(&range).expect("it was just read"))
+    }
+
+    /// Do something else. On shared storage, [`Disk::read`] takes the first `n` bytes of the file at the same time.
+    pub fn while_reading<T>(&self, n: u64, work: impl FnOnce() -> T) -> T {
+        thread::scope(|scope| {
+            if self.is_far() {
+                // Whatever goes wrong here goes wrong again when somebody needs these bytes.
+                let read = || self.read(0..n.min(self.size));
+                thread::Builder::new().spawn_scoped(scope, read).ok();
+            }
+            work()
+        })
     }
 
     /// Read these ranges, and what is between those that are close. They replace what is in `bytes`.

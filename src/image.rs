@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::disk::{Bytes, Disk, Reading, Store, in_parallel, merge};
-use crate::index::{Index, Saved, Visit, damaged_group};
+use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout};
 use crate::plan::{Chunk, Place, Segment, TileCell, split, walk};
@@ -73,16 +73,18 @@ impl Image {
     pub fn open(path: &Path, options: &Options) -> Result<Image> {
         let open = || {
             let disk = Disk::open(path, options.reading)?;
+            // On shared storage, one round trip brings the index and the start of the image, where the header often is.
+            // The next one brings the header and the states, or whatever is still missing.
             let saved = options
                 .index
-                .map(|path| Saved::open(path, options.reading))
+                .map(|path| disk.while_reading(1, || Saved::open(path, options.reading)))
                 .transpose()?;
             let layout = match &saved {
                 None => Layout::read(&disk, options.hdu, 0, 0)?,
-                Some(saved) => {
+                Some(saved) => saved.disk.while_reading(WHOLE_INDEX, || {
                     saved.check(&disk, options.hdu)?;
-                    Layout::read(&disk, Some(saved.head.hdu), saved.head.hdu, saved.head.range.start)?
-                }
+                    Layout::read(&disk, Some(saved.head.hdu), saved.head.hdu, saved.head.range.start)
+                })?,
             };
             let index = Index::new(&layout, options.cell_px, saved)?;
             let tiles = layout.tiles.iter().map(|tile| tile.range());
@@ -207,14 +209,21 @@ impl Image {
                 "the output does not have the size of the cutouts".to_string(),
             ));
         }
-        let mut parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
-        if self.store.all().is_none() {
-            // A thread reads one part after the other. When every read is a round trip, it should have only one.
-            parts = if self.store.disk().is_far() { threads } else { parts };
-            parts = parts.max(size_of_val(out).div_ceil(LARGEST_PART));
-        }
+        let (is_held, bytes) = (self.store.all().is_some(), size_of_val(out));
         let mut jobs: Vec<_> = places.into_iter().zip(out.chunks_exact_mut(height * width)).collect();
         jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
+        let mut parts = match jobs.first() {
+            Some((first, _)) if threads > 1 => {
+                let first = &self.layout.tiles[self.layout.grid.tile_at(first.y, first.x)];
+                // A thread reads for one part after the other. When its reads take long, it should have only one.
+                let is_fast = is_held || self.store.disk().is_near(first.start)?;
+                if is_fast { threads * PARTS_PER_THREAD } else { threads }
+            }
+            _ => 1,
+        };
+        if !is_held {
+            parts = parts.max(bytes.div_ceil(LARGEST_PART));
+        }
         let kernels = *self.kernels.lock().unwrap();
         let parts = split(&self.layout.grid, jobs, width, parts);
         let parts: Vec<(Vec<Place>, Vec<&mut [f32]>)> =

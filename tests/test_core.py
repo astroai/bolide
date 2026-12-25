@@ -5,6 +5,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -287,6 +288,16 @@ def test_an_index_stays_small(tmp_path):
     assert os.path.getsize(index) == 64
 
 
+def test_many_can_save_the_same_index(path, tmp_path):
+    """Jobs on shared storage that all find no index will do this."""
+    index, image = tmp_path / "index", bolide.open(path)
+    for _ in range(20):
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(image.save_index, [index] * 8))
+        bolide.open(path, index=index)
+    assert sorted(tmp_path.iterdir()) == [path, index]
+
+
 def test_a_wrong_index_is_an_error(path, tmp_path):
     index, other = tmp_path / "index", tmp_path / "other.fits"
     bolide.open(path).save_index(index)
@@ -359,6 +370,58 @@ def test_the_index_file_is_what_its_description_says(path, tmp_path):
         lengths = np.cumsum(steps[::2])
         states = np.stack([32 + np.cumsum([0, *lengths]), np.cumsum([pixel, *steps[1::2]])], axis=1)
         assert (states.astype(np.uint32) == image._tile(tile)[2]).all()
+
+
+SLOW_READS = """
+    #define _GNU_SOURCE
+    #include <dlfcn.h>
+    #include <stdlib.h>
+    #include <unistd.h>
+    ssize_t pread64(int file, void *to, size_t n, off64_t at) {
+        ssize_t (*read)(int, void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pread64");
+        if (getenv("SLOW")) usleep(100000);
+        return read(file, to, n, at);
+    }
+"""
+COUNT_ROUND_TRIPS = """
+import os, sys, time
+import numpy as np
+import bolide
+
+def count(work, slow=True):
+    if slow:
+        os.environ["SLOW"] = "1"
+    start = time.perf_counter()
+    result = work()
+    trips.append(int((time.perf_counter() - start) / 0.1))
+    os.environ.pop("SLOW", None)
+    return result
+
+path, index = sys.argv[1:]
+corners = np.random.default_rng(1).integers(0, (2900, 900), (64, 2))
+for index in None, index:
+    for threads in 1, 4:
+        trips = []
+        image = count(lambda: bolide.open(path, index=index, keep=False))
+        count(lambda: image.cutouts(corners[:1], 64, 64, threads=threads))
+        count(lambda: image.cutouts(corners, 64, 64, threads=threads))
+        image = bolide.open(path, index=index, keep=False)
+        count(lambda: image.cutouts(corners, 64, 64, threads=threads))
+        print(*trips)
+"""
+
+
+@pytest.mark.skipif(shutil.which("cc") is None or sys.platform != "linux", reason="needs a C compiler and Linux")
+def test_few_round_trips_on_slow_storage(tmp_path):
+    """Every read takes 0.1 s: to open, for one cutout, for 64 of them, and for 64 when `open` found a fast file."""
+    path, index, library = (str(tmp_path / name) for name in ("image.fits", "index", "slow.so"))
+    data = np.random.default_rng(3).normal(0, 1000, (3000, 1000)).astype(np.int16)
+    fitsio.write(path, data, compress="RICE_1", tile_dims=(1, 1000))
+    bolide.open(path).save_index(index)
+    subprocess.run(["cc", "-shared", "-fPIC", "-xc", "-o", library, "-"], input=SLOW_READS, text=True, check=True)
+    command = [sys.executable, "-c", COUNT_ROUND_TRIPS, path, index]
+    done = subprocess.run(command, env=os.environ | {"LD_PRELOAD": library}, capture_output=True, text=True, check=True)
+    assert done.stdout.splitlines() == ["1 1 1 2"] * 2 + ["2 1 1 4"] * 2
 
 
 def test_images_can_be_read_in_any_order_by_many_threads(path, tmp_path):

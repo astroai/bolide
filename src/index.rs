@@ -6,6 +6,7 @@
 //! describes the file.
 
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -32,6 +33,8 @@ const MOST_MEMORY: usize = 48 << 20;
 /// Unless the caller chooses the size of the cells, the image has at least this many times the bytes of the file.
 const IMAGE_PER_FILE: u64 = 10;
 
+/// On shared storage, so many bytes of a saved index are read at once.
+pub const WHOLE_INDEX: u64 = 1 << 22;
 /// Bytes that are fetched ahead in every tile, for the next cell or two.
 const NEXT_BYTES: usize = 192;
 
@@ -201,7 +204,7 @@ pub fn damaged_group(from: usize, to: usize) -> Error {
 /// A saved index, of which only the head has been read.
 pub struct Saved {
     path: PathBuf,
-    disk: Disk,
+    pub disk: Disk,
     pub head: Head,
 }
 
@@ -248,8 +251,10 @@ impl Saved {
     pub fn open(path: &Path, reading: Reading) -> Result<Saved> {
         let open = || {
             let disk = Disk::open(path, reading)?;
-            // Together with the head, this reads the directory, or its first 8184 entries.
-            let start = disk.read(0..disk.size.min(HEAD as u64))?;
+            // Together with the head, this reads the directory, or its first 8184 entries. On shared storage it reads
+            // all states as well, unless there are very many, because that takes less time than one more round trip.
+            let first = if disk.is_far() { WHOLE_INDEX } else { HEAD as u64 };
+            let start = disk.read(0..disk.size.min(first))?;
             if !start.starts_with(&MAGIC) {
                 return Err(file_error!("this is not a cell index of version {}", MAGIC[7]));
             }
@@ -366,9 +371,10 @@ impl Index {
             hdu: layout.hdu,
             cell_px: found.0,
         };
-        // Nobody should ever find half an index, so it only gets its name when it is complete.
+        // Nobody should ever find half an index, so it only gets its name when it is complete. Before that it has a random
+        // one, because many threads and machines can write the same index, and containers have the same process numbers.
         let mut draft = path.as_os_str().to_owned();
-        draft.push(format!(".{}.tmp", std::process::id()));
+        draft.push(format!(".{:016x}.tmp", RandomState::new().hash_one(())));
         let bytes = [head.to_bytes(), found.1].concat();
         let written = fs::write(&draft, bytes).and_then(|()| fs::rename(&draft, path));
         written.map_err(|error| {
