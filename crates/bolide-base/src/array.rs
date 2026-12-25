@@ -1,0 +1,391 @@
+//! Numbers in memory that other libraries can take over.
+
+use std::alloc::{Layout, alloc, dealloc};
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+use crate::{Error, Result};
+
+/// Memory starts at a multiple of this many bytes. With less, JAX makes a copy.
+pub const ALIGNED: usize = 64;
+/// From this size on, large pages save time.
+const LARGE: usize = 4 << 20;
+
+/// The types of numbers that every library has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DType {
+    /// One byte, which is 0 or 1. Whoever fills an array has to keep that.
+    Bool,
+    UInt8,
+    Int8,
+    UInt16,
+    Int16,
+    UInt32,
+    Int32,
+    UInt64,
+    Int64,
+    Float32,
+    Float64,
+    Complex64,
+    Complex128,
+}
+
+impl DType {
+    pub const ALL: [DType; 13] = [
+        DType::Bool,
+        DType::UInt8,
+        DType::Int8,
+        DType::UInt16,
+        DType::Int16,
+        DType::UInt32,
+        DType::Int32,
+        DType::UInt64,
+        DType::Int64,
+        DType::Float32,
+        DType::Float64,
+        DType::Complex64,
+        DType::Complex128,
+    ];
+
+    /// The name that PyTorch, JAX and NumPy have for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            DType::Bool => "bool",
+            DType::UInt8 => "uint8",
+            DType::Int8 => "int8",
+            DType::UInt16 => "uint16",
+            DType::Int16 => "int16",
+            DType::UInt32 => "uint32",
+            DType::Int32 => "int32",
+            DType::UInt64 => "uint64",
+            DType::Int64 => "int64",
+            DType::Float32 => "float32",
+            DType::Float64 => "float64",
+            DType::Complex64 => "complex64",
+            DType::Complex128 => "complex128",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<DType> {
+        DType::ALL.into_iter().find(|dtype| dtype.name() == name)
+    }
+
+    /// Bytes for one number.
+    pub fn size(self) -> usize {
+        match self {
+            DType::Bool | DType::UInt8 | DType::Int8 => 1,
+            DType::UInt16 | DType::Int16 => 2,
+            DType::UInt32 | DType::Int32 | DType::Float32 => 4,
+            DType::UInt64 | DType::Int64 | DType::Float64 | DType::Complex64 => 8,
+            DType::Complex128 => 16,
+        }
+    }
+
+    /// Bytes of what is swapped when the order of bytes changes. That is half of a complex number.
+    pub fn unit(self) -> usize {
+        match self {
+            DType::Complex64 | DType::Complex128 => self.size() / 2,
+            _ => self.size(),
+        }
+    }
+}
+
+/// A type of Rust with the layout of a [`DType`].
+///
+/// # Safety
+/// Any bytes have to be a valid value of it. Its alignment must not be more than [`ALIGNED`].
+pub unsafe trait Element: Copy + Send + Sync + 'static {
+    const DTYPE: DType;
+}
+
+macro_rules! elements {
+    ($($type:ty = $dtype:ident),*) => {
+        // SAFETY: these are plain numbers, or pairs of them.
+        $(unsafe impl Element for $type { const DTYPE: DType = DType::$dtype; })*
+    };
+}
+elements!(
+    u8 = UInt8,
+    i8 = Int8,
+    u16 = UInt16,
+    i16 = Int16,
+    u32 = UInt32,
+    i32 = Int32,
+    u64 = UInt64,
+    i64 = Int64,
+    f32 = Float32,
+    f64 = Float64,
+    [f32; 2] = Complex64,
+    [f64; 2] = Complex128
+);
+
+/// Bytes that somebody else has and that stay where they are, such as those of a mapped file.
+pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+enum Owner {
+    Us(Layout),
+    Other(#[allow(dead_code)] Shared),
+}
+
+/// Bytes at one place, for as long as anybody has them.
+pub(crate) struct Memory {
+    start: NonNull<u8>,
+    size: usize,
+    owner: Owner,
+}
+
+// SAFETY: a `Memory` owns its bytes, or shares the ownership of bytes that threads may share.
+unsafe impl Send for Memory {}
+// SAFETY: as above. Nobody writes through a shared `Memory`.
+unsafe impl Sync for Memory {}
+
+impl Memory {
+    fn new(size: usize) -> Result<Memory> {
+        let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
+        let layout = Layout::from_size_align(size.max(1), ALIGNED).map_err(|_| no_room())?;
+        // SAFETY: the size is not 0.
+        let start = NonNull::new(unsafe { alloc(layout) }).ok_or_else(no_room)?;
+        #[cfg(target_os = "linux")]
+        if size >= LARGE {
+            // SAFETY: this only asks for a number.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let first = start.as_ptr().map_addr(|address| address & !(page - 1));
+            // SAFETY: this only advises the system about pages of ours. What else is on the first one does not change.
+            unsafe { libc::madvise(first.cast(), size, libc::MADV_HUGEPAGE) };
+        }
+        // Whatever is there now counts as written. So a reader gets the memory as plain bytes, without the time that it
+        // would take to set them to 0 first.
+        // SAFETY: the empty code has access to the memory, and leaves it as it is.
+        unsafe { std::arch::asm!("/* {0} */", in(reg) start.as_ptr(), options(nostack, preserves_flags)) };
+        Ok(Memory {
+            start,
+            size,
+            owner: Owner::Us(layout),
+        })
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn start(&self) -> *mut u8 {
+        self.start.as_ptr()
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: these bytes are ours, and they count as written.
+        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Owner::Us(layout) = self.owner {
+            // SAFETY: `new` allocated it with this layout.
+            unsafe { dealloc(self.start.as_ptr(), layout) };
+        }
+    }
+}
+
+/// Numbers in C order without gaps. PyTorch, JAX and NumPy can take them over without a copy.
+pub struct Array {
+    pub(crate) memory: Arc<Memory>,
+    dtype: DType,
+    shape: Vec<usize>,
+    is_read_only: bool,
+}
+
+impl Array {
+    /// Room for so many numbers. The bytes in it can be anything until somebody has written all of them.
+    pub fn new(dtype: DType, shape: &[usize]) -> Result<Array> {
+        let memory = Arc::new(Memory::new(bytes_for(dtype, shape)?)?);
+        Ok(Array {
+            memory,
+            dtype,
+            shape: shape.to_vec(),
+            is_read_only: false,
+        })
+    }
+
+    pub fn zeros(dtype: DType, shape: &[usize]) -> Result<Array> {
+        let mut array = Array::new(dtype, shape)?;
+        array.bytes_mut().fill(0);
+        Ok(array)
+    }
+
+    /// A copy of these numbers.
+    pub fn of<T: Element>(numbers: &[T], shape: &[usize]) -> Result<Array> {
+        let mut array = Array::new(T::DTYPE, shape)?;
+        let out = array.numbers_mut();
+        if out.len() != numbers.len() {
+            let text = format!("{} numbers do not have the shape {shape:?}", numbers.len());
+            return Err(Error::Argument(text));
+        }
+        out.copy_from_slice(numbers);
+        Ok(array)
+    }
+
+    /// Numbers where they are, in the bytes of somebody else from `at` on. Nobody can write to them. If they do not
+    /// begin at a multiple of [`ALIGNED`] bytes, JAX makes a copy, and if not at a multiple of their size, this fails.
+    pub fn shared(bytes: Shared, at: usize, dtype: DType, shape: &[usize]) -> Result<Array> {
+        let size = bytes_for(dtype, shape)?;
+        let part = (*bytes).as_ref().get(at..).and_then(|rest| rest.get(..size));
+        let part = part.ok_or_else(|| Error::Argument(format!("there are no {size} bytes from {at} on")))?;
+        if part.as_ptr().addr() % dtype.unit() != 0 {
+            return Err(Error::Argument(format!("{} cannot begin at byte {at}", dtype.name())));
+        }
+        let start = NonNull::from(part).cast();
+        let owner = Owner::Other(bytes);
+        Ok(Array {
+            memory: Arc::new(Memory { start, size, owner }),
+            dtype,
+            shape: shape.to_vec(),
+            is_read_only: true,
+        })
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.is_read_only
+    }
+
+    /// From now on, libraries that know read-only arrays do not let anybody write to it.
+    pub fn read_only(mut self) -> Array {
+        self.is_read_only = true;
+        self
+    }
+
+    /// The same numbers with another shape.
+    pub fn with_shape(mut self, shape: &[usize]) -> Result<Array> {
+        if bytes_for(self.dtype, shape)? != self.memory.size {
+            return Err(Error::Argument(format!("{:?} does not become {shape:?}", self.shape)));
+        }
+        self.shape = shape.to_vec();
+        Ok(self)
+    }
+
+    /// The same bytes as numbers of another type of the same size, for example what was read as int16 and has got the
+    /// bytes of uint16 meanwhile.
+    pub fn with_dtype(mut self, dtype: DType) -> Result<Array> {
+        if self.dtype.size() != dtype.size() {
+            let text = format!("{} does not become {}", self.dtype.name(), dtype.name());
+            return Err(Error::Argument(text));
+        }
+        self.dtype = dtype;
+        Ok(self)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.memory.bytes()
+    }
+
+    /// The bytes to write to.
+    ///
+    /// # Panics
+    /// If the array belongs to somebody else already, or is read-only.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        assert!(!self.is_read_only, "this array is read-only");
+        let memory = Arc::get_mut(&mut self.memory).expect("nobody else has this array yet");
+        // SAFETY: nobody else has these bytes, and they count as written.
+        unsafe { std::slice::from_raw_parts_mut(memory.start.as_ptr(), memory.size) }
+    }
+
+    /// # Panics
+    /// If the array has numbers of another type.
+    pub fn numbers<T: Element>(&self) -> &[T] {
+        assert_eq!(self.dtype, T::DTYPE);
+        let bytes = self.bytes();
+        // SAFETY: any bytes are numbers of this type. `new` and `shared` see to their alignment.
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) }
+    }
+
+    /// # Panics
+    /// As [`Array::bytes_mut`], and if the array has numbers of another type.
+    pub fn numbers_mut<T: Element>(&mut self) -> &mut [T] {
+        assert_eq!(self.dtype, T::DTYPE);
+        let bytes = self.bytes_mut();
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / size_of::<T>()) }
+    }
+
+    /// Whether nobody else has the memory.
+    pub fn is_unshared(&self) -> bool {
+        Arc::strong_count(&self.memory) == 1
+    }
+}
+
+/// The bytes that such an array takes. A file can claim any shape.
+pub fn bytes_for(dtype: DType, shape: &[usize]) -> Result<usize> {
+    let size = shape
+        .iter()
+        .try_fold(dtype.size(), |size, &axis| size.checked_mul(axis));
+    // An axis of length 0 makes any array empty, also when the others are too long.
+    let size = if shape.contains(&0) { Some(0) } else { size };
+    size.filter(|&size| isize::try_from(size).is_ok())
+        .ok_or_else(|| Error::Memory(format!("there is no room for {} of shape {shape:?}", dtype.name())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_where_they_were_written() {
+        let mut array = Array::new(DType::Int32, &[2, 3]).unwrap();
+        array.numbers_mut::<i32>().copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(array.bytes().as_ptr().addr() % ALIGNED, 0);
+        let array = array.with_shape(&[6]).unwrap().with_dtype(DType::UInt32).unwrap();
+        assert_eq!(
+            (array.numbers::<u32>(), array.shape()),
+            (&[1, 2, 3, 4, 5, 6][..], &[6][..])
+        );
+        assert_eq!(
+            Array::zeros(DType::Complex128, &[2]).unwrap().numbers::<[f64; 2]>(),
+            [[0.0; 2]; 2]
+        );
+        assert_eq!(Array::of(&[1.5f32, 2.0], &[2]).unwrap().numbers::<f32>(), [1.5, 2.0]);
+    }
+
+    #[test]
+    fn impossible_shapes_are_errors() {
+        assert!(matches!(
+            Array::new(DType::Float64, &[1 << 40, 1 << 40]),
+            Err(Error::Memory(_))
+        ));
+        assert!(matches!(Array::new(DType::Float64, &[1 << 59]), Err(Error::Memory(_))));
+        assert!(
+            Array::new(DType::Float64, &[1 << 40, 1 << 40, 0])
+                .unwrap()
+                .bytes()
+                .is_empty()
+        );
+        assert_eq!(Array::new(DType::Float64, &[]).unwrap().bytes().len(), 8);
+        assert!(Array::of(&[1u8, 2], &[3]).is_err());
+        assert!(Array::new(DType::UInt8, &[4]).unwrap().with_shape(&[5]).is_err());
+        assert!(
+            Array::new(DType::UInt8, &[4])
+                .unwrap()
+                .with_dtype(DType::Int16)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bytes_of_others_stay_where_they_are() {
+        let bytes: Shared = Arc::new(Array::of(&[1i16, 2, 3, 4], &[4]).unwrap().bytes().to_vec());
+        let place = (*bytes).as_ref().as_ptr();
+        let array = Array::shared(bytes.clone(), 2, DType::Int16, &[3]).unwrap();
+        assert_eq!(
+            (array.numbers::<i16>(), array.bytes().as_ptr()),
+            (&[2, 3, 4][..], place.wrapping_add(2))
+        );
+        assert!(array.is_read_only());
+        assert!(Array::shared(bytes.clone(), 1, DType::Int16, &[1]).is_err());
+        assert!(Array::shared(bytes.clone(), 2, DType::Int16, &[4]).is_err());
+        assert!(Array::shared(bytes, 9, DType::UInt8, &[0]).is_err());
+    }
+}

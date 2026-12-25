@@ -1,0 +1,265 @@
+//! Arrays for Python: what leaves goes to PyTorch, JAX or NumPy without a copy, and what comes in from any of them is
+//! used where it is. None of these libraries has to be there.
+
+mod dlpack;
+mod view;
+
+use std::ffi::{CStr, c_int, c_void};
+
+use pyo3::exceptions::{
+    PyBufferError, PyFileNotFoundError, PyMemoryError, PyNotImplementedError, PyOSError, PyPermissionError,
+    PyRuntimeError, PyTypeError, PyValueError,
+};
+use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyTuple;
+use pyo3::{ffi, intern};
+
+use crate::{Array, DType, Error};
+pub use view::View;
+
+impl From<Error> for PyErr {
+    fn from(error: Error) -> PyErr {
+        match error {
+            Error::Argument(text) => PyValueError::new_err(text),
+            Error::File(text) => PyOSError::new_err(text),
+            Error::Missing(text) => PyFileNotFoundError::new_err(text),
+            Error::Forbidden(text) => PyPermissionError::new_err(text),
+            Error::Unsupported(text) => PyNotImplementedError::new_err(text),
+            Error::Memory(text) => PyMemoryError::new_err(text),
+            Error::Internal(text) => PyRuntimeError::new_err(text),
+        }
+    }
+}
+
+/// Adds the class `Array` to a module.
+pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PyArray>()
+}
+
+/// The library whose tensors somebody wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Library {
+    /// None: an `Array`, which any library can take over later.
+    Nobody,
+    PyTorch,
+    Jax,
+    NumPy,
+}
+
+impl Library {
+    /// From its name, from the module itself, or from None.
+    pub fn of(object: &Bound<'_, PyAny>) -> PyResult<Library> {
+        if object.is_none() {
+            return Ok(Library::Nobody);
+        }
+        let name = match object.extract::<String>() {
+            Ok(name) => name,
+            Err(_) => object.getattr(intern!(object.py(), "__name__"))?.extract()?,
+        };
+        match name.as_str() {
+            "torch" | "pytorch" => Ok(Library::PyTorch),
+            "jax" | "jax.numpy" => Ok(Library::Jax),
+            "numpy" => Ok(Library::NumPy),
+            _ => Err(PyValueError::new_err(format!(
+                "{name} is not torch, jax, numpy or None"
+            ))),
+        }
+    }
+}
+
+impl<'py> FromPyObject<'_, 'py> for Library {
+    type Error = PyErr;
+
+    fn extract(object: Borrowed<'_, 'py, PyAny>) -> PyResult<Library> {
+        Library::of(&object)
+    }
+}
+
+/// A function of another library, which is looked up once.
+fn function<'py>(
+    py: Python<'py>,
+    place: &'static PyOnceLock<Py<PyAny>>,
+    module: &str,
+    name: &str,
+) -> PyResult<&'py Bound<'py, PyAny>> {
+    let find = || PyResult::Ok(py.import(module)?.getattr(name)?.unbind());
+    Ok(place.get_or_try_init(py, find)?.bind(py))
+}
+
+impl Array {
+    /// The numbers as a tensor of a library, without a copy.
+    ///
+    /// JAX makes 32 bits of 64, unless `jax_enable_x64` is on. That would change numbers without a word, so it is an
+    /// error here.
+    pub fn into_python(self, py: Python<'_>, library: Library) -> PyResult<Bound<'_, PyAny>> {
+        static TORCH: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        static JAX: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        static NUMPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        if library == Library::PyTorch {
+            // A capsule needs no Python object of ours in between.
+            let is_new = self.is_read_only();
+            return function(py, &TORCH, "torch.utils.dlpack", "from_dlpack")?
+                .call1((dlpack::capsule(py, &self, is_new)?,));
+        }
+        let (dtype, array) = (self.dtype(), Bound::new(py, PyArray::from(self))?);
+        match library {
+            Library::Nobody | Library::PyTorch => Ok(array.into_any()),
+            Library::NumPy => function(py, &NUMPY, "numpy", "asarray")?.call1((array,)),
+            Library::Jax => {
+                let made = function(py, &JAX, "jax.dlpack", "from_dlpack")?.call1((array,))?;
+                let size: usize = made
+                    .getattr(intern!(py, "dtype"))?
+                    .getattr(intern!(py, "itemsize"))?
+                    .extract()?;
+                if size == dtype.size() {
+                    return Ok(made);
+                }
+                Err(PyTypeError::new_err(format!(
+                    "jax made {} of {}, which changes numbers. Ask for a dtype of 32 bits, or let JAX have 64: \
+                     jax.config.update(\"jax_enable_x64\", True)",
+                    made.getattr(intern!(py, "dtype"))?.getattr(intern!(py, "name"))?,
+                    dtype.name()
+                )))
+            }
+        }
+    }
+}
+
+/// Numbers in memory that any library can take over without a copy, with DLPack or with the buffer protocol.
+#[pyclass(frozen, name = "Array", module = "bolide")]
+pub struct PyArray {
+    array: Array,
+    // What the buffer protocol points to.
+    shape: Box<[ffi::Py_ssize_t]>,
+    strides: Box<[ffi::Py_ssize_t]>,
+}
+
+impl From<Array> for PyArray {
+    fn from(array: Array) -> PyArray {
+        let shape: Box<[_]> = array.shape().iter().map(|&n| n as ffi::Py_ssize_t).collect();
+        let mut strides = shape.clone();
+        let mut step = array.dtype().size() as ffi::Py_ssize_t;
+        for stride in strides.iter_mut().rev() {
+            step *= std::mem::replace(stride, step);
+        }
+        PyArray { array, shape, strides }
+    }
+}
+
+/// What the buffer protocol calls a type.
+fn format(dtype: DType) -> &'static CStr {
+    match dtype {
+        DType::Bool => c"?",
+        DType::UInt8 => c"B",
+        DType::Int8 => c"b",
+        DType::UInt16 => c"H",
+        DType::Int16 => c"h",
+        DType::UInt32 => c"I",
+        DType::Int32 => c"i",
+        DType::UInt64 => c"Q",
+        DType::Int64 => c"q",
+        DType::Float32 => c"f",
+        DType::Float64 => c"d",
+        DType::Complex64 => c"Zf",
+        DType::Complex128 => c"Zd",
+    }
+}
+
+#[pymethods]
+impl PyArray {
+    #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
+    fn __dlpack__<'py>(
+        &self,
+        py: Python<'py>,
+        stream: Option<Bound<'py, PyAny>>,
+        max_version: Option<(u32, u32)>,
+        dl_device: Option<(i32, i32)>,
+        copy: Option<bool>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = stream;
+        if dl_device.is_some_and(|device| device.0 != dlpack::CPU) {
+            return Err(PyBufferError::new_err("these numbers are in the memory of the CPU"));
+        }
+        if copy == Some(true) {
+            return Err(PyBufferError::new_err("these numbers are shared, and not copied"));
+        }
+        let is_new = max_version.is_some_and(|version| version.0 >= 1);
+        if self.array.is_read_only() && !is_new {
+            return Err(PyBufferError::new_err(
+                "this array is read-only, which needs DLPack 1.0",
+            ));
+        }
+        dlpack::capsule(py, &self.array, is_new)
+    }
+
+    fn __dlpack_device__(&self) -> (i32, i32) {
+        (dlpack::CPU, 0)
+    }
+
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        self.array.dtype().name()
+    }
+
+    #[getter]
+    fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.array.shape())
+    }
+
+    #[getter]
+    fn nbytes(&self) -> usize {
+        self.array.bytes().len()
+    }
+
+    /// Where the numbers begin.
+    #[getter]
+    fn address(&self) -> usize {
+        self.array.memory.start().addr()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Array(shape={:?}, dtype={})",
+            self.array.shape(),
+            self.array.dtype().name()
+        )
+    }
+
+    /// # Safety
+    /// Python calls this with a struct that it wants filled.
+    unsafe fn __getbuffer__(slf: Bound<'_, Self>, view: *mut ffi::Py_buffer, flags: c_int) -> PyResult<()> {
+        let this = slf.get();
+        if flags & ffi::PyBUF_WRITABLE != 0 && this.array.is_read_only() {
+            return Err(PyBufferError::new_err("this array is read-only"));
+        }
+        let has = |flag: c_int| flags & flag == flag;
+        // SAFETY: the struct is ours to fill. What it points to belongs to the array, to which the struct holds on.
+        unsafe {
+            (*view).buf = this.array.memory.start().cast::<c_void>();
+            (*view).len = this.array.bytes().len() as ffi::Py_ssize_t;
+            (*view).readonly = this.array.is_read_only().into();
+            (*view).itemsize = this.array.dtype().size() as ffi::Py_ssize_t;
+            (*view).format = if has(ffi::PyBUF_FORMAT) {
+                format(this.array.dtype()).as_ptr().cast_mut()
+            } else {
+                std::ptr::null_mut()
+            };
+            (*view).ndim = this.shape.len() as c_int;
+            (*view).shape = if has(ffi::PyBUF_ND) {
+                this.shape.as_ptr().cast_mut()
+            } else {
+                std::ptr::null_mut()
+            };
+            (*view).strides = if has(ffi::PyBUF_STRIDES) {
+                this.strides.as_ptr().cast_mut()
+            } else {
+                std::ptr::null_mut()
+            };
+            (*view).suboffsets = std::ptr::null_mut();
+            (*view).internal = std::ptr::null_mut();
+            (*view).obj = slf.into_any().into_ptr();
+        }
+        Ok(())
+    }
+}

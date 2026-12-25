@@ -1,0 +1,251 @@
+"""Arrays and threads of bolide-base, from Python. PyTorch, JAX and NumPy may each be missing."""
+
+import ctypes
+import gc
+import importlib
+import os
+import platform
+import resource
+import shutil
+import subprocess
+import sys
+import warnings
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).parents[1]
+DTYPES = "bool uint8 int8 uint16 int16 uint32 int32 uint64 int64 float32 float64 complex64 complex128".split()
+SIZES = {"bool": 1, "uint8": 1, "int8": 1, "uint16": 2, "int16": 2, "complex64": 8, "complex128": 16}
+
+
+def size_of(dtype):
+    return SIZES.get(dtype) or int(dtype.lstrip("uintfloa")) // 8
+
+
+@pytest.fixture(scope="session")
+def base(tmp_path_factory):
+    build = "cargo build --release -p bolide-base --features python --example handoff".split()
+    env = dict(os.environ)
+    if platform.system() == "Darwin":  # Python itself has the functions that a module needs, but only once it runs
+        env["RUSTFLAGS"] = "-C link-arg=-undefined -C link-arg=dynamic_lookup"
+    subprocess.run(build, cwd=ROOT, env=env, check=True)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release" / "examples"
+    library = "libhandoff.dylib" if platform.system() == "Darwin" else "libhandoff.so"
+    folder = tmp_path_factory.mktemp("handoff")
+    shutil.copy(target / library, folder / "handoff.abi3.so")
+    sys.path.insert(0, str(folder))
+    yield importlib.import_module("handoff")
+    sys.path.remove(str(folder))
+
+
+@pytest.fixture(params=["torch", "jax", "numpy"])
+def library(request):
+    pytest.importorskip(request.param)
+    return request.param
+
+
+@pytest.fixture
+def module(library):
+    return importlib.import_module("jax.numpy" if library == "jax" else library)
+
+
+@pytest.fixture
+def wide(library):
+    """JAX with 64 bits."""
+    if library != "jax":
+        yield
+        return
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    yield
+    jax.config.update("jax_enable_x64", False)
+
+
+def address(tensor):
+    for name in "data_ptr", "unsafe_buffer_pointer":
+        if hasattr(tensor, name):
+            return getattr(tensor, name)()
+    return tensor.ctypes.data
+
+
+def counted(n, dtype):
+    return bytes(i & (1 if dtype == "bool" else 255) for i in range(n))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_every_type_goes_both_ways_without_a_copy(base, library, module, wide, dtype):
+    tensor = base.counted((3, 5), dtype, library)
+    assert tensor.shape == (3, 5) and str(tensor.dtype).removeprefix("torch.") == dtype
+    assert address(tensor) % 64 == 0
+    expected = counted(15 * size_of(dtype), dtype)
+    assert ctypes.string_at(address(tensor), len(expected)) == expected
+    assert base.seen(tensor) == (dtype, [3, 5], False, expected)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_any_library_takes_an_array_over_later(base, library, module, wide, dtype):
+    array = base.counted((4,), dtype)
+    assert (array.shape, array.dtype, array.nbytes) == ((4,), dtype, 4 * size_of(dtype))
+    one, two = module.from_dlpack(array), module.from_dlpack(array)
+    where = array.address
+    del array
+    gc.collect()
+    assert address(one) == address(two) == where
+    assert base.seen(two)[3] == counted(4 * size_of(dtype), dtype)
+
+
+@pytest.mark.parametrize("shape", [(), (0,), (3, 0, 2), (1,), (2, 1, 2, 1, 2)])
+def test_shapes_without_numbers_and_with_many_axes(base, library, module, shape):
+    tensor = base.counted(shape, "int16", library)
+    assert tuple(tensor.shape) == shape
+    assert base.seen(tensor)[:2] == ("int16", list(shape))
+
+
+def test_the_buffer_protocol(base):
+    view = memoryview(base.counted((2, 3), "uint16"))
+    assert (view.shape, view.strides, view.format, view.readonly) == ((2, 3), (6, 2), "H", False)
+    assert view.tolist() == [[256 * (2 * i + 1) + 2 * i for i in row] for row in ((0, 1, 2), (3, 4, 5))]
+    assert bytes(base.counted((5,), "uint8")) == bytes(range(5))
+    assert memoryview(base.counted((), "int32")).shape == ()
+
+
+def test_read_only_arrays_stay_read_only(base):
+    array = base.counted((3,), "int32", None, read_only=True)
+    assert memoryview(array).readonly
+    with pytest.raises(BufferError):
+        array.__dlpack__()  # the old struct cannot say it
+    numpy = pytest.importorskip("numpy")
+    assert not numpy.asarray(array).flags.writeable and not numpy.from_dlpack(array).flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        base.count_into(numpy.asarray(base.counted((3,), "float32", None, read_only=True)))
+
+
+def test_libraries_take_read_only_arrays(base, library, module):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        tensor = base.counted((3,), "int32", library, read_only=True)
+    assert base.seen(tensor)[3] == bytes(range(12))
+
+
+def test_bytes_of_others_are_shared(base, library, module):
+    data = bytes(range(64))
+    tensor = base.borrowed(data, 4, "int32", library)
+    assert base.seen(tensor) == ("int32", [15], False, data[4:])
+    with pytest.raises(ValueError, match="cannot begin"):
+        base.borrowed(data, 5, "int32", library)
+
+
+def test_the_memory_comes_back(base, library, module):
+    size = 32 << 20
+
+    def most():
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+
+    ways = (
+        lambda: base.counted((size,), "uint8", library),
+        lambda: base.counted((size,), "uint8").__dlpack__(),
+        lambda: base.counted((size,), "uint8").__dlpack__(max_version=(1, 0)),
+        lambda: base.seen(base.counted((size,), "uint8", library))[0],
+        lambda: memoryview(base.counted((size,), "uint8"))[0],
+    )
+    for way in ways:
+        way()
+    before = most()
+    for _ in range(5):
+        for way in ways:
+            way()
+    assert most() < before + 2 * size
+
+
+def test_jax_does_not_change_numbers(base):
+    pytest.importorskip("jax")
+    for dtype in "int64", "uint64", "float64", "complex128":
+        with pytest.raises(TypeError, match="changes numbers"):
+            base.counted((2,), dtype, "jax")
+
+
+def test_tensors_to_write_into(base, library, module):
+    if library == "jax":
+        pytest.skip("arrays of JAX never change")
+    tensor = module.zeros((2, 3), dtype=module.float32)
+    base.count_into(tensor)
+    assert tensor.tolist() == [[1, 2, 3], [4, 5, 6]]
+    for wrong, why in (tensor.T, "gaps"), (module.zeros(3, dtype=module.float64), "float64"):
+        with pytest.raises(ValueError, match=why):
+            base.count_into(wrong)
+
+
+def test_tensors_with_gaps(base, library, module):
+    tensor = module.arange(24, dtype=module.int32).reshape(2, 3, 4)
+    for part in tensor[:, 1:, ::2], tensor[1, :, 3], tensor[:0]:
+        numbers = memoryview(base.seen(part)[3]).cast("i").tolist() if part.shape[0] else []
+        assert numbers == part.reshape(-1).tolist()
+
+
+def test_arrays_of_numpy_that_others_do_not_have(base):
+    numpy = pytest.importorskip("numpy")
+    big = numpy.arange(5, dtype=">i4")
+    assert base.seen(big) == ("int32", [5], True, big.tobytes())
+    assert base.seen(big[::-1])[3] == big[::-1].tobytes()
+    assert base.seen(numpy.zeros((2, 2), "F", order="F"))[:2] == ("complex64", [2, 2])
+    for wrong in numpy.zeros(2, "U3"), numpy.zeros(2, "f2"), numpy.zeros(2, "i4,f8"), "text", None:
+        with pytest.raises(TypeError):
+            base.seen(wrong)
+
+
+def test_reading_a_file_in_parts(base, library, tmp_path):
+    data = os.urandom((5 << 20) + 2)
+    (tmp_path / "file").write_bytes(data)
+    assert base.seen(base.read(tmp_path / "file", library)) == ("int16", [len(data) // 2], False, data)
+    with pytest.raises(FileNotFoundError, match="nothing"):
+        base.read(tmp_path / "nothing", library)
+
+
+def test_errors_are_those_of_python(base):
+    kinds = {
+        "argument": ValueError,
+        "file": OSError,
+        "missing": FileNotFoundError,
+        "unsupported": NotImplementedError,
+        "memory": MemoryError,
+        "internal": RuntimeError,
+    }
+    for kind, error in kinds.items():
+        with pytest.raises(error, match="why"):
+            base.fail(kind)
+    with pytest.raises(MemoryError):
+        base.counted((1 << 40, 1 << 40), "int8")
+
+
+def test_a_child_process_has_threads_of_its_own(base):
+    code = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import handoff
+handoff.set_pool(4)
+assert handoff.use_pool(100, 4) == (4, 4)
+for _ in range(20):
+    child = os.fork()
+    if child == 0:
+        os._exit(0 if handoff.use_pool(100, 4) == (4, 4) else 1)
+    assert os.waitpid(child, 0)[1] == 0
+assert handoff.use_pool(100, 2) == (2, 4)
+"""
+    folder = Path(base.__file__).parent
+    subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(folder)], check=True, timeout=60)
+
+
+def test_pytorch_works_without_numpy(base):
+    pytest.importorskip("torch")
+    code = """
+import sys
+sys.modules["numpy"] = None
+sys.path.insert(0, sys.argv[1])
+import handoff
+assert handoff.counted((3,), "int8", "torch").tolist() == [0, 1, 2]
+assert "jax" not in sys.modules
+"""
+    folder = Path(base.__file__).parent
+    subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(folder)], check=True, timeout=120)

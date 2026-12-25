@@ -1,0 +1,150 @@
+//! The structs of DLPack, <https://dmlc.github.io/dlpack/latest/>, and the capsules that carry them.
+
+use std::ffi::{CStr, c_void};
+use std::sync::Arc;
+
+use pyo3::ffi;
+use pyo3::prelude::*;
+
+use crate::array::Memory;
+use crate::{Array, DType};
+
+pub const CPU: i32 = 1;
+pub const READ_ONLY: u64 = 1;
+/// The structs before and since version 1.0, before and after somebody has taken them over.
+pub const OLD: &CStr = c"dltensor";
+pub const NEW: &CStr = c"dltensor_versioned";
+pub const OLD_USED: &CStr = c"used_dltensor";
+pub const NEW_USED: &CStr = c"used_dltensor_versioned";
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Type {
+    code: u8,
+    bits: u8,
+    lanes: u16,
+}
+
+#[repr(C)]
+pub struct Tensor {
+    pub data: *mut c_void,
+    pub device: [i32; 2],
+    pub ndim: i32,
+    pub dtype: Type,
+    pub shape: *mut i64,
+    pub strides: *mut i64,
+    pub byte_offset: u64,
+}
+
+#[repr(C)]
+pub struct Managed {
+    pub tensor: Tensor,
+    context: *mut c_void,
+    pub deleter: Option<unsafe extern "C" fn(*mut Managed)>,
+}
+
+#[repr(C)]
+pub struct Versioned {
+    version: [u32; 2],
+    context: *mut c_void,
+    pub deleter: Option<unsafe extern "C" fn(*mut Versioned)>,
+    pub flags: u64,
+    pub tensor: Tensor,
+}
+
+impl Type {
+    fn of(dtype: DType) -> Type {
+        let code = match dtype {
+            DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => 0,
+            DType::UInt8 | DType::UInt16 | DType::UInt32 | DType::UInt64 => 1,
+            DType::Float32 | DType::Float64 => 2,
+            DType::Complex64 | DType::Complex128 => 5,
+            DType::Bool => 6,
+        };
+        let bits = 8 * dtype.size() as u8;
+        Type { code, bits, lanes: 1 }
+    }
+
+    pub fn dtype(self) -> Option<DType> {
+        DType::ALL.into_iter().find(|&dtype| Type::of(dtype) == self)
+    }
+}
+
+/// What a library holds on to: the memory, and the shape that its struct points to.
+struct Lease<T> {
+    managed: T,
+    _memory: Arc<Memory>,
+    shape: Vec<i64>,
+}
+
+unsafe extern "C" fn end_old(managed: *mut Managed) {
+    // SAFETY: `context` is the box that `capsule` leaked, and a library calls this once.
+    drop(unsafe { Box::from_raw((*managed).context.cast::<Lease<Managed>>()) });
+}
+
+unsafe extern "C" fn end_new(managed: *mut Versioned) {
+    // SAFETY: as above.
+    drop(unsafe { Box::from_raw((*managed).context.cast::<Lease<Versioned>>()) });
+}
+
+/// Python calls this when a capsule dies. If nobody took the tensor over, the capsule still has its first name.
+unsafe extern "C" fn forget(capsule: *mut ffi::PyObject) {
+    // SAFETY: only capsules that `capsule` made come here, and their pointers are valid until a library renames them.
+    unsafe {
+        if ffi::PyCapsule_IsValid(capsule, OLD.as_ptr()) == 1 {
+            end_old(ffi::PyCapsule_GetPointer(capsule, OLD.as_ptr()).cast());
+        } else if ffi::PyCapsule_IsValid(capsule, NEW.as_ptr()) == 1 {
+            end_new(ffi::PyCapsule_GetPointer(capsule, NEW.as_ptr()).cast());
+        }
+    }
+}
+
+pub fn capsule<'py>(py: Python<'py>, array: &Array, is_new: bool) -> PyResult<Bound<'py, PyAny>> {
+    let (nothing, shape) = (std::ptr::null_mut(), array.shape().iter().map(|&n| n as i64).collect());
+    let tensor = Tensor {
+        data: array.memory.start().cast(),
+        device: [CPU, 0],
+        ndim: array.shape().len() as i32,
+        dtype: Type::of(array.dtype()),
+        shape: std::ptr::null_mut(),
+        // None are needed when there are no gaps. PyTorch and JAX take that, as version 1.1 of DLPack and all before
+        // it say.
+        strides: std::ptr::null_mut(),
+        byte_offset: 0,
+    };
+    let _memory = array.memory.clone();
+    let (pointer, name): (*mut c_void, _) = if is_new {
+        let flags = if array.is_read_only() { READ_ONLY } else { 0 };
+        let managed = Versioned {
+            version: [1, 0],
+            context: nothing,
+            deleter: Some(end_new),
+            flags,
+            tensor,
+        };
+        let lease = Box::leak(Box::new(Lease {
+            managed,
+            _memory,
+            shape,
+        }));
+        lease.managed.tensor.shape = lease.shape.as_mut_ptr();
+        lease.managed.context = (&raw mut *lease).cast();
+        ((&raw mut lease.managed).cast(), NEW)
+    } else {
+        let managed = Managed {
+            tensor,
+            context: nothing,
+            deleter: Some(end_old),
+        };
+        let lease = Box::leak(Box::new(Lease {
+            managed,
+            _memory,
+            shape,
+        }));
+        lease.managed.tensor.shape = lease.shape.as_mut_ptr();
+        lease.managed.context = (&raw mut *lease).cast();
+        ((&raw mut lease.managed).cast(), OLD)
+    };
+    // SAFETY: the pointer is not null, and `forget` knows both names.
+    unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyCapsule_New(pointer, name.as_ptr(), Some(forget))) }
+}

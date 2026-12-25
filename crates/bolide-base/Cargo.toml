@@ -1,0 +1,28 @@
+[package]
+name = "bolide-base"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "What readers of any format need: arrays that other libraries take over, threads, files and errors"
+license = "MIT"
+
+[features]
+# The hand-off of arrays to PyTorch, JAX and NumPy, and `register()`, which adds the array class to a Python module.
+python = ["dep:pyo3"]
+
+[dependencies]
+libc = "0.2"
+memmap2 = "0.9.12"
+pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+# A module of Python that tests/test_base.py builds and imports.
+[[example]]
+name = "handoff"
+crate-type = ["cdylib"]
+required-features = ["python"]

@@ -1,0 +1,384 @@
+//! One pool of threads for everything that a process does at the same time.
+//!
+//! The thread that calls [`run`] works as well, so nobody waits for a thread that has not woken up yet, and a slow core
+//! simply takes fewer pieces. Threads that have nothing to do look for the next call for a moment before they sleep,
+//! because a table is often one call for each of its columns.
+//!
+//! A child process that comes from `fork` has none of these threads. It gets a pool of its own when it needs one.
+
+use std::any::Any;
+use std::cell::{Cell, UnsafeCell};
+use std::collections::VecDeque;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
+
+/// More threads than this do not help any more.
+const MOST: usize = 64;
+/// How long a thread without work looks for more before it sleeps. Waking it takes far longer than a small column, on a
+/// shared machine up to a millisecond.
+const LOOKS_FOR: Duration = Duration::from_millis(2);
+/// How often the caller looks for the end of the last pieces before it sleeps.
+const LOOKS: usize = 200;
+
+/// The size that somebody has asked for, or 0.
+static SIZE: AtomicUsize = AtomicUsize::new(0);
+/// The most threads of one call, or 0 for all.
+static LIMIT: AtomicUsize = AtomicUsize::new(0);
+static POOL: AtomicPtr<Pool> = AtomicPtr::new(std::ptr::null_mut());
+
+thread_local! {
+    /// Whether this thread is one of the pool. All others may be busy as well, so if it waited for them, all of them
+    /// could wait for each other.
+    static IS_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Calls `work` with every number below `n`, on up to `threads` threads, of which the caller is one. In a thread of the
+/// pool it all happens there.
+///
+/// If a call of `work` panics, this panics too, once no thread works on it any more.
+pub fn run(n: usize, threads: usize, work: impl Fn(usize) + Sync) {
+    let helpers = threads.min(n).min(available()).saturating_sub(1);
+    if helpers == 0 {
+        return (0..n).for_each(work);
+    }
+    pool().run(n, helpers, &work);
+}
+
+/// The same for `work` that can fail. After an error, nothing new begins. It returns the error of the first one that
+/// failed.
+pub fn try_run<E: Send>(n: usize, threads: usize, work: impl Fn(usize) -> Result<(), E> + Sync) -> Result<(), E> {
+    let first = Mutex::new(None::<(usize, E)>);
+    let end = AtomicUsize::new(n);
+    run(n, threads, |i| {
+        if i >= end.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(error) = work(i) {
+            end.fetch_min(i, Ordering::Relaxed);
+            let mut first = first.lock().unwrap_or_else(PoisonError::into_inner);
+            if first.as_ref().is_none_or(|(at, _)| i < *at) {
+                *first = Some((i, error));
+            }
+        }
+    });
+    let first = first.into_inner().unwrap_or_else(PoisonError::into_inner);
+    first.map_or(Ok(()), |(_, error)| Err(error))
+}
+
+/// Gives each of these to one call of `work`, for example the parts of a slice that one can write to.
+pub fn run_each<T: Send, E: Send>(
+    parts: Vec<T>,
+    threads: usize,
+    work: impl Fn(T) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    struct Part<T>(UnsafeCell<Option<T>>);
+    // SAFETY: every part belongs to one thread at a time, because `try_run` calls with every number once.
+    unsafe impl<T: Send> Sync for Part<T> {}
+    let parts: Vec<_> = parts
+        .into_iter()
+        .map(|part| Part(UnsafeCell::new(Some(part))))
+        .collect();
+    try_run(parts.len(), threads, |i| {
+        let part = &parts[i];
+        // SAFETY: as above.
+        unsafe { &mut *part.0.get() }.take().map_or(Ok(()), &work)
+    })
+}
+
+/// The processors that this process may use. A container or a job often gets fewer than the machine has.
+pub fn processors() -> usize {
+    thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// The threads that a call can have now.
+pub fn available() -> usize {
+    if IS_WORKER.get() {
+        return 1;
+    }
+    match limit() {
+        0 => size(),
+        limit => limit.min(size()),
+    }
+}
+
+/// The threads of the pool, and the caller.
+pub fn size() -> usize {
+    static DEFAULT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    match SIZE.load(Ordering::Relaxed) {
+        0 => *DEFAULT.get_or_init(|| processors().min(MOST)),
+        size => size,
+    }
+}
+
+/// Ask for another number of threads than there are processors, before the first call that needs them. Later it only
+/// has an effect if it is less.
+pub fn set_size(size: usize) {
+    SIZE.store(size.min(MOST), Ordering::Relaxed);
+}
+
+/// Let no call have more threads than this, or with 0, as many as there are.
+pub fn set_limit(threads: usize) {
+    LIMIT.store(threads, Ordering::Relaxed);
+}
+
+pub fn limit() -> usize {
+    LIMIT.load(Ordering::Relaxed)
+}
+
+/// What one call of [`run`] has to do. A thread that comes too late still sees this, but not the caller's `work`.
+struct Batch {
+    work: *const (dyn Fn(usize) + Sync),
+    n: usize,
+    next: AtomicUsize,
+    left: AtomicUsize,
+    caller: Thread,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+// SAFETY: `work` is `Sync`, and `take_part` says why it still exists whenever somebody calls it.
+unsafe impl Send for Batch {}
+// SAFETY: as above.
+unsafe impl Sync for Batch {}
+
+impl Batch {
+    fn take_part(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.n {
+                return;
+            }
+            // SAFETY: `Pool::run` does not return before `left` is 0, and this piece still counts in it.
+            let work = unsafe { &*self.work };
+            if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| work(i))) {
+                let mut first = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
+                first.get_or_insert(panic);
+            }
+            // The caller may be gone as soon as `left` is 0, so whom to wake has to be known before.
+            let caller = self.caller.clone();
+            if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                caller.unpark();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    waiting: Mutex<Waiting>,
+    come: Condvar,
+    /// How many batches wait, to look at without the lock.
+    batches: AtomicUsize,
+    looking: AtomicUsize,
+    workers: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Waiting {
+    batches: VecDeque<Arc<Batch>>,
+    asleep: usize,
+}
+
+/// The pool of this process. It stays until the process ends, because threads of other libraries may run until then.
+fn pool() -> &'static Pool {
+    let known = POOL.load(Ordering::Acquire);
+    if !known.is_null() {
+        // SAFETY: it was leaked below.
+        return unsafe { &*known };
+    }
+    static FORKS: Once = Once::new();
+    extern "C" fn forget() {
+        // The child has none of the threads. What they have locked, nobody opens again, so all of it is left behind.
+        POOL.store(std::ptr::null_mut(), Ordering::Release);
+    }
+    FORKS.call_once(|| {
+        // SAFETY: `forget` only stores a pointer, which a child may do.
+        unsafe { libc::pthread_atfork(None, None, Some(forget)) };
+    });
+    let new: *mut Pool = Box::leak(Box::default());
+    match POOL.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            // SAFETY: it was leaked above.
+            let pool: &'static Pool = unsafe { &*new };
+            for _ in 1..size() {
+                // Where no more threads are allowed, there are fewer, and the caller does the rest.
+                let name = thread::Builder::new().name("bolide".into());
+                if name.spawn(|| pool.work()).is_err() {
+                    break;
+                }
+                pool.workers.fetch_add(1, Ordering::Relaxed);
+            }
+            pool
+        }
+        Err(other) => {
+            // SAFETY: nobody else has seen ours, and the other one was leaked.
+            unsafe {
+                drop(Box::from_raw(new));
+                &*other
+            }
+        }
+    }
+}
+
+impl Pool {
+    fn run(&self, n: usize, helpers: usize, work: &(dyn Fn(usize) + Sync)) {
+        // SAFETY: this only forgets how long `work` lives. Nobody calls it after this function has returned.
+        let work = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(work) };
+        let batch = Arc::new(Batch {
+            work,
+            n,
+            next: AtomicUsize::new(0),
+            left: AtomicUsize::new(n),
+            caller: thread::current(),
+            panic: Mutex::default(),
+        });
+        self.offer(&batch, helpers.min(self.workers.load(Ordering::Relaxed)));
+        batch.take_part();
+        for look in 0.. {
+            if batch.left.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if look < LOOKS {
+                thread::yield_now();
+            } else {
+                thread::park();
+            }
+        }
+        let panic = batch.panic.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(panic) = panic {
+            panic::resume_unwind(panic);
+        }
+    }
+
+    /// Let so many threads take part. Those that look for work find it by themselves, and only the others are woken.
+    fn offer(&self, batch: &Arc<Batch>, helpers: usize) {
+        if helpers == 0 {
+            return;
+        }
+        let sleepers = {
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.batches.extend((0..helpers).map(|_| batch.clone()));
+            self.batches.fetch_add(helpers, Ordering::Release);
+            helpers
+                .saturating_sub(self.looking.load(Ordering::Acquire))
+                .min(waiting.asleep)
+        };
+        (0..sleepers).for_each(|_| self.come.notify_one());
+    }
+
+    fn work(&self) {
+        IS_WORKER.set(true);
+        loop {
+            let batch = self.look().unwrap_or_else(|| self.sleep());
+            batch.take_part();
+        }
+    }
+
+    /// A batch, if one comes soon.
+    fn look(&self) -> Option<Arc<Batch>> {
+        self.looking.fetch_add(1, Ordering::AcqRel);
+        let end = Instant::now() + LOOKS_FOR;
+        let mut found = None;
+        for look in 1u32.. {
+            if self.batches.load(Ordering::Acquire) > 0 {
+                found = self.next(&mut self.waiting.lock().unwrap_or_else(PoisonError::into_inner));
+            }
+            if found.is_some() || (look % 64 == 0 && Instant::now() >= end) {
+                break;
+            }
+            thread::yield_now();
+        }
+        self.looking.fetch_sub(1, Ordering::AcqRel);
+        found
+    }
+
+    fn sleep(&self) -> Arc<Batch> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(batch) = self.next(&mut waiting) {
+                return batch;
+            }
+            waiting.asleep += 1;
+            waiting = self.come.wait(waiting).unwrap_or_else(PoisonError::into_inner);
+            waiting.asleep -= 1;
+        }
+    }
+
+    fn next(&self, waiting: &mut Waiting) -> Option<Arc<Batch>> {
+        let batch = waiting.batches.pop_front()?;
+        self.batches.fetch_sub(1, Ordering::Relaxed);
+        Some(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn every_piece_happens_once() {
+        set_size(8);
+        for n in [0, 1, 2, 7, 1000] {
+            for threads in [0, 1, 3, 8, 100] {
+                let counts: Vec<_> = (0..n).map(|_| AtomicU64::new(0)).collect();
+                run(n, threads, |i| {
+                    counts[i].fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(counts.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+            }
+        }
+    }
+
+    #[test]
+    fn many_threads_share_the_pool() {
+        set_size(8);
+        let sum = AtomicU64::new(0);
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        // A piece that calls again does its work by itself.
+                        run(5, 4, |i| {
+                            run(3, 4, |j| _ = sum.fetch_add((i * j) as u64, Ordering::Relaxed))
+                        });
+                    }
+                });
+            }
+        });
+        assert_eq!(sum.into_inner(), 16 * 500 * 10 * 3);
+    }
+
+    #[test]
+    fn the_first_error_comes_back() {
+        set_size(8);
+        for _ in 0..200 {
+            let done = try_run(100, 8, |i| if i % 10 == 7 { Err(i) } else { Ok(()) });
+            assert_eq!(done, Err(7));
+        }
+        let mut numbers = vec![0; 100];
+        run_each(numbers.chunks_mut(9).enumerate().collect(), 8, |(i, part)| {
+            part.fill(i);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(numbers.iter().enumerate().all(|(i, &number)| number == i / 9));
+    }
+
+    #[test]
+    fn a_panic_reaches_the_caller() {
+        set_size(8);
+        let done = AtomicU64::new(0);
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+            run(50, 8, |i| {
+                done.fetch_add(1, Ordering::Relaxed);
+                assert!(i != 3, "piece 3");
+            });
+        }));
+        assert!(caught.is_err());
+        assert_eq!(done.into_inner(), 50);
+        run(50, 8, |_| ());
+    }
+}
