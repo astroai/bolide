@@ -1,6 +1,7 @@
 //! Arrays for Python: what leaves goes to PyTorch, JAX or NumPy without a copy, and what comes in from any of them is
 //! used where it is. None of these libraries has to be there.
 
+pub mod arrow;
 mod dlpack;
 mod view;
 

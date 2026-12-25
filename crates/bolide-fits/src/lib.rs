@@ -17,5 +17,6 @@ pub mod names;
 #[allow(unsafe_code)]
 pub mod python;
 mod skim;
+pub mod tables;
 
 pub use fits::{Fits, Hdu, Held, Kind, Which};

@@ -1,0 +1,526 @@
+//! Reading rows and columns.
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use bolide::kernels::{Work, with_wide_vectors};
+use bolide_base::file::Map;
+use bolide_base::rows::Rows;
+use bolide_base::{Array, DType, Error, File, Result, Source, pool};
+
+use super::cells::{Cells, How};
+use super::layout::{Column, Element, Form, Table};
+
+/// Rows are read in pieces of this size, which fit into the cache of a core together with the values that they become.
+/// Several threads take turns, so a thread on a busy core holds up a small part only.
+const PIECE: usize = 128 << 10;
+/// The most rows of a piece, and the most of them that are not side by side, because each of those is a read of its own.
+const MOST_ROWS: usize = 16 << 10;
+const APART: usize = 256;
+/// It takes about as long to read so many bytes as to begin another read.
+const GAP: usize = 4 << 10;
+/// A map of the file is faster than reads when at most this part of each row is wanted, or when so many bytes lie
+/// between two rows on average.
+const MAPPED_PART: usize = 4;
+const MAPPED_GAP: usize = 16 << 10;
+/// It takes some microseconds to make a map, so a few rows are not worth it.
+const LEAST_TO_MAP: usize = 256 << 10;
+/// Bytes that are asked for at once from storage that is slow.
+const AHEAD: u64 = 8 << 20;
+/// If a read takes longer than this, the bytes were not in memory.
+const SLOW: Duration = Duration::from_micros(40);
+/// Rows can have their arrays at the same place. Then a small file could fill all memory, so there is an end to what
+/// they may take beyond the size of the heap.
+const MOST_SHARED: usize = 256 << 20;
+
+/// Rows of a table, counted from 0.
+#[derive(Clone, Copy, Debug)]
+pub enum Choice<'a> {
+    /// From one to another, without the last one.
+    Span(usize, usize),
+    /// Any rows in any order, also more than once.
+    List(&'a [usize]),
+}
+
+/// The values of a column.
+pub enum Values {
+    /// Every row has the same number of them.
+    Same(Array),
+    /// Those of row `i` go from `offsets[i]` to `offsets[i + 1]`.
+    Ragged { values: Array, offsets: Array },
+}
+
+/// A table and the place where its bytes come from.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    pub table: &'a Table,
+    pub source: &'a dyn Source,
+    /// The same as a file, if it is one, because parts of that can be mapped.
+    pub file: Option<&'a File>,
+    pub threads: usize,
+}
+
+/// Rows of the file that lie side by side.
+struct Run {
+    first: usize,
+    count: usize,
+    /// The place of the first one among those that were asked for.
+    at: usize,
+}
+
+impl Choice<'_> {
+    pub fn len(&self) -> usize {
+        match self {
+            Choice::Span(start, end) => end.saturating_sub(*start),
+            Choice::List(rows) => rows.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn row(&self, at: usize) -> usize {
+        match self {
+            Choice::Span(start, _) => start + at,
+            Choice::List(rows) => rows[at],
+        }
+    }
+
+    /// The first and the last row of the file among them.
+    fn extent(&self) -> Option<(usize, usize)> {
+        match self {
+            Choice::Span(start, end) => (start < end).then(|| (*start, end - 1)),
+            Choice::List(rows) => Some((*rows.iter().min()?, *rows.iter().max()?)),
+        }
+    }
+
+    fn runs(&self, part: Range<usize>) -> impl Iterator<Item = Run> {
+        let mut at = part.start;
+        std::iter::from_fn(move || {
+            if at >= part.end {
+                return None;
+            }
+            let (first, start) = (self.row(at), at);
+            at = match self {
+                Choice::Span(..) => part.end,
+                Choice::List(rows) => {
+                    let rest = &rows[start..part.end];
+                    let same = rest.iter().zip(first..).take_while(|(row, next)| *row == next);
+                    start + same.count()
+                }
+            };
+            Some(Run {
+                first,
+                count: at - start,
+                at: start,
+            })
+        })
+    }
+}
+
+/// What becomes of one column.
+pub(super) struct Job {
+    pub how: How,
+    /// The bytes in a row.
+    pub cell: Range<usize>,
+    pub repeat: usize,
+}
+
+impl Job {
+    /// The values of a column, or the places of its arrays.
+    pub fn new(column: &Column) -> Job {
+        Job {
+            how: match column.form {
+                Form::Array { is_long } => How::Places { is_long },
+                _ => How::new(column),
+            },
+            cell: column.cell.clone(),
+            repeat: column.repeat,
+        }
+    }
+}
+
+/// The rows that somebody has asked for, and the part of them that is needed.
+pub(super) struct Near<'a> {
+    reader: Reader<'a>,
+    choice: Choice<'a>,
+    jobs: &'a [Job],
+    /// The rows that a thread reads at once.
+    pub at_once: usize,
+    /// The bytes of each row from the first to the last one that is wanted.
+    part: Range<usize>,
+    /// The bytes from a place in the file on, if they are in memory.
+    mapped: Option<(Map, u64)>,
+    was_slow: AtomicBool,
+}
+
+/// The largest piece that a thread keeps the memory for.
+const ROOM_SIZE: usize = 2 * PIECE;
+
+thread_local! {
+    /// Bytes from the file. The threads stay, and with them the pages of this memory.
+    static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+impl<'a> Near<'a> {
+    pub fn new(reader: Reader<'a>, choice: Choice<'a>, jobs: &'a [Job]) -> Result<Near<'a>> {
+        reader.check(&choice)?;
+        let row = reader.table.row.max(1);
+        let part = jobs
+            .iter()
+            .map(|job| job.cell.clone())
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
+        let mut near = Near {
+            reader,
+            choice,
+            jobs,
+            at_once: (PIECE / row).clamp(1, MOST_ROWS),
+            part: part.unwrap_or(0..0),
+            mapped: None,
+            was_slow: AtomicBool::new(false),
+        };
+        if let (Some(file), Some((first, last))) = (reader.file, choice.extent()) {
+            let range = near.range(first, last - first + 1);
+            let span = (range.end - range.start) as usize;
+            let wanted: usize = jobs.iter().map(|job| job.cell.len()).sum();
+            let pays = match choice {
+                Choice::Span(..) => wanted * MAPPED_PART <= row,
+                Choice::List(rows) => span / MAPPED_GAP <= rows.len(),
+            };
+            if pays && span >= LEAST_TO_MAP {
+                near.mapped = Some((file.map(range.clone())?, range.start));
+                let most = (AHEAD as usize / row).clamp(1, MOST_ROWS);
+                near.at_once = (PIECE / wanted.max(1)).clamp(1, most);
+            }
+        }
+        if near.mapped.is_none() && matches!(choice, Choice::List(_)) {
+            near.at_once = near.at_once.min(APART);
+        }
+        Ok(near)
+    }
+
+    /// Where the wanted part of these rows is in the file.
+    fn range(&self, first: usize, count: usize) -> Range<u64> {
+        let Table { data, row, .. } = self.reader.table;
+        let start = data.start + (first * row) as u64;
+        start + self.part.start as u64..start + ((count - 1) * row + self.part.end) as u64
+    }
+
+    /// Whether the bytes behind a place come from slow storage.
+    fn is_slow(&self, at: u64) -> Result<bool> {
+        let start = Instant::now();
+        self.reader.source.read_at(&mut [0], at)?;
+        let is_slow = start.elapsed() > SLOW;
+        self.was_slow.store(is_slow, Ordering::Relaxed);
+        Ok(is_slow)
+    }
+
+    /// See that the bytes for these rows are on their way, before anybody waits for the first of them.
+    fn prepare(&self, rows: Range<usize>) -> Result<()> {
+        let (source, choice) = (self.reader.source, &self.choice);
+        if self.reader.file.is_none() || rows.is_empty() {
+            return Ok(());
+        }
+        match choice {
+            Choice::Span(..) => {
+                let range = self.range(choice.row(rows.start), rows.len());
+                // The thread that comes to the next stretch first looks how far away it is.
+                let begins = range.start.next_multiple_of(AHEAD);
+                let at = if rows.start == 0 { range.start } else { begins };
+                if at < range.end && self.is_slow(at)? {
+                    let end = self.range(choice.row(choice.len() - 1), 1).end;
+                    source.prepare(at..end.min((at + 1).next_multiple_of(AHEAD) + AHEAD));
+                }
+            }
+            Choice::List(_) => {
+                let mut runs = choice.runs(rows.clone());
+                let range = |run: Run| self.range(run.first, run.count);
+                let first = runs.next().map(range);
+                let was_slow = self.was_slow.load(Ordering::Relaxed);
+                if let Some(first) = first.filter(|_| was_slow || rows.len() > 1)
+                    && self.is_slow(first.start)?
+                {
+                    runs.map(range).for_each(|range| source.prepare(range));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill `out`, which has a part for each job, with the values in some of the rows. An error can say which of the
+    /// jobs failed.
+    pub fn gather(&self, rows: Range<usize>, out: &mut [&mut [u8]]) -> Result<(), (Option<usize>, Error)> {
+        let outside = |error| (None, error);
+        self.prepare(rows.clone()).map_err(outside)?;
+        for run in self.choice.runs(rows.clone()) {
+            let range = self.range(run.first, run.count);
+            let at = run.at - rows.start;
+            let mut gather = |bytes: &[u8]| {
+                Ok(with_wide_vectors(Gather {
+                    near: self,
+                    bytes,
+                    out: &mut *out,
+                    all: rows.len(),
+                    rows: at..at + run.count,
+                }))
+            };
+            let done = match &self.mapped {
+                Some((map, start)) => gather(&map[(range.start - start) as usize..(range.end - start) as usize]),
+                None => with_bytes(self.reader.source, range, gather),
+            };
+            done.map_err(outside)?
+                .map_err(|(index, why)| (Some(index), Error::File(why)))?;
+        }
+        Ok(())
+    }
+}
+
+/// Let `work` have these bytes of a file.
+fn with_bytes<T>(source: &dyn Source, range: Range<u64>, work: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    if let Some(bytes) = source.view(range.clone()) {
+        return work(bytes);
+    }
+    let size = (range.end - range.start) as usize;
+    if size > ROOM_SIZE {
+        let mut room = Array::new(DType::UInt8, &[size])?;
+        source.read_at(room.bytes_mut(), range.start)?;
+        return work(room.bytes());
+    }
+    ROOM.with_borrow_mut(|room| {
+        room.resize(ROOM_SIZE, 0);
+        source.read_at(&mut room[..size], range.start)?;
+        work(&room[..size])
+    })
+}
+
+/// Make the values of all jobs in rows that lie side by side.
+struct Gather<'a, 'b> {
+    near: &'a Near<'a>,
+    /// The part of the rows that is wanted.
+    bytes: &'a [u8],
+    out: &'a mut [&'b mut [u8]],
+    /// The rows that `out` has, and those of them that are filled now.
+    all: usize,
+    rows: Range<usize>,
+}
+
+impl Work for Gather<'_, '_> {
+    type Result = Result<(), (usize, String)>;
+
+    #[inline(always)]
+    fn run(self) -> Self::Result {
+        for (index, (job, out)) in self.near.jobs.iter().zip(self.out).enumerate() {
+            let size = out.len() / self.all;
+            let cells = Cells {
+                bytes: &self.bytes[job.cell.start - self.near.part.start..],
+                stride: self.near.reader.table.row,
+                repeat: job.repeat,
+            };
+            let out = &mut out[self.rows.start * size..self.rows.end * size];
+            job.how.run(cells, out).map_err(|why| (index, why))?;
+        }
+        Ok(())
+    }
+}
+
+impl Reader<'_> {
+    /// The values of some columns in some rows, in the order in which both are given.
+    pub fn read(&self, choice: Choice<'_>, columns: &[usize]) -> Result<Vec<Values>> {
+        let columns: Vec<_> = columns.iter().map(|&index| &self.table.columns[index]).collect();
+        let n = choice.len();
+        let room = |column: &&Column| {
+            if column.is_ragged() {
+                Array::new(DType::Int64, &[n, 2])
+            } else {
+                Array::new(column.dtype(), &column.shape(n))
+            }
+        };
+        let mut arrays = columns.iter().map(room).collect::<Result<Vec<_>>>()?;
+        let jobs: Vec<_> = columns.iter().map(|column| Job::new(column)).collect();
+        self.fill(choice, &jobs, &mut arrays)
+            .map_err(|(index, error)| match index {
+                Some(index) => error.at(format_args!("Failed to read column {}", columns[index].name)),
+                None => error,
+            })?;
+        let finish = |(array, column): (Array, &&Column)| {
+            if column.is_ragged() {
+                self.arrays(column, array.numbers::<i64>().as_chunks().0)
+            } else {
+                Ok(Values::Same(array))
+            }
+        };
+        arrays.into_iter().zip(&columns).map(finish).collect()
+    }
+
+    /// Whether the table has all of these rows.
+    pub fn check(&self, choice: &Choice<'_>) -> Result<()> {
+        match choice.extent() {
+            Some((_, last)) if last >= self.table.rows => Err(Error::Argument(format!(
+                "there is no row {last} in a table with {} rows",
+                self.table.rows
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fill an array for each job.
+    fn fill(&self, choice: Choice<'_>, jobs: &[Job], arrays: &mut [Array]) -> Result<(), (Option<usize>, Error)> {
+        let near = Near::new(*self, choice, jobs).map_err(|error| (None, error))?;
+        let rows = Rows::new(arrays.iter_mut().map(Array::bytes_mut), choice.len(), near.at_once);
+        pool::try_run(rows.pieces(), self.threads, |i| match rows.take(i) {
+            Some((rows, mut out)) => near.gather(rows, &mut out),
+            None => Ok(()),
+        })
+    }
+
+    /// The arrays of a ragged column. `places` has the length of each and its first byte in the heap.
+    fn arrays(&self, column: &Column, places: &[[i64; 2]]) -> Result<Values> {
+        let element = column.element;
+        let wrong = |row: usize, why: String| {
+            Error::File(format!(
+                "Invalid VLA geometry for column {} row {}: {why}",
+                column.name,
+                row + 1
+            ))
+        };
+        let heap = &self.table.heap;
+        let size = (heap.end - heap.start) as usize;
+        let mut offsets = Array::new(DType::Int64, &[places.len() + 1])?;
+        let ends = offsets.numbers_mut::<i64>();
+        ends[0] = 0;
+        let (mut total, mut stretches) = (0usize, Vec::<Stretch>::new());
+        for (row, (&[length, start], end)) in places.iter().zip(&mut ends[1..]).enumerate() {
+            let fits = || {
+                let (length, start) = (usize::try_from(length).ok()?, usize::try_from(start).ok()?);
+                let end = start.checked_add(element.bytes(length)?)?;
+                (end <= size).then_some((length, start))
+            };
+            // Some programs leave anything in the place of an array without values.
+            let (length, start) = if length == 0 {
+                (0, 0)
+            } else {
+                fits().ok_or_else(|| {
+                    let why = format!("{length} values from byte {start} on are not in a heap with {size} bytes");
+                    wrong(row, why)
+                })?
+            };
+            total = total
+                .checked_add(length)
+                .ok_or_else(|| wrong(row, "too many values".into()))?;
+            *end = total as i64;
+            if length == 0 {
+                continue;
+            }
+            let begins = heap.start + start as u64;
+            match stretches.last_mut() {
+                // Most programs write one array right behind the other.
+                Some(last) if last.goes_on_at(begins, element) => last.count += length,
+                _ => stretches.push(Stretch { begins, count: length }),
+            }
+        }
+        let bytes = element.bytes(total).filter(|&bytes| bytes <= size.max(MOST_SHARED));
+        if bytes.is_none() {
+            return Err(Error::File(format!(
+                "Invalid VLA geometry for column {}: its rows have {total} values, which are more than there are in a \
+                 heap with {size} bytes",
+                column.name
+            )));
+        }
+        let mut values = Array::new(column.dtype(), &[total])?;
+        self.read_stretches(column, &stretches, values.bytes_mut())?;
+        Ok(Values::Ragged { values, offsets })
+    }
+
+    /// Fill `out` with the values of these stretches of the heap.
+    fn read_stretches(&self, column: &Column, stretches: &[Stretch], out: &mut [u8]) -> Result<()> {
+        let (element, how) = (column.element, How::new(column));
+        let value = column.dtype().size();
+        let most = match element {
+            Element::Bit => PIECE * 8,
+            _ => PIECE / element.dtype().size(),
+        };
+        let stretches: Vec<_> = stretches
+            .iter()
+            .flat_map(|stretch| stretch.split(most, element))
+            .collect();
+        // What is close to each other is read at once.
+        let (mut pieces, mut rest) = (Vec::new(), out);
+        for part in stretches.chunk_by(|a, b| {
+            let end = a.range(element).end;
+            b.begins >= end && b.begins - end <= GAP as u64
+        }) {
+            let mut part = part;
+            while let Some(first) = part.first() {
+                let is_near = |stretch: &&Stretch| stretch.range(element).end - first.begins <= 2 * PIECE as u64;
+                let (piece, more) = part.split_at(part.iter().take_while(is_near).count().max(1));
+                let values: usize = piece.iter().map(|stretch| stretch.count).sum();
+                let (out, room) = std::mem::take(&mut rest).split_at_mut(values * value);
+                pieces.push((piece, out));
+                (part, rest) = (more, room);
+            }
+        }
+        pool::run_each(pieces, self.threads, |(piece, out)| {
+            let range = piece[0].begins..piece[piece.len() - 1].range(element).end;
+            with_bytes(self.source, range.clone(), |bytes| {
+                let mut rest = out;
+                for stretch in piece {
+                    let (out, more) = rest.split_at_mut(stretch.count * value);
+                    rest = more;
+                    let Range { start, end } = stretch.range(element);
+                    let cells = Cells {
+                        bytes: &bytes[(start - range.start) as usize..(end - range.start) as usize],
+                        stride: (end - start) as usize,
+                        repeat: stretch.count,
+                    };
+                    with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
+                }
+                Ok(())
+            })
+        })
+    }
+}
+
+/// Values in the heap that lie side by side.
+#[derive(Clone, Copy)]
+struct Stretch {
+    /// Their first byte in the file.
+    begins: u64,
+    count: usize,
+}
+
+impl Stretch {
+    fn range(&self, element: Element) -> Range<u64> {
+        self.begins..self.begins + element.bytes(self.count).unwrap_or(0) as u64
+    }
+
+    /// Whether values that begin there follow this one without a gap. After bits, none may be left in the last byte.
+    fn goes_on_at(&self, begins: u64, element: Element) -> bool {
+        self.range(element).end == begins && (element != Element::Bit || self.count.is_multiple_of(8))
+    }
+
+    /// Parts with at most so many values, which is a multiple of 8.
+    fn split(self, most: usize, element: Element) -> impl Iterator<Item = Stretch> {
+        (0..self.count).step_by(most).map(move |start| Stretch {
+            begins: self.begins + element.bytes(start).unwrap_or(0) as u64,
+            count: most.min(self.count - start),
+        })
+    }
+}
+
+struct Convert<'a> {
+    how: &'a How,
+    cells: Cells<'a>,
+    out: &'a mut [u8],
+}
+
+impl Work for Convert<'_> {
+    type Result = Result<(), String>;
+
+    #[inline(always)]
+    fn run(self) -> Self::Result {
+        self.how.run(self.cells, self.out)
+    }
+}

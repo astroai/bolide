@@ -56,6 +56,9 @@ pub trait Source: Send + Sync {
         None
     }
 
+    /// Say that these bytes are needed soon, so that they can come while something else happens.
+    fn prepare(&self, _range: Range<u64>) {}
+
     /// Which version of a file this is, if it is one.
     fn version(&self) -> Option<Version> {
         None
@@ -182,22 +185,6 @@ impl File {
         let map = unsafe { MmapOptions::new().offset(range.start).len(size).map(&self.file) };
         Ok(Map(Some(map.map_err(|error| Error::io(&self.path, &error))?)))
     }
-
-    /// Tell the system that these bytes are needed soon, so that it can read them meanwhile.
-    pub fn prepare(&self, range: Range<u64>) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let (start, length) = (
-                range.start as libc::off_t,
-                range.end.saturating_sub(range.start) as libc::off_t,
-            );
-            // SAFETY: this only gives advice about a file that is open.
-            unsafe { libc::posix_fadvise(self.file.as_raw_fd(), start, length, libc::POSIX_FADV_WILLNEED) };
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = range;
-    }
 }
 
 impl Source for File {
@@ -221,6 +208,21 @@ impl Source for File {
             }
             _ => Error::io(&self.path, &error),
         })
+    }
+
+    fn prepare(&self, range: Range<u64>) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let (start, length) = (
+                range.start as libc::off_t,
+                range.end.saturating_sub(range.start) as libc::off_t,
+            );
+            // SAFETY: this only gives advice about a file that is open.
+            unsafe { libc::posix_fadvise(self.file.as_raw_fd(), start, length, libc::POSIX_FADV_WILLNEED) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = range;
     }
 
     fn version(&self) -> Option<Version> {
@@ -281,6 +283,10 @@ impl<T: Source + ?Sized> Source for Arc<T> {
 
     fn view(&self, range: Range<u64>) -> Option<&[u8]> {
         (**self).view(range)
+    }
+
+    fn prepare(&self, range: Range<u64>) {
+        (**self).prepare(range);
     }
 
     fn version(&self) -> Option<Version> {

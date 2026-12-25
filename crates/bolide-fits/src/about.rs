@@ -124,13 +124,8 @@ fn find_columns(hdu: &Hdu) -> Columns {
             b"ZFORM" if is_packed => &mut formats,
             _ => continue,
         };
-        let name = bolide_compat::header::name(card);
-        let digits = &name[5.min(name.len())..];
-        if digits.is_empty() || digits.len() > 3 || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
-            continue;
-        }
-        let number = digits.iter().fold(0, |number, c| number * 10 + usize::from(c - b'0'));
-        if let Some(place) = texts.get_mut(number - 1).filter(|place| place.is_none()) {
+        let place = number_in_name(card).and_then(|number| texts.get_mut(number - 1));
+        if let Some(place) = place.filter(|place| place.is_none()) {
             *place = Some(text_of(card));
         }
     }
@@ -145,6 +140,15 @@ fn find_columns(hdu: &Hdu) -> Columns {
         names,
         formats: formats.into_iter().map(Option::unwrap_or_default).collect(),
     }
+}
+
+/// The number of the column that a card is about, whose name is five letters and a number from 1 on.
+pub(crate) fn number_in_name(card: &Card) -> Option<usize> {
+    let name = bolide_compat::header::name(card);
+    let digits = name.get(5..)?;
+    let is_number =
+        !digits.is_empty() && digits.len() <= 3 && digits[0] != b'0' && digits.iter().all(u8::is_ascii_digit);
+    is_number.then(|| digits.iter().fold(0, |number, c| number * 10 + usize::from(c - b'0')))
 }
 
 /// The string on a card, without what no header may hold.

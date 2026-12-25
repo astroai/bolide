@@ -3,6 +3,7 @@
 mod file;
 mod headers;
 mod images;
+mod tables;
 
 use std::sync::Arc;
 
@@ -16,7 +17,8 @@ use crate::{Fits, Hdu};
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     headers::register(module)?;
     images::register(module)?;
-    file::register(module)
+    file::register(module)?;
+    tables::register(module)
 }
 
 /// What Python raises. The users of torchfits have always caught a `RuntimeError` for everything about a file.

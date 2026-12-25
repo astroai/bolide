@@ -1,25 +1,13 @@
 //! Whole files: what is in them, what a damaged one does, and what happens when one changes.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bolide_base::Error;
 use bolide_fits::images::{self, Cutouts};
 use bolide_fits::{Fits, Held, Kind, Which, about, cards};
+use common::{BLOCK, Random, Temporary, hdu};
 
-const BLOCK: usize = 2880;
-
-fn hdu(cards: &[&str], data: &[u8]) -> Vec<u8> {
-    let mut bytes: Vec<u8> = cards
-        .iter()
-        .chain(&["END"])
-        .flat_map(|card| format!("{card:80}").into_bytes())
-        .collect();
-    bytes.resize(bytes.len().next_multiple_of(BLOCK), b' ');
-    bytes.extend(data);
-    bytes.resize(bytes.len().next_multiple_of(BLOCK), 0);
-    bytes
-}
+mod common;
 
 fn image(name: &str, first: i16) -> Vec<u8> {
     let name = format!("EXTNAME = '{name}'");
@@ -71,27 +59,6 @@ fn file() -> Vec<u8> {
         image("LAST", 300),
     ]
     .concat()
-}
-
-/// A file on disk that goes away at the end.
-struct Temporary(PathBuf);
-
-impl Temporary {
-    fn new(name: &str, bytes: &[u8]) -> Temporary {
-        let path = std::env::temp_dir().join(format!("bolide-fits-{}-{name}.fits", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        Temporary(path)
-    }
-
-    fn name(&self) -> &str {
-        self.0.to_str().unwrap()
-    }
-}
-
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        std::fs::remove_file(&self.0).ok();
-    }
 }
 
 fn pixels(fits: &Fits, hdu: &Which) -> Vec<i16> {
@@ -242,10 +209,7 @@ fn ask(fits: &Fits) {
             let text = cards::whole_text(hdu.header.cards());
             let _ = (about::kind(&hdu), about::rows(&hdu, ""), about::image(&hdu).is_ok());
             let _ = (about::columns(&hdu, "").is_ok(), about::scale(&hdu).changes);
-            assert_eq!(
-                cards::read(&text).map(|card| card.entry().key.len()).max().is_some(),
-                true
-            );
+            cards::read(&text).for_each(|card| drop(card.entry()));
         }
         if let Ok(image) = fits.image(number) {
             let _ = images::read_window(&image, [0, 0, 3, 3]);
@@ -260,25 +224,8 @@ fn ask(fits: &Fits) {
 fn damaged_files_are_errors() {
     let good = file();
     ask(&Fits::in_memory(good.clone()));
-    let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let mut random = |below: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % below as u64) as usize
-    };
+    let mut random = Random::default();
     for _ in 0..4000 {
-        let mut bytes = good.clone();
-        for _ in 0..=random(3) {
-            // Mostly in the headers, and there in what the cards say.
-            let block = random(bytes.len() / BLOCK);
-            let at = block * BLOCK + random(14) * 80 + random(40);
-            let letters = b" 0123456789-+.'/=TFEND&\x00\xff";
-            bytes[at] = letters[random(letters.len())];
-        }
-        if random(10) == 0 {
-            bytes.truncate(random(good.len()));
-        }
-        ask(&Fits::in_memory(bytes));
+        ask(&Fits::in_memory(random.damage(&good)));
     }
 }

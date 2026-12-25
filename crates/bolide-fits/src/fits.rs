@@ -24,6 +24,7 @@ use bolide_compat::{cards, names as compat_names, open, packed, status};
 use crate::about::{self, Columns};
 use crate::names;
 use crate::skim::Skim;
+use crate::tables::{Reader, Table};
 
 /// Headers have whole blocks, and so do data.
 pub const BLOCK: u64 = 2880;
@@ -85,6 +86,7 @@ struct Known {
     facts: Lock<Facts>,
     /// The images that somebody has read. It takes longer to find out where the tiles of one are than to read some.
     images: Lock<HashMap<usize, Arc<Image>>>,
+    tables: Lock<HashMap<usize, Arc<Table>>>,
 }
 
 #[derive(Clone, Default)]
@@ -120,7 +122,8 @@ impl Fact for Known {
         let facts = self.facts.lock();
         let headers = facts.hdus.iter().filter_map(|(_, hdu)| hdu.as_ref());
         let headers: usize = headers.map(|hdu| hdu.memory()).sum::<usize>() + size_of_val(&facts.hdus[..]);
-        images + headers + facts.unpacked.as_ref().map_or(0, |bytes| bytes.size() as usize)
+        let tables: usize = self.tables.lock().values().map(|table| table.memory()).sum();
+        images + tables + headers + facts.unpacked.as_ref().map_or(0, |bytes| bytes.size() as usize)
     }
 }
 
@@ -291,9 +294,9 @@ impl Fits {
     /// all their tiles.
     pub fn for_many_parts(&self) -> Fits {
         let facts = Lock::new(self.known.facts.lock().clone());
-        let images = Lock::default();
+        let (images, tables) = Default::default();
         Fits {
-            known: Arc::new(Known { facts, images }),
+            known: Arc::new(Known { facts, images, tables }),
             keep: Keep::Copied,
             ..self.clone()
         }
@@ -420,6 +423,29 @@ impl Fits {
         self.open_image(index, Some(start))
             .map(|image| self.keep_image(index, image))
             .map_err(|error| self.why_no_image(number, &error))
+    }
+
+    /// The table in an HDU, counted from [`Fits::first`], ready to give its rows.
+    pub fn table(&self, number: i64) -> Result<Arc<Table>> {
+        let index = self.index(number);
+        if let Some(table) = index.and_then(|index| self.known.tables.lock().get(&index).cloned()) {
+            return Ok(table);
+        }
+        let hdu = self.hdu(number, "read_table")?;
+        let table = Arc::new(Table::new(&hdu, self.source.size())?);
+        self.known.tables.lock().insert(hdu.index, table.clone());
+        Ok(table)
+    }
+
+    /// What reads the rows of a table.
+    pub fn reader<'a>(&'a self, table: &'a Table, threads: usize) -> Reader<'a> {
+        let is_plain = self.source.whole().is_none();
+        Reader {
+            table,
+            source: &*self.source,
+            file: self.file.as_deref().filter(|_| is_plain),
+            threads,
+        }
     }
 
     fn known_image(&self, number: i64) -> Option<Arc<Image>> {

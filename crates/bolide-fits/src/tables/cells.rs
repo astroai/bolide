@@ -1,0 +1,224 @@
+//! From the bytes of cells to values.
+
+use bolide_base::DType;
+
+use super::layout::{Column, Element, Form, Meaning, Null};
+use super::text::Field;
+
+/// Cells of one column, in rows that follow each other.
+#[derive(Clone, Copy)]
+pub struct Cells<'a> {
+    /// From the first cell on.
+    pub bytes: &'a [u8],
+    /// Bytes from one cell to the next.
+    pub stride: usize,
+    /// How many values each of them has.
+    pub repeat: usize,
+}
+
+/// How values are made.
+#[derive(Clone, Debug)]
+pub enum How {
+    Copy,
+    /// Turn the bytes of each number around, and then flip these bits.
+    Swap2(u16),
+    Swap4(u32),
+    Swap8(u64),
+    /// The same for complex numbers, which consist of two.
+    SwapPairs4,
+    SwapPairs8,
+    Flip1(u8),
+    Bits,
+    Logical,
+    /// The place of an array and its length, as two numbers of 8 bytes.
+    Places {
+        is_long: bool,
+    },
+    Scale(DType, Scale),
+    Text(Field),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Scale {
+    pub scale: f64,
+    pub zero: f64,
+    pub null: Option<i64>,
+}
+
+impl How {
+    /// How the values of a column are made.
+    pub fn new(column: &Column) -> How {
+        if let Form::Text { decimals } = column.form {
+            return How::Text(Field::new(column, decimals));
+        }
+        let dtype = match column.element {
+            Element::Bit => return How::Bits,
+            Element::Logical => return How::Logical,
+            Element::Character => return How::Copy,
+            Element::Number(dtype) => dtype,
+        };
+        let is_shifted = match column.meaning {
+            Meaning::Themselves => false,
+            Meaning::Shifted(_) => true,
+            Meaning::Scaled { scale, zero } => {
+                let null = match column.null {
+                    Null::Number(null) => Some(null),
+                    _ => None,
+                };
+                // Adding -0 changes no number, and adding 0 would change -0.
+                let zero = if zero == 0.0 { -0.0 } else { zero };
+                return How::Scale(dtype, Scale { scale, zero, null });
+            }
+        };
+        match dtype.unit() {
+            4 if dtype == DType::Complex64 => How::SwapPairs4,
+            8 if dtype == DType::Complex128 => How::SwapPairs8,
+            1 if is_shifted => How::Flip1(1 << 7),
+            1 => How::Copy,
+            2 => How::Swap2(u16::from(is_shifted) << 15),
+            4 => How::Swap4(u32::from(is_shifted) << 31),
+            _ => How::Swap8(u64::from(is_shifted) << 63),
+        }
+    }
+
+    /// Make the values of all cells. `out` has room for as many cells as there are. A thread that runs this in
+    /// `with_wide_vectors` has it done faster.
+    #[inline(always)]
+    pub fn run(&self, cells: Cells<'_>, out: &mut [u8]) -> Result<(), String> {
+        match self {
+            How::Copy => each(cells, out, 1, |byte: [u8; 1]| byte),
+            How::Flip1(flip) => each(cells, out, 1, |[byte]| [byte ^ flip]),
+            How::Swap2(flip) => each(cells, out, 1, |b| (u16::from_be_bytes(b) ^ flip).to_ne_bytes()),
+            How::Swap4(flip) => each(cells, out, 1, |b| (u32::from_be_bytes(b) ^ flip).to_ne_bytes()),
+            How::Swap8(flip) => each(cells, out, 1, |b| (u64::from_be_bytes(b) ^ flip).to_ne_bytes()),
+            How::SwapPairs4 => each(cells, out, 2, |b| u32::from_be_bytes(b).to_ne_bytes()),
+            How::SwapPairs8 => each(cells, out, 2, |b| u64::from_be_bytes(b).to_ne_bytes()),
+            How::Logical => each(cells, out, 1, |[byte]| [u8::from(matches!(byte, b'T' | b'1' | 1))]),
+            How::Places { is_long: true } => {
+                each(cells, out, 2, |b| i64::from_be_bytes(b).to_ne_bytes());
+            }
+            How::Places { is_long: false } => {
+                each(cells, out, 2, |b| u64::from(u32::from_be_bytes(b)).to_ne_bytes());
+            }
+            How::Bits => bits(cells, out),
+            How::Scale(dtype, scale) => scaled(*dtype, *scale, cells, out),
+            How::Text(field) => return field.run(cells, out),
+        }
+        Ok(())
+    }
+}
+
+/// Make each value of `M` bytes from `N` bytes. A cell has `parts` of these for each of its `repeat` values.
+#[inline(always)]
+fn each<const N: usize, const M: usize>(
+    cells: Cells<'_>,
+    out: &mut [u8],
+    parts: usize,
+    make: impl Fn([u8; N]) -> [u8; M],
+) {
+    let count = cells.repeat * parts;
+    let (size, room) = (count * N, count * M);
+    if room == 0 || out.is_empty() {
+        return;
+    }
+    if cells.stride == size {
+        // There is nothing between the cells.
+        let (from, to) = (cells.bytes.as_chunks::<N>().0, out.as_chunks_mut::<M>().0);
+        assert!(from.len() >= to.len(), "there are fewer cells than room for them");
+        for (from, to) in from.iter().zip(to) {
+            *to = make(*from);
+        }
+        return;
+    }
+    assert!(cells.stride > size, "cells lie over each other");
+    // The last row can end with this column.
+    let n = out.len() / room;
+    let (most, last) = cells.bytes.split_at((n - 1) * cells.stride);
+    let (rows, end) = out.split_at_mut((n - 1) * room);
+    if count == 1 {
+        let one = |from: &[u8], to: &mut [u8; M]| {
+            *to = make(*from.first_chunk().expect("a row has the whole cell"));
+        };
+        for (from, to) in most.chunks_exact(cells.stride).zip(rows.as_chunks_mut().0) {
+            one(from, to);
+        }
+        one(last, end.first_chunk_mut().expect("there is room for a cell"));
+        return;
+    }
+    let some = |from: &[u8], to: &mut [u8]| {
+        for (from, to) in from[..size].as_chunks().0.iter().zip(to.as_chunks_mut().0) {
+            *to = make(*from);
+        }
+    };
+    for (from, to) in most.chunks_exact(cells.stride).zip(rows.chunks_exact_mut(room)) {
+        some(from, to);
+    }
+    some(last, end);
+}
+
+/// One byte for each bit. The first bit is the highest one of the first byte.
+#[inline(always)]
+fn bits(cells: Cells<'_>, out: &mut [u8]) {
+    let eight = |byte: u8| {
+        let copies = u64::from(byte) * 0x0101_0101_0101_0101;
+        // Each byte keeps the bit that it stands for, and adding 127 then sets the highest one.
+        let kept = copies & u64::from_be_bytes([0x80, 0x40, 0x20, 0x10, 8, 4, 2, 1]);
+        (((kept + 0x7F7F_7F7F_7F7F_7F7F) >> 7) & 0x0101_0101_0101_0101).to_be_bytes()
+    };
+    let size = cells.repeat.div_ceil(8);
+    if size == 0 {
+        return;
+    }
+    for (from, to) in cells.bytes.chunks(cells.stride).zip(out.chunks_exact_mut(cells.repeat)) {
+        let (whole, rest) = to.as_chunks_mut::<8>();
+        for (from, to) in from[..size].iter().zip(&mut *whole) {
+            *to = eight(*from);
+        }
+        if !rest.is_empty() {
+            rest.copy_from_slice(&eight(from[size - 1])[..rest.len()]);
+        }
+    }
+}
+
+#[inline(always)]
+fn scaled(dtype: DType, Scale { scale, zero, null }: Scale, cells: Cells<'_>, out: &mut [u8]) {
+    macro_rules! integers {
+        ($type:ty) => {{
+            let make = |number: $type| number as f64 * scale + zero;
+            // A missing value that the type cannot hold is in no cell.
+            match null.and_then(|null| <$type>::try_from(null).ok()) {
+                Some(null) => each(cells, out, 1, |bytes| {
+                    let number = <$type>::from_be_bytes(bytes);
+                    let made = if number == null { f64::NAN } else { make(number) };
+                    made.to_ne_bytes()
+                }),
+                None => each(cells, out, 1, |bytes| make(<$type>::from_be_bytes(bytes)).to_ne_bytes()),
+            }
+        }};
+    }
+    macro_rules! reals {
+        ($type:ty, $parts:expr) => {
+            each(cells, out, $parts, |bytes| {
+                (<$type>::from_be_bytes(bytes) * scale as $type + zero as $type).to_ne_bytes()
+            })
+        };
+    }
+    match dtype {
+        DType::UInt8 => integers!(u8),
+        DType::Int8 => integers!(i8),
+        DType::UInt16 => integers!(u16),
+        DType::Int16 => integers!(i16),
+        DType::UInt32 => integers!(u32),
+        DType::Int32 => integers!(i32),
+        DType::UInt64 => integers!(u64),
+        DType::Int64 => integers!(i64),
+        DType::Float32 => each(cells, out, 1, |bytes| {
+            (f64::from(f32::from_be_bytes(bytes)) * scale + zero).to_ne_bytes()
+        }),
+        DType::Float64 => reals!(f64, 1),
+        // Both parts of a complex number are scaled, which CFITSIO does as well.
+        DType::Complex64 => reals!(f32, 2),
+        DType::Complex128 => reals!(f64, 2),
+        DType::Bool | DType::Float16 | DType::BFloat16 => {}
+    }
+}

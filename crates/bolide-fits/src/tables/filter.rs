@@ -1,0 +1,639 @@
+//! Which rows of a table somebody wants.
+//!
+//! A test knows three answers, as in SQL: nobody can say whether a missing value is larger than another one. A row is
+//! chosen only if the answer is yes.
+
+use std::cmp::Ordering;
+
+use bolide::kernels::{Work, with_wide_vectors};
+use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
+
+use super::layout::{Column, Element, Missing, Table, range};
+use super::read::{Choice, Job, Near, Reader};
+use super::text;
+
+/// A test as somebody writes it.
+#[derive(Clone, Debug)]
+pub enum Test {
+    And(Box<Test>, Box<Test>),
+    Or(Box<Test>, Box<Test>),
+    /// No for all rows in which a value that the test compares is missing.
+    Not(Box<Test>),
+    Compare(String, Op, Literal),
+    /// Whether the value is one of these, or with `true` none of them.
+    OneOf(String, Vec<Literal>, bool),
+    /// Whether it is between these two, or with `true` outside of them.
+    Between(String, Literal, Literal, bool),
+    /// Whether it is missing, or with `true` whether it is there.
+    IsMissing(String, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Equal,
+    Different,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Literal {
+    Null,
+    Bool(bool),
+    /// One that is larger than any column can hold can be cut to the largest number of this type.
+    Integer(i128),
+    Real(f64),
+    Text(String),
+}
+
+/// What the text of a column is compared as.
+#[derive(Clone, Copy, Debug)]
+pub struct Terms {
+    /// Whether the blanks at the end of a text do not count.
+    pub strips: bool,
+    /// Whether a number that stands for a missing value counts as one.
+    pub sees_missing: bool,
+}
+
+/// The answers, in this order so that `and` is the least of two, and `or` the largest.
+const NO: u8 = 0;
+const UNKNOWN: u8 = 1;
+const YES: u8 = 2;
+
+/// A test of a certain table.
+pub struct Plan {
+    root: Node,
+    columns: Vec<Tested>,
+    /// How the values of these columns are read.
+    jobs: Vec<Job>,
+    strips: bool,
+}
+
+/// A column that a test needs.
+struct Tested {
+    name: String,
+    /// Bytes of a text.
+    width: usize,
+    dtype: DType,
+    is_text: bool,
+    /// The number that stands for a missing value.
+    missing: Option<i128>,
+}
+
+enum Node {
+    And(Box<Node>, Box<Node>),
+    Or(Box<Node>, Box<Node>),
+    /// The other answer, if there is one.
+    Inverse(Box<Node>),
+    /// The other answer, but no if a value of these columns is missing.
+    Not(Box<Node>, Vec<usize>),
+    Check(usize, Check),
+    IsMissing(usize, bool),
+}
+
+enum Check {
+    /// Integers from the first to the last of these, or with `true` all others.
+    Within(i128, i128, bool),
+    Real(Op, f64),
+    Text(Op, Vec<u8>),
+    /// Integers as they are in the memory, or the bits of real numbers, in order.
+    Numbers(Vec<i64>),
+    Texts(Vec<Vec<u8>>),
+    Always(bool),
+}
+
+impl Op {
+    fn holds(self, order: Ordering) -> bool {
+        match self {
+            Op::Equal => order.is_eq(),
+            Op::Different => order.is_ne(),
+            Op::Less => order.is_lt(),
+            Op::LessOrEqual => order.is_le(),
+            Op::Greater => order.is_gt(),
+            Op::GreaterOrEqual => order.is_ge(),
+        }
+    }
+
+    fn sign(self) -> &'static str {
+        match self {
+            Op::Equal => "==",
+            Op::Different => "!=",
+            Op::Less => "<",
+            Op::LessOrEqual => "<=",
+            Op::Greater => ">",
+            Op::GreaterOrEqual => ">=",
+        }
+    }
+}
+
+impl std::fmt::Display for Literal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Literal::Null => f.write_str("NULL"),
+            Literal::Bool(value) => f.write_str(if *value { "TRUE" } else { "FALSE" }),
+            Literal::Integer(value) => write!(f, "{value}"),
+            Literal::Real(value) => write!(f, "{value:?}"),
+            Literal::Text(value) => write!(f, "'{value}'"),
+        }
+    }
+}
+
+impl Test {
+    /// The names of the columns that it needs, each once.
+    pub fn columns(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        self.each_leaf(&mut |name, _| {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        });
+        names
+    }
+
+    fn each_leaf<'a>(&'a self, see: &mut dyn FnMut(&'a str, bool)) {
+        match self {
+            Test::And(a, b) | Test::Or(a, b) => {
+                a.each_leaf(see);
+                b.each_leaf(see);
+            }
+            Test::Not(inner) => inner.each_leaf(see),
+            Test::Compare(name, ..) | Test::OneOf(name, ..) | Test::Between(name, ..) => see(name, true),
+            Test::IsMissing(name, _) => see(name, false),
+        }
+    }
+}
+
+impl Plan {
+    pub fn new(table: &Table, test: &Test, terms: Terms) -> Result<Plan> {
+        let mut plan = Plan {
+            root: Node::Check(0, Check::Always(true)),
+            columns: Vec::new(),
+            jobs: Vec::new(),
+            strips: terms.strips,
+        };
+        let names = test.columns();
+        for name in &names {
+            let column = &table.columns[table.index(name)?];
+            check_shape(column)?;
+            let missing = match column.missing() {
+                Some(Missing::Integer(number)) if terms.sees_missing => Some(number),
+                _ => None,
+            };
+            plan.jobs.push(Job::new(column));
+            plan.columns.push(Tested {
+                name: column.name.clone(),
+                width: column.repeat,
+                dtype: column.dtype(),
+                is_text: column.element == Element::Character,
+                missing,
+            });
+        }
+        plan.root = plan.node(test, &names)?;
+        Ok(plan)
+    }
+
+    fn node(&self, test: &Test, names: &[&str]) -> Result<Node> {
+        let index = |name: &str| names.iter().position(|other| *other == name).unwrap_or(0);
+        let inverse = |node: Node, is_inverse: bool| {
+            if is_inverse {
+                Node::Inverse(Box::new(node))
+            } else {
+                node
+            }
+        };
+        Ok(match test {
+            Test::And(a, b) => Node::And(Box::new(self.node(a, names)?), Box::new(self.node(b, names)?)),
+            Test::Or(a, b) => Node::Or(Box::new(self.node(a, names)?), Box::new(self.node(b, names)?)),
+            Test::Not(inner) => {
+                let (mut needed, mut compares) = (Vec::new(), false);
+                inner.each_leaf(&mut |name, is_comparison| {
+                    needed.push(index(name));
+                    compares |= is_comparison;
+                });
+                if !compares {
+                    needed.clear();
+                }
+                Node::Not(Box::new(self.node(inner, names)?), needed)
+            }
+            Test::Compare(name, op, literal) => {
+                let at = index(name);
+                Node::Check(at, self.columns[at].check(name, *op, literal)?)
+            }
+            Test::OneOf(name, literals, is_inverse) => {
+                let at = index(name);
+                inverse(Node::Check(at, self.columns[at].one_of(name, literals)?), *is_inverse)
+            }
+            Test::Between(name, low, high, is_inverse) => {
+                if [low, high].contains(&&Literal::Null) {
+                    return Err(Error::Argument("where BETWEEN does not support NULL bounds".into()));
+                }
+                let at = index(name);
+                let low = self.columns[at].check(name, Op::GreaterOrEqual, low)?;
+                let high = self.columns[at].check(name, Op::LessOrEqual, high)?;
+                let both = Node::And(Box::new(Node::Check(at, low)), Box::new(Node::Check(at, high)));
+                inverse(both, *is_inverse)
+            }
+            Test::IsMissing(name, is_inverse) => Node::IsMissing(index(name), *is_inverse),
+        })
+    }
+}
+
+/// Only one value for each row can be compared.
+fn check_shape(column: &Column) -> Result<()> {
+    let name = &column.name;
+    let is_complex = matches!(column.dtype(), DType::Complex64 | DType::Complex128);
+    let why = if column.is_ragged() {
+        "list/VLA column"
+    } else if column.element != Element::Character && column.repeat != 1 {
+        "fixed-size vector column"
+    } else if is_complex {
+        "complex column"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Argument(format!("where does not support {why} '{name}'")))
+}
+
+impl Tested {
+    fn is_real(&self) -> bool {
+        matches!(self.dtype, DType::Float32 | DType::Float64)
+    }
+
+    fn check(&self, name: &str, op: Op, literal: &Literal) -> Result<Check> {
+        let failed = || {
+            Error::Argument(format!(
+                "where cannot compare column '{name}' ({}) with {literal} using '{}'",
+                if self.is_text { "text" } else { self.dtype.name() },
+                op.sign()
+            ))
+        };
+        if self.is_text {
+            return match (literal, op) {
+                (Literal::Text(text), _) => Ok(Check::Text(op, text.clone().into_bytes())),
+                // Text is never missing.
+                (Literal::Null, Op::Equal | Op::Different) => Ok(Check::Always(op == Op::Different)),
+                (Literal::Null, _) => {
+                    let why = "where comparisons with null only support == and !=";
+                    Err(Error::Argument(why.into()))
+                }
+                _ => Err(failed()),
+            };
+        }
+        if *literal == Literal::Null {
+            return Err(Error::Argument(format!(
+                "where cannot compare numeric column '{name}' with NULL using '{}'; use '{name} IS NULL' or '{name} \
+                 IS NOT NULL'",
+                op.sign()
+            )));
+        }
+        if self.dtype == DType::Bool {
+            return Ok(within(op, logical(name, literal)?.into(), None, self.dtype));
+        }
+        if self.is_real() {
+            let number = match literal {
+                Literal::Bool(value) => f64::from(*value),
+                Literal::Integer(value) => *value as f64,
+                Literal::Real(value) => *value,
+                Literal::Text(text) => text.trim().parse().map_err(|_| failed())?,
+                Literal::Null => return Err(failed()),
+            };
+            // The number becomes the closest one that the column can hold, so that it finds what it looks like.
+            let is_single = self.dtype == DType::Float32;
+            return Ok(Check::Real(
+                op,
+                if is_single { f64::from(number as f32) } else { number },
+            ));
+        }
+        match literal {
+            Literal::Bool(value) => Ok(within(op, (*value).into(), None, self.dtype)),
+            Literal::Integer(value) => Ok(within(op, *value, None, self.dtype)),
+            Literal::Real(value) if value.is_nan() => Ok(Check::Always(op == Op::Different)),
+            Literal::Real(value) => {
+                // This is beyond all integers of any column.
+                let value = value.clamp(-1e30, 1e30);
+                Ok(within(
+                    op,
+                    value.floor() as i128,
+                    Some(value.ceil() as i128),
+                    self.dtype,
+                ))
+            }
+            _ => Err(failed()),
+        }
+    }
+
+    fn one_of(&self, name: &str, literals: &[Literal]) -> Result<Check> {
+        let literals = literals.iter().filter(|literal| **literal != Literal::Null);
+        let checks = literals.map(|literal| self.check(name, Op::Equal, literal));
+        let (mut numbers, mut texts) = (Vec::new(), Vec::new());
+        for check in checks {
+            match check? {
+                Check::Within(first, last, false) if first == last => numbers.push(first as i64),
+                Check::Real(_, number) if !number.is_nan() => numbers.push(bits(number)),
+                Check::Text(_, text) => texts.push(text),
+                // No row has this value.
+                _ => {}
+            }
+        }
+        numbers.sort_unstable();
+        texts.sort_unstable();
+        Ok(if self.is_text {
+            Check::Texts(texts)
+        } else {
+            Check::Numbers(numbers)
+        })
+    }
+}
+
+/// The bits of a number, which are the same for 0 and -0.
+fn bits(number: f64) -> i64 {
+    (number + 0.0).to_bits() as i64
+}
+
+/// The integers of a type for which a comparison holds. A fraction lies between `floor` and `ceil`.
+fn within(op: Op, floor: i128, ceil: Option<i128>, dtype: DType) -> Check {
+    let ceil = ceil.unwrap_or(floor);
+    let (low, high) = range(dtype);
+    let (first, last) = match op {
+        // No integer is equal to a fraction, and then the first comes after the last.
+        Op::Equal | Op::Different => (ceil, floor),
+        Op::Greater => (floor.saturating_add(1), high),
+        Op::GreaterOrEqual => (ceil, high),
+        Op::Less => (low, ceil.saturating_sub(1)),
+        Op::LessOrEqual => (low, floor),
+    };
+    let (first, last, is_other) = (first.max(low), last.min(high), op == Op::Different);
+    if first > last {
+        return Check::Always(is_other);
+    }
+    Check::Within(first, last, is_other)
+}
+
+fn logical(name: &str, literal: &Literal) -> Result<bool> {
+    let found = match literal {
+        Literal::Bool(value) => Some(*value),
+        Literal::Integer(value @ 0..=1) => Some(*value == 1),
+        Literal::Real(value) if *value == 0.0 || *value == 1.0 => Some(*value == 1.0),
+        Literal::Text(text) => match &text.trim().to_ascii_lowercase()[..] {
+            "true" | "t" | "yes" => Some(true),
+            "false" | "f" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    found.ok_or_else(|| {
+        Error::Argument(format!(
+            "where compares logical column '{name}' with {literal}, which is not a logical value; use TRUE/FALSE, \
+             T/F or 0/1"
+        ))
+    })
+}
+
+impl Reader<'_> {
+    /// The rows of `choice` for which the answer is yes, in their order.
+    pub fn matches(&self, choice: Choice<'_>, plan: &Plan) -> Result<Vec<usize>> {
+        let near = Near::new(*self, choice, &plan.jobs)?;
+        let mut found = vec![Vec::new(); choice.len().div_ceil(near.at_once)];
+        let pieces = found.iter_mut().enumerate().collect();
+        pool::run_each(pieces, self.threads, |(piece, found): (usize, &mut Vec<usize>)| {
+            let start = piece * near.at_once;
+            let rows = start..choice.len().min(start + near.at_once);
+            let room = |column: &Tested| Array::new(column.dtype, &[rows.len() * column.width]);
+            let mut values = plan.columns.iter().map(room).collect::<Result<Vec<_>>>()?;
+            let mut out: Vec<_> = values.iter_mut().map(Array::bytes_mut).collect();
+            near.gather(rows.clone(), &mut out)
+                .map_err(|(index, error)| match index {
+                    Some(index) => error.at(format_args!("Failed to read column {}", plan.columns[index].name)),
+                    None => error,
+                })?;
+            let mut answers = vec![NO; rows.len()];
+            with_wide_vectors(Answer {
+                plan,
+                values: &values,
+                answers: &mut answers,
+            });
+            *found = vec![0; rows.len()];
+            let mut kept = 0;
+            for (at, answer) in rows.zip(answers) {
+                // Without a branch, which would be a guess for every row.
+                found[kept] = choice.row(at);
+                kept += usize::from(answer == YES);
+            }
+            found.truncate(kept);
+            Ok(())
+        })?;
+        Ok(found.concat())
+    }
+}
+
+struct Answer<'a> {
+    plan: &'a Plan,
+    /// The values of the columns of the plan in some rows.
+    values: &'a [Array],
+    answers: &'a mut [u8],
+}
+
+impl Work for Answer<'_> {
+    type Result = ();
+
+    #[inline(always)]
+    fn run(self) {
+        self.plan.answer(&self.plan.root, self.values, self.answers);
+    }
+}
+
+impl Plan {
+    fn answer(&self, node: &Node, values: &[Array], out: &mut [u8]) {
+        match node {
+            Node::And(a, b) | Node::Or(a, b) => {
+                self.answer(a, values, out);
+                let mut other = vec![NO; out.len()];
+                self.answer(b, values, &mut other);
+                let is_and = matches!(node, Node::And(..));
+                for (a, b) in out.iter_mut().zip(other) {
+                    *a = if is_and { b.min(*a) } else { b.max(*a) };
+                }
+            }
+            Node::Inverse(inner) => {
+                self.answer(inner, values, out);
+                out.iter_mut().for_each(|answer| *answer = YES - *answer);
+            }
+            Node::Not(inner, needed) => {
+                self.answer(inner, values, out);
+                out.iter_mut()
+                    .for_each(|answer| *answer = if *answer == YES { NO } else { YES });
+                for &index in needed {
+                    self.columns[index].mark_missing(&values[index], out, NO);
+                }
+            }
+            Node::Check(index, check) => {
+                let column = &self.columns[*index];
+                check.answer(column, &values[*index], self.strips, out);
+                column.mark_missing(&values[*index], out, UNKNOWN);
+            }
+            Node::IsMissing(index, is_inverse) => {
+                let (found, other) = if *is_inverse { (NO, YES) } else { (YES, NO) };
+                out.fill(other);
+                self.columns[*index].mark_missing(&values[*index], out, found);
+            }
+        }
+    }
+}
+
+impl Tested {
+    /// Give this answer for all rows whose value is missing.
+    #[inline(always)]
+    fn mark_missing(&self, values: &Array, out: &mut [u8], answer: u8) {
+        match self.dtype {
+            DType::Float32 => mark(values.numbers::<f32>(), out, answer, |x| x.is_nan()),
+            DType::Float64 => mark(values.numbers::<f64>(), out, answer, |x| x.is_nan()),
+            _ => {
+                let Some(missing) = self.missing else { return };
+                integers(values, IsOne { missing, answer, out });
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn mark<T: Copy>(values: &[T], out: &mut [u8], answer: u8, is_missing: impl Fn(T) -> bool) {
+    for (value, out) in values.iter().zip(out) {
+        *out = if is_missing(*value) { answer } else { *out };
+    }
+}
+
+/// Something to do with integers of any type.
+trait WithIntegers {
+    fn run<T: Number + Ord + TryFrom<i128> + Into<i128>>(self, values: &[T]);
+}
+
+#[inline(always)]
+fn integers(values: &Array, work: impl WithIntegers) {
+    match values.dtype() {
+        DType::UInt8 => work.run(values.numbers::<u8>()),
+        DType::Int8 => work.run(values.numbers::<i8>()),
+        DType::UInt16 => work.run(values.numbers::<u16>()),
+        DType::Int16 => work.run(values.numbers::<i16>()),
+        DType::UInt32 => work.run(values.numbers::<u32>()),
+        DType::Int32 => work.run(values.numbers::<i32>()),
+        DType::UInt64 => work.run(values.numbers::<u64>()),
+        DType::Int64 => work.run(values.numbers::<i64>()),
+        _ => {}
+    }
+}
+
+struct IsOne<'a> {
+    missing: i128,
+    answer: u8,
+    out: &'a mut [u8],
+}
+
+impl WithIntegers for IsOne<'_> {
+    #[inline(always)]
+    fn run<T: Number + Ord + TryFrom<i128> + Into<i128>>(self, values: &[T]) {
+        // No row has a value that the type cannot hold.
+        if let Ok(missing) = T::try_from(self.missing) {
+            mark(values, self.out, self.answer, |value| value == missing);
+        }
+    }
+}
+
+struct IsWithin<'a> {
+    first: i128,
+    last: i128,
+    is_other: bool,
+    out: &'a mut [u8],
+}
+
+impl WithIntegers for IsWithin<'_> {
+    #[inline(always)]
+    fn run<T: Number + Ord + TryFrom<i128> + Into<i128>>(self, values: &[T]) {
+        if let (Ok(first), Ok(last)) = (T::try_from(self.first), T::try_from(self.last)) {
+            let is_other = self.is_other;
+            answer(values, self.out, |value| {
+                ((first <= value) & (value <= last)) != is_other
+            });
+        }
+    }
+}
+
+struct IsOneOf<'a>(&'a [i64], &'a mut [u8]);
+
+impl WithIntegers for IsOneOf<'_> {
+    #[inline(always)]
+    fn run<T: Number + Ord + TryFrom<i128> + Into<i128>>(self, values: &[T]) {
+        answer(values, self.1, |value| {
+            self.0.binary_search(&(value.into() as i64)).is_ok()
+        });
+    }
+}
+
+#[inline(always)]
+fn answer<T: Copy>(values: &[T], out: &mut [u8], is_so: impl Fn(T) -> bool) {
+    for (value, out) in values.iter().zip(out) {
+        *out = if is_so(*value) { YES } else { NO };
+    }
+}
+
+macro_rules! real {
+    ($type:ty, $values:expr, $op:expr, $number:expr, $out:expr) => {{
+        let (values, number) = ($values.numbers::<$type>(), $number as $type);
+        match $op {
+            Op::Equal => answer(values, $out, |x| x == number),
+            Op::Different => answer(values, $out, |x| x != number),
+            Op::Less => answer(values, $out, |x| x < number),
+            Op::LessOrEqual => answer(values, $out, |x| x <= number),
+            Op::Greater => answer(values, $out, |x| x > number),
+            Op::GreaterOrEqual => answer(values, $out, |x| x >= number),
+        }
+    }};
+}
+
+impl Check {
+    #[inline(always)]
+    fn answer(&self, column: &Tested, values: &Array, strips: bool, out: &mut [u8]) {
+        match self {
+            Check::Always(value) => out.fill(if *value { YES } else { NO }),
+            &Check::Within(first, last, is_other) if column.dtype == DType::Bool => {
+                answer(values.bytes(), out, |x| {
+                    ((first..=last).contains(&x.into())) != is_other
+                });
+            }
+            &Check::Within(first, last, is_other) => integers(
+                values,
+                IsWithin {
+                    first,
+                    last,
+                    is_other,
+                    out,
+                },
+            ),
+            Check::Real(op, number) if column.dtype == DType::Float32 => real!(f32, values, op, *number, out),
+            Check::Real(op, number) => real!(f64, values, op, *number, out),
+            Check::Numbers(numbers) => match column.dtype {
+                DType::Bool => answer(values.bytes(), out, |x| numbers.contains(&x.into())),
+                DType::Float32 => answer(values.numbers::<f32>(), out, |x| {
+                    numbers.binary_search(&bits(x.into())).is_ok()
+                }),
+                DType::Float64 => answer(values.numbers::<f64>(), out, |x| {
+                    numbers.binary_search(&bits(x)).is_ok()
+                }),
+                _ => integers(values, IsOneOf(numbers, out)),
+            },
+            Check::Text(op, literal) => texts(column, values, strips, out, |text| op.holds(text.cmp(literal))),
+            Check::Texts(all) => texts(column, values, strips, out, |text| {
+                all.binary_search_by(|other| other[..].cmp(text)).is_ok()
+            }),
+        }
+    }
+}
+
+fn texts(column: &Tested, values: &Array, strips: bool, out: &mut [u8], is_so: impl Fn(&[u8]) -> bool) {
+    let width = column.width;
+    for (row, out) in out.iter_mut().enumerate() {
+        let cell = &values.bytes()[row * width..][..width];
+        *out = if is_so(text::shown(cell, strips)) { YES } else { NO };
+    }
+}
