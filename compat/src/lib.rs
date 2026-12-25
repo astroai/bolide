@@ -9,6 +9,7 @@ pub mod c;
 pub mod cards;
 pub mod cells;
 pub mod compressed;
+pub mod decimal;
 pub mod errors;
 pub mod file;
 pub mod formats;

@@ -17,6 +17,9 @@ use super::{change, failed, finish};
 /// The largest number in a descriptor of 8 bytes, which has two of them.
 pub const MOST_SHORT: u64 = 0x7FFF_FFFF;
 
+/// So many bytes of rows get all of their columns before the next ones do, because they stay in the nearest cache.
+const NEAR: usize = 16 << 10;
+
 /// Values for some columns of some rows.
 pub struct Batch<'a> {
     pub columns: Vec<(String, Payload<'a>)>,
@@ -196,13 +199,18 @@ fn put_cells(file: &mut File, cells: &[Put<'_>], rows: Rows, sum: Option<&Sum>, 
     let at = file.layout.datastart as u64 + (rows.first * row + skipped) as u64;
     let blank = if file.layout.hdutype == ASCII_TBL { b' ' } else { 0 };
     let pieces = Pieces { unit: row, keeps, threads };
+    let at_once = (NEAR / row).max(1);
     file.put_pieces(at, length, pieces, |from, out| {
         if !is_whole && !keeps {
             out.fill(blank);
         }
         let mut room = Vec::new();
-        for put in cells {
-            put.write(from / row, out.len().div_ceil(row), out, row, skipped, &mut room);
+        let count = out.len().div_ceil(row);
+        for first in (0..count).step_by(at_once) {
+            for put in cells {
+                let rows = at_once.min(count - first);
+                put.write(from / row + first, rows, &mut out[first * row..], row, skipped, &mut room);
+            }
         }
         if let Some(sum) = sum {
             sum.add(from, out);

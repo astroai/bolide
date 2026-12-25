@@ -5,6 +5,7 @@ mod headers;
 mod images;
 mod progress;
 mod tables;
+mod texts;
 mod writing;
 
 use std::sync::Arc;
@@ -22,6 +23,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     file::register(module)?;
     tables::register(module)?;
     progress::register(module)?;
+    texts::register(module)?;
     writing::register(module)
 }
 

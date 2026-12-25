@@ -526,8 +526,11 @@ impl Put<'_> {
     /// Make sure that all numbers fit into the column, before anything is written.
     fn check(&self, count: usize) -> Result<()> {
         const AT_ONCE: usize = 4096;
-        if !matches!(&self.how, How::Numbers { change: Change::Convert { .. } | Change::Print { .. }, .. }) {
-            return Ok(());
+        match &self.how {
+            How::Numbers { change: Change::Convert { .. }, .. } => {}
+            How::Numbers { change: Change::Print { dtype, print, meaning, width }, .. }
+                if !always_fits(*dtype, *print, *meaning, *width) => {}
+            _ => return Ok(()),
         }
         let (mut cells, mut room) = (vec![0; AT_ONCE.min(count) * self.size], Vec::new());
         for first in (0..count).step_by(AT_ONCE) {
@@ -538,6 +541,21 @@ impl Put<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether every number of a type fits into fields of an ASCII table that are so wide.
+fn always_fits(dtype: DType, print: Print, meaning: Meaning, width: usize) -> bool {
+    let digits = match dtype {
+        // A sign, a digit, a point, and an exponent as long as `E-308`.
+        _ if print.letter == b'E' => print.decimals.saturating_add(8),
+        // With the sign.
+        DType::UInt8 | DType::Int8 => 4,
+        DType::UInt16 | DType::Int16 => 6,
+        DType::UInt32 | DType::Int32 => 11,
+        DType::UInt64 | DType::Int64 => 20,
+        _ => return false,
+    };
+    width >= digits && (print.letter == b'E' || (print.decimals == 0 && meaning == PLAIN))
 }
 
 pub(super) fn does_not_fit(name: &str) -> Error {
