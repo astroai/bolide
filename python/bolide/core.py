@@ -44,6 +44,7 @@ class Image:
             raise ValueError(f"hdu = {hdu} should be counted from 0")
         files = os.fsencode(path), -1 if hdu is None else hdu, None if index is None else os.fsencode(index)
         self._lib, self._handle, layout = library(), C.c_void_p(), Layout()
+        self._opened = path, hdu, index, cell_px, keep, readers, gap
         try:
             reading = readers or 0, -1 if gap is None else gap
             self._lib.rl_open(*files, cell_px or 0, keep, *reading, C.byref(self._handle))
@@ -59,6 +60,10 @@ class Image:
         self.shape = layout.height, layout.width
         self.tile = layout.tile_height, layout.tile_width
         self.bytepix, self.block, self.cell_px = layout.bytepix, layout.block, layout.cell_px
+
+    def __reduce__(self):
+        """Another process, such as a worker of a PyTorch DataLoader, opens the files again, with the built-in kernels."""
+        return Image, self._opened
 
     def cutouts(self, corners, height, width, out=None, threads=1):
         """Read cutouts of height x width pixels as float32 [n, height, width]. Missing pixels are NaN.

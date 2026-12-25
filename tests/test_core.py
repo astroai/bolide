@@ -2,6 +2,7 @@
 
 import functools
 import os
+import pickle
 import shutil
 import struct
 import subprocess
@@ -373,6 +374,13 @@ def test_images_can_be_read_in_any_order_by_many_threads(path, tmp_path):
 
             with ThreadPoolExecutor(4) as pool:
                 list(pool.map(read, range(8)))
+
+
+def test_an_image_can_be_sent_to_another_process(path):
+    image = bolide.open(path, cell_px=128, keep=False)
+    copy = pickle.loads(pickle.dumps(image))
+    assert (copy.hdu, copy.shape, copy.cell_px) == (image.hdu, image.shape, 128)
+    check_cutouts(np.random.default_rng(1), copy, cfitsio(path, 1), n=2)
 
 
 def test_damage_in_a_tile_concerns_nobody_else(path, tmp_path):
