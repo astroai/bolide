@@ -140,6 +140,13 @@ torchfits 1.4.1 is the reference, which reads them with CFITSIO. `tests/test_ima
 5. **More than torchfits 1.4.1:** it does not read compressed 64-bit integers, `NOCOMPRESS` as astropy writes it, or
    compressed images with a sixth axis.
 
+## Files that are written
+
+They have the bytes of CFITSIO 4.7.0, except for tiles and files that DEFLATE has packed: those unpack to the same
+bytes. [`compat/README.md`](../compat/README.md) lists where files, tables and headers differ, and
+[`src/encode/mod.rs`](../src/encode/mod.rs) where tiles do. `compat/tests` and `tests/test_encode.py` call both libraries
+and compare.
+
 ## Speed
 
 Time is wall-clock time, measured outside the engine's process. An engine and the one it wants to replace run in turns,

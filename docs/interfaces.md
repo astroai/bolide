@@ -4,6 +4,7 @@
 include/bolide.h         the kernel contract
 src/                       the Rust core: tile tables, codecs, cell index, planner, C API
 src/encode/                the other direction: from pixels to the compressed tiles of CFITSIO
+compat/                    the library under torchfits 2.0: files, headers, tables and images, with CFITSIO's functions
 python/bolide/
   __init__.py, core.py     open an image, read cutouts, save an index, explain a request
   batches.py               a problem with its answer, one class per operation
@@ -113,7 +114,8 @@ and the times.
 **Other libraries** call [`bolide_core.h`](../include/bolide_core.h), where one function, `rl_read`, does all of it:
 any type, any boxes, values or stored numbers. They can open an image from a descriptor or from memory, and say where
 its header is. A library with threads of its own reads parts of an image with one thread each. A request that starts
-threads has to wait for all of them, and on a busy machine that can take some milliseconds.
+threads has to wait for all of them, and on a busy machine that can take some milliseconds. For everything but reading
+images, there is [`fitsio.h`](../compat/include/fitsio.h), whose library has all functions of `bolide_core.h` too.
 
 **How requests read.** A request reads the ranges that it needs, `readers` of them at the same time, and ranges closer
 than `gap` bytes as one. When the caller gives no numbers, the average time of the last reads decides whether the file

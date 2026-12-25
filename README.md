@@ -103,10 +103,11 @@ Microseconds for a cutout of 64 x 64 pixels at a random place, from images that 
 | astropy 8.0.3, `section` | 4,510 | 2,210 | 490 | 6,830 | 143,000 | 416 | 400 |
 | fitsio 1.4.2 (CFITSIO) | 6,180 | 1,960 | 400 | 10,600 | 9,010 | 523 | 119 |
 
-These are medians on one thread of an Intel Xeon with AVX-512. The first five images are compressed with RICE_1, in
-tiles of one row, of 100 x 100 pixels (Legacy Survey), or in a single one (ZTF). The mask is one of the Legacy Survey,
-in HCOMPRESS_1, and the last image has the pixels of the DES one as float32. rustfits keeps tiles that it has decoded,
-up to the size of the file. `benchmarks/times.py` makes such tables on any machine.
+These are medians on one thread of an Intel Xeon with AVX-512. torchfits 1.4.1, here and below, is built on CFITSIO, and
+torchfits 2.0 on bolide. The first five images are compressed with RICE_1, in tiles of one row, of 100 x 100 pixels
+(Legacy Survey), or in a single one (ZTF). The mask is one of the Legacy Survey, in HCOMPRESS_1, and the last image has
+the pixels of the DES one as float32. rustfits keeps tiles that it has decoded, up to the size of the file.
+`benchmarks/times.py` makes such tables on any machine.
 
 What to expect elsewhere:
 
@@ -126,8 +127,9 @@ to two without compression, for 10 and for 1,000 cutouts. There bolide was 5.6 t
 
 ## When to use something else
 
-- **To write files, or to read tables and headers:** astropy, or fitsio, which wraps CFITSIO.
-- **For tables as tensors, or data on a GPU:** torchfits.
+- **To write files, or to read tables and headers:** torchfits 2.0, which has them as tensors, also on a GPU, or
+  astropy. What torchfits calls is the Rust library [compat](compat/README.md) in this repository. It reads and writes
+  headers, tables and images, compressed ones too, and has the functions of CFITSIO for that, with the same bits.
 
 bolide reads images with up to 9 axes, and compressed ones with up to 6, from tiles that are packed with RICE_1,
 GZIP_1, GZIP_2, BZIP2_1, HCOMPRESS_1 or PLIO_1, or not at all (NOCOMPRESS). A file that gzip has packed as a whole
@@ -140,7 +142,6 @@ it: a program that compares every bit of its answers on thousands of real, synth
 it against the best one so far. To add a faster engine, start with [AGENTS.md](AGENTS.md).
 
 - [The engines](engines/README.md), and the verdict of the gate on each of them
-
 - [The contract](docs/contract.md): what an engine has to do, and where CFITSIO and bolide differ
 - [The gate](docs/gate.md), [the test images](docs/corpus.md) and [the limits of the machine](docs/limits.md)
 - [How the parts fit](docs/interfaces.md) and [the format of the index](docs/index-format.md)

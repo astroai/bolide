@@ -1,7 +1,10 @@
-# What a build from the source archive needs. The tests and the gate need the repository.
+# What a build from the source archive needs. The tests and the gate need the repository. The package does not need
+# compat, but cargo wants all members of the workspace.
 include Cargo.toml Cargo.lock build.rs
 graft src
 graft include
 graft engines
+graft compat
 prune tests
+prune compat/tests
 global-exclude *.so
