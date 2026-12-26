@@ -3,9 +3,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bolide_base::python::{Library, View};
+use bolide_base::python::{Library, View, join};
 use bolide_base::{Array, DType, Error, Source, files, pool};
 use pyo3::prelude::*;
+use pyo3::types::PyList;
 
 fn dtype_of(name: &str) -> PyResult<DType> {
     Ok(DType::named(name).ok_or_else(|| Error::Argument(format!("there is no type {name}")))?)
@@ -40,6 +41,19 @@ fn seen(tensor: &Bound<'_, PyAny>) -> PyResult<(&'static str, Vec<usize>, bool, 
     let mut bytes = vec![0; view.shape().iter().product::<usize>() * view.dtype().size()];
     view.copy_to(&mut bytes);
     Ok((view.dtype().name(), view.shape().to_vec(), view.is_swapped(), bytes))
+}
+
+/// Many tensors as one, and where each of them begins.
+#[pyfunction]
+fn joined<'py>(tensors: &Bound<'py, PyList>, library: Library) -> PyResult<Option<[Bound<'py, PyAny>; 2]>> {
+    let Some((values, starts)) = join(tensors)? else {
+        return Ok(None);
+    };
+    let py = tensors.py();
+    Ok(Some([
+        values.into_python(py, library)?,
+        starts.into_python(py, library)?,
+    ]))
 }
 
 /// Write 1, 2, 3 and so on into a tensor of float32.
@@ -111,6 +125,7 @@ fn handoff(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(counted, module)?)?;
     module.add_function(wrap_pyfunction!(borrowed, module)?)?;
     module.add_function(wrap_pyfunction!(seen, module)?)?;
+    module.add_function(wrap_pyfunction!(joined, module)?)?;
     module.add_function(wrap_pyfunction!(count_into, module)?)?;
     module.add_function(wrap_pyfunction!(read, module)?)?;
     module.add_function(wrap_pyfunction!(use_pool, module)?)?;

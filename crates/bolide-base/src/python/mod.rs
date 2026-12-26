@@ -3,6 +3,7 @@
 
 pub mod arrow;
 mod dlpack;
+mod join;
 mod view;
 
 use std::ffi::{CStr, c_int, c_void};
@@ -19,6 +20,7 @@ use pyo3::types::PyTuple;
 use pyo3::{ffi, intern};
 
 use crate::{Array, DType, Error};
+pub use join::join;
 pub use view::View;
 
 impl From<Error> for PyErr {

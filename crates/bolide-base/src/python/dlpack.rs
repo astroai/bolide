@@ -1,10 +1,11 @@
 //! The structs of DLPack, <https://dmlc.github.io/dlpack/latest/>, and the capsules that carry them.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::sync::Arc;
 
-use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::types::PyType;
+use pyo3::{ffi, intern};
 
 use crate::array::Memory;
 use crate::{Array, DType};
@@ -45,11 +46,72 @@ pub struct Managed {
 
 #[repr(C)]
 pub struct Versioned {
-    version: [u32; 2],
+    pub version: [u32; 2],
     context: *mut c_void,
     pub deleter: Option<unsafe extern "C" fn(*mut Versioned)>,
     pub flags: u64,
     pub tensor: Tensor,
+}
+
+/// The functions that a library has in C for its tensors, since version 1.3 of DLPack. They do in a small part of the time
+/// what `__dlpack__` does in Python.
+#[repr(C)]
+pub struct Exchange {
+    version: [u32; 2],
+    older: *const Exchange,
+    make: *const c_void,
+    /// Gives a tensor of its own for the same memory. If it fails, it raises an error of Python and does not return 0.
+    pub share: unsafe extern "C" fn(*mut ffi::PyObject, *mut *mut Versioned) -> c_int,
+    take: *const c_void,
+    /// The same without an owner, so only for as long as nobody else gets to do anything.
+    pub look: Option<unsafe extern "C" fn(*mut ffi::PyObject, *mut Tensor) -> c_int>,
+    stream: *const c_void,
+}
+
+impl Exchange {
+    /// Those for objects of a type. A subclass has none, although Python finds the same ones there, because it can have
+    /// its numbers elsewhere. Its `__dlpack__` knows that.
+    pub fn of(class: &Bound<'_, PyType>) -> PyResult<Option<&'static Exchange>> {
+        let py = class.py();
+        let name = intern!(py, "__dlpack_c_exchange_api__");
+        let Some(capsule) = class.getattr_opt(name)? else {
+            return Ok(None);
+        };
+        if !class.getattr(intern!(py, "__dict__"))?.contains(name)? {
+            return Ok(None);
+        }
+        let known = c"dlpack_exchange_api";
+        // SAFETY: Python checks the name before it gives the pointer. The structs live as long as the process, and what
+        // comes before `older` is the same in all versions.
+        unsafe {
+            if ffi::PyCapsule_IsValid(capsule.as_ptr(), known.as_ptr()) != 1 {
+                return Ok(None);
+            }
+            let mut found = ffi::PyCapsule_GetPointer(capsule.as_ptr(), known.as_ptr()).cast::<Exchange>();
+            while !found.is_null() && (*found).version[0] > 1 {
+                found = (*found).older.cast_mut();
+            }
+            Ok(found.as_ref().filter(|found| found.version[0] == 1))
+        }
+    }
+}
+
+impl Tensor {
+    pub fn nothing() -> Tensor {
+        Tensor {
+            data: std::ptr::null_mut(),
+            device: [0; 2],
+            ndim: 0,
+            dtype: Type {
+                code: 0,
+                bits: 0,
+                lanes: 0,
+            },
+            shape: std::ptr::null_mut(),
+            strides: std::ptr::null_mut(),
+            byte_offset: 0,
+        }
+    }
 }
 
 impl Type {
