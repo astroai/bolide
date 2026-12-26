@@ -7,6 +7,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::lock::{Lock, process};
@@ -21,6 +22,7 @@ const LARGE: usize = 4 << 20;
 const PAGE: usize = 2 << 20;
 /// No more bytes than this wait for somebody who needs them, and none for longer than this.
 const MOST: usize = 256 << 20;
+static KEPT: AtomicUsize = AtomicUsize::new(MOST);
 const LONGEST: Duration = Duration::from_secs(10);
 
 /// Room for some bytes, which can be anything at first.
@@ -75,7 +77,8 @@ impl Block {
 impl Drop for Block {
     fn drop(&mut self) {
         let size = self.layout.size();
-        if !(SMALLEST..=MOST).contains(&size) {
+        let most = KEPT.load(Relaxed);
+        if !(SMALLEST..=most).contains(&size) {
             return self.free();
         }
         #[cfg(target_os = "linux")]
@@ -90,7 +93,7 @@ impl Drop for Block {
         };
         let old = {
             let mut spare = SPARE.lock();
-            let (now, mut room) = (Instant::now(), MOST - size);
+            let (now, mut room) = (Instant::now(), most - size);
             let is_ours = spare.process == process();
             let stay = spare.blocks.iter().rev().take_while(|(block, since)| {
                 let fits = block.layout.size() <= room;
@@ -111,6 +114,12 @@ fn free(blocks: Vec<(Block, Instant)>) {
     for (block, _) in blocks {
         ManuallyDrop::new(block).free();
     }
+}
+
+/// Let no more bytes than this wait for the next one who needs memory.
+pub fn keep(most: usize) {
+    KEPT.store(most, Relaxed);
+    clear();
 }
 
 /// Give all memory back that nobody needs.
@@ -182,6 +191,13 @@ mod tests {
         // The largest one takes the place of all others.
         drop(Block::new(MOST).unwrap());
         assert_eq!(waiting(), MOST);
+        keep(1 << 20);
+        assert_eq!(waiting(), 0);
+        drop(Block::new(2 << 20).unwrap());
+        assert_eq!(waiting(), 0);
+        drop(Block::new(1 << 20).unwrap());
+        assert_eq!(waiting(), 1 << 20);
+        keep(MOST);
         clear();
     }
 

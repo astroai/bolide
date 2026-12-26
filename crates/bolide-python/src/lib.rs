@@ -25,10 +25,17 @@ fn forget_all_files() {
     memory::clear();
 }
 
-/// Keep so many files open, and with them so many bytes of what is known about them.
+/// Keep no more files open than this, and with them so many bytes of what is known about them, or as many as before.
 #[pyfunction]
-fn keep_files(files: usize, bytes: usize) {
+#[pyo3(signature = (files, bytes=None))]
+fn keep_files(files: usize, bytes: Option<usize>) {
     files::keep(files, bytes);
+}
+
+/// Keep no more bytes than this of the memory that arrays give back, for the next ones.
+#[pyfunction]
+fn keep_memory(bytes: usize) {
+    memory::keep(bytes);
 }
 
 /// Give a finished file the name `target` in one step, in place of the file that has it, or only if there is none. Both
@@ -73,6 +80,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(forget_file, module)?)?;
     module.add_function(wrap_pyfunction!(forget_all_files, module)?)?;
     module.add_function(wrap_pyfunction!(keep_files, module)?)?;
+    module.add_function(wrap_pyfunction!(keep_memory, module)?)?;
     module.add_function(wrap_pyfunction!(publish_file, module)?)?;
     module.add_function(wrap_pyfunction!(threads, module)?)?;
     module.add_function(wrap_pyfunction!(processors, module)?)?;

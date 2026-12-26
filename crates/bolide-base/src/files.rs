@@ -165,10 +165,11 @@ pub fn count() -> usize {
     list().files.len()
 }
 
-/// Keep so many files open, and with them so many bytes of what is known about them.
-pub fn keep(most_files: usize, most_memory: usize) {
+/// Keep no more files open than this, and with them so many bytes of what is known about them, or as many as before.
+pub fn keep(most_files: usize, most_memory: Option<usize>) {
     let mut open = list();
-    (open.most_files, open.most_memory) = (most_files, most_memory);
+    open.most_files = most_files;
+    open.most_memory = most_memory.unwrap_or(open.most_memory);
     let gone = open.limit(true);
     drop(open);
     drop(gone);
@@ -279,16 +280,16 @@ mod tests {
 
         // The files that were used last stay.
         (2..8).for_each(|i| fs::write(path(i), [i as u8]).unwrap());
-        keep(4, 1 << 20);
+        keep(4, Some(1 << 20));
         (2..8).for_each(|i| assert_eq!(first(&open(path(i)).unwrap()), i as u8));
         assert_eq!(count(), 4);
         let six = open(path(6)).unwrap();
-        keep(4, 1500);
+        keep(4, Some(1500));
         assert_eq!(count(), 1);
         assert!(Arc::ptr_eq(&six, &open(path(6)).unwrap()));
         clear();
         assert_eq!(count(), 0);
-        keep(MOST_FILES, MOST_MEMORY);
+        keep(MOST_FILES, Some(MOST_MEMORY));
         fs::remove_dir_all(folder).unwrap();
     }
 }

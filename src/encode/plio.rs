@@ -41,7 +41,7 @@ impl Work for Encode<'_> {
                 // Most pixels of noise are like that: one word for each.
                 (value, rest) = (pixel, &rest[1..]);
                 if rest.first().is_none_or(|&next| next != pixel) {
-                    words.push(AND_ONE + how | size as u16);
+                    words.push((AND_ONE + how) | size as u16);
                 } else {
                     words.push(how | size as u16);
                     let n = run(rest);
