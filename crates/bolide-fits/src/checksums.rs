@@ -37,6 +37,14 @@ fn fold(mut sum: u64) -> u32 {
     sum as u32
 }
 
+/// The new sum when bytes with the sum `before` have made room for others with the sum `after`. There are two zeros, and
+/// this cannot tell which one is right, so the result is `None` for them.
+pub fn difference(sum: u32, before: u32, after: u32) -> Option<u32> {
+    const MOST: u64 = u32::MAX as u64;
+    let sum = (u64::from(sum) + MOST - u64::from(before) + u64::from(after)) % MOST;
+    (sum != 0).then_some(sum as u32)
+}
+
 /// The sum of a part of a file, whose bytes `read` gets from there. `done` hears of every piece.
 pub fn sum(
     range: Range<u64>,

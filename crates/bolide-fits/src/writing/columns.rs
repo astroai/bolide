@@ -396,11 +396,11 @@ impl<const SWAPS: bool> Work for Swap<'_, SWAPS> {
 }
 
 /// Something that works with numbers of any type.
-trait ForType {
+pub(super) trait ForType {
     fn run<T: numbers::Number + Exact>(self, read: impl Fn(&[u8]) -> T) -> bool;
 }
 
-fn for_type(dtype: DType, work: impl ForType) -> bool {
+pub(super) fn for_type(dtype: DType, work: impl ForType) -> bool {
     macro_rules! read {
         ($type:ty) => {
             work.run(|bytes| <$type>::from_ne_bytes(*bytes.first_chunk().expect("these are whole numbers")))
@@ -421,7 +421,7 @@ fn for_type(dtype: DType, work: impl ForType) -> bool {
 }
 
 /// Integers whose digits a `f64` may lack.
-trait Exact {
+pub(super) trait Exact {
     fn digits(self) -> Option<i128>;
 }
 

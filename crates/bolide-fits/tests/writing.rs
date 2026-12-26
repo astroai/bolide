@@ -1,0 +1,238 @@
+//! Changes in files, and what happens when these are damaged.
+
+use std::collections::HashMap;
+use std::fs;
+
+use bolide_base::numbers::Plain;
+use bolide_base::{Array, DType, Error};
+use bolide_fits::checksums::{self, Answer};
+use bolide_fits::tables::{Choice, Table, Values};
+use bolide_fits::writing::cards::{self, Put};
+use bolide_fits::writing::columns::Payload;
+use bolide_fits::writing::rows::{self, Batch, Stored, Way};
+use bolide_fits::writing::{self, boxes, splice};
+use bolide_fits::{Fits, Which};
+use common::{BLOCK, Random, Temporary, hdu};
+use made::{all_kinds, ragged};
+
+mod common;
+mod made;
+
+const WAY: Way = Way {
+    threads: 2,
+    most_heap: 1 << 31,
+    may_widen: true,
+};
+
+/// An image of 30 rows of 40 numbers.
+fn image(bitpix: i32, more: &[&str]) -> Vec<u8> {
+    let bitpix = format!("BITPIX  = {bitpix:20}");
+    let cards = [
+        &[
+            "SIMPLE  =                    T",
+            &bitpix,
+            "NAXIS   =                    2",
+            "NAXIS1  =                   40",
+            "NAXIS2  =                   30",
+        ],
+        more,
+    ];
+    let data = (0..1200i16).flat_map(i16::to_be_bytes);
+    hdu(&cards.concat(), &data.collect::<Vec<_>>())
+}
+
+fn plain<'a>(bytes: &'a [u8], dtype: DType, shape: &'a [usize]) -> Plain<'a> {
+    Plain { bytes, dtype, shape }
+}
+
+fn bytes_of<const N: usize, T>(numbers: &[T], bytes: impl Fn(&T) -> [u8; N]) -> Vec<u8> {
+    numbers.iter().flat_map(bytes).collect()
+}
+
+fn sums_are_right(name: &str, hdu: i64) -> bool {
+    let fits = Fits::open_path(name).unwrap();
+    let (data, all) = checksums::verify(&fits, hdu, 1, |_, _| {}).unwrap();
+    matches!((data, all), (Answer::Right, Answer::Right))
+}
+
+#[test]
+fn a_box_of_pixels() {
+    let file = Temporary::new(
+        "box",
+        &image(
+            16,
+            &["BSCALE  =                  0.5", "BZERO   =                  10."],
+        ),
+    );
+    let mut sums = writing::change(file.name(), 0, "a test").unwrap();
+    writing::sum_up(&mut sums, 1).unwrap();
+    writing::finish(sums, "a test").unwrap();
+
+    let before = fs::read(&file.0).unwrap();
+    let values = bytes_of(&[1.5f32, 2.0, 10.0, 11.0, 12.0, -7.2], |v| v.to_ne_bytes());
+    let which = Which::Number(0);
+    let values = plain(&values, DType::Float32, &[2, 3]);
+    assert_eq!(boxes::write(file.name(), &which, &[4, 7], &values, 1).unwrap(), None);
+    assert!(sums_are_right(file.name(), 0));
+    let after = fs::read(&file.0).unwrap();
+    let mut wanted: Vec<i16> = (0..1200).collect();
+    wanted[4 * 40 + 7..][..3].copy_from_slice(&[-17, -16, 0]);
+    wanted[5 * 40 + 7..][..3].copy_from_slice(&[2, 4, -34]);
+    assert_eq!(after[BLOCK..][..2400], bytes_of(&wanted, |v| v.to_be_bytes()));
+    assert_eq!(before.len(), after.len());
+
+    for (start, value, text) in [
+        ([4, 38], 0.0, "does not fit"),
+        ([0, 0], 1e6, "stored range"),
+        ([0, 0], f32::NAN, "BLANK"),
+    ] {
+        let mut values = bytes_of(&[1.0f32, 2.0], |v| v.to_ne_bytes());
+        values.extend(value.to_ne_bytes());
+        let values = plain(&values, DType::Float32, &[1, 3]);
+        let error = boxes::write(file.name(), &which, &start, &values, 1).unwrap_err();
+        assert!(
+            matches!(&error, Error::Argument(why) if why.contains(text)),
+            "{error:?}"
+        );
+    }
+    assert_eq!(fs::read(&file.0).unwrap(), after);
+
+    fs::write(&file.0, &after[..BLOCK + 2300]).unwrap();
+    let values = plain(&[0; 8], DType::Float32, &[1, 2]);
+    let error = boxes::write(file.name(), &which, &[29, 38], &values, 1).unwrap_err();
+    assert!(
+        matches!(&error, Error::File(why) if why.contains("truncated")),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&file.0).unwrap(), after[..BLOCK + 2300]);
+}
+
+fn shorts(name: &str) -> Vec<i16> {
+    let fits = Fits::open_path(name).unwrap();
+    let table = fits.table(1).unwrap();
+    numbers(&fits, &table, "SHORT").numbers::<i16>().to_vec()
+}
+
+fn numbers(fits: &Fits, table: &Table, name: &str) -> Array {
+    let index = table.index(name).unwrap();
+    match fits.reader(table, 1).read(Choice::Span(0, table.rows), &[index]) {
+        Ok(mut values) => match values.remove(0) {
+            Values::Same(array) => array,
+            Values::Ragged { .. } => panic!("{name} is ragged"),
+        },
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+fn batch<'a>(values: &'a Plain<'a>) -> Batch<'a> {
+    Batch {
+        columns: vec![("SHORT".into(), Payload::Numbers(values))],
+        rows: values.shape[0],
+        stored: Stored::All,
+    }
+}
+
+#[test]
+fn rows_of_a_table() {
+    let file = Temporary::new("rows", &all_kinds());
+    let name = file.name();
+    let mut wanted: Vec<i16> = (0..500).collect();
+    let bytes = bytes_of(&[-1i16, -2, -3], |v| v.to_ne_bytes());
+    let new = plain(&bytes, DType::Int16, &[3]);
+
+    rows::append(name, 1, batch(&new), WAY).unwrap();
+    wanted.extend([-1, -2, -3]);
+    assert_eq!(shorts(name), wanted);
+    rows::insert(name, 1, 100, batch(&new), WAY).unwrap();
+    wanted.splice(100..100, [-1, -2, -3]);
+    assert_eq!(shorts(name), wanted);
+    rows::update(name, 1, 7, batch(&new), WAY).unwrap();
+    wanted[7..10].copy_from_slice(&[-1, -2, -3]);
+    assert_eq!(shorts(name), wanted);
+    rows::delete(name, 1, 2, 420).unwrap();
+    wanted.drain(2..422);
+    assert_eq!(shorts(name), wanted);
+    assert_eq!(fs::metadata(&file.0).unwrap().len() % BLOCK as u64, 0);
+
+    rows::delete(name, 1, 80, 1000).unwrap();
+    wanted.truncate(80);
+    assert_eq!(shorts(name), wanted);
+    assert!(rows::delete(name, 1, 80, 1).is_err());
+    rows::drop(name, 1, &["PAIR".into()]).unwrap();
+    rows::rename(name, 1, &HashMap::from([("SHORT".into(), "LONG".into())])).unwrap();
+    let fits = Fits::open_path(name).unwrap();
+    let table = fits.table(1).unwrap();
+    assert!(table.index("PAIR").is_err());
+    assert_eq!(numbers(&fits, &table, "LONG").numbers::<i16>(), wanted);
+}
+
+/// Whatever is wrong with a file, a change of it is made or refused, and the file does not grow without limit.
+#[test]
+fn damaged_files_are_errors() {
+    let sums = ["DATASUM = '1234    '", "CHECKSUM= 'aaaaaaaaaaaaaaaa'"];
+    let mut random = Random::default();
+    let bytes = bytes_of(&[1i16, 2, 3], |v| v.to_ne_bytes());
+    let new = plain(&bytes, DType::Int16, &[3]);
+    let ways: [(&str, &dyn Fn(&str) -> bool); 9] = [
+        ("box", &|name| {
+            boxes::write(
+                name,
+                &Which::Number(0),
+                &[3, 5],
+                &plain(&bytes, DType::Int16, &[1, 3]),
+                1,
+            )
+            .is_ok()
+        }),
+        ("append", &|name| rows::append(name, 1, batch(&new), WAY).is_ok()),
+        ("insert", &|name| rows::insert(name, 1, 1, batch(&new), WAY).is_ok()),
+        ("update", &|name| rows::update(name, 1, 1, batch(&new), WAY).is_ok()),
+        ("delete", &|name| rows::delete(name, 1, 1, 2).is_ok()),
+        ("drop", &|name| {
+            rows::drop(name, 1, &["NAME".into()])
+                .or_else(|_| rows::drop(name, 1, &["ARRAYS".into()]))
+                .is_ok()
+        }),
+        ("card", &|name| {
+            writing::change(name, 0, "a test")
+                .and_then(|mut file| {
+                    cards::put(&mut file, "NEW", &bolide_fits::cards::Value::Integer(5), "", Put::Set)?;
+                    writing::finish(file, "a test")
+                })
+                .is_ok()
+        }),
+        ("sums", &|name| {
+            writing::change(name, 1, "a test")
+                .and_then(|mut file| {
+                    writing::sum_up(&mut file, 1)?;
+                    writing::finish(file, "a test")
+                })
+                .is_ok()
+        }),
+        ("places", &|name| {
+            Fits::open_path(name).and_then(|fits| splice::places(&fits)).is_ok()
+        }),
+    ];
+    let good = [
+        [image(16, &sums), all_kinds()[BLOCK..].to_vec()].concat(),
+        [image(-32, &["BSCALE  = 2."]), ragged()[BLOCK..].to_vec()].concat(),
+        all_kinds(),
+        ragged(),
+    ];
+    for (what, change) in ways {
+        let mut done = 0;
+        for i in 0..400 {
+            let good = &good[i % good.len()];
+            let bytes = if i < 4 { good.clone() } else { random.damage(good) };
+            let file = Temporary::new(&format!("damaged-{what}"), &bytes);
+            done += usize::from(change(file.name()));
+            let size = fs::metadata(&file.0).unwrap().len() as usize;
+            assert!(
+                size <= bytes.len() + 100 * BLOCK,
+                "{what} makes {size} bytes of {}",
+                bytes.len()
+            );
+        }
+        assert!(done > 50, "{what} worked {done} times");
+    }
+}

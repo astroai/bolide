@@ -5,6 +5,7 @@
 //!
 //! Everything that can be wrong with what the caller has is found before the first byte is written.
 
+pub mod boxes;
 pub mod cards;
 pub mod columns;
 pub mod images;

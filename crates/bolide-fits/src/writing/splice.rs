@@ -107,7 +107,7 @@ impl Out<'_> {
     }
 
     fn copy(mut self, path: &str, from: u64, to: Option<u64>) -> Result<Self> {
-        let fits = Fits::open(path)?;
+        let fits = Fits::open_path(path)?;
         let source = fits.source();
         let range = from..to.unwrap_or(source.size());
         file::check(&range, source.size())?;

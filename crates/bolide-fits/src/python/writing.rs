@@ -12,7 +12,7 @@ use bolide_base::python::{View, os_error};
 use bolide_base::{DType, Error, Numbers, files, pool};
 use bolide_compat::compressed::Dithering;
 use bolide_compat::file::File;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyPermissionError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use pyo3::{intern, wrap_pyfunction};
@@ -21,6 +21,7 @@ use super::progress::Progress;
 use super::{away, raised};
 use crate::Fits;
 use crate::checksums::{self, Answer};
+use crate::writing::boxes;
 use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Payload, Row, Texts};
 use crate::writing::images::Stream;
@@ -29,11 +30,12 @@ use crate::writing::packed;
 use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::splice::{self, Piece};
 use crate::writing::tables::{self, Format, New, Null, Schema};
-use crate::{names, writing};
+use crate::{Which, names, writing};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_file, module)?)?;
     module.add_function(wrap_pyfunction!(write_table, module)?)?;
+    module.add_function(wrap_pyfunction!(write_box, module)?)?;
     module.add_function(wrap_pyfunction!(read_places, module)?)?;
     module.add_function(wrap_pyfunction!(assemble_file, module)?)?;
     module.add_function(wrap_pyfunction!(pack_table, module)?)?;
@@ -617,6 +619,40 @@ fn write_file(
     finish(py, file, draft, path, lasts, "a new FITS file")
 }
 
+/// Put pixels into the box of an image that begins at `start`, in the place of the old ones. The numbers are those that a
+/// reader finds, whatever BSCALE and BZERO make of them. The result is the number of the HDU if only all of its data can
+/// tell the new checksums, which is left to the caller, and `None` otherwise.
+#[pyfunction]
+fn write_box(
+    py: Python<'_>,
+    path: &str,
+    hdu: Which,
+    start: Vec<i64>,
+    pixels: &Bound<'_, PyAny>,
+) -> PyResult<Option<usize>> {
+    let pixels = View::of(pixels)?;
+    if matches!(pixels.dtype(), DType::Complex64 | DType::Complex128) {
+        let text = format!("cannot write {} values into a FITS image", pixels.dtype().name());
+        return Err(PyTypeError::new_err(text));
+    }
+    let done = py.detach(|| {
+        let done = boxes::write(path, &hdu, &start, &pixels, pool::available());
+        files::forget(path);
+        done
+    });
+    done.map_err(about_file)
+}
+
+/// What Python itself would raise when something is wrong with a file.
+fn about_file(error: Error) -> PyErr {
+    match error {
+        Error::Missing(text) => PyFileNotFoundError::new_err(text),
+        Error::Forbidden(text) => PyPermissionError::new_err(text),
+        Error::File(text) => PyOSError::new_err(text),
+        error => raised(error),
+    }
+}
+
 /// Create a file with one table. `replace` and `lasts` are those of `write_file`. `schema` has a mapping for each column, with its `format`, `unit`,
 /// `null`, `bscale`, `bzero` and `dim`.
 #[pyfunction]
@@ -658,7 +694,19 @@ type PyPlace<'py> = (u64, u64, u64, Bound<'py, PyBytes>);
 /// If the file is packed as a whole, all of that is about the file inside.
 #[pyfunction]
 fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<PyPlace<'py>>> {
-    let places = away(py, || splice::places(&Fits::open(path)?))?;
+    let places = py.detach(|| match Fits::open_path(path) {
+        Ok(fits) => splice::places(&fits),
+        // Whoever meant a part of a file hears that nothing but a reader takes one.
+        Err(missing @ Error::Missing(_)) => Err(match Fits::open(path) {
+            Err(error @ Error::Argument(_)) => error,
+            _ => missing,
+        }),
+        Err(error) => Err(error),
+    });
+    let places = places.map_err(|error| match error {
+        Error::Missing(_) | Error::Forbidden(_) => about_file(error),
+        error => raised(error),
+    })?;
     let place = |place: splice::Place| {
         (
             place.start,

@@ -208,6 +208,14 @@ impl Fits {
         Ok(fits)
     }
 
+    /// Open the file at this path. Brackets in it are a part of the path, and no extension or section.
+    pub fn open_path(path: &str) -> Result<Fits> {
+        errors::clear();
+        let fits = Fits::new(files::open(path)?, path)?;
+        fits.check(path)?;
+        Ok(fits)
+    }
+
     /// The image in an HDU of what a name asks for.
     pub fn open_image_of(name: &str, hdu: &Which) -> Result<Arc<Image>> {
         // The first two HDUs are found without everything that the headers say, which takes longer than a small image.
