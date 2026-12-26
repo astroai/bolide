@@ -31,7 +31,11 @@ pub fn write_past<F: Fn(usize, &mut [u8]) + Sync>(
     threads: usize,
 ) -> io::Result<()> {
     let known = disk.writes();
-    if known.is_some_and(|writes| !writes.is_quick) {
+    // Two pieces can share a page, and then its two parts go the usual way. Where the system has larger pages than this,
+    // it would write back the rest of such a page as well, and maybe over what the disk has got in the meantime.
+    // SAFETY: this only looks up a number.
+    let has_our_pages = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } == PAGE as libc::c_long;
+    if known.is_some_and(|writes| !writes.is_quick) || !has_our_pages {
         return Ok(());
     }
     let Some(direct) = open_to(pieces.file, true) else {

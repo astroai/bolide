@@ -42,6 +42,11 @@ const SLOW: Duration = Duration::from_micros(50);
 const VERY_SLOW: Duration = Duration::from_millis(1);
 /// The average is about that of so many reads. One that takes longer than all of them may is enough.
 const LAST: u64 = 8;
+/// Many disks nearby have a limit for the bytes in a second, and hold back a long read until they are below it again. So
+/// there only reads that are not longer than this say how long an answer takes, and one alone can count for no more
+/// than the wait. A disk with moving parts is found out by the third one.
+const SHORT: u64 = 64 << 10;
+const MOST_WAIT_NEARBY: Duration = Duration::from_millis(4);
 /// What takes less than this is no wait. Then the average stays 0, and no thread has to tell the others.
 const NO_WAIT: Duration = Duration::from_micros(100);
 /// Who waits for less than this in a call does not wait. After a few such calls, a thread is not needed.
@@ -96,13 +101,19 @@ impl Pace {
     }
 
     /// Note how long a read of so many bytes took.
-    fn note(&self, took: Duration, bytes: u64) {
+    fn note(&self, took: Duration, bytes: u64, is_far: bool) {
         if took > SLOW + Duration::from_nanos(bytes / 2) {
             self.slow.begin();
         } else {
             self.slow.count();
         }
-        let wait = took.saturating_sub(Duration::from_nanos(bytes.saturating_mul(2)));
+        if !is_far && bytes > SHORT {
+            return;
+        }
+        let mut wait = took.saturating_sub(Duration::from_nanos(bytes.saturating_mul(2)));
+        if !is_far {
+            wait = wait.min(MOST_WAIT_NEARBY);
+        }
         let wait = if wait < NO_WAIT { 0 } else { wait.as_nanos() as u64 };
         let before = self.wait.load(Ordering::Relaxed);
         if before > 0 || wait > 0 {
@@ -158,10 +169,19 @@ pub fn expect_very_slow() {
 
 /// Read so many `bytes`, and note if that takes longer than to copy them from the memory of the system.
 pub fn timed<T>(bytes: u64, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    timed_from(true, bytes, read)
+}
+
+fn timed_from<T>(is_far: bool, bytes: u64, read: impl FnOnce() -> Result<T>) -> Result<T> {
     let start = Instant::now();
     let done = read()?;
-    PACE.note(start.elapsed(), bytes);
+    PACE.note(start.elapsed(), bytes, is_far);
     Ok(done)
+}
+
+/// Fill `out` with the bytes of a source from `at` on, and note how long that takes.
+pub fn read_at(source: &dyn Source, out: &mut [u8], at: u64) -> Result<()> {
+    timed_from(source.is_far(), out.len() as u64, || source.read_at(out, at))
 }
 
 /// A source whose reads are all [`timed`].
@@ -173,7 +193,7 @@ impl<S: Source> Source for Timed<S> {
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
-        timed(out.len() as u64, || self.0.read_at(out, at))
+        timed_from(self.0.is_far(), out.len() as u64, || self.0.read_at(out, at))
     }
 
     fn view(&self, range: Range<u64>) -> Option<&[u8]> {
@@ -186,6 +206,10 @@ impl<S: Source> Source for Timed<S> {
 
     fn version(&self) -> Option<Version> {
         self.0.version()
+    }
+
+    fn is_far(&self) -> bool {
+        self.0.is_far()
     }
 
     fn whole(&self) -> Option<Shared> {
@@ -418,7 +442,7 @@ mod tests {
     #[test]
     fn one_slow_read_is_an_accident() {
         let pace = Pace::new();
-        let note = |took, times| (0..times).for_each(|_| pace.note(took, 0));
+        let note = |took, times| (0..times).for_each(|_| pace.note(took, 0, true));
         let quick = SLOW / 2;
         note(quick, 10);
         assert!(!pace.is_slow());
@@ -439,16 +463,39 @@ mod tests {
         // Less than that is enough after a few reads.
         let pace = Pace::new();
         let reads = (1..100).find(|_| {
-            pace.note(VERY_SLOW * 2, 0);
+            pace.note(VERY_SLOW * 2, 0, true);
             pace.is_very_slow()
         });
         assert!((2..=8).contains(&reads.unwrap()), "{reads:?}");
         // A disk that reads 800 MB in a second, with a hiccup now and then.
         let pace = Pace::new();
         for i in 0..100 {
-            pace.note(Duration::from_micros(if i % 30 == 0 { 9_000 } else { 2_500 }), 2 << 20);
+            pace.note(
+                Duration::from_micros(if i % 30 == 0 { 9_000 } else { 2_500 }),
+                2 << 20,
+                true,
+            );
             assert!(pace.is_slow() && !pace.is_very_slow());
         }
+    }
+
+    #[test]
+    fn a_disk_nearby_has_to_be_slow_again_and_again() {
+        // It gives out some megabytes at a time, so that even a short read can come late.
+        let pace = Pace::new();
+        for _ in 0..5 {
+            pace.note(Duration::from_millis(18), 1 << 20, false);
+            pace.note(Duration::from_millis(15), 4096, false);
+            assert!(pace.is_slow() && !pace.is_very_slow());
+            (0..20).for_each(|_| pace.note(Duration::from_micros(150), 4096, false));
+        }
+        // One with moving parts.
+        let pace = Pace::new();
+        let slow = [(); 3].map(|()| {
+            pace.note(Duration::from_millis(9), 4096, false);
+            pace.is_very_slow()
+        });
+        assert_eq!(slow, [false, false, true]);
     }
 
     #[test]

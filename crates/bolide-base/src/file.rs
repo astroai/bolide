@@ -121,6 +121,11 @@ pub trait Source: Send + Sync {
         None
     }
 
+    /// Whether each read is a round trip through a network, as far as anybody knows.
+    fn is_far(&self) -> bool {
+        true
+    }
+
     /// All bytes, if they are in memory.
     fn whole(&self) -> Option<Shared> {
         None
@@ -361,6 +366,10 @@ impl Source for File {
     fn version(&self) -> Option<Version> {
         Some(self.version)
     }
+
+    fn is_far(&self) -> bool {
+        File::is_far(self)
+    }
 }
 
 /// A file that somebody has in memory.
@@ -381,6 +390,10 @@ impl Source for Bytes {
     fn view(&self, range: Range<u64>) -> Option<&[u8]> {
         check(&range, self.size()).ok()?;
         Some(&(*self.0).as_ref()[range.start as usize..range.end as usize])
+    }
+
+    fn is_far(&self) -> bool {
+        false
     }
 
     fn whole(&self) -> Option<Shared> {
@@ -407,6 +420,10 @@ impl<T: Source + ?Sized> Source for Arc<T> {
 
     fn version(&self) -> Option<Version> {
         (**self).version()
+    }
+
+    fn is_far(&self) -> bool {
+        (**self).is_far()
     }
 
     fn whole(&self) -> Option<Shared> {

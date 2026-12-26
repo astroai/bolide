@@ -380,7 +380,7 @@ impl From<Error> for Failed {
 /// Whether the byte at this place comes from slow storage.
 fn is_slow(source: &dyn Source, at: u64) -> Result<bool> {
     let start = Instant::now();
-    slow::timed(1, || source.read_at(&mut [0], at))?;
+    slow::read_at(source, &mut [0], at)?;
     Ok(start.elapsed() > SLOW)
 }
 
@@ -396,12 +396,12 @@ pub(super) fn with_bytes<T>(
     let size = (range.end - range.start) as usize;
     if size > ROOM_SIZE {
         let mut room = Array::new(DType::UInt8, &[size])?;
-        slow::timed(size as u64, || source.read_at(room.bytes_mut(), range.start))?;
+        slow::read_at(source, room.bytes_mut(), range.start)?;
         return work(room.bytes());
     }
     ROOM.with_borrow_mut(|room| {
         room.resize(ROOM_SIZE, 0);
-        slow::timed(size as u64, || source.read_at(&mut room[..size], range.start))?;
+        slow::read_at(source, &mut room[..size], range.start)?;
         work(&room[..size])
     })
 }
