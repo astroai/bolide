@@ -256,11 +256,23 @@ fn is_space(c: u8) -> bool {
 }
 
 fn strip_end(text: &str) -> &str {
-    text.trim_end_matches(|c: char| c.is_ascii() && is_space(c as u8))
+    let mut bytes = text.as_bytes();
+    // Most of a card is blank.
+    while let Some((rest, b"        ")) = bytes.split_last_chunk() {
+        bytes = rest;
+    }
+    let last = bytes.iter().rposition(|&c| !is_space(c));
+    &text[..last.map_or(0, |last| last + 1)]
 }
 
 fn strip(text: &str) -> &str {
-    strip_end(text).trim_start_matches(|c: char| c.is_ascii() && is_space(c as u8))
+    let text = strip_end(text);
+    let mut bytes = text.as_bytes();
+    while let Some((b"        ", rest)) = bytes.split_first_chunk() {
+        bytes = rest;
+    }
+    let first = bytes.iter().position(|&c| !is_space(c)).unwrap_or(0);
+    &text[text.len() - bytes.len() + first..]
 }
 
 fn tail(text: &str, start: usize) -> &str {
@@ -277,20 +289,12 @@ pub fn split(field: &str) -> (&str, &str) {
         return (strip(field), "");
     };
     let slash = if field[..slash].contains('\'') {
-        // The first one that is not in a string.
+        // The first one that is not in a string. Two quotes in a string end it and begin it again.
         let mut is_text = false;
-        let mut bytes = field.bytes().enumerate().peekable();
-        let found = loop {
-            match bytes.next() {
-                Some((_, b'\'')) if is_text && bytes.peek().is_some_and(|(_, next)| *next == b'\'') => {
-                    bytes.next();
-                }
-                Some((_, b'\'')) => is_text = !is_text,
-                Some((at, b'/')) if !is_text => break Some(at),
-                Some(_) => {}
-                None => break None,
-            }
-        };
+        let found = field.bytes().position(|c| {
+            is_text ^= c == b'\'';
+            c == b'/' && !is_text
+        });
         // A quote that nobody closes does not hide a comment behind the last one.
         let last = field.rfind('\'').unwrap_or(0);
         if slash > last { Some(slash) } else { found }

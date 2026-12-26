@@ -22,6 +22,10 @@ const COMMENTARY: [&[u8]; 4] = [b"COMMENT ", b"HISTORY ", b"CONTINUE", b"       
 /// The text of a card, without the blanks at its end. As a C string, it ends at a 0.
 pub fn text(card: &Card) -> &[u8] {
     let text = without_blanks_at_end(card);
+    // Looking at all of them is faster than to stop at the first one.
+    if text.iter().fold(true, |good, &c| good & (c != 0)) {
+        return text;
+    }
     &text[..position(text, b"\0").unwrap_or(text.len())]
 }
 
@@ -30,7 +34,8 @@ pub fn name(text: &[u8]) -> &[u8] {
     if let Some(rest) = text.strip_prefix(b"HIERARCH ") {
         return position(rest, b"=").map_or(b"HIERARCH", |end| without_blanks(&rest[..end]));
     }
-    first(&text[..position(text, b" =").unwrap_or(text.len())], LONGEST_NAME)
+    let text = first(text, LONGEST_NAME);
+    &text[..position(text, b" =").unwrap_or(text.len())]
 }
 
 /// The value and the comment of a card, as `ffpsvc` finds them. The value is as it is written, so a string has its
@@ -88,6 +93,9 @@ pub fn parse(text: &[u8]) -> Done<(Vec<u8>, &[u8])> {
 
 /// A string with its quotes, what follows it, and whether it had a closing quote. It gets one in any case.
 fn quoted(text: &[u8]) -> (Vec<u8>, &[u8], bool) {
+    if let Some(length) = simple_string(text) {
+        return (text[..length].to_vec(), &text[length..], true);
+    }
     let mut value = vec![b'\''];
     let mut at = 1;
     while at < text.len() && value.len() < LONGEST_VALUE {
@@ -104,6 +112,26 @@ fn quoted(text: &[u8]) -> (Vec<u8>, &[u8], bool) {
     value.truncate(LONGEST_VALUE - 1);
     value.push(b'\'');
     (value, &text[at..], false)
+}
+
+/// The length of a string with its quotes, if there is no quote in it.
+fn simple_string(text: &[u8]) -> Option<usize> {
+    let length = 2 + text.strip_prefix(b"'")?.iter().position(|&c| c == b'\'')?;
+    (length <= LONGEST_VALUE && text.get(length) != Some(&b'\'')).then_some(length)
+}
+
+/// Whether the rest of the cards could do without this one: it is a usual one with a value, and nothing in it needs a
+/// warning.
+pub fn is_usual(card: &Card) -> bool {
+    let value = without_blanks_at_start(&card[10..]);
+    !matches!(card[0], b' ' | b'=')
+        && &card[8..10] == b"= "
+        && card.iter().fold(true, |good, c| good & (b' '..=b'~').contains(c))
+        && match value.first() {
+            Some(b'(') => false,
+            Some(b'\'') => simple_string(value).is_some(),
+            _ => true,
+        }
 }
 
 /// What a value is written as.
@@ -726,7 +754,10 @@ fn first(text: &[u8], most: usize) -> &[u8] {
     &text[..text.len().min(most)]
 }
 
-pub fn without_blanks_at_end(text: &[u8]) -> &[u8] {
+pub fn without_blanks_at_end(mut text: &[u8]) -> &[u8] {
+    while let Some((rest, b"        ")) = text.split_last_chunk::<8>() {
+        text = rest;
+    }
     &text[..text.iter().rposition(|&c| c != b' ').map_or(0, |last| last + 1)]
 }
 

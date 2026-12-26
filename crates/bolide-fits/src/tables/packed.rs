@@ -11,8 +11,10 @@
 mod pack;
 mod restore;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use bolide::blocks;
 use bolide_base::lock::Lock;
@@ -29,8 +31,11 @@ use crate::fits::Hdu;
 
 pub use pack::Summary;
 
-/// Blocks that wait for whoever wants the other rows of their tiles take no more bytes than this.
+/// Blocks that wait for whoever wants the same or other rows of their tiles take no more bytes than this, for all tables
+/// together.
 const MOST_KEPT: usize = 256 << 20;
+/// So many blocks can be known as having been read as a whole.
+const MOST_SEEN: usize = 64 << 10;
 /// Compressed arrays are read and unpacked in pieces of about this size.
 const PIECE: usize = 256 << 10;
 /// It takes about as long to read so many bytes as to begin another read.
@@ -72,12 +77,23 @@ enum Codec {
     Rice,
 }
 
-/// Blocks of which somebody has had a part of the rows, with those at the end that were used last.
+/// Blocks of which somebody has had a part of the rows, or all of them more than once.
 #[derive(Default)]
 struct Recent {
-    blocks: Vec<(Key, Arc<Array>)>,
+    /// Each with the number of its last use.
+    blocks: BTreeMap<Key, (u64, Arc<Array>)>,
+    /// The same numbers, from the block that nobody has used for the longest time to the last one.
+    uses: BTreeMap<u64, Key>,
+    /// The number of the next use.
+    next: u64,
+    /// The bytes of all blocks here.
     size: usize,
+    /// What somebody has read as a whole, and may never want again.
+    seen: BTreeSet<Key>,
 }
+
+/// The bytes that all tables keep.
+static KEPT: AtomicUsize = AtomicUsize::new(0);
 
 /// A tile and a column.
 type Key = (usize, usize);
@@ -588,9 +604,7 @@ impl<'a> Unpacker<'a> {
             unpack(bytes, codec, unit(column), block.bytes_mut()).map_err(|error| said(&format!("fails: {error}")))
         })?;
         let block = Arc::new(block);
-        if part.at.len() < rows {
-            packed.recent.lock().keep(key, &block);
-        }
+        packed.recent.lock().keep(key, &block, part.at.len() == rows);
         Ok(block)
     }
 
@@ -759,25 +773,80 @@ fn rows_of(table: &Table, packed: &Packed, tile: usize) -> usize {
 
 impl Recent {
     fn get(&mut self, key: Key) -> Option<Arc<Array>> {
-        let at = self.blocks.iter().position(|(other, _)| *other == key)?;
-        let found = self.blocks.remove(at);
-        let block = found.1.clone();
-        self.blocks.push(found);
-        Some(block)
+        let (used, block) = self.blocks.get_mut(&key)?;
+        self.uses.remove(used);
+        *used = self.next;
+        self.uses.insert(self.next, key);
+        self.next += 1;
+        Some(block.clone())
     }
 
-    fn keep(&mut self, key: Key, block: &Arc<Array>) {
-        let size = block.bytes().len();
-        if size > MOST_KEPT || self.blocks.iter().any(|(other, _)| *other == key) {
+    fn keep(&mut self, key: Key, block: &Arc<Array>, was_whole: bool) {
+        if was_whole && !self.seen.contains(&key) {
+            if self.seen.len() < MOST_SEEN {
+                self.seen.insert(key);
+            }
             return;
         }
-        self.size += size;
-        self.blocks.push((key, block.clone()));
-        let mut gone = 0;
-        while self.size > MOST_KEPT {
-            self.size -= self.blocks[gone].1.bytes().len();
-            gone += 1;
+        let size = block.bytes().len();
+        if size > MOST_KEPT || self.blocks.contains_key(&key) {
+            return;
         }
-        self.blocks.drain(..gone);
+        // Somebody who reads a table from its begin to its end again and again would never find a block that made room
+        // for others.
+        while !was_whole && KEPT.load(Relaxed) + size > MOST_KEPT {
+            let Some((_, oldest)) = self.uses.pop_first() else {
+                break;
+            };
+            if let Some((_, block)) = self.blocks.remove(&oldest) {
+                self.size -= block.bytes().len();
+                KEPT.fetch_sub(block.bytes().len(), Relaxed);
+            }
+        }
+        if KEPT.load(Relaxed) + size <= MOST_KEPT {
+            self.size += size;
+            KEPT.fetch_add(size, Relaxed);
+            self.blocks.insert(key, (self.next, block.clone()));
+            self.uses.insert(self.next, key);
+            self.next += 1;
+        }
+    }
+}
+
+impl Drop for Recent {
+    fn drop(&mut self) {
+        KEPT.fetch_sub(self.size, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_that_are_kept() {
+        let block = |size: usize| Arc::new(Array::new(DType::UInt8, &[size]).unwrap());
+        let (small, large) = (block(1000), block(MOST_KEPT - 1500));
+        let mut recent = Recent::default();
+        recent.keep((0, 0), &small, true);
+        assert!(recent.get((0, 0)).is_none());
+        recent.keep((0, 0), &small, true);
+        assert!(recent.get((0, 0)).is_some());
+        recent.keep((1, 0), &large, false);
+        assert_eq!((recent.size, KEPT.load(Relaxed)), (MOST_KEPT - 500, MOST_KEPT - 500));
+
+        // Another table finds no room, and a whole block does not drive out others.
+        let mut other = Recent::default();
+        other.keep((0, 0), &small, false);
+        assert!(other.get((0, 0)).is_none());
+        recent.keep((2, 0), &small, true);
+        recent.keep((2, 0), &small, true);
+        assert!(recent.get((2, 0)).is_none());
+        assert!(recent.get((0, 0)).is_some());
+        recent.keep((2, 0), &small, false);
+        assert!(recent.get((0, 0)).is_some() && recent.get((1, 0)).is_none() && recent.get((2, 0)).is_some());
+        assert_eq!((recent.size, recent.uses.len()), (2000, 2));
+        drop(recent);
+        assert_eq!(KEPT.load(Relaxed), 0);
     }
 }

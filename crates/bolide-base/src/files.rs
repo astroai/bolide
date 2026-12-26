@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::lock::{Lock, Locked, process};
-use crate::{File, Result, Version, clock};
+use crate::{Error, File, Result, Version, clock};
 
 const MOST_FILES: usize = 256;
 const MOST_MEMORY: usize = 128 << 20;
@@ -101,7 +101,8 @@ fn share() -> usize {
 pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
     let path = path.as_ref();
     let now = clock::now();
-    let version = Version::at(path)?;
+    let about = std::fs::metadata(path).map_err(|error| Error::io(path, &error))?;
+    let version = Version::of(&about);
     {
         let mut open = list();
         open.uses += 1;
@@ -123,7 +124,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
             return Ok(file);
         }
     }
-    let file = Arc::new(File::open(path)?);
+    let file = Arc::new(File::open_found(path.into(), &about)?);
     if clock::is_settled(&file.version, now, &file.file) {
         let mut open = list();
         let used = open.uses;

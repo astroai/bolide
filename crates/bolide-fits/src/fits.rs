@@ -208,6 +208,14 @@ impl Fits {
         Ok(fits)
     }
 
+    /// Open the file at this path. Brackets in it are a part of the path, and no extension or section.
+    pub fn open_path(path: &str) -> Result<Fits> {
+        errors::clear();
+        let fits = Fits::new(files::open(path)?, path)?;
+        fits.check(path)?;
+        Ok(fits)
+    }
+
     /// The image in an HDU of what a name asks for.
     pub fn open_image_of(name: &str, hdu: &Which) -> Result<Arc<Image>> {
         // The first two HDUs are found without everything that the headers say, which takes longer than a small image.
@@ -373,7 +381,7 @@ impl Fits {
         let Some(start) = self.start(index)? else {
             return Ok(None);
         };
-        let hdu = Arc::new(self.read(index, start)?);
+        let hdu = Arc::new(self.read(index, start, &[])?);
         let mut facts = self.known.facts.lock();
         facts.put(index, start, hdu.data.end, Some(hdu.clone()));
         Ok(Some(hdu))
@@ -533,7 +541,7 @@ impl Fits {
         let (next, hdu) = match next {
             Some(next) => (next, None),
             None => {
-                let hdu = self.read(index, start)?;
+                let hdu = self.read(index, start, skim.known(start))?;
                 (hdu.data.end, Some(Arc::new(hdu)))
             }
         };
@@ -541,17 +549,18 @@ impl Fits {
         Ok(())
     }
 
-    fn read(&self, index: usize, start: u64) -> Done<Hdu> {
+    /// Read a header, of which the first bytes may be `known`.
+    fn read(&self, index: usize, start: u64, known: &[u8]) -> Done<Hdu> {
         let size = self.source.size();
-        let mut blocks = FIRST_BLOCKS;
         let mut more = |cards: &mut Vec<Card>| {
             let at = start + cards.len() as u64 * CARD;
+            // As many as there are already.
+            let blocks = (cards.len() as u64 * CARD / BLOCK).clamp(FIRST_BLOCKS, MOST_BLOCKS);
             // The last block can be cut. That is an error only for somebody who needs what it lacks.
             let count = (size.saturating_sub(at) / CARD).min(blocks * BLOCK / CARD) as usize;
             if count == 0 {
                 return Err(Fail(status::END_OF_FILE));
             }
-            blocks = (blocks * 2).min(MOST_BLOCKS);
             let known = cards.len();
             cards.resize(known + count, [b' '; CARD as usize]);
             let done = self.source.read_at(cards[known..].as_flattened_mut(), at);
@@ -561,7 +570,7 @@ impl Fits {
             })
         };
         let cards = structure::Cards {
-            found: Vec::new(),
+            found: known.as_chunks().0.to_vec(),
             more: &mut more,
         };
         understand(cards, index, start)

@@ -11,6 +11,7 @@ use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, Column, IMAGE_HDU, RECORD,
 use bolide_compat::{errors, heap, status, tables};
 
 use super::columns::{Arrays, How, Payload, Put, Ready, Target};
+use super::sums::{Moves, Sums, What};
 use super::{change, failed, finish};
 use crate::checksums::Sum;
 
@@ -18,7 +19,7 @@ use crate::checksums::Sum;
 pub const MOST_SHORT: u64 = 0x7FFF_FFFF;
 
 /// So many bytes of rows get all of their columns before the next ones do, because they stay in the nearest cache.
-const NEAR: usize = 16 << 10;
+const NEAR: usize = 8 << 10;
 
 /// Values for some columns of some rows.
 pub struct Batch<'a> {
@@ -445,6 +446,36 @@ fn table(path: &str, hdu: usize) -> Result<(File, usize)> {
     Ok((file, rows.max(0) as usize))
 }
 
+/// What it means for the data that some rows make room for `new` ones. Only for a table without a heap is that easy to
+/// tell.
+fn moves(file: &File, first: usize, old: usize, new: usize) -> What {
+    let layout = &file.layout;
+    if layout.heapsize > 0 || file.is_cut_off || file.columns.iter().any(|column| column.tdatatype < 0) {
+        return What::Anything;
+    }
+    let moves = || {
+        let (start, row) = (
+            u64::try_from(layout.datastart).ok()?,
+            u64::try_from(layout.rowlength).ok()?,
+        );
+        let at = |rows: usize| row.checked_mul(rows as u64)?.checked_add(start);
+        Some(Moves {
+            old: at(first)?..at(first.checked_add(old)?)?,
+            new: row.checked_mul(new as u64)?,
+            end: at(usize::try_from(layout.numrows).ok()?)?,
+        })
+    };
+    moves().map_or(What::Anything, What::Rows)
+}
+
+/// Write the checksums of a table that had some, and put the file in order.
+fn finish_table(mut file: File, sums: Option<Sums>, threads: usize, what: &str) -> Result<()> {
+    if let Some(sums) = sums {
+        sums.after(&mut file, threads)?;
+    }
+    finish(file, what)
+}
+
 /// Add rows behind the last one. It is false, and nothing has changed, when the descriptors have to get longer first and
 /// that is not allowed.
 pub fn append(path: &str, hdu: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
@@ -454,9 +485,11 @@ pub fn append(path: &str, hdu: usize, batch: Batch<'_>, way: Way) -> Result<bool
         count: batch.rows,
         are_new: true,
     };
+    let moves = moves(&file, first, 0, batch.rows);
+    let sums = Sums::before(&mut file, moves, way.threads)?;
     let is_done = write(&mut file, batch, rows, way, "append_rows")?;
     if is_done {
-        finish(file, "appending rows")?;
+        finish_table(file, sums, way.threads, "appending rows")?;
     }
     Ok(is_done)
 }
@@ -475,9 +508,11 @@ pub fn insert(path: &str, hdu: usize, first: usize, batch: Batch<'_>, way: Way) 
         count: batch.rows,
         are_new: true,
     };
+    let moves = moves(&file, first, 0, batch.rows);
+    let sums = Sums::before(&mut file, moves, way.threads)?;
     let is_done = write(&mut file, batch, rows, way, "insert_rows")?;
     if is_done {
-        finish(file, "inserting rows")?;
+        finish_table(file, sums, way.threads, "inserting rows")?;
     }
     Ok(is_done)
 }
@@ -498,15 +533,17 @@ pub fn update(path: &str, hdu: usize, first: usize, batch: Batch<'_>, way: Way) 
         count: batch.rows,
         are_new: false,
     };
+    let moves = moves(&file, first, batch.rows, batch.rows);
+    let sums = Sums::before(&mut file, moves, way.threads)?;
     let is_done = write(&mut file, batch, rows, way, "update_rows")?;
     if is_done {
-        finish(file, "updating rows")?;
+        finish_table(file, sums, way.threads, "updating rows")?;
     }
     Ok(is_done)
 }
 
 /// Delete up to so many rows from the one with the number `first` on, counted from 0.
-pub fn delete(path: &str, hdu: usize, first: usize, count: usize) -> Result<()> {
+pub fn delete(path: &str, hdu: usize, first: usize, count: usize, threads: usize) -> Result<()> {
     if count == 0 {
         return Ok(());
     }
@@ -515,14 +552,17 @@ pub fn delete(path: &str, hdu: usize, first: usize, count: usize) -> Result<()> 
         return Err(Error::Internal("delete_rows start_row out of range".into()));
     }
     let count = count.min(there - first);
+    let moves = moves(&file, first, count, 0);
+    let sums = Sums::before(&mut file, moves, threads)?;
     let done = tables::delete_rows(&mut file, first as i64 + 1, count as i64);
     done.map_err(|fail| failed("Failed to delete rows from FITS table", fail))?;
-    finish(file, "deleting rows")
+    finish_table(file, sums, threads, "deleting rows")
 }
 
 /// Give columns other names. All of them get theirs at once, so two can trade names.
-pub fn rename(path: &str, hdu: usize, names_of: &HashMap<String, String>) -> Result<()> {
+pub fn rename(path: &str, hdu: usize, names_of: &HashMap<String, String>, threads: usize) -> Result<()> {
     let (mut file, _) = table(path, hdu)?;
+    let sums = Sums::before(&mut file, What::Header, threads)?;
     let there = names(&file.columns);
     let mut new: BTreeMap<usize, &str> = BTreeMap::new();
     for (old, name) in names_of.iter().filter(|(old, name)| old != name) {
@@ -565,12 +605,13 @@ pub fn rename(path: &str, hdu: usize, names_of: &HashMap<String, String>) -> Res
             )
         })?;
     }
-    finish(file, "renaming columns")
+    finish_table(file, sums, threads, "renaming columns")
 }
 
 /// Remove columns.
-pub fn drop(path: &str, hdu: usize, columns: &[String]) -> Result<()> {
+pub fn drop(path: &str, hdu: usize, columns: &[String], threads: usize) -> Result<()> {
     let (mut file, _) = table(path, hdu)?;
+    let sums = Sums::before(&mut file, What::Anything, threads)?;
     let names = names(&file.columns);
     let mut indexes = BTreeSet::new();
     for name in columns {
@@ -581,7 +622,7 @@ pub fn drop(path: &str, hdu: usize, columns: &[String]) -> Result<()> {
         let done = tables::delete_column(&mut file, index as i32 + 1);
         done.map_err(|fail| failed("Failed to delete column", fail))?;
     }
-    finish(file, "dropping columns")
+    finish_table(file, sums, threads, "dropping columns")
 }
 
 /// A table that gets rows one batch after the other.

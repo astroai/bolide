@@ -509,7 +509,9 @@ COMPRESSED = {
 @pytest.mark.parametrize("name", COMPRESSED)
 def test_compressed_images(tmp_path, name):
     content = image(3) + compressed(**dict(COMPRESSED[name])) + image(4, primary=False)
-    with Both(tmp_path, content, READONLY) as both:
+    # CFITSIO pushes messages about columns that nobody needs.
+    has_all = name not in {"quantized", "quantized somehow", "constants", "blank"}
+    with Both(tmp_path, content, READONLY, messages=has_all) as both:
         visit(both)
         both.ffmahd(2, Out(c_int), only_good=True)
         for name in ["BSCALE", "ZVAL1", "ZBITPIX", "ZNAXIS"]:

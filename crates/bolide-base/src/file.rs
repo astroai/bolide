@@ -115,9 +115,15 @@ pub struct Look<'a> {
 impl File {
     pub fn open(path: impl Into<PathBuf>) -> Result<File> {
         let path = path.into();
+        let about = std::fs::metadata(&path).map_err(|error| Error::io(&path, &error))?;
+        File::open_found(path, &about)
+    }
+
+    /// Open the file at a path where somebody has just found this.
+    pub(crate) fn open_found(path: PathBuf, about: &Metadata) -> Result<File> {
         let open = || {
             // Opening a pipe would wait for its other end.
-            if !std::fs::metadata(&path)?.is_file() {
+            if !about.is_file() {
                 return Err(io::Error::other("this is not a file"));
             }
             for tries in 0.. {
