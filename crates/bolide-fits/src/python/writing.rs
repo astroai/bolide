@@ -26,8 +26,8 @@ use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Payload, Row, Texts};
 use crate::writing::images::Stream;
 use crate::writing::images::{self, Compression};
-use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::packed;
+use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::splice::{self, Piece};
 use crate::writing::tables::{self, Format, New, Null, Schema};
 

@@ -128,7 +128,11 @@ impl Image {
         let index = Index::new(&layout, options.cell_px, saved)?;
         let tiles = layout.tiles.iter().map(|tile| tile.range());
         let tiles = tiles.reduce(|all, tile| all.start.min(tile.start)..all.end.max(tile.end));
-        let store = Store::new(disk, tiles.unwrap_or(0..0), options.keep);
+        let keep = match options.keep {
+            Keep::Mapped if layout.is_compressed => Keep::Nothing,
+            keep => keep,
+        };
+        let store = Store::new(disk, tiles.unwrap_or(0..0), keep);
         let (kernels, spare) = Default::default();
         Ok(Image {
             layout,
@@ -366,7 +370,7 @@ impl Image {
             let each = pieces.len().div_ceil(parts);
             return in_parallel(threads, pieces.chunks_mut(each).collect(), |pieces| {
                 boxes.copy(&writer, held, pieces);
-                Ok(())
+                held.check()
             });
         }
         let mut rows = boxes.pieces(1, size, out);
@@ -529,7 +533,11 @@ impl Image {
         if held.is_none() {
             self.store.read(ranges, &mut scratch.bytes)?;
         }
-        let result = work(&mut scratch.chunk, held.unwrap_or(&scratch.bytes), &mut scratch.room)?;
+        let bytes = held.unwrap_or(&scratch.bytes);
+        let result = work(&mut scratch.chunk, bytes, &mut scratch.room);
+        // That says more than an error about zeros in a stream.
+        bytes.check()?;
+        let result = result?;
         if scratch.memory() <= LARGEST_SPARE {
             self.spare.lock().unwrap().push(scratch);
         }

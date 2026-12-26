@@ -20,10 +20,10 @@ path = "tests/encode/encoders.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+bolide-map = { path = "crates/bolide-map" }
 bolide-pack = { path = "crates/bolide-pack" }
 bzip2 = "0.6.1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-memmap2 = "0.9.12"
 
 [build-dependencies]
 cc = "1"

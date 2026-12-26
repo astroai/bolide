@@ -7,7 +7,7 @@ use bolide_base::{Array, Result, pool};
 
 use super::super::cells::copy_cells;
 use super::super::read::{Choice, Reader};
-use super::{Packed, PIECE, Part, Unpacker, corrupt, pieces, tiles_at_once};
+use super::{PIECE, Packed, Part, Unpacker, corrupt, pieces, tiles_at_once};
 
 impl Packed {
     /// Where the heap was in the data, and where the data ended.
@@ -59,7 +59,9 @@ impl Reader<'_> {
             let near = (PIECE / table.row).max(1);
             let pieces = unpacker.parts.iter().enumerate().flat_map(|(tile, part)| {
                 let count = part.at.len();
-                (0..count).step_by(near).map(move |row| (tile, row..count.min(row + near)))
+                (0..count)
+                    .step_by(near)
+                    .map(move |row| (tile, row..count.min(row + near)))
             });
             pool::run_each(pieces.collect(), self.threads, |(tile, rows): (usize, Range<usize>)| {
                 let mut out = vec![0; rows.len() * table.row];

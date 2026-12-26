@@ -1,0 +1,225 @@
+//! The handler for SIGBUS, and the list of the pages that it takes care of.
+//!
+//! A handler interrupts a thread anywhere, so it can only use atomic numbers and calls of the system.
+
+use std::mem::MaybeUninit;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+
+/// The most maps at the same time.
+const MOST: usize = 1024;
+/// The start of an entry that nobody uses, and of one that somebody is about to use or has just used.
+const FREE: usize = 0;
+const BUSY: usize = 1;
+
+/// Pages from `start` to `end`. An entry is right if `start` is the same before and after a look at `end`.
+struct Entry {
+    start: AtomicUsize,
+    end: AtomicUsize,
+    is_lost: AtomicBool,
+}
+
+static ENTRIES: [Entry; MOST] = [const {
+    Entry {
+        start: AtomicUsize::new(FREE),
+        end: AtomicUsize::new(0),
+        is_lost: AtomicBool::new(false),
+    }
+}; MOST];
+/// No entry from this one on was ever in use.
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+/// Pages that the handler takes care of.
+pub struct Watch(&'static Entry);
+
+impl Watch {
+    pub fn new(start: usize, size: usize) -> Option<Watch> {
+        let claim = |entry: &&Entry| entry.start.compare_exchange(FREE, BUSY, SeqCst, SeqCst).is_ok();
+        let (index, entry) = ENTRIES.iter().enumerate().find(|(_, entry)| claim(entry))?;
+        USED.fetch_max(index + 1, SeqCst);
+        entry.is_lost.store(false, SeqCst);
+        entry.end.store(start + size, SeqCst);
+        entry.start.store(start, SeqCst);
+        Some(Watch(entry))
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.0.is_lost.load(SeqCst)
+    }
+
+    /// The pages belong to somebody else from now on.
+    pub fn end(&self) {
+        self.0.start.store(BUSY, SeqCst);
+        self.0.end.store(0, SeqCst);
+        self.0.start.store(FREE, SeqCst);
+    }
+}
+
+pub fn page_size() -> usize {
+    static SIZE: AtomicUsize = AtomicUsize::new(0);
+    match SIZE.load(SeqCst) {
+        0 => {
+            // SAFETY: this only asks for a number.
+            let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            SIZE.store(size, SeqCst);
+            size
+        }
+        size => size,
+    }
+}
+
+type Action = libc::sigaction;
+type Handler = extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
+
+/// What was there before our handler. Nothing here is ever freed, because a handler can be using it.
+static BEFORE: AtomicPtr<Action> = AtomicPtr::new(ptr::null_mut());
+/// All that were, so that two libraries that take turns do not fill the memory.
+static SEEN: [AtomicPtr<Action>; 16] = [const { AtomicPtr::new(ptr::null_mut()) }; 16];
+
+fn address(handler: Handler) -> libc::sighandler_t {
+    handler as *const () as libc::sighandler_t
+}
+
+/// See that our handler is the first one.
+pub fn be_first() {
+    let mut now = MaybeUninit::<Action>::uninit();
+    // SAFETY: without a new action, the call only fills `now`.
+    let now = unsafe {
+        if libc::sigaction(libc::SIGBUS, ptr::null(), now.as_mut_ptr()) != 0 {
+            return;
+        }
+        now.assume_init()
+    };
+    if now.sa_sigaction == address(on_bus_error) {
+        return;
+    }
+    // The handler needs this number, and cannot find it out.
+    page_size();
+    let mut before = MaybeUninit::<Action>::uninit();
+    // SAFETY: an action of zeros is one without flags and with an empty set of signals. The handler has the form that
+    // SA_SIGINFO wants.
+    let before = unsafe {
+        let mut ours: Action = std::mem::zeroed();
+        ours.sa_sigaction = address(on_bus_error);
+        // Whoever is called by us can pass the signal on by raising it again, and gets there at once.
+        ours.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
+        if libc::sigaction(libc::SIGBUS, &ours, before.as_mut_ptr()) != 0 {
+            return;
+        }
+        before.assume_init()
+    };
+    // Another thread can have been faster.
+    if before.sa_sigaction != address(on_bus_error) {
+        BEFORE.store(keep(before), SeqCst);
+    }
+}
+
+/// Give an action a place that stays.
+fn keep(action: Action) -> *mut Action {
+    let is_same = |other: *mut Action| {
+        // SAFETY: what is in the list is never freed, and nobody writes to it.
+        let other = unsafe { &*other };
+        other.sa_sigaction == action.sa_sigaction && other.sa_flags == action.sa_flags
+    };
+    let new = Box::into_raw(Box::new(action));
+    for seen in &SEEN {
+        match seen.compare_exchange(ptr::null_mut(), new, SeqCst, SeqCst) {
+            Ok(_) => return new,
+            Err(other) if is_same(other) => {
+                // SAFETY: nobody else knows of it yet.
+                drop(unsafe { Box::from_raw(new) });
+                return other;
+            }
+            Err(_) => {}
+        }
+    }
+    new
+}
+
+extern "C" fn on_bus_error(signal: libc::c_int, about: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    // SAFETY: the system gives a valid `about`. Each thread has an `errno` of its own, which the interrupted code may be
+    // about to look at.
+    unsafe {
+        let place = errno();
+        let error = *place;
+        if !put_empty_pages((*about).si_addr() as usize) {
+            pass_on(signal, about, context);
+        }
+        *place = error;
+    }
+}
+
+unsafe fn errno() -> *mut libc::c_int {
+    // SAFETY: it has no conditions.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        return libc::__errno_location();
+        #[cfg(not(target_os = "linux"))]
+        return libc::__error();
+    }
+}
+
+/// Put empty pages from the one with this address to the end of its map, if it is in one of ours. So there is one signal,
+/// and not one for each page.
+fn put_empty_pages(at: usize) -> bool {
+    for entry in &ENTRIES[..USED.load(SeqCst)] {
+        let (start, end) = (entry.start.load(SeqCst), entry.end.load(SeqCst));
+        if start <= BUSY || !(start..end).contains(&at) || entry.start.load(SeqCst) != start {
+            continue;
+        }
+        entry.is_lost.store(true, SeqCst);
+        let page = at - at % page_size();
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+        // SAFETY: these pages belong to a map that stays until the interrupted thread is done with it. Other threads that
+        // look at them see the old pages or the new ones.
+        let new = unsafe { libc::mmap(page as *mut libc::c_void, end - page, libc::PROT_READ, flags, -1, 0) };
+        return new != libc::MAP_FAILED;
+    }
+    false
+}
+
+/// This is not about our pages.
+///
+/// # Safety
+///
+/// Only for the handler, with what the system gave it.
+unsafe fn pass_on(signal: libc::c_int, about: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    /// The threads that are in the handler of somebody else now. If that one passes the signal on to us, we have been
+    /// before it and behind it, and nobody is left.
+    static PASSING: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+    // SAFETY: it has no conditions.
+    let thread = unsafe { libc::pthread_self() } as usize;
+    let before = BEFORE.load(SeqCst);
+    // SAFETY: what is there was made by `keep`, which never frees it.
+    let before = unsafe { before.as_ref() }.filter(|before| {
+        before.sa_sigaction != libc::SIG_DFL
+            && before.sa_sigaction != libc::SIG_IGN
+            && PASSING.iter().all(|other| other.load(SeqCst) != thread)
+    });
+    let Some(before) = before else {
+        // SAFETY: the default action is always possible. After an error of the program, it is repeated at once and ends the
+        // process, and so does the signal if somebody sent it.
+        unsafe {
+            let mut nothing: Action = std::mem::zeroed();
+            nothing.sa_sigaction = libc::SIG_DFL;
+            libc::sigaction(signal, &nothing, ptr::null_mut());
+            libc::raise(signal);
+        }
+        return;
+    };
+    let claim = |entry: &&AtomicUsize| entry.compare_exchange(0, thread, SeqCst, SeqCst).is_ok();
+    let entry = PASSING.iter().find(claim);
+    // SAFETY: a handler with SA_SIGINFO takes three arguments, and any other one takes the first of them.
+    unsafe {
+        if before.sa_flags & libc::SA_SIGINFO != 0 {
+            let call: Handler = std::mem::transmute(before.sa_sigaction);
+            call(signal, about, context);
+        } else {
+            let call: extern "C" fn(libc::c_int) = std::mem::transmute(before.sa_sigaction);
+            call(signal);
+        }
+    }
+    if let Some(entry) = entry {
+        entry.store(0, SeqCst);
+    }
+}

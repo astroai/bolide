@@ -107,7 +107,8 @@ impl Reader<'_> {
                 let first = first * size;
                 let bytes = bytes.bytes_mut();
                 let end = bytes.len().min(table.rows * table.row - first);
-                self.source.read_at(&mut bytes[..end], table.data.start + first as u64)?;
+                self.source
+                    .read_at(&mut bytes[..end], table.data.start + first as u64)?;
                 &bytes[..end]
             };
             let mut blocks: Vec<_> = (bytes.chunks(size.max(1)))
@@ -210,18 +211,15 @@ impl Reader<'_> {
     }
 
     /// Read the arrays in these parts of the heap, and call `work` with the bytes of each one and its place.
-    fn each_array(
-        &self,
-        places: &mut [Range<usize>],
-        mut work: impl FnMut(&[u8], &mut Range<usize>),
-    ) -> Result<()> {
+    fn each_array(&self, places: &mut [Range<usize>], mut work: impl FnMut(&[u8], &mut Range<usize>)) -> Result<()> {
         let heap = self.table.heap.start;
         let mut left = places;
         while let Some(first) = left.first() {
             // What is close to each other is read at once.
             let (first, mut end) = (first.start, first.end);
             let near = left[1..].iter().take_while(|next| {
-                let is_near = next.is_empty() || next.start >= end && next.start - end <= GAP && next.end - first <= PIECE;
+                let is_near =
+                    next.is_empty() || next.start >= end && next.start - end <= GAP && next.end - first <= PIECE;
                 if is_near && !next.is_empty() {
                     end = next.end;
                 }
@@ -231,7 +229,11 @@ impl Reader<'_> {
             let (near, more) = left.split_at_mut(count);
             with_bytes(self.source, heap + first as u64..heap + end as u64, |bytes| {
                 for place in near {
-                    let array = if place.start == place.end { &[] } else { &bytes[place.start - first..place.end - first] };
+                    let array = if place.start == place.end {
+                        &[]
+                    } else {
+                        &bytes[place.start - first..place.end - first]
+                    };
                     work(array, place);
                 }
                 Ok(())
@@ -245,8 +247,8 @@ impl Reader<'_> {
 /// The codec with this name, as the header says it for a column.
 fn codec_for(column: &Column, name: &str) -> Result<Codec> {
     let wrong = |what: &str| Error::Argument(format!("column {}: {what}", column.name));
-    let codec = Codec::from_name(name.as_bytes())
-        .ok_or_else(|| wrong(&format!("unsupported column compression {name:?}")))?;
+    let codec =
+        Codec::from_name(name.as_bytes()).ok_or_else(|| wrong(&format!("unsupported column compression {name:?}")))?;
     if column.is_ragged() && column.element == Element::Bit {
         return Err(wrong("variable-length bit columns cannot be tile-compressed"));
     }

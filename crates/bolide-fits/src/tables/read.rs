@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bolide::kernels::{Work, with_wide_vectors};
+use bolide_base::file::Look;
 use bolide_base::rows::Rows;
 use bolide_base::{Array, DType, Error, File, Result, Source, pool};
 
@@ -15,14 +16,19 @@ use super::layout::{Column, Element, Form, Table};
 /// Values are made in pieces of this size, which fit into the cache of a core together with the bytes they come from.
 /// Several threads take turns, so a thread on a busy core holds up a small part only.
 const PIECE: usize = 128 << 10;
-/// Rows are read from the file in pieces of this size. A map of the file would save the copy, but when another program
-/// cuts a file off, a look at the map ends the process, and a read gives an error.
+/// Rows are read from the file in pieces of this size. Fewer and larger pieces are better then.
 const READ_PIECE: usize = 256 << 10;
 /// The most rows of a piece, and the most of them that are not side by side, because each of those is a read of its own.
 const MOST_ROWS: usize = 16 << 10;
 const APART: usize = 256;
 /// It takes about as long to read so many bytes as to begin another read.
 const GAP: usize = 4 << 10;
+/// A look at the file where the system has it is faster than reads when at most this part of each row is wanted, or when so
+/// many bytes lie between two rows on average.
+const SEEN_PART: usize = 4;
+const SEEN_GAP: usize = 16 << 10;
+/// It takes some microseconds to give the file a place in memory, so a few rows are not worth it.
+const LEAST_SEEN: usize = 256 << 10;
 /// Bytes that are asked for at once from storage that is slow.
 const AHEAD: u64 = 8 << 20;
 /// If a read takes longer than this, the bytes were not in memory.
@@ -148,6 +154,8 @@ pub(super) struct Near<'a> {
     pub at_once: usize,
     /// The bytes of each row from the first to the last one that is wanted.
     part: Range<usize>,
+    /// The whole file, if a look at it is better than reads.
+    look: Option<Look<'a>>,
     was_slow: AtomicBool,
 }
 
@@ -167,18 +175,36 @@ impl<'a> Near<'a> {
             .iter()
             .map(|job| job.cell.clone())
             .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
-        let most = match choice {
-            Choice::Span(..) => MOST_ROWS,
-            Choice::List(_) => APART,
-        };
-        Ok(Near {
+        let mut near = Near {
             reader,
             choice,
             jobs,
-            at_once: (READ_PIECE / row).clamp(1, most),
+            at_once: (READ_PIECE / row).clamp(1, MOST_ROWS),
             part: part.unwrap_or(0..0),
+            look: None,
             was_slow: AtomicBool::new(false),
-        })
+        };
+        if let (Some(file), Some((first, last))) = (reader.file, choice.extent()) {
+            let range = near.range(first, last - first + 1);
+            let span = (range.end - range.start) as usize;
+            let wanted: usize = jobs.iter().map(|job| job.cell.len()).sum();
+            let pays = match choice {
+                Choice::Span(..) => wanted * SEEN_PART <= row,
+                Choice::List(rows) => span / SEEN_GAP <= rows.len(),
+            };
+            if pays
+                && span >= LEAST_SEEN
+                && let Some(look) = file.look()
+            {
+                near.look = Some(look);
+                let most = (AHEAD as usize / row).clamp(1, MOST_ROWS);
+                near.at_once = (PIECE / wanted.max(1)).clamp(1, most);
+            }
+        }
+        if near.look.is_none() && matches!(choice, Choice::List(_)) {
+            near.at_once = near.at_once.min(APART);
+        }
+        Ok(near)
     }
 
     /// Where the wanted part of these rows is in the file.
@@ -237,7 +263,7 @@ impl<'a> Near<'a> {
         for run in self.choice.runs(rows.clone()) {
             let range = self.range(run.first, run.count);
             let at = run.at - rows.start;
-            let gather = |bytes: &[u8]| {
+            let mut gather = |bytes: &[u8]| {
                 Ok(with_wide_vectors(Gather {
                     near: self,
                     bytes,
@@ -246,8 +272,15 @@ impl<'a> Near<'a> {
                     rows: at..at + run.count,
                 }))
             };
-            with_bytes(self.reader.source, range, gather)
-                .map_err(outside)?
+            let done = match &self.look {
+                Some(look) => {
+                    let done = gather(&look.bytes()[range.start as usize..range.end as usize]);
+                    look.check().map_err(outside)?;
+                    done
+                }
+                None => with_bytes(self.reader.source, range, gather),
+            };
+            done.map_err(outside)?
                 .map_err(|(index, why)| (Some(index), Error::File(why)))?;
         }
         Ok(())

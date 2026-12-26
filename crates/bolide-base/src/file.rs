@@ -5,7 +5,9 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use bolide_map::Map;
 
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
@@ -100,6 +102,14 @@ pub struct File {
     path: PathBuf,
     pub(crate) version: Version,
     pub(crate) known: Known,
+    /// All of it, or None if the system has no place for that.
+    map: OnceLock<Option<Map>>,
+}
+
+/// A look at a file where the system has it.
+pub struct Look<'a> {
+    file: &'a File,
+    map: &'a Map,
 }
 
 impl File {
@@ -136,6 +146,7 @@ impl File {
             path,
             version,
             known: Known::default(),
+            map: OnceLock::new(),
         })
     }
 
@@ -165,10 +176,41 @@ impl File {
             .is_ok_and(|about| Version::of(&about) == self.version)
     }
 
+    /// Show the whole file without a copy, for one request. That pays for many small parts, or for a few bytes of each row.
+    /// The first look at a page takes about a quarter of a microsecond, and the next ones take nothing, because the file
+    /// stays in this place as long as it is open. That needs addresses and no memory, but some systems have none left. Then
+    /// the result is None.
+    pub fn look(&self) -> Option<Look<'_>> {
+        // SAFETY: the comment at `Look::bytes` says what the caller has to know.
+        let map = || unsafe { Map::new(&self.file, 0..self.version.size) }.ok();
+        let map = self.map.get_or_init(map).as_ref()?;
+        map.prepare();
+        Some(Look { file: self, map })
+    }
+
     /// The same file as it is now, with nothing known about it.
     pub fn again(&self) -> Result<File> {
         let file = self.file.try_clone().map_err(|error| Error::io(&self.path, &error))?;
         File::new(file, &self.path)
+    }
+}
+
+impl<'a> Look<'a> {
+    /// The bytes of the file. Another program can change them at any time, so make numbers of them, and take nothing from
+    /// them that has to stay as it is, such as a place that was checked.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.map.bytes()
+    }
+
+    /// Ask this before the numbers go anywhere. What is not in the file any more, or could not be read, is 0.
+    pub fn check(&self) -> Result<()> {
+        if self.map.is_whole() {
+            return Ok(());
+        }
+        Err(Error::File(format!(
+            "{}: a part of the file is gone since it was opened, or cannot be read",
+            self.file.path.display()
+        )))
     }
 }
 

@@ -397,7 +397,10 @@ fn takes_rice(column: &Column) -> bool {
 
 /// How many tiles of so many bytes are done together, so that all threads have something to do until the end.
 fn tiles_at_once(size: usize, columns: usize, threads: usize) -> usize {
-    (8 * threads).div_ceil(columns.max(1)).min(MOST_TILES / size.max(1)).max(1)
+    (8 * threads)
+        .div_ceil(columns.max(1))
+        .min(MOST_TILES / size.max(1))
+        .max(1)
 }
 
 /// A read of some rows of a compressed table.

@@ -276,7 +276,7 @@ impl Fits {
             file: Some(file),
             known,
             first: 0,
-            keep: Keep::Nothing,
+            keep: Keep::Mapped,
         })
     }
 
@@ -286,7 +286,7 @@ impl Fits {
             file: None,
             known: Arc::default(),
             first: 0,
-            keep: Keep::Nothing,
+            keep: Keep::Mapped,
         }
     }
 
