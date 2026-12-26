@@ -1,7 +1,7 @@
 //! Reading rows and columns.
 
 use std::cell::RefCell;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -330,6 +330,34 @@ pub(super) fn with_bytes<T>(
         source.read_at(&mut room[..size], range.start)?;
         work(&room[..size])
     })
+}
+
+/// Bytes of a file, where they are in memory or in room of their own.
+pub(super) enum Bytes<'a> {
+    There(&'a [u8]),
+    Read(Array),
+}
+
+impl<'a> Bytes<'a> {
+    pub fn of(source: &'a dyn Source, range: Range<u64>) -> Result<Bytes<'a>> {
+        if let Some(bytes) = source.view(range.clone()) {
+            return Ok(Bytes::There(bytes));
+        }
+        let mut room = Array::new(DType::UInt8, &[(range.end - range.start) as usize])?;
+        source.read_at(room.bytes_mut(), range.start)?;
+        Ok(Bytes::Read(room))
+    }
+}
+
+impl Deref for Bytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::There(bytes) => bytes,
+            Bytes::Read(room) => room.bytes(),
+        }
+    }
 }
 
 /// Make the values of all jobs in rows that lie side by side.

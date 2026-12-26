@@ -19,6 +19,7 @@ use std::ops::Range;
 
 use crate::wide::{Work, with_wide_vectors};
 use flat::Flat;
+use lanes::Lanes;
 use pack::{Pack, Writer};
 use pairs::Pairs;
 use unpack::{Block, Stop, Stream, Unpack};
@@ -125,10 +126,14 @@ impl Unpacker {
     /// Unpack many streams, [`AT_ONCE`] of them at the same time. The processor does the work for one of them while it
     /// would only wait with the others.
     pub fn unpack_each<'a>(&mut self, wrapper: Wrapper, jobs: &mut impl Jobs<'a>) {
-        let blocks = self
-            .blocks
-            .get_or_insert_with(|| Box::new([const { Block::EMPTY }; AT_ONCE]));
-        lanes::unpack_each(blocks, wrapper, jobs);
+        let lanes = Lanes {
+            alone: self.block.get_or_insert_with(|| Box::new(Block::EMPTY)),
+            blocks: self
+                .blocks
+                .get_or_insert_with(|| Box::new([const { Block::EMPTY }; AT_ONCE])),
+            wrapper,
+        };
+        lanes.unpack_each(jobs);
     }
 
     /// The bytes of memory that it keeps.

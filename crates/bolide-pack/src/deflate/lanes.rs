@@ -1,10 +1,15 @@
 //! Many streams, of which some are always under way at the same time, on one core.
 
 use super::flat::Flat;
+use super::pairs::Pairs;
 use super::turns::{AT_ONCE, Lane, Turns};
 use super::unpack::{Block, Stop, Stream, Unpack};
-use super::{Trouble, Wrapper, header, trailer};
+use super::{Trouble, Wrapper, header, trailer, unpack_with};
 use crate::wide::{Work, with_wide_vectors};
+
+/// What is so many times as large as its stream consists of long matches. They are something rare for the loops of
+/// several streams, and make them slower than the one for a single stream.
+const MOSTLY_LONG: usize = 25;
 
 /// A stream that is unpacked together with others.
 pub struct Job<'a, T> {
@@ -20,7 +25,8 @@ pub struct Job<'a, T> {
 pub trait Jobs<'a> {
     type Label;
 
-    /// The next one, or None when there are no more. No more than [`AT_ONCE`] jobs are out at the same time.
+    /// The next one, or None when there are no more, also if it is asked again. No more than [`AT_ONCE`] jobs are out
+    /// at the same time.
     fn next(&mut self) -> Option<Job<'a, Self::Label>>;
 
     /// Take a job back. The result is that of [`unpack`](super::unpack). They can come in any order.
@@ -37,72 +43,105 @@ struct Going<'a, T> {
     which: usize,
 }
 
-pub fn unpack_each<'a, J: Jobs<'a>>(blocks: &mut [Block<Flat>; AT_ONCE], wrapper: Wrapper, jobs: &mut J) {
-    let mut going = Vec::with_capacity(AT_ONCE);
-    for (which, block) in blocks.iter_mut().enumerate() {
-        going.extend(begin(block, which, wrapper, jobs));
+/// Jobs of which the first ones are here already.
+struct Ahead<'r, 'a, J: Jobs<'a>> {
+    first: [Option<Job<'a, J::Label>>; 2],
+    jobs: &'r mut J,
+}
+
+impl<'a, J: Jobs<'a>> Jobs<'a> for Ahead<'_, 'a, J> {
+    type Label = J::Label;
+
+    fn next(&mut self) -> Option<Job<'a, J::Label>> {
+        let first = self.first.iter_mut().find_map(Option::take);
+        first.or_else(|| self.jobs.next())
     }
-    while !going.is_empty() {
-        let stopped = take_turns(blocks, &mut going);
-        let which = going[stopped].which;
-        let Some(result) = go_on(&mut going[stopped], &mut blocks[which], true) else {
-            continue;
-        };
-        finish(going.swap_remove(stopped), wrapper, jobs, result);
-        // The next one takes its place, so that three of them always have the blocks 0, 1 and 2.
-        if let Some(next) = begin(&mut blocks[which], which, wrapper, jobs) {
-            going.push(next);
-            let last = going.len() - 1;
-            going.swap(stopped, last);
-        }
+
+    fn done(&mut self, job: Job<'a, J::Label>, result: Result<(usize, usize), Trouble>) {
+        self.jobs.done(job, result);
     }
 }
 
-/// Begin with the next job that has something to do for the loops. Those before it are done after that.
-fn begin<'a, J: Jobs<'a>>(
-    block: &mut Block<Flat>,
-    which: usize,
-    wrapper: Wrapper,
-    jobs: &mut J,
-) -> Option<Going<'a, J::Label>> {
-    loop {
-        let job = jobs.next()?;
-        let start = match header(job.packed, wrapper) {
-            Ok(start) => start,
-            Err(trouble) => {
-                jobs.done(job, Err(trouble));
+/// Streams that take turns with the tables of `blocks`, and now and then one that is `alone`.
+pub struct Lanes<'r> {
+    pub alone: &'r mut Block<Pairs>,
+    pub blocks: &'r mut [Block<Flat>; AT_ONCE],
+    pub wrapper: Wrapper,
+}
+
+impl Lanes<'_> {
+    pub fn unpack_each<'a>(mut self, jobs: &mut impl Jobs<'a>) {
+        let first = [jobs.next(), jobs.next()];
+        let mut jobs = Ahead { first, jobs };
+        if let [Some(_), None] = jobs.first {
+            let job = jobs.next().expect("it is there");
+            return self.alone(job, &mut jobs);
+        }
+        let mut going = Vec::with_capacity(AT_ONCE);
+        for which in 0..AT_ONCE {
+            going.extend(self.begin(which, &mut jobs));
+        }
+        while !going.is_empty() {
+            let stopped = take_turns(self.blocks, &mut going);
+            let which = going[stopped].which;
+            let Some(result) = go_on(&mut going[stopped], &mut self.blocks[which], true) else {
+                continue;
+            };
+            self.finish(going.swap_remove(stopped), &mut jobs, result);
+            // The next one takes its place, so that three of them always have the blocks 0, 1 and 2.
+            if let Some(next) = self.begin(which, &mut jobs) {
+                going.push(next);
+                let last = going.len() - 1;
+                going.swap(stopped, last);
+            }
+        }
+    }
+
+    /// Begin with the next job that has something to do for the loops. Those before it are done after that.
+    fn begin<'a, J: Jobs<'a>>(&mut self, which: usize, jobs: &mut J) -> Option<Going<'a, J::Label>> {
+        loop {
+            let job = jobs.next()?;
+            if job.packed.len() < job.out.len() / MOSTLY_LONG {
+                self.alone(job, jobs);
                 continue;
             }
-        };
-        let mut going = Going {
-            start,
-            stream: Stream::new(&job.packed[start..]),
-            which,
-            job,
-        };
-        match go_on(&mut going, block, false) {
-            None => return Some(going),
-            Some(result) => finish(going, wrapper, jobs, result),
+            let start = match header(job.packed, self.wrapper) {
+                Ok(start) => start,
+                Err(trouble) => {
+                    jobs.done(job, Err(trouble));
+                    continue;
+                }
+            };
+            let mut going = Going {
+                start,
+                stream: Stream::new(&job.packed[start..]),
+                which,
+                job,
+            };
+            match go_on(&mut going, &mut self.blocks[which], false) {
+                None => return Some(going),
+                Some(result) => self.finish(going, jobs, result),
+            }
         }
     }
-}
 
-/// Check what is behind a stream, and give its job back.
-fn finish<'a, J: Jobs<'a>>(
-    mut going: Going<'a, J::Label>,
-    wrapper: Wrapper,
-    jobs: &mut J,
-    result: Result<(), Trouble>,
-) {
-    let (job, written) = (going.job, going.stream.written);
-    let result = result.and_then(|()| {
-        let end = going.start + going.stream.bits.finish_byte();
-        Ok((
-            end + trailer(&job.packed[end..], wrapper, &job.out[..written])?,
-            written,
-        ))
-    });
-    jobs.done(job, result);
+    fn alone<'a, J: Jobs<'a>>(&mut self, job: Job<'a, J::Label>, jobs: &mut J) {
+        let result = unpack_with(self.alone, job.packed, self.wrapper, job.out);
+        jobs.done(job, result);
+    }
+
+    /// Check what is behind a stream, and give its job back.
+    fn finish<'a, J: Jobs<'a>>(&self, mut going: Going<'a, J::Label>, jobs: &mut J, result: Result<(), Trouble>) {
+        let (job, written) = (going.job, going.stream.written);
+        let result = result.and_then(|()| {
+            let end = going.start + going.stream.bits.finish_byte();
+            Ok((
+                end + trailer(&job.packed[end..], self.wrapper, &job.out[..written])?,
+                written,
+            ))
+        });
+        jobs.done(job, result);
+    }
 }
 
 /// Look at each symbol until the loops can go on, and at one at least if they have stopped there. Returns the result

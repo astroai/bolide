@@ -25,7 +25,7 @@ use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::cells::{Cells, How};
 use super::layout::{Column, Element, Form, Table};
-use super::read::{Choice, Convert, Reader, Values, with_bytes};
+use super::read::{Bytes, Choice, Convert, Reader, Values};
 use crate::about::number_in_name;
 use crate::fits::Hdu;
 
@@ -42,6 +42,10 @@ const PIECE: usize = 256 << 10;
 const GAP: usize = 4 << 10;
 /// Whole tiles that are in memory at once take no more bytes than this, if there are several.
 const MOST_TILES: usize = 256 << 20;
+/// One thread unpacks so many blocks at once, because a core is faster when it goes on with several streams in turns. All
+/// of them take no more bytes than this, if there are several.
+const MOST_TOGETHER: usize = 6;
+const MOST_TOGETHER_BYTES: usize = 16 << 20;
 
 /// How a table is compressed.
 pub struct Packed {
@@ -105,6 +109,13 @@ struct Part {
     at: Range<usize>,
 }
 
+/// What a tile has for a column in the heap, and room for what comes out of it.
+struct Found<'a> {
+    packed: Bytes<'a>,
+    codec: Codec,
+    room: Array,
+}
+
 impl Codec {
     /// What ZCTYPn says.
     fn from_name(name: &[u8]) -> Option<Codec> {
@@ -127,6 +138,11 @@ impl Codec {
 
 fn corrupt(what: impl std::fmt::Display) -> Error {
     Error::Argument(format!("corrupt tile-compressed table: {what}"))
+}
+
+/// Something is wrong with what a tile has for a column.
+fn wrong(index: usize, part: &Part, what: &str) -> Error {
+    corrupt(format_args!("tile {} of column {} {what}", part.tile + 1, index + 1))
 }
 
 fn renamed(card: &Card, name: &[u8]) -> Card {
@@ -353,19 +369,59 @@ fn is_plausible(packed: usize, full: usize) -> bool {
     full <= packed.saturating_mul(1040).saturating_add(1024)
 }
 
-/// Unpack a block, which becomes the bytes of numbers of `size` bytes as they are in a FITS file.
-fn unpack(packed: &[u8], codec: Codec, size: usize, out: &mut [u8]) -> Result<(), String> {
-    let done = match codec {
-        Codec::Rice => blocks::rice_decode(packed, size, out),
-        Codec::ShuffledGzip if matches!(size, 2 | 4 | 8) => {
-            let mut shuffled = Array::new(DType::UInt8, &[out.len()]).map_err(|error| error.text().to_owned())?;
-            let done = blocks::gunzip(packed, shuffled.bytes_mut());
-            with_wide_vectors(Unshuffle(shuffled.bytes(), size, out));
-            done
+/// A compressed block, whose numbers have a size of `unit` bytes, and exactly the room that it needs.
+struct Block<'a> {
+    packed: &'a [u8],
+    codec: Codec,
+    unit: usize,
+    out: &'a mut [u8],
+}
+
+/// Unpack blocks, which become the bytes of their numbers as they are in a FITS file. An error comes with the number of
+/// its block, and is that of the first one that has any.
+fn unpack_each(blocks: Vec<Block>) -> Result<(), (usize, String)> {
+    let is_shuffled = |block: &Block| block.codec == Codec::ShuffledGzip && matches!(block.unit, 2 | 4 | 8);
+    let size = blocks
+        .iter()
+        .filter(|block| is_shuffled(block))
+        .map(|block| block.out.len());
+    let mut shuffled =
+        Array::new(DType::UInt8, &[size.sum::<usize>()]).map_err(|error| (0, error.text().to_owned()))?;
+    let mut rest = shuffled.bytes_mut();
+    let (mut gzipped, mut numbers, mut sorted) = (Vec::with_capacity(blocks.len()), Vec::new(), Vec::new());
+    let mut failed = None;
+    for (number, block) in blocks.into_iter().enumerate() {
+        if block.codec == Codec::Rice {
+            if let Err(error) = blocks::rice_decode(block.packed, block.unit, block.out) {
+                failed.get_or_insert((number, error.to_string()));
+            }
+            continue;
         }
-        _ => blocks::gunzip(packed, out),
-    };
-    done.map_err(|error| error.to_string())
+        numbers.push(number);
+        if is_shuffled(&block) {
+            let (room, more) = std::mem::take(&mut rest).split_at_mut(block.out.len());
+            gzipped.push((block.packed, room));
+            sorted.push((block.unit, block.out));
+            rest = more;
+        } else {
+            gzipped.push((block.packed, block.out));
+        }
+    }
+    if let Err((at, error)) = blocks::gunzip_each(gzipped)
+        && failed.as_ref().is_none_or(|&(first, _)| numbers[at] < first)
+    {
+        failed = Some((numbers[at], error.to_string()));
+    }
+    if let Some(failed) = failed {
+        return Err(failed);
+    }
+    let mut rest = shuffled.bytes();
+    for (unit, out) in sorted {
+        let (bytes, more) = rest.split_at(out.len());
+        with_wide_vectors(Unshuffle(bytes, unit, out));
+        rest = more;
+    }
+    Ok(())
 }
 
 struct Unshuffle<'a>(&'a [u8], usize, &'a mut [u8]);
@@ -417,6 +473,26 @@ fn tiles_at_once(size: usize, columns: usize, threads: usize) -> usize {
         .div_ceil(columns.max(1))
         .min(MOST_TILES / size.max(1))
         .max(1)
+}
+
+/// Give each thread several blocks at once, when there are so many that all threads have something to do until the end.
+/// `size` says how many bytes come out of one.
+fn groups<T>(blocks: Vec<T>, threads: usize, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    let all: usize = blocks.iter().map(&size).sum();
+    let share = if threads > 1 { all / (2 * threads) } else { all };
+    let most = share.min(MOST_TOGETHER_BYTES);
+    let (mut groups, mut bytes) = (Vec::<Vec<T>>::new(), 0);
+    for block in blocks {
+        bytes += size(&block);
+        match groups.last_mut() {
+            Some(group) if group.len() < MOST_TOGETHER && bytes <= most => group.push(block),
+            _ => {
+                bytes = size(&block);
+                groups.push(vec![block]);
+            }
+        }
+    }
+    groups
 }
 
 /// A read of some rows of a compressed table.
@@ -542,8 +618,12 @@ impl<'a> Unpacker<'a> {
                 rest = more;
             }
         }
-        pool::run_each(jobs, self.reader.threads, |(index, part, out)| {
-            self.fill(index, part, out)
+        let threads = self.reader.threads;
+        let groups = groups(jobs, threads, |&(index, part, _)| self.size(index, part));
+        pool::run_each(groups, threads, |group| {
+            let blocks = self.blocks(group.iter().map(|&(index, part, _)| (index, part)))?;
+            let mut jobs = group.into_iter().zip(blocks);
+            jobs.try_for_each(|((index, part, out), block)| self.fill(index, part, &block, out))
         })?;
         let values = values.into_iter().zip(columns);
         values
@@ -551,10 +631,9 @@ impl<'a> Unpacker<'a> {
             .collect()
     }
 
-    /// The values of a column in the rows that are wanted of one tile.
-    fn fill(&self, index: usize, part: &Part, out: &mut [u8]) -> Result<()> {
+    /// The values of a column in the rows that are wanted of one tile, of which this is the block.
+    fn fill(&self, index: usize, part: &Part, block: &Array, out: &mut [u8]) -> Result<()> {
         let column = &self.reader.table.columns[index];
-        let block = self.block(index, part)?;
         let (how, width) = (How::new(column), column.cell.len());
         let size = out.len() / part.at.len();
         for run in self.choice.runs(part.at.clone()) {
@@ -571,19 +650,72 @@ impl<'a> Unpacker<'a> {
         Ok(())
     }
 
-    /// What a tile has of a column: the bytes of its rows as they were, and for arrays of variable length also where the
-    /// compressed ones are.
-    fn block(&self, index: usize, part: &Part) -> Result<Arc<Array>> {
-        let key = (part.tile, index);
-        if let Some(block) = self.packed.recent.lock().get(key) {
-            return Ok(block);
-        }
-        let (table, packed) = (self.reader.table, self.packed);
-        let (column, stored) = (&table.columns[index], &packed.columns[index]);
-        let said = |what: &str| corrupt(format_args!("tile {} of column {} {what}", part.tile + 1, index + 1));
-        let rows = rows_of(table, packed, part.tile);
+    /// The bytes of the block that a tile has for a column.
+    fn size(&self, index: usize, part: &Part) -> usize {
+        let column = &self.reader.table.columns[index];
         let pair = if column.is_ragged() { 16 } else { 0 };
-        let size = rows * (column.cell.len() + pair);
+        rows_of(self.reader.table, self.packed, part.tile) * (column.cell.len() + pair)
+    }
+
+    /// What tiles have of columns: the bytes of their rows as they were, and for arrays of variable length also where the
+    /// compressed ones are.
+    fn blocks<'p>(&self, wanted: impl Iterator<Item = (usize, &'p Part)>) -> Result<Vec<Arc<Array>>> {
+        let recent = &self.packed.recent;
+        let (mut blocks, mut new, mut end) = (Vec::new(), Vec::new(), Ok(()));
+        for (index, part) in wanted {
+            let block = recent.lock().get((part.tile, index));
+            if block.is_none() {
+                match self.find(index, part) {
+                    Ok(found) => new.push((blocks.len(), index, part, found)),
+                    Err(error) => {
+                        // One of those before it can be wrong as well.
+                        end = Err(error);
+                        break;
+                    }
+                }
+            }
+            blocks.push(block);
+        }
+        let packed = new.iter_mut().map(|(_, index, _, found)| Block {
+            packed: &found.packed,
+            codec: found.codec,
+            unit: unit(&self.reader.table.columns[*index]),
+            out: found.room.bytes_mut(),
+        });
+        unpack_each(packed.collect()).map_err(|(at, error)| {
+            let (_, index, part, _) = &new[at];
+            wrong(*index, part, &format!("fails: {error}"))
+        })?;
+        end?;
+        for (at, index, part, found) in new {
+            let block = Arc::new(found.room);
+            let was_whole = part.at.len() == rows_of(self.reader.table, self.packed, part.tile);
+            recent.lock().keep((part.tile, index), &block, was_whole);
+            blocks[at] = Some(block);
+        }
+        Ok(blocks.into_iter().flatten().collect())
+    }
+
+    /// All of these blocks, for which the threads share the work.
+    fn all_blocks(&self, wanted: Vec<(usize, &Part)>) -> Result<Vec<Arc<Array>>> {
+        let mut blocks = vec![None; wanted.len()];
+        let jobs = wanted.into_iter().zip(&mut blocks).collect();
+        let threads = self.reader.threads;
+        let groups = groups(jobs, threads, |&((index, part), _)| self.size(index, part));
+        pool::run_each(groups, threads, |group| {
+            let found = self.blocks(group.iter().map(|&(wanted, _)| wanted))?;
+            for ((_, out), block) in group.into_iter().zip(found) {
+                *out = Some(block);
+            }
+            Ok(())
+        })?;
+        Ok(blocks.into_iter().flatten().collect())
+    }
+
+    /// The block that a tile has for a column, and room for what comes out of it.
+    fn find(&self, index: usize, part: &Part) -> Result<Found<'a>> {
+        let packed = self.packed;
+        let (column, stored) = (&self.reader.table.columns[index], &packed.columns[index]);
         let row = &self.places[(part.tile - self.first) * packed.row..][..packed.row];
         let heap = (packed.heap.end - packed.heap.start) as usize;
         let found = place(&row[stored.place.clone()])
@@ -592,28 +724,28 @@ impl<'a> Unpacker<'a> {
             let hint = " (the file ends before THEAP + PCOUNT: a THEAP gap that PCOUNT does not count, as fpack writes \
                         it, with the heap truncated?)";
             let hint = if packed.is_cut { hint } else { "" };
-            said(&format!("has an invalid heap descriptor{hint}"))
+            wrong(index, part, &format!("has an invalid heap descriptor{hint}"))
         })?;
+        let size = self.size(index, part);
         if !is_plausible(length, size) {
-            return Err(said("declares more bytes than its compressed size can hold"));
+            let what = "declares more bytes than its compressed size can hold";
+            return Err(wrong(index, part, what));
         }
-        let mut block = Array::new(DType::UInt8, &[size])?;
-        let range = packed.heap.start + start as u64..packed.heap.start + (start + length) as u64;
-        // What says where the arrays are is never shuffled.
-        let codec = if column.is_ragged() { Codec::Gzip } else { stored.codec };
-        self.with_heap(range, |bytes| {
-            unpack(bytes, codec, unit(column), block.bytes_mut()).map_err(|error| said(&format!("fails: {error}")))
-        })?;
-        let block = Arc::new(block);
-        packed.recent.lock().keep(key, &block, part.at.len() == rows);
-        Ok(block)
+        let start = packed.heap.start + start as u64;
+        Ok(Found {
+            packed: self.heap(start..start + length as u64)?,
+            // What says where the arrays are is never shuffled.
+            codec: if column.is_ragged() { Codec::Gzip } else { stored.codec },
+            room: Array::new(DType::UInt8, &[size])?,
+        })
     }
 
-    fn with_heap<T>(&self, range: Range<u64>, work: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    /// Bytes of the heap, by their place in the file.
+    fn heap(&self, range: Range<u64>) -> Result<Bytes<'a>> {
         if range.end > self.reader.source.size() {
             return Err(corrupt("heap extends past the end of the file"));
         }
-        with_bytes(self.reader.source, range, work)
+        Bytes::of(self.reader.source, range)
     }
 
     fn arrays(&self, index: usize) -> Result<Values> {
@@ -626,13 +758,8 @@ impl<'a> Unpacker<'a> {
         let width = column.cell.len();
         let mut arrays = Vec::new();
         if width > 0 {
-            let mut blocks = self.parts.iter().map(|_| None).collect::<Vec<_>>();
-            let jobs = blocks.iter_mut().zip(&self.parts).collect();
-            pool::run_each(jobs, self.reader.threads, |(block, part): (&mut Option<_>, _)| {
-                *block = Some(self.block(index, part)?);
-                Ok(())
-            })?;
-            for (part, block) in self.parts.iter().zip(blocks.into_iter().flatten()) {
+            let parts = self.parts.iter().map(|part| (index, part)).collect();
+            for (part, block) in self.parts.iter().zip(self.all_blocks(parts)?) {
                 for at in part.at.clone() {
                     let row = self.choice.row(at);
                     let array = self.place_of(column, &block, row - part.tile * packed.rows);
@@ -652,7 +779,7 @@ impl<'a> Unpacker<'a> {
 
         let size = column.dtype().size();
         let (mut jobs, mut rest) = (Vec::new(), values.bytes_mut());
-        for piece in pieces(&arrays) {
+        for piece in pieces(&arrays, |array| array.bytes) {
             let count: usize = piece.iter().map(|array| array.count).sum();
             let (out, more) = std::mem::take(&mut rest).split_at_mut(count * size);
             jobs.push((piece, out));
@@ -715,28 +842,42 @@ impl<'a> Unpacker<'a> {
         mut work: impl FnMut(&Stretch, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let heap = self.packed.heap.start;
-        let mut plain = Vec::new();
         let there = |array: &&Stretch| array.bytes > 0;
         let some: Vec<_> = arrays.iter().filter(there).collect();
+        // Some were not worth it, and are there as they were.
+        let is_packed = |array: &Stretch| array.bytes != array.size;
+        let mut plain = Vec::new();
         // What is close to each other is read at once.
         for near in some.chunk_by(|a, b| b.start >= a.start + a.bytes && b.start - (a.start + a.bytes) <= GAP) {
             let (first, last) = (near[0], near[near.len() - 1]);
-            let range = heap + first.start as u64..heap + (last.start + last.bytes) as u64;
-            self.with_heap(range, |bytes| {
-                for array in near {
-                    let packed = &bytes[array.start - first.start..][..array.bytes];
-                    if array.bytes == array.size {
-                        // It was not worth it.
-                        work(array, packed)?;
-                        continue;
+            let bytes = self.heap(heap + first.start as u64..heap + (last.start + last.bytes) as u64)?;
+            let stored = |array: &Stretch| &bytes[array.start - first.start..][..array.bytes];
+            for arrays in pieces(near, |array| array.size) {
+                let packed = || arrays.iter().filter(|array| is_packed(array));
+                plain.resize(plain.len().max(packed().map(|array| array.size).sum()), 0);
+                let mut rest = &mut plain[..];
+                let blocks = packed().map(|array| {
+                    let (out, more) = std::mem::take(&mut rest).split_at_mut(array.size);
+                    rest = more;
+                    Block {
+                        packed: stored(array),
+                        codec,
+                        unit: unit(column),
+                        out,
                     }
-                    plain.resize(array.size, 0);
-                    unpack(packed, codec, unit(column), &mut plain)
-                        .map_err(|error| corrupt(format_args!("an array fails: {error}")))?;
-                    work(array, &plain)?;
+                });
+                unpack_each(blocks.collect()).map_err(|(_, error)| corrupt(format_args!("an array fails: {error}")))?;
+                let mut rest = &plain[..];
+                for array in arrays {
+                    if is_packed(array) {
+                        let (bytes, more) = rest.split_at(array.size);
+                        rest = more;
+                        work(array, bytes)?;
+                    } else {
+                        work(array, stored(array))?;
+                    }
                 }
-                Ok(())
-            })?;
+            }
         }
         Ok(())
     }
@@ -754,14 +895,14 @@ struct Stretch {
     bytes: usize,
 }
 
-/// Several arrays at a time, which take about [`PIECE`] bytes in the file.
-fn pieces(mut arrays: &[Stretch]) -> impl Iterator<Item = &[Stretch]> {
+/// Several arrays at a time, which take about [`PIECE`] of these `bytes`.
+fn pieces<T>(mut arrays: &[T], bytes: impl Fn(&T) -> usize) -> impl Iterator<Item = &[T]> {
     std::iter::from_fn(move || {
-        let mut bytes = 0;
+        let mut all = 0;
         let count = arrays.iter().take_while(|array| {
-            let is_first = bytes == 0;
-            bytes += array.bytes.max(1);
-            is_first || bytes <= PIECE
+            let is_first = all == 0;
+            all += bytes(array).max(1);
+            is_first || all <= PIECE
         });
         let (piece, more) = arrays.split_at(count.count());
         arrays = more;

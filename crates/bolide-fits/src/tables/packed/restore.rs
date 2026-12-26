@@ -1,7 +1,6 @@
 //! The data of a compressed table as they were before, byte by byte. That is what `funpack` writes.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use bolide_base::{Array, Result, pool};
 
@@ -42,18 +41,13 @@ impl Reader<'_> {
         for first in (0..table.rows).step_by(at_once) {
             let rows = Choice::Span(first, table.rows.min(first + at_once));
             let unpacker = Unpacker::new(*self, packed, rows)?;
-            let mut blocks = vec![None; unpacker.parts.len() * columns.len()];
-            let jobs = blocks.iter_mut().enumerate().collect();
-            pool::run_each(jobs, self.threads, |(job, out): (usize, &mut Option<Arc<Array>>)| {
-                let (part, index) = (&unpacker.parts[job / columns.len()], columns[job % columns.len()]);
-                let block = unpacker.block(index, part)?;
-                if table.columns[index].is_ragged() {
-                    unpacker.restore_arrays(index, part, &block, &heap, &write)?;
-                }
-                *out = Some(block);
-                Ok(())
+            let wanted = |part| columns.iter().map(move |&index| (index, part));
+            let blocks = unpacker.all_blocks(unpacker.parts.iter().flat_map(wanted).collect())?;
+            let jobs = unpacker.parts.iter().flat_map(wanted).zip(&blocks);
+            let ragged = jobs.filter(|((index, _), _)| table.columns[*index].is_ragged());
+            pool::run_each(ragged.collect(), self.threads, |((index, part), block)| {
+                unpacker.restore_arrays(index, part, block, &heap, &write)
             })?;
-            let blocks: Vec<_> = blocks.iter().flatten().collect();
 
             // Rows are put together in pieces that stay in the cache.
             let near = (PIECE / table.row).max(1);
@@ -103,7 +97,7 @@ impl Unpacker<'_> {
             arrays.push(array);
         }
         let (mut run, mut start) = (Vec::new(), 0);
-        for piece in pieces(&arrays) {
+        for piece in pieces(&arrays, |array| array.bytes) {
             let done = self.each_array(column, self.packed.columns[index].codec, piece, |array, bytes| {
                 if array.before != start + run.len() || run.len() >= PIECE {
                     write(&run, heap.start + start as u64)?;

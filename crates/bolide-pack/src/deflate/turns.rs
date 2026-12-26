@@ -30,7 +30,7 @@ const ONLY_LITERALS: usize = 5;
 const HARDLY_ANY: u32 = 1 << MOST_BITS >> 8;
 
 /// A step reads the bytes from its first bit on, and `Mixed` does so again after some literals.
-const INPUT_AHEAD: usize = size_of::<u64>() + (7 + LITERALS * ROOT) / 8;
+const INPUT_AHEAD: usize = size_of::<u64>() + (LITERALS * ROOT).div_ceil(8);
 /// A step writes less than this: a few literals, and a match behind them.
 const ROOM_AHEAD: usize = 40;
 /// So many bytes of room behind the end of what comes out are enough for the loops to go on until the end.
@@ -254,7 +254,7 @@ unsafe fn any(tables: *const Flat, lane: &mut Lane, word: &mut u64, next: u64) -
         }
         lane.out = to.add(length);
         lane.at += u64::from(bits + more);
-        *word = next >> (bits + more & 63);
+        *word = next >> ((bits + more) & 63);
     }
     true
 }
@@ -280,7 +280,7 @@ unsafe fn rare_and_on(tables: *const Flat, lane: &mut Lane, word: &mut u64) -> b
 #[inline(never)]
 unsafe fn rare(tables: &Flat, mut lane: Lane) -> (u64, *mut u8, bool) {
     /// A wrong guess costs as much as some literals, and there can be several with long codes in a row.
-    const LITERALS: usize = 6;
+    const LITERALS: usize = 2;
     for _ in 0..LITERALS {
         if !lane.can_go_on() {
             break;

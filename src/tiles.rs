@@ -235,7 +235,7 @@ fn write(
     let (coding, pixels) = (request.layout.tiles[tile].coding, request.layout.grid.pixels(tile));
     // Old files have 32-bit integers for BITPIX = 16.
     let kind = match (coding, data.len() / pixels) {
-        _ if data.len() % pixels != 0 => None,
+        _ if !data.len().is_multiple_of(pixels) => None,
         (Coding::Bzip2(kind), size) => Some(kind).filter(|kind| kind.size() == size),
         (Coding::Gzip { floats: true, .. }, 4) => Some(Kind::F32),
         (Coding::Gzip { floats: true, .. }, 8) => Some(Kind::F64),
