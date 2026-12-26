@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::pace::Disk;
 use super::system;
+use crate::memory::Buffer;
 use crate::{file, pool};
 
 /// Fewer bytes go through the page cache, and take a few milliseconds there.
@@ -46,11 +47,12 @@ impl<'a, F: Fn(usize, &mut [u8]) + Sync> Pieces<'a, F> {
     fn write(&self, threads: usize) -> io::Result<()> {
         let threads = threads.clamp(1, self.length.div_ceil(self.size).max(1));
         pool::run_each(vec![(); threads], threads, |()| {
-            let mut room = Vec::new();
+            // To clear new memory would take as long as to write it.
+            let mut room = Buffer::new(self.size.min(self.length)).map_err(io::Error::other)?;
             while let Some((from, count)) = self.next() {
-                room.resize(count, 0);
-                (self.make)(from, &mut room);
-                self.file.write_all_at(&room, self.at + from as u64)?;
+                let bytes = &mut room[..count];
+                (self.make)(from, bytes);
+                self.file.write_all_at(bytes, self.at + from as u64)?;
             }
             Ok(())
         })
@@ -58,7 +60,7 @@ impl<'a, F: Fn(usize, &mut [u8]) + Sync> Pieces<'a, F> {
 }
 
 /// Write so many bytes from `at` on, where the file has nothing yet. `make` gets the distance of each piece from `at`,
-/// and memory that it has to fill, on up to `threads` threads. A piece has `piece` bytes, except for the last one.
+/// and memory that has anything and that it has to fill, on up to `threads` threads. A piece has `piece` bytes, except for the last one.
 ///
 /// Many bytes go past the page cache, if the disk seems to take them quicker than that. After an error, the file can have
 /// its new length already.

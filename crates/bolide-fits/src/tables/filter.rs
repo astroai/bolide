@@ -11,11 +11,13 @@ use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::arrow::Encoding;
 use super::layout::{Column, Element, Missing, Table, range};
-use super::read::{Choice, Job, Near, Reader, Values};
+use super::read::{Choice, Job, LEAST_ROWS, MOST_PICKED, Near, Reader, Values};
 use super::text;
 
 /// Rows in memory that a thread takes at once.
 const ROWS: usize = 32 << 10;
+/// Rows with so many bytes stay in the cache of a core while it tests them and takes what is wanted.
+const IN_CACHE: usize = 1 << 20;
 
 /// A test as somebody writes it.
 #[derive(Clone, Debug)]
@@ -446,7 +448,8 @@ impl Reader<'_> {
                     Values::Ragged { .. } => None,
                 })
                 .collect();
-            return plan.select(choice, ROWS, self.threads, |rows, out| copy(&cells, rows, out));
+            let gather = |rows, out: &mut [&mut [u8]]| copy(&cells, rows, out);
+            return Ok(plan.select(choice, ROWS, self.threads, gather, Ok)?.concat());
         }
         let jobs = plan.indexes.iter().map(|&index| Job::new(&self.table.columns[index]));
         let jobs: Vec<_> = jobs.collect();
@@ -458,8 +461,95 @@ impl Reader<'_> {
                     None => error,
                 })
             };
-            plan.select(choice, near.at_once, self.threads, gather)
+            Ok(plan.select(choice, near.at_once, self.threads, gather, Ok)?.concat())
         })
+    }
+
+    /// The values of some columns in the rows of `choice` for which the answer is yes, and how many these are.
+    pub fn read_matches(&self, choice: Choice<'_>, plan: &Plan, indexes: &[usize]) -> Result<(usize, Vec<Values>)> {
+        if let Some(found) = self.read_in_passing(choice, plan, indexes)? {
+            return Ok(found);
+        }
+        let rows = self.matches(choice, plan)?;
+        Ok((rows.len(), self.read(Choice::List(&rows), indexes)?))
+    }
+
+    /// The same in one go, as long as the bytes of a row that the test needs are in the cache. It is None if the rows
+    /// have to be read from the file, or if a value takes much memory.
+    fn read_in_passing(
+        &self,
+        choice: Choice<'_>,
+        plan: &Plan,
+        indexes: &[usize],
+    ) -> Result<Option<(usize, Vec<Values>)>> {
+        let columns: Vec<_> = indexes.iter().map(|&index| &self.table.columns[index]).collect();
+        let largest = columns.iter().map(|column| column.cell.len()).max().unwrap_or(0);
+        if self.table.packed.is_some() || columns.iter().any(|column| column.is_ragged()) || largest > MOST_PICKED {
+            return Ok(None);
+        }
+        columns.iter().try_for_each(|column| column.check())?;
+        let jobs = |indexes: &[usize]| -> Vec<_> {
+            let columns = indexes.iter().map(|&index| &self.table.columns[index]);
+            columns.map(Job::new).collect()
+        };
+        let (tested, wanted) = (jobs(&plan.indexes), jobs(indexes));
+        let (test, near) = (Near::new(*self, choice, &tested)?, Near::new(*self, choice, &wanted)?);
+        if !test.is_seen() || !near.is_seen() {
+            return Ok(None);
+        }
+        let failed = |name: &str, error: Error| error.at(format_args!("Failed to read column {name}"));
+        let at_once = (IN_CACHE / self.table.row.max(1))
+            .max(LEAST_ROWS)
+            .min(near.most_picked());
+        let found = test.with_soon(|soon| {
+            let gather = |rows, out: &mut [&mut [u8]]| {
+                test.gather(rows, out, soon).map_err(|(index, error)| match index {
+                    Some(index) => failed(&plan.columns[index].name, error),
+                    None => error,
+                })
+            };
+            let pick = |rows: Vec<usize>| {
+                let sizes = columns
+                    .iter()
+                    .map(|column| column.dtype().size() * column.shape(rows.len()).iter().product::<usize>());
+                let sizes: Vec<_> = sizes.collect();
+                let mut values = Array::new(DType::UInt8, &[sizes.iter().sum()])?;
+                let mut rest = values.bytes_mut();
+                let part = |size: &usize| rest.split_off_mut(..*size).expect("there is room for all of them");
+                let mut out: Vec<_> = sizes.iter().map(part).collect();
+                near.pick(&rows, &mut out).map_err(|(index, error)| match index {
+                    Some(index) => failed(&columns[index].name, error),
+                    None => error,
+                })?;
+                Ok((rows.len(), values))
+            };
+            plan.select(choice, at_once.min(test.at_once), self.threads, gather, pick)
+        })?;
+        let rows = found.iter().map(|(rows, _)| rows).sum();
+        let arrays = columns
+            .iter()
+            .map(|column| Array::new(column.dtype(), &column.shape(rows)));
+        let mut arrays = arrays.collect::<Result<Vec<_>>>()?;
+        let mut parts: Vec<_> = found
+            .iter()
+            .map(|(count, values)| (*count, values.bytes(), Vec::new()))
+            .collect();
+        for array in &mut arrays {
+            let mut rest = array.bytes_mut();
+            let size = rest.len().checked_div(rows).unwrap_or(0);
+            for (count, _, out) in &mut parts {
+                out.push(rest.split_off_mut(..*count * size).expect("the array has all rows"));
+            }
+        }
+        pool::run_each(parts, self.threads, |(_, mut values, out)| {
+            for out in out {
+                let (now, later) = values.split_at(out.len());
+                out.copy_from_slice(now);
+                values = later;
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok(Some((rows, arrays.into_iter().map(Values::Same).collect())))
     }
 }
 
@@ -484,9 +574,8 @@ pub fn matches(columns: &[InMemory<'_>], rows: usize, test: &Test, terms: Terms,
         })
     };
     let plan = Plan::of(test, terms, tested)?;
-    plan.select(Choice::Span(0, rows), ROWS, threads, |rows, out| {
-        copy(&cells, rows, out)
-    })
+    let gather = |rows, out: &mut [&mut [u8]]| copy(&cells, rows, out);
+    Ok(plan.select(Choice::Span(0, rows), ROWS, threads, gather, Ok)?.concat())
 }
 
 /// Fill `out` with some rows of columns in memory, of which there are the bytes and the size of a cell.
@@ -498,17 +587,19 @@ fn copy(cells: &[(&[u8], usize)], rows: Range<usize>, out: &mut [&mut [u8]]) -> 
 }
 
 impl Plan {
-    /// The rows for which the answer is yes. `gather` gets the values of the columns in some rows.
-    fn select(
+    /// What `finish` makes of the rows for which the answer is yes, in pieces. `gather` gets the values of the columns in
+    /// some rows.
+    fn select<T: Send>(
         &self,
         choice: Choice<'_>,
         at_once: usize,
         threads: usize,
         gather: impl Fn(Range<usize>, &mut [&mut [u8]]) -> Result<()> + Sync,
-    ) -> Result<Vec<usize>> {
-        let mut found = vec![Vec::new(); choice.len().div_ceil(at_once)];
-        let pieces = found.iter_mut().enumerate().collect();
-        pool::run_each(pieces, threads, |(piece, found): (usize, &mut Vec<usize>)| {
+        finish: impl Fn(Vec<usize>) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let mut done: Vec<_> = (0..choice.len().div_ceil(at_once)).map(|_| None).collect();
+        let pieces = done.iter_mut().enumerate().collect();
+        pool::run_each(pieces, threads, |(piece, done): (usize, &mut Option<T>)| {
             let start = piece * at_once;
             let rows = start..choice.len().min(start + at_once);
             let room = |column: &Tested| Array::new(column.dtype, &[rows.len() * column.width]);
@@ -519,12 +610,8 @@ impl Plan {
                 column.check_text(values, self.terms.encoding)?;
             }
             let mut answers = vec![NO; rows.len()];
-            with_wide_vectors(Answer {
-                plan: self,
-                values: &values,
-                answers: &mut answers,
-            });
-            *found = vec![0; answers.iter().filter(|&&answer| answer == YES).count() + BLOCK];
+            self.answer(&self.root, &values, &mut answers);
+            let mut found = vec![0; answers.iter().filter(|&&answer| answer == YES).count() + BLOCK];
             let mut kept = 0;
             let mut keep = |row: usize, answer: u8| {
                 // Without a branch, which would be a guess for every row.
@@ -543,25 +630,28 @@ impl Plan {
                 keep(choice.row(at), *answer);
             }
             found.truncate(kept);
+            *done = Some(finish(found)?);
             Ok(())
         })?;
-        Ok(found.concat())
+        Ok(done.into_iter().flatten().collect())
     }
 }
 
-struct Answer<'a> {
-    plan: &'a Plan,
-    /// The values of the columns of the plan in some rows.
-    values: &'a [Array],
-    answers: &'a mut [u8],
+/// Compare the values of a column in some rows.
+struct Compare<'a> {
+    check: &'a Check,
+    column: &'a Tested,
+    values: &'a Array,
+    terms: Terms,
+    out: &'a mut [u8],
 }
 
-impl Work for Answer<'_> {
+impl Work for Compare<'_> {
     type Result = ();
 
     #[inline(always)]
     fn run(self) {
-        self.plan.answer(&self.plan.root, self.values, self.answers);
+        self.check.answer(self.column, self.values, self.terms, self.out);
     }
 }
 
@@ -590,9 +680,13 @@ impl Plan {
                 }
             }
             Node::Check(index, check) => {
-                let column = &self.columns[*index];
-                check.answer(column, &values[*index], self.terms, out);
-                column.mark_missing(&values[*index], out, UNKNOWN);
+                with_wide_vectors(Compare {
+                    check,
+                    column: &self.columns[*index],
+                    values: &values[*index],
+                    terms: self.terms,
+                    out,
+                });
             }
             Node::IsMissing(index, is_inverse) => {
                 let (found, other) = if *is_inverse { (NO, YES) } else { (YES, NO) };
@@ -698,16 +792,26 @@ fn answer<T: Copy>(values: &[T], out: &mut [u8], is_so: impl Fn(T) -> bool) {
     }
 }
 
+/// The same with [`UNKNOWN`] for what is not a number.
+#[inline(always)]
+fn answer_real<T: Copy>(values: &[T], out: &mut [u8], is_nan: impl Fn(T) -> bool, is_so: impl Fn(T) -> bool) {
+    for (&value, out) in values.iter().zip(out) {
+        let answer = if is_so(value) { YES } else { NO };
+        *out = if is_nan(value) { UNKNOWN } else { answer };
+    }
+}
+
 macro_rules! real {
     ($type:ty, $values:expr, $op:expr, $number:expr, $out:expr) => {{
         let (values, number) = ($values.numbers::<$type>(), $number as $type);
+        // A missing value is not a number, so one look at each is enough for both questions.
         match $op {
-            Op::Equal => answer(values, $out, |x| x == number),
-            Op::Different => answer(values, $out, |x| x != number),
-            Op::Less => answer(values, $out, |x| x < number),
-            Op::LessOrEqual => answer(values, $out, |x| x <= number),
-            Op::Greater => answer(values, $out, |x| x > number),
-            Op::GreaterOrEqual => answer(values, $out, |x| x >= number),
+            Op::Equal => answer_real(values, $out, <$type>::is_nan, |x| x == number),
+            Op::Different => answer_real(values, $out, <$type>::is_nan, |x| x != number),
+            Op::Less => answer_real(values, $out, <$type>::is_nan, |x| x < number),
+            Op::LessOrEqual => answer_real(values, $out, <$type>::is_nan, |x| x <= number),
+            Op::Greater => answer_real(values, $out, <$type>::is_nan, |x| x > number),
+            Op::GreaterOrEqual => answer_real(values, $out, <$type>::is_nan, |x| x >= number),
         }
     }};
 }
@@ -731,8 +835,10 @@ impl Check {
                     out,
                 },
             ),
-            Check::Real(op, number) if column.dtype == DType::Float32 => real!(f32, values, op, *number, out),
-            Check::Real(op, number) => real!(f64, values, op, *number, out),
+            Check::Real(op, number) if column.dtype == DType::Float32 => {
+                return real!(f32, values, op, *number, out);
+            }
+            Check::Real(op, number) => return real!(f64, values, op, *number, out),
             Check::Numbers(numbers) => match column.dtype {
                 DType::Bool => answer(values.bytes(), out, |x| numbers.contains(&x.into())),
                 DType::Float32 => answer(values.numbers::<f32>(), out, |x| {
@@ -748,6 +854,7 @@ impl Check {
                 all.binary_search_by(|other| other[..].cmp(text)).is_ok()
             }),
         }
+        column.mark_missing(values, out, UNKNOWN);
     }
 }
 

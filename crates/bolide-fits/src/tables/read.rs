@@ -32,14 +32,14 @@ const SEEN_GAP: usize = 16 << 10;
 /// But every piece has a cost for each column, so there are more rows in it if they are long.
 const MOST_SEEN_PART: usize = 4;
 const SMALLEST_CACHE: usize = 32 << 10;
-const LEAST_ROWS: usize = 256;
+pub(super) const LEAST_ROWS: usize = 256;
 /// It takes some microseconds to give the file a place in memory, so a few rows are not worth it.
 const LEAST_SEEN: usize = 256 << 10;
 /// A cell that is not in the cache is on its way there so many rows before it is needed. The processor sees by itself
 /// that it goes on in equal steps, but forgets it at the end of each page.
 const AHEAD_ROWS: usize = 128;
 /// The largest cells that are copied out of the rows of a list before they are made into values.
-const MOST_PICKED: usize = 4 << 10;
+pub(super) const MOST_PICKED: usize = 4 << 10;
 /// After so many bytes, somebody looks again how long the file takes to answer.
 const STRETCH: u64 = 8 << 20;
 /// If a read takes longer than this, the bytes were not in memory.
@@ -106,7 +106,11 @@ impl Choice<'_> {
     fn extent(&self) -> Option<(usize, usize)> {
         match self {
             Choice::Span(start, end) => (start < end).then(|| (*start, end - 1)),
-            Choice::List(rows) => Some((*rows.iter().min()?, *rows.iter().max()?)),
+            Choice::List(rows) => {
+                let first = *rows.first()?;
+                let both = |(least, most): (usize, usize), &row: &usize| (least.min(row), most.max(row));
+                Some(rows.iter().fold((first, first), both))
+            }
         }
     }
 
@@ -186,7 +190,8 @@ thread_local! {
 
 impl<'a> Near<'a> {
     pub fn new(reader: Reader<'a>, choice: Choice<'a>, jobs: &'a [Job]) -> Result<Near<'a>> {
-        reader.check(&choice)?;
+        let extent = choice.extent();
+        reader.check_extent(extent)?;
         let row = reader.table.row.max(1);
         let part = jobs
             .iter()
@@ -204,7 +209,7 @@ impl<'a> Near<'a> {
             is_here: false,
             was_slow: AtomicBool::new(false),
         };
-        if let (Some(file), Some((first, last))) = (reader.file, choice.extent()) {
+        if let (Some(file), Some((first, last))) = (reader.file, extent) {
             let range = near.range(first, last - first + 1);
             let span = (range.end - range.start) as usize;
             let wanted: usize = jobs.iter().map(|job| job.cell.len()).sum();
@@ -325,6 +330,34 @@ impl<'a> Near<'a> {
         with_wide_vectors(work).map_err(|(index, why)| (Some(index), Error::File(why)))
     }
 
+    /// Whether the file is in memory, so that [`Near::pick`] works.
+    pub fn is_seen(&self) -> bool {
+        self.look.is_some()
+    }
+
+    /// The most rows for one call of [`Near::pick`].
+    pub fn most_picked(&self) -> usize {
+        let largest = self.jobs.iter().map(|job| job.cell.len()).max();
+        (ROOM_SIZE / largest.unwrap_or(0).max(1)).clamp(1, MOST_ROWS)
+    }
+
+    /// Fill `out`, which has a part for each job, with the values in any rows of the file. No cell has more than
+    /// [`MOST_PICKED`] bytes. An error can say which of the jobs failed.
+    pub fn pick(&self, rows: &[usize], out: &mut [&mut [u8]]) -> Result<(), (Option<usize>, Error)> {
+        let Some(look) = &self.look else {
+            return Err((None, Error::Internal("the file is not in memory".into())));
+        };
+        let work = Pick {
+            near: self,
+            bytes: look.bytes(),
+            rows,
+            out,
+        };
+        let done = with_wide_vectors(work).map_err(|(index, why)| (Some(index), Error::File(why)));
+        look.check().map_err(|error| (None, error))?;
+        done
+    }
+
     /// Fill `out`, which has a part for each job, with the values in a piece of the rows, which has `at_once` of them. An
     /// error can say which of the jobs failed.
     pub fn gather(
@@ -343,14 +376,7 @@ impl<'a> Near<'a> {
         if let Some(look) = &self.look {
             let done = match self.choice {
                 Choice::List(list) if self.jobs.iter().all(|job| job.cell.len() <= MOST_PICKED) => {
-                    let (bytes, rows) = (look.bytes(), &list[rows.clone()]);
-                    let work = Pick {
-                        near: self,
-                        bytes,
-                        rows,
-                        out,
-                    };
-                    with_wide_vectors(work).map_err(|(index, why)| (Some(index), Error::File(why)))
+                    return self.pick(&list[rows.clone()], out);
                 }
                 _ => runs.try_for_each(|run| {
                     let Range { start, end } = self.range(run.first, run.count);
@@ -576,7 +602,11 @@ impl Reader<'_> {
 
     /// Whether the table has all of these rows.
     pub fn check(&self, choice: &Choice<'_>) -> Result<()> {
-        match choice.extent() {
+        self.check_extent(choice.extent())
+    }
+
+    fn check_extent(&self, extent: Option<(usize, usize)>) -> Result<()> {
+        match extent {
             Some((_, last)) if last >= self.table.rows => Err(Error::Argument(format!(
                 "there is no row {last} in a table with {} rows",
                 self.table.rows
