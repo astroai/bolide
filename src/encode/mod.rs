@@ -20,12 +20,11 @@ pub mod quantize;
 pub mod rice;
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use bzip2::bufread::BzEncoder;
+use bolide_pack::Bzip2;
 
 use crate::blocks::Gzip;
 use crate::disk::in_parallel;
@@ -361,6 +360,7 @@ struct Encoder<'a> {
     bytes: Vec<u8>,
     packed: Vec<u8>,
     gzip: Option<Gzip>,
+    bzip2: Option<Bzip2>,
 }
 
 impl<'a> Encoder<'a> {
@@ -372,6 +372,7 @@ impl<'a> Encoder<'a> {
             bytes: Vec::new(),
             packed: Vec::new(),
             gzip: None,
+            bzip2: None,
         }
     }
 
@@ -444,21 +445,14 @@ impl<'a> Encoder<'a> {
             Codec::Gzip { shuffled } => Ok(self.gzip(pixels, shuffled)),
             Codec::Bzip2 => {
                 T::write(pixels, false, &mut self.bytes);
-                // CFITSIO always asks for blocks of 900 kB. The setup for smaller ones is much faster, and when all
-                // bytes fit into one, which can be 5/4 as long, only the digit of the size in the header differs.
-                let blocks = (self.bytes.len() + self.bytes.len() / 4 + 20) / 100_000 + 1;
-                let size = bzip2::Compression::new(blocks.min(9) as u32);
                 let mut packed = Vec::new();
-                BzEncoder::new(&self.bytes[..], size)
-                    .read_to_end(&mut packed)
-                    .map_err(|error| argument(format!("bzip2: {error}")))?;
-                packed[3] = b'9';
+                self.bzip2.get_or_insert_default().pack(&self.bytes, &mut packed);
                 Ok(packed)
             }
             Codec::Plio => {
                 let pixels = turned(pixels, T::into);
-                // Negative numbers are the largest ones without a sign.
-                if pixels.iter().fold(0, |most, &pixel| pixel.cast_unsigned().max(most)) > PLIO_MOST {
+                // Negative numbers have the highest bit, and so do all bits together if any number has it.
+                if pixels.iter().fold(0, |bits, &pixel| bits | pixel.cast_unsigned()) > PLIO_MOST {
                     return Err(argument(format!("PLIO_1 only holds integers from 0 to {PLIO_MOST}")));
                 }
                 Ok(plio::encode(&pixels))

@@ -1,6 +1,8 @@
 //! What comes out is what went in, for another library.
 
-use bolide_deflate::Deflate;
+use std::io::Read;
+
+use bolide_pack::{Bzip2, Deflate};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 /// Unpack it with somebody else's code, and return how long it was.
@@ -75,6 +77,32 @@ fn everything_comes_back() {
             check(&mut packer, &bytes, what);
         }
     }
+}
+
+#[test]
+fn everything_comes_back_from_bzip2() {
+    let mut packer = Bzip2::default();
+    let (mut all, mut all_others) = (0, 0);
+    for n in (0..12).chain([49, 50, 51, 255, 256, 260, 1000, 2048, 4096, 70_000]) {
+        for (what, bytes) in kinds(n) {
+            let mut packed = vec![1, 2, 3];
+            packer.pack(&bytes, &mut packed);
+            let mut out = Vec::new();
+            bzip2::read::BzDecoder::new(&packed[3..]).read_to_end(&mut out).unwrap();
+            assert!(out == bytes, "{what}: {} bytes", bytes.len());
+            let (size, mut other) = (packed.len() - 3, Vec::new());
+            bzip2::read::BzEncoder::new(&bytes[..], bzip2::Compression::best())
+                .read_to_end(&mut other)
+                .unwrap();
+            assert!(
+                size <= other.len() + other.len() / 50 + 10,
+                "{what}: {size} and {} of {n}",
+                other.len()
+            );
+            (all, all_others) = (all + size, all_others + other.len());
+        }
+    }
+    assert!(all < all_others + all_others / 200, "{all} and {all_others} bytes");
 }
 
 #[test]

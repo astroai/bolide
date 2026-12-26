@@ -1,6 +1,6 @@
 //! Finds bytes that were there before.
 
-use crate::Counts;
+use super::Counts;
 
 const LONGEST: usize = 258;
 const FARTHEST: usize = 1 << 15;

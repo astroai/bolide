@@ -1,14 +1,14 @@
-//! Packs bytes with DEFLATE (RFC 1951), which gzip, zlib and with them FITS and HDF5 hold.
+//! DEFLATE (RFC 1951), which gzip, zlib and with them FITS and HDF5 hold.
 //!
 //! It is made for numbers from measurements, in blocks of some KB up to many MB. These are mostly noise in their lower
 //! bytes, and zlib spends most of its time on repeats that save nothing there. This looks at how often each byte value
 //! is there first. That tells how many bits a byte takes without any repeat, and where the bytes change so much that a
 //! new code pays. Then a repeat is only used if it takes fewer bits than its bytes do. The result is smaller than that
 //! of level 1 of zlib for most data, and there is no level to choose.
-mod huffman;
+mod header;
 mod parse;
 
-use huffman::{Code, DISTANCES, Header, LITERALS};
+use header::{Code, DISTANCES, Header, LITERALS};
 use parse::{Parser, Repeat};
 
 /// Bytes of which a block of the stream has at least so many, unless it is the last one.

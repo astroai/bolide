@@ -1,6 +1,7 @@
-//! Codes in which a symbol takes fewer bits the more often it is there.
+//! The codes of a block, and how it has them.
 
-use crate::Writer;
+use super::Writer;
+use crate::huffman::{MOST, find_lengths};
 
 /// Symbols for bytes, for the end of a block, and for the lengths of repeats.
 pub const LITERALS: usize = 286;
@@ -10,8 +11,6 @@ pub const DISTANCES: usize = 30;
 const LENGTHS: usize = 19;
 /// The order in which a block has the lengths of the codes of those.
 const ORDER: [usize; LENGTHS] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
-/// The fixed code of DEFLATE has two more symbols, which nobody may use.
-const MOST: usize = 288;
 
 /// The bits of each symbol, the first one lowest, and above bit 16 how many these are.
 pub struct Code([u32; MOST]);
@@ -25,6 +24,7 @@ impl Code {
     }
 
     pub fn fixed_literals() -> &'static Code {
+        // It has two more symbols, which nobody may use.
         static CODE: std::sync::LazyLock<Code> = std::sync::LazyLock::new(|| {
             let length = |symbol| match symbol {
                 0..144 => 8,
@@ -82,66 +82,6 @@ impl Code {
     pub fn bits(&self, counts: &[u32]) -> u64 {
         let bits = |(code, count): (&u32, &u32)| u64::from(code >> 16) * u64::from(*count);
         self.0.iter().zip(counts).map(bits).sum()
-    }
-}
-
-/// Find the lengths of the codes for symbols that are there so often.
-fn find_lengths(counts: &[u32], most: usize, lengths: &mut [u8; MOST]) {
-    let (mut used, mut n) = ([(0, 0); MOST], 0);
-    for (symbol, &count) in counts.iter().enumerate() {
-        used[n] = (count, symbol as u16);
-        n += usize::from(count > 0);
-    }
-    if n < 2 {
-        // Some programs do not accept a code of less than two symbols.
-        let one = if n == 1 { usize::from(used[0].1) } else { 1 };
-        (lengths[one], lengths[usize::from(one == 0)]) = (1, 1);
-        return;
-    }
-    let used = &mut used[..n];
-    used.sort_unstable();
-
-    // Join the two rarest ones again and again. What was joined comes in the order of its counts as well, so the
-    // rarest ones are always the next symbol or the next node. A node only has to know the one above it.
-    let (mut weights, mut above) = ([u32::MAX; MOST], [0u16; MOST]);
-    let (mut symbol, mut node) = (0, 0);
-    for new in 0..n - 1 {
-        let mut weight = 0;
-        for _ in 0..2 {
-            let count = used.get(symbol).map_or(u32::MAX, |one| one.0);
-            if count <= weights[node] {
-                weight += count;
-                symbol += 1;
-            } else {
-                weight += weights[node];
-                above[node] = new as u16;
-                node += 1;
-            }
-        }
-        weights[new] = weight;
-    }
-
-    // Take each node, from the root down, off the leaves of its depth, and put two leaves one step deeper. When that
-    // is too deep, a leaf from further up goes down instead.
-    let (mut depths, mut leaves) = ([0u8; MOST], [0usize; 17]);
-    leaves[1] = 2;
-    for node in (0..n - 2).rev() {
-        let mut depth = depths[usize::from(above[node])] + 1;
-        depths[node] = depth;
-        if usize::from(depth) >= most {
-            depth = most as u8 - 1;
-            while leaves[usize::from(depth)] == 0 {
-                depth -= 1;
-            }
-        }
-        leaves[usize::from(depth)] -= 1;
-        leaves[usize::from(depth) + 1] += 2;
-    }
-    let mut used = used.iter();
-    for depth in (1..=most).rev() {
-        for &(_, symbol) in used.by_ref().take(leaves[depth]) {
-            lengths[usize::from(symbol)] = depth as u8;
-        }
     }
 }
 
@@ -241,68 +181,6 @@ impl Header {
             out.put(bits, count);
             out.put(u64::from(more), extra(symbol));
             out.flush();
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// All codes of a complete code together use up all sequences of bits.
-    fn is_complete(lengths: &[u8]) -> bool {
-        lengths
-            .iter()
-            .filter(|&&length| length > 0)
-            .map(|&length| 1u32 << (15 - length))
-            .sum::<u32>()
-            == 1 << 15
-    }
-
-    #[test]
-    fn codes_are_complete_and_no_longer_than_allowed() {
-        let mut fibonacci = [0u32; 30];
-        (fibonacci[0], fibonacci[1]) = (1, 1);
-        (2..30).for_each(|i| fibonacci[i] = fibonacci[i - 1] + fibonacci[i - 2]);
-        for most in [5, 7, 15] {
-            let mut lengths = [0; MOST];
-            find_lengths(&fibonacci, most, &mut lengths);
-            assert!(is_complete(&lengths) && lengths.iter().all(|&length| usize::from(length) <= most));
-            assert!(
-                lengths[..30].is_sorted_by(|a, b| a >= b),
-                "what is there more often is shorter"
-            );
-        }
-        for counts in [&[0u32, 0, 0][..], &[5, 0, 0], &[0, 5, 0], &[1, 1, 0]] {
-            let mut lengths = [0; MOST];
-            find_lengths(counts, 15, &mut lengths);
-            assert!(is_complete(&lengths), "{counts:?}");
-        }
-    }
-
-    #[test]
-    fn a_code_takes_as_few_bits_as_any() {
-        // From the definition: join the two rarest, and count how often each count is taken into a sum.
-        let best = |counts: &[u32]| {
-            let mut all: Vec<u32> = counts.iter().copied().filter(|&count| count > 0).collect();
-            let mut bits = 0;
-            while all.len() > 1 {
-                all.sort_unstable_by(|a, b| b.cmp(a));
-                let sum = all.pop().unwrap() + all.pop().unwrap();
-                bits += u64::from(sum);
-                all.push(sum);
-            }
-            bits
-        };
-        let mut state = 1u32;
-        for n in 2..60 {
-            let counts: [u32; 60] = std::array::from_fn(|i| {
-                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                if i < n { state >> 16 & 63 } else { 0 }
-            });
-            if counts.iter().filter(|&&count| count > 0).count() > 1 {
-                assert_eq!(Code::new(&counts, 15).bits(&counts), best(&counts));
-            }
         }
     }
 }

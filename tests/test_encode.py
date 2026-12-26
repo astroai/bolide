@@ -1,4 +1,5 @@
-"""The encoders against CFITSIO: every byte of every codec, and every number in the row of a tile.
+"""The encoders against CFITSIO: every byte of every codec, or what comes out of GZIP and BZIP2, and every number in the
+row of a tile.
 
 This needs the source of CFITSIO, see compat/tests/reference.py.
 """
@@ -366,6 +367,8 @@ def test_images(ours, cfitsio, codec, dtype, tmp_path):
             assert is_gzip == row[3], (*case, number)
             if codec.startswith("GZIP") or is_gzip:
                 assert gzip.decompress(data) == gzip.decompress(row[4]), (*case, number)
+            elif codec == "BZIP2_1":
+                assert bz2.decompress(data) == bz2.decompress(row[4]), (*case, number)
             elif codec == "HCOMPRESS_1" and row[4][10:14] == b"\x7f\xff\xff\xff":
                 # CFITSIO on ARM, with a scale that no int can hold. This library does what x86 does, and loses nothing.
                 assert data[10:14] == b"\x80\x00\x00\x00", (*case, number)
@@ -380,10 +383,11 @@ def test_images(ours, cfitsio, codec, dtype, tmp_path):
 
 
 def test_bzip2_blocks(ours):
-    """The size of the blocks depends on the size of the tile, and nobody can see it."""
+    """A tile may take several blocks, and the sizes are those of the library that others use."""
     rng = np.random.default_rng(1)
     for n in [79983, 79984, 79985, 100000, 159984, 720000, 1100000]:
         noise = rng.integers(0, 256, n, "u1")
         for pixels in noise, np.repeat(noise, 4)[:n]:
             [row] = our_tiles(ours, pixels, "BZIP2_1", [n])[1]
-            assert row[-1] == bz2.compress(pixels.tobytes(), 9), n
+            assert bz2.decompress(row[-1]) == pixels.tobytes(), n
+            assert len(row[-1]) < 1.02 * len(bz2.compress(pixels.tobytes(), 9)) + 10, n

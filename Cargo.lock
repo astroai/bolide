@@ -6,7 +6,7 @@ version = 4
 name = "bolide"
 version = "0.1.0"
 dependencies = [
- "bolide-deflate",
+ "bolide-pack",
  "bzip2",
  "cc",
  "flate2",
@@ -31,13 +31,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bolide-deflate"
-version = "0.1.0"
-dependencies = [
- "flate2",
-]
-
-[[package]]
 name = "bolide-fits"
 version = "0.1.0"
 dependencies = [
@@ -45,6 +38,14 @@ dependencies = [
  "bolide-base",
  "bolide-compat",
  "pyo3",
+]
+
+[[package]]
+name = "bolide-pack"
+version = "0.1.0"
+dependencies = [
+ "bzip2",
+ "flate2",
 ]
 
 [[package]]

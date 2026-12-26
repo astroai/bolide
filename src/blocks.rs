@@ -1,7 +1,7 @@
 //! Blocks of bytes, as compressed tables hold them: a column of some rows, or one array of variable length. Other than
 //! the tiles of images, they are always wanted as a whole, and as the big-endian bytes that a file has.
 
-use bolide_deflate::Deflate;
+use bolide_pack::Deflate;
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 
 use crate::encode;
