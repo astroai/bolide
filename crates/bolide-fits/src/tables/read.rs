@@ -5,10 +5,10 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bolide::kernels::{Work, with_wide_vectors};
 use bolide_base::file::Look;
 use bolide_base::rows::Rows;
 use bolide_base::{Array, DType, Error, File, Result, Source, pool};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::cells::{Cells, How};
 use super::layout::{Column, Element, Form, Table};

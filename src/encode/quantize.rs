@@ -1,9 +1,10 @@
 //! From floats to integers, as CFITSIO quantizes them: `value = integer * scale + zero`, where the scale is a part of
 //! the noise.
 
+use bolide_pack::wide::{Work, with_wide_vectors};
+
 use super::{Quantize, noise};
 use crate::dither;
-use crate::kernels::{Work, with_wide_vectors};
 
 /// The integer that stands for a missing pixel, which is NaN.
 pub const MISSING: i32 = -2147483647;

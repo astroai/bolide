@@ -1,10 +1,7 @@
-//! A decoder for the tiles of BZIP2_1. The library of bzip2 sets 464 KB to zero or more for every stream, which takes
-//! longer than to decode a small tile.
-//!
-//! It knows what today's encoders write, and gives up on the rest, which can also be right. What it returns has passed
-//! the checksums of the stream.
+//! A decoder that knows what today's encoders write, and gives up on the rest, which can also be right. What it returns
+//! has passed the checksums of the stream.
 
-use flate2::Crc;
+use super::checksum;
 
 /// The bytes in a block, for each step from "BZh1" to "BZh9".
 const STEP: usize = 100_000;
@@ -18,7 +15,7 @@ const MOST_SYMBOLS: usize = 256 + 2;
 
 /// Put the content of a stream behind `out`. None means that there is something unusual, or more than `most` bytes.
 /// `block` is memory that the next call can use again.
-pub fn decode(stream: &[u8], most: usize, block: &mut Vec<u32>, out: &mut Vec<u8>) -> Option<()> {
+pub fn usual(stream: &[u8], most: usize, block: &mut Vec<u32>, out: &mut Vec<u8>) -> Option<()> {
     let (&[b'B', b'Z', b'h', level @ b'1'..=b'9'], rest) = stream.split_first_chunk()? else {
         return None;
     };
@@ -265,20 +262,6 @@ fn write_block(block: &[u32], first: usize, most: usize, out: &mut Vec<u8>) -> O
     (n < 4 && out.len() <= most).then_some(())
 }
 
-/// The checksum of bzip2 is that of gzip with all bits in the other direction.
-fn checksum(bytes: &[u8]) -> u32 {
-    let mut sum = Crc::new();
-    for bytes in bytes.chunks(1024) {
-        let mut turned = [0; 1024];
-        turned
-            .iter_mut()
-            .zip(bytes)
-            .for_each(|(to, byte)| *to = byte.reverse_bits());
-        sum.update(&turned[..bytes.len()]);
-    }
-    sum.sum().reverse_bits()
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Read;
@@ -286,7 +269,7 @@ mod tests {
     use bzip2::Compression;
     use bzip2::bufread::{BzDecoder, BzEncoder};
 
-    use super::decode;
+    use super::usual;
 
     /// Bytes from a simple generator, where `kind` says how many different ones there are and how long they repeat.
     fn bytes(n: usize, kind: usize) -> Vec<u8> {
@@ -305,7 +288,7 @@ mod tests {
 
     fn check(stream: &[u8], most: usize) -> Option<Vec<u8>> {
         let (mut ours, mut theirs) = (Vec::new(), Vec::new());
-        decode(stream, most, &mut Vec::new(), &mut ours)?;
+        usual(stream, most, &mut Vec::new(), &mut ours)?;
         BzDecoder::new(stream).read_to_end(&mut theirs).unwrap();
         assert!(ours == theirs);
         Some(ours)
@@ -333,7 +316,7 @@ mod tests {
             .read_to_end(&mut stream)
             .unwrap();
         assert!(stream.len() < 2000);
-        assert!(decode(&stream, 1000, &mut Vec::new(), &mut out).is_none());
+        assert!(usual(&stream, 1000, &mut Vec::new(), &mut out).is_none());
         assert!(out.capacity() < 2_000_000, "{} bytes", out.capacity());
     }
 

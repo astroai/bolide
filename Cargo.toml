@@ -22,6 +22,9 @@ crate-type = ["cdylib"]
 [dependencies]
 bolide-map = { path = "crates/bolide-map" }
 bolide-pack = { path = "crates/bolide-pack" }
+
+# The tests unpack with the code of others.
+[dev-dependencies]
 bzip2 = "0.6.1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 

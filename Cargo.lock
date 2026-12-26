@@ -27,8 +27,8 @@ name = "bolide-compat"
 version = "0.1.0"
 dependencies = [
  "bolide",
+ "bolide-pack",
  "bzip2",
- "flate2",
 ]
 
 [[package]]
@@ -38,6 +38,7 @@ dependencies = [
  "bolide",
  "bolide-base",
  "bolide-compat",
+ "bolide-pack",
  "pyo3",
 ]
 
@@ -53,6 +54,7 @@ name = "bolide-pack"
 version = "0.1.0"
 dependencies = [
  "bzip2",
+ "crc32fast",
  "flate2",
 ]
 

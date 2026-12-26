@@ -7,8 +7,9 @@
 use std::marker::PhantomData;
 use std::ops::{BitAnd, Neg, Shl, Shr};
 
+use bolide_pack::wide::{Work, with_wide_vectors};
+
 use super::bits::Writer;
-use crate::kernels::{Work, with_wide_vectors};
 
 /// Planes in a group.
 const PLANES: u32 = 16;

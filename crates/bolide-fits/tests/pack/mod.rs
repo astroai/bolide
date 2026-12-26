@@ -1,10 +1,11 @@
 //! Compress a table by the words of the FITS standard, and not with the code that is tested.
 
-use bolide::blocks::{self, Gzip};
+use bolide::blocks;
 use bolide::encode::rice::Writer;
 use bolide_base::DType;
 use bolide_fits::Fits;
 use bolide_fits::tables::layout::{Column, Element};
+use bolide_pack::deflate::{Packer, Wrapper};
 
 use super::common::hdu;
 
@@ -120,8 +121,8 @@ fn compress(bytes: &[u8], size: usize, codec: &str) -> Vec<u8> {
             .flat_map(|byte| bytes.iter().skip(byte).step_by(size).copied())
             .collect();
     }
-    let mut out = vec![0; Gzip::most(bytes.len())];
-    let length = Gzip::default().pack(&bytes, &mut out);
+    let mut out = vec![0; Packer::most(bytes.len())];
+    let length = Packer::default().pack(&bytes, Wrapper::Gzip, &mut out).unwrap();
     out.truncate(length);
     out
 }

@@ -6,11 +6,12 @@
 
 use std::ops::Range;
 
-use bolide::blocks::{self, Gzip};
+use bolide::blocks;
 use bolide::encode::rice::Writer;
-use bolide::kernels::{Work, with_wide_vectors};
 use bolide_base::lock::Lock;
 use bolide_base::{Array, DType, Error, Result, pool};
+use bolide_pack::deflate::{self, Wrapper};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::super::cells::copy_cells;
 use super::super::layout::{Column, Element};
@@ -51,7 +52,7 @@ struct Room {
 
 #[derive(Default)]
 struct Packer {
-    gzip: Gzip,
+    deflate: deflate::Packer,
     rice: Writer,
     shuffled: Vec<u8>,
     packed: Vec<u8>,
@@ -274,12 +275,12 @@ impl Packer {
             }
             _ => bytes,
         };
-        let most = Gzip::most(bytes.len());
+        let most = deflate::Packer::most(bytes.len());
         if self.packed.len() < most {
             self.packed.resize(most, 0);
         }
-        let size = self.gzip.pack(bytes, &mut self.packed);
-        &self.packed[..size]
+        let size = self.deflate.pack(bytes, Wrapper::Gzip, &mut self.packed);
+        &self.packed[..size.expect("there is room for all")]
     }
 }
 

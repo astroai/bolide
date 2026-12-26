@@ -2,8 +2,10 @@
 //!
 //! The loops are simple on purpose: the compiler turns them into vector instructions.
 
+use bolide_pack::wide::{Work, with_wide_vectors};
+
 use crate::fits::Header;
-use crate::kernels::{Kernels, Scaling, Work, ZERO_CODE, prefetch, with_wide_vectors};
+use crate::kernels::{Kernels, Scaling, ZERO_CODE, prefetch};
 use crate::layout::Layout;
 use crate::plain::{LONG_ROW, ROWS_AHEAD};
 use crate::{Result, dither, file_error};

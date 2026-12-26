@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use bolide::kernels::{Work, with_wide_vectors};
 use bolide_base::{Error, Result, pool};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use crate::{Fits, Kind};
 

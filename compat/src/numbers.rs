@@ -19,7 +19,7 @@
 //! assert!(overflow);
 //! ```
 
-use bolide::kernels::{Work, with_wide_vectors};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use crate::cards::printf;
 use crate::errors::{Done, Fail, fail, push};

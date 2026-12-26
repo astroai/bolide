@@ -6,8 +6,8 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use bolide::kernels::{Work, with_wide_vectors};
 use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::arrow::Encoding;
 use super::layout::{Column, Element, Missing, Table, range};

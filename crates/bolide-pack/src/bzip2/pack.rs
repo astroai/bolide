@@ -1,10 +1,9 @@
-//! BZIP2: sort all rotations of a block, so that bytes come together that have the same bytes behind them, and then
-//! write how long ago each one was there last, with up to six codes in turn.
+//! Sort all rotations of a block, so that bytes come together that have the same bytes behind them, and then write how
+//! long ago each one was there last, with up to six codes in turn.
 
-mod rotations;
-
+use super::checksum;
+use super::rotations::Rotations;
 use crate::huffman::{MOST, find_lengths};
-use rotations::Rotations;
 
 /// The bytes of a block, after runs were shortened. The last run may be up to 5 bytes, and one more is for the decoder.
 const BLOCK: usize = 900_000 - 19;
@@ -20,14 +19,14 @@ const RUNS: [u16; 2] = [0, 1];
 
 /// Packs one piece of data after the other, in the same memory.
 #[derive(Default)]
-pub struct Bzip2 {
+pub struct Packer {
     block: Vec<u8>,
     rotations: Rotations,
     symbols: Vec<u16>,
     chosen: Vec<u8>,
 }
 
-impl Bzip2 {
+impl Packer {
     /// Write a whole stream to the end of `out`.
     pub fn pack(&mut self, mut bytes: &[u8], out: &mut Vec<u8>) {
         out.extend(b"BZh9");
@@ -110,40 +109,6 @@ fn run(bytes: &[u8]) -> usize {
     let sixteens = bytes.as_chunks::<16>().0.iter();
     let run = 16 * sixteens.take_while(|sixteen| **sixteen == [bytes[0]; 16]).count();
     run + bytes[run..].iter().take_while(|&&other| other == bytes[0]).count()
-}
-
-/// The CRC of a block, whose highest bit is the first one, unlike that of gzip.
-fn checksum(bytes: &[u8]) -> u32 {
-    /// What each byte does when so many bytes follow it.
-    static TABLES: [[u32; 256]; 8] = {
-        let mut tables = [[0; 256]; 8];
-        let mut byte = 0;
-        while byte < 256 {
-            let (mut sum, mut bit) = ((byte as u32) << 24, 0);
-            while bit < 8 {
-                sum = sum << 1 ^ if sum >> 31 == 1 { 0x04c1_1db7 } else { 0 };
-                bit += 1;
-            }
-            tables[0][byte] = sum;
-            byte += 1;
-        }
-        let mut place = 256;
-        while place < 8 * 256 {
-            let before = tables[place / 256 - 1][place % 256];
-            tables[place / 256][place % 256] = before << 8 ^ tables[0][(before >> 24) as usize];
-            place += 1;
-        }
-        tables
-    };
-    let (eights, rest) = bytes.as_chunks::<8>();
-    let mut sum = !0u32;
-    for &eight in eights {
-        let eight = (u64::from_be_bytes(eight) ^ u64::from(sum) << 32).to_be_bytes();
-        sum = (0..8).fold(0, |sum, i| sum ^ TABLES[7 - i][usize::from(eight[i])]);
-    }
-    !rest.iter().fold(sum, |sum, &byte| {
-        sum << 8 ^ TABLES[0][usize::from((sum >> 24) as u8 ^ byte)]
-    })
 }
 
 /// Write the last byte of each rotation as the number of other bytes that were there since it was last, and return how
@@ -318,14 +283,5 @@ impl Writer<'_> {
     fn finish(self) {
         let rest = (self.word << (32 - self.count)) as u32;
         self.out.extend(&rest.to_be_bytes()[..self.count.div_ceil(8) as usize]);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_checksum_is_that_of_others() {
-        assert_eq!(super::checksum(b"123456789"), 0xfc89_1918);
-        assert_eq!(super::checksum(b""), 0);
     }
 }

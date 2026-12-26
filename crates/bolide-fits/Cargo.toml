@@ -14,6 +14,7 @@ python = ["dep:pyo3", "bolide-base/python"]
 bolide = { path = "../.." }
 bolide-base = { path = "../bolide-base" }
 bolide-compat = { path = "../../compat" }
+bolide-pack = { path = "../bolide-pack" }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
 
 [lints.rust]

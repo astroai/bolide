@@ -3,12 +3,13 @@ name = "bolide-pack"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Packs bytes with DEFLATE and BZIP2, fast for numbers and for short blocks"
+description = "DEFLATE and BZIP2, fast for numbers and for short blocks"
 license = "MIT"
 
-[dev-dependencies]
+[dependencies]
 bzip2 = "0.6.1"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+crc32fast = "1.5"
 
-[lints.rust]
-unsafe_code = "forbid"
+# What our DEFLATE is compared with.
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }

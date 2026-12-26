@@ -22,7 +22,7 @@
 use std::num::Wrapping;
 use std::ops::{Add, BitAnd, BitOrAssign, BitXor, Mul, Neg, Range, Shl, Shr, Sub};
 
-use crate::kernels::{Work, with_wide_vectors};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 /// The stream starts with the magic number, rows, columns, scale, the sum of all pixels and the number of bit planes.
 const HEADER: usize = 2 + 4 + 4 + 4 + 8 + 3;

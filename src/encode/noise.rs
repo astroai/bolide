@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use crate::kernels::{Work, with_wide_vectors};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 /// Pixels that a row needs for one difference of each kind.
 const SPAN: usize = 9;

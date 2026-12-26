@@ -5,12 +5,10 @@
 //! what comes out, and never because of a size that somebody wrote into the file.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read};
 
+use bolide_pack::deflate::{self, Packer, Trouble, Wrapper};
 use bzip2::bufread::BzDecoder;
-use flate2::Compression;
-use flate2::bufread::GzDecoder;
-use flate2::write::GzEncoder;
 
 const GZIP: &[u8] = &[0x1f, 0x8b];
 const BZIP2: &[u8] = b"BZ";
@@ -28,8 +26,12 @@ pub fn unpack(packed: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     match packed.get(..2) {
         Some(GZIP) => unpack_members(packed, GZIP, &mut out, |packed, out| {
-            let mut member = GzDecoder::new(packed);
-            member.read_to_end(out).map(|_| member.into_inner())
+            match deflate::unpack_more(packed, Wrapper::Gzip, usize::MAX, out) {
+                Ok(read) => Ok(&packed[read..]),
+                Err(Trouble::Cut) => Err(ErrorKind::UnexpectedEof.into()),
+                Err(Trouble::Invalid) => Err(ErrorKind::InvalidData.into()),
+                Err(Trouble::TooLong) => Err(ErrorKind::OutOfMemory.into()),
+            }
         }),
         Some(BZIP2) => unpack_members(packed, BZIP2, &mut out, |packed, out| {
             let mut member = BzDecoder::new(packed);
@@ -125,8 +127,5 @@ fn unpack_codes(packed: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
 
 /// Pack everything into a new file, as fast as it goes.
 pub fn pack(bytes: &[u8], file: &File) -> io::Result<()> {
-    let mut packer = GzEncoder::new(file, Compression::fast());
-    packer.write_all(bytes)?;
-    packer.finish()?;
-    Ok(())
+    Packer::default().pack_into(bytes, Wrapper::Gzip, file)
 }

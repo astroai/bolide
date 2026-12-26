@@ -3,9 +3,10 @@
 //! The numbers of a block turn into codes, short ones are joined to groups of 2 and then 4, and only the groups are
 //! written one by one. Everything before the writing is plain loops over arrays, which run on vectors.
 
+use bolide_pack::wide::{Work, with_wide_vectors};
+
 use super::bits::MOST_BITS;
 pub use super::bits::Writer;
-use crate::kernels::{Work, with_wide_vectors};
 use crate::rice::zigzag;
 
 /// Pixels per block.

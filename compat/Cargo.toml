@@ -11,5 +11,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bolide = { path = ".." }
+bolide-pack = { path = "../crates/bolide-pack" }
 bzip2 = "0.6"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }

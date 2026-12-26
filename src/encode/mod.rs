@@ -2,7 +2,7 @@
 //!
 //! [`image`] cuts an image into tiles and compresses them on several threads, and [`tile`] does one of them.
 //! [`quantize`] makes integers of floats, with the help of [`noise`]. The codecs [`rice`], [`plio`] and [`hcompress`]
-//! turn integers into bytes. DEFLATE and bzip2 come from other crates.
+//! turn integers into bytes. DEFLATE and bzip2 are in the crate `bolide-pack`.
 //!
 //! All bytes and scales are the same as those of CFITSIO 4.7.0, with these exceptions:
 //!
@@ -24,11 +24,11 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use bolide_pack::Bzip2;
+use bolide_pack::bzip2;
+use bolide_pack::deflate::{self, Wrapper};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
-use crate::blocks::Gzip;
 use crate::disk::in_parallel;
-use crate::kernels::{Work, with_wide_vectors};
 pub use crate::layout::Dither;
 use crate::{Error, Result};
 
@@ -359,8 +359,8 @@ struct Encoder<'a> {
     integers: Vec<i32>,
     bytes: Vec<u8>,
     packed: Vec<u8>,
-    gzip: Option<Gzip>,
-    bzip2: Option<Bzip2>,
+    deflate: deflate::Packer,
+    bzip2: bzip2::Packer,
 }
 
 impl<'a> Encoder<'a> {
@@ -371,8 +371,8 @@ impl<'a> Encoder<'a> {
             integers: Vec::new(),
             bytes: Vec::new(),
             packed: Vec::new(),
-            gzip: None,
-            bzip2: None,
+            deflate: deflate::Packer::default(),
+            bzip2: bzip2::Packer::default(),
         }
     }
 
@@ -446,7 +446,7 @@ impl<'a> Encoder<'a> {
             Codec::Bzip2 => {
                 T::write(pixels, false, &mut self.bytes);
                 let mut packed = Vec::new();
-                self.bzip2.get_or_insert_default().pack(&self.bytes, &mut packed);
+                self.bzip2.pack(&self.bytes, &mut packed);
                 Ok(packed)
             }
             Codec::Plio => {
@@ -479,10 +479,9 @@ impl<'a> Encoder<'a> {
 
     fn gzip<T: Bytes>(&mut self, numbers: &[T], shuffled: bool) -> Vec<u8> {
         T::write(numbers, shuffled, &mut self.bytes);
-        let gzip = self.gzip.get_or_insert_default();
-        self.packed.resize(Gzip::most(self.bytes.len()), 0);
-        let size = gzip.pack(&self.bytes, &mut self.packed);
-        self.packed[..size].to_vec()
+        self.packed.resize(deflate::Packer::most(self.bytes.len()), 0);
+        let size = self.deflate.pack(&self.bytes, Wrapper::Gzip, &mut self.packed);
+        self.packed[..size.expect("there is room for all")].to_vec()
     }
 }
 

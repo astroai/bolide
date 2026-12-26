@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use bolide::kernels::{Work, with_wide_vectors};
 use bolide_base::numbers::Numbers;
 use bolide_base::{DType, Error, Result};
 use bolide_compat::file::File;
@@ -13,6 +12,7 @@ use bolide_compat::formats::{
 use bolide_compat::numbers::{self, Meaning};
 use bolide_compat::structure::{ASCII_TBL, Column};
 use bolide_compat::{errors, status};
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::cards::check_text;
 

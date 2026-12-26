@@ -15,11 +15,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bolide::blocks;
-use bolide::kernels::{Work, with_wide_vectors};
 use bolide_base::lock::Lock;
 use bolide_base::{Array, DType, Error, Result, pool};
 use bolide_compat::cards::{self, Card};
 use bolide_compat::header::name;
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::cells::{Cells, How};
 use super::layout::{Column, Element, Form, Table};

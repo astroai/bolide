@@ -13,7 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::{ptr, slice};
 
-use crate::blocks::{self, Gzip};
+use bolide_pack::deflate::{Packer, Wrapper};
+
+use crate::blocks;
 use crate::disk::{Disk, Keep, Reading};
 use crate::encode::rice::Writer;
 use crate::image::{Cost, Image, Options};
@@ -489,15 +491,13 @@ pub unsafe extern "C" fn bl_gunzip(packed: *const u8, n: i64, out: *mut u8, n_ou
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_gzip(bytes: *const u8, n: i64, packed: *mut u8, n_room: i64, n_packed: &mut i64) -> i32 {
     thread_local! {
-        static GZIP: RefCell<Gzip> = RefCell::default();
+        static PACKER: RefCell<Packer> = RefCell::default();
     }
     run(|| {
         // SAFETY: the caller says so.
         let (bytes, packed) = unsafe { (block(bytes, n)?, room(packed, n_room)?) };
-        if packed.len() < Gzip::most(bytes.len()) {
-            return Err(too_small());
-        }
-        *n_packed = GZIP.with_borrow_mut(|gzip| gzip.pack(bytes, packed)) as i64;
+        let size = PACKER.with_borrow_mut(|packer| packer.pack(bytes, Wrapper::Gzip, packed));
+        *n_packed = size.ok_or_else(too_small)? as i64;
         Ok(())
     })
 }

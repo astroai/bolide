@@ -2,26 +2,7 @@
 
 use std::io::Read;
 
-use bolide_pack::{Bzip2, Deflate};
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
-
-/// Unpack it with somebody else's code, and return how long it was.
-fn check(packer: &mut Deflate, bytes: &[u8], what: &str) -> usize {
-    let mut packed = vec![0xaa; Deflate::most(bytes.len())];
-    let size = packer.pack(bytes, &mut packed);
-    // One byte more, so that too much shows as well.
-    let mut out = vec![0; bytes.len() + 1];
-    let mut inflate = Decompress::new(false);
-    let status = inflate.decompress(&packed[..size], &mut out, FlushDecompress::Finish);
-    assert_eq!(status.ok(), Some(Status::StreamEnd), "{what}: {} bytes", bytes.len());
-    assert_eq!(
-        (inflate.total_in(), inflate.total_out()),
-        (size as u64, bytes.len() as u64),
-        "{what}"
-    );
-    assert!(out[..bytes.len()] == *bytes, "{what}: {} bytes", bytes.len());
-    size
-}
+use bolide_pack::bzip2::{Packer, Unpacker};
 
 /// Numbers that look random.
 struct Random(u64);
@@ -68,20 +49,8 @@ fn kinds(n: usize) -> Vec<(&'static str, Vec<u8>)> {
 }
 
 #[test]
-fn everything_comes_back() {
-    let mut packer = Deflate::default();
-    for n in (0..40).chain([
-        100, 257, 258, 259, 1000, 2047, 2048, 2049, 3071, 3072, 4096, 10_000, 70_000, 300_000,
-    ]) {
-        for (what, bytes) in kinds(n) {
-            check(&mut packer, &bytes, what);
-        }
-    }
-}
-
-#[test]
 fn everything_comes_back_from_bzip2() {
-    let mut packer = Bzip2::default();
+    let (mut packer, mut unpacker) = (Packer::default(), Unpacker::default());
     let (mut all, mut all_others) = (0, 0);
     for n in (0..12).chain([49, 50, 51, 255, 256, 260, 1000, 2048, 4096, 70_000]) {
         for (what, bytes) in kinds(n) {
@@ -90,6 +59,8 @@ fn everything_comes_back_from_bzip2() {
             let mut out = Vec::new();
             bzip2::read::BzDecoder::new(&packed[3..]).read_to_end(&mut out).unwrap();
             assert!(out == bytes, "{what}: {} bytes", bytes.len());
+            unpacker.unpack(&packed[3..], bytes.len(), &mut out).unwrap();
+            assert!(out == bytes, "{what}: {} bytes with our own", bytes.len());
             let (size, mut other) = (packed.len() - 3, Vec::new());
             bzip2::read::BzEncoder::new(&bytes[..], bzip2::Compression::best())
                 .read_to_end(&mut other)
@@ -103,22 +74,4 @@ fn everything_comes_back_from_bzip2() {
         }
     }
     assert!(all < all_others + all_others / 200, "{all} and {all_others} bytes");
-}
-
-#[test]
-fn it_is_about_as_short_as_that_of_a_fast_level() {
-    let (mut packer, mut all, mut all_others) = (Deflate::default(), 0, 0);
-    for (what, bytes) in kinds(30_000) {
-        let mut out = vec![0; bytes.len() * 2 + 100];
-        let mut other = Compress::new(Compression::new(2), false);
-        other.compress(&bytes, &mut out, FlushCompress::Finish).unwrap();
-        let (size, other) = (check(&mut packer, &bytes, what), other.total_out() as usize);
-        assert!(
-            size < other + other / 8 + 64,
-            "{what}: {size} and {other} of {} bytes",
-            bytes.len()
-        );
-        (all, all_others) = (all + size, all_others + other);
-    }
-    assert!(all < all_others, "{all} and {all_others} bytes");
 }

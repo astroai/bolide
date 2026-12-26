@@ -9,6 +9,9 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::{ptr, slice};
 
+#[cfg(target_arch = "x86_64")]
+use bolide_pack::wide::has_avx2;
+
 use crate::hcompress;
 use crate::rice::{self, Rice, State};
 
@@ -153,12 +156,8 @@ impl Default for Kernels {
         };
         #[cfg(target_arch = "x86_64")]
         {
-            // The engines for AVX2 are compiled with all of these.
-            let has_avx2 = is_x86_feature_detected!("avx2")
-                && is_x86_feature_detected!("bmi1")
-                && is_x86_feature_detected!("bmi2")
-                && is_x86_feature_detected!("lzcnt")
-                && is_x86_feature_detected!("popcnt");
+            // The engines for AVX2 are compiled with all that comes with it.
+            let has_avx2 = has_avx2();
             // AVX-512 comes with all of these since Ice Lake and Zen 4. Older processors slow down when they use it.
             let has_avx512 = is_x86_feature_detected!("avx512f")
                 && is_x86_feature_detected!("avx512bw")
@@ -334,30 +333,6 @@ pub fn prefetch<T>(items: &[T]) {
             std::arch::asm!("prfm pldl1keep, [{}]", in(reg) line.as_ptr(), options(nostack, preserves_flags, readonly));
         }
     }
-}
-
-/// Work for [`with_wide_vectors`].
-pub trait Work {
-    type Result;
-    /// This has to be `#[inline(always)]`, and so do the functions that it calls. The compiler can use other
-    /// instructions only in code that it copies into the function that has them.
-    fn run(self) -> Self::Result;
-}
-
-/// Do some work with AVX2, when the processor has it. There are no fused multiplications, so all results stay the same.
-pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
-    #[cfg(target_arch = "x86_64")]
-    {
-        #[target_feature(enable = "avx2")]
-        fn with_avx2<W: Work>(work: W) -> W::Result {
-            work.run()
-        }
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: the processor has AVX2.
-            return unsafe { with_avx2(work) };
-        }
-    }
-    work.run()
 }
 
 /// `rice_cells` for every processor.
