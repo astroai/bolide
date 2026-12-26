@@ -103,9 +103,8 @@ pub(super) fn write(file: &mut File, batch: Batch<'_>, rows: Rows, way: Way, wha
             && column.tdatatype < 0
         {
             let is_short = !column.format().contains(&b'Q');
-            for row in arrays {
-                let count = row.count() as i64;
-                let bytes = heap::bytes(column.tdatatype, count).unwrap_or(i64::MAX);
+            for count in arrays.counts() {
+                let bytes = heap::bytes(column.tdatatype, count as i64).unwrap_or(i64::MAX);
                 added = added.saturating_add(bytes as u64);
                 is_too_long |= is_short && count as u64 > way.most_heap;
             }
@@ -241,13 +240,6 @@ fn put_cells(file: &mut File, cells: &[Put<'_>], rows: Rows, sum: Option<&Sum>, 
     })
 }
 
-/// Where an array is in the heap, and how many bytes it has there.
-struct Place {
-    count: u64,
-    offset: u64,
-    bytes: u64,
-}
-
 /// Write arrays into the heap. What is left to write are the cells that say where they are.
 fn put_arrays<'a>(
     file: &mut File,
@@ -274,8 +266,8 @@ fn put_arrays<'a>(
                 old.push(place)
             })?;
         }
-        let place = |row: usize| {
-            let (count, bytes) = column.size(row);
+        let place = |(row, count): (usize, usize)| {
+            let bytes = column.bytes(count as u64);
             let old = old.get(row).and_then(|old| {
                 let room = u64::try_from(heap::bytes(column.code, old.length)?).ok()?;
                 let offset = u64::try_from(old.offset).ok()?;
@@ -285,9 +277,9 @@ fn put_arrays<'a>(
             if old.is_none() {
                 end += bytes;
             }
-            Place { count, offset, bytes }
+            (count as u64, offset)
         };
-        all.push((0..column.rows.len()).map(place).collect::<Vec<_>>());
+        all.push(column.lists.counts().enumerate().map(place).collect::<Vec<_>>());
     }
     let start = file.layout.datastart + file.layout.heapstart;
     let behind = i64::try_from(end)
@@ -303,25 +295,23 @@ fn put_arrays<'a>(
     let mut cells = Vec::new();
     for (column, places) in columns.iter().zip(all) {
         let mut first = 0;
+        let end = |&(count, offset): &(u64, u64)| offset + column.bytes(count);
         // Arrays that lie side by side are written together.
-        for run in places.chunk_by(|a, b| a.offset + a.bytes == b.offset) {
-            let begins = run[0].offset;
-            let length = run[run.len() - 1].offset + run[run.len() - 1].bytes - begins;
+        for run in places.chunk_by(|a, b| end(a) == b.1) {
+            let begins = run[0].1;
+            let length = end(&run[run.len() - 1]) - begins;
             let pieces = Pieces {
                 unit: column.unit(),
                 keeps: false,
                 threads,
             };
             file.put_pieces(start as u64 + begins, length as usize, pieces, |from, out| {
-                let mut at = begins + from as u64;
-                let mut row = run.partition_point(|place| place.offset + place.bytes <= at);
-                let mut rest = &mut *out;
-                while !rest.is_empty() {
-                    let skipped = (at - run[row].offset) as usize;
-                    let here = (run[row].bytes as usize - skipped).min(rest.len());
-                    let (out, more) = rest.split_at_mut(here);
-                    column.write(first + row, skipped, out);
-                    (rest, at, row) = (more, at + here as u64, row + 1);
+                let at = begins + from as u64;
+                let (mut row, mut done) = (run.partition_point(|place| end(place) <= at), 0);
+                while done < out.len() {
+                    let skipped = (at + done as u64 - run[row].1) as usize;
+                    done += column.write(first + row, skipped, &mut out[done..]);
+                    row += 1;
                 }
                 if let Some(sum) = sum {
                     sum.add(heap + (begins as usize) + from, out);
@@ -334,11 +324,7 @@ fn put_arrays<'a>(
             start: column.start,
             size: if column.is_long { 16 } else { 8 },
             how: How::Places {
-                // An array without numbers is nowhere.
-                places: places
-                    .iter()
-                    .map(|place| (place.count, if place.count > 0 { place.offset } else { 0 }))
-                    .collect(),
+                places,
                 is_long: column.is_long,
             },
             missing: Default::default(),

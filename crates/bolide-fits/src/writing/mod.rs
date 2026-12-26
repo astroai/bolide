@@ -14,6 +14,7 @@ pub mod rows;
 pub mod splice;
 pub mod sums;
 pub mod tables;
+pub mod texts;
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
