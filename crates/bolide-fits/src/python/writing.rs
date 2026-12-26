@@ -752,13 +752,14 @@ fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<PyPlace<'py>>> 
     Ok(places.into_iter().map(place).collect())
 }
 
-/// Create a file, where none is, of pieces.
+/// Create a file, where none is, of pieces. With `at_end`, put them behind what a file has already.
 ///
 /// A piece is bytes, or `(path, start, end)` for a range of a FITS file, which goes to the end of it with None, or
 /// `(count, tables, cells)` for the rows of a table. Those take their cells, `(table, start, size)` each, from the same
 /// rows of others, which are `(path, first byte, bytes of a row)`.
 #[pyfunction]
-fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyResult<()> {
+#[pyo3(signature = (path, pieces, *, at_end=false))]
+fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>, at_end: bool) -> PyResult<()> {
     let piece = |piece: PyResult<Bound<'_, PyAny>>| {
         let piece = piece?;
         if let Ok(bytes) = piece.cast::<PyBytes>() {
@@ -777,7 +778,7 @@ fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyRes
         PyResult::Ok(Piece::Rows { count, tables, cells })
     };
     let pieces: Vec<Piece> = pieces.try_iter()?.map(piece).collect::<PyResult<_>>()?;
-    away(py, || splice::assemble(path, &pieces))
+    away(py, || splice::assemble(path, &pieces, at_end))
 }
 
 /// The number of tiles, the rows of each, the bytes of the heap, those of the longest block of every column, and the codecs.
@@ -973,20 +974,32 @@ fn drop_columns(py: Python<'_>, path: &str, hdu: usize, names: Vec<String>) -> P
 }
 
 /// Write keywords into the header of an HDU, from cards with a key, a value and a comment. What follows from the data
-/// stays as it is.
+/// stays as it is. When `is_alone` is true, the file ends with this header, and its data come later. When they are there,
+/// another call, which can be without cards, does what depends on them.
 #[pyfunction]
-#[pyo3(name = "write_cards")]
-fn write_cards(py: Python<'_>, path: &str, hdu: usize, cards: &Bound<'_, PyAny>) -> PyResult<()> {
+#[pyo3(name = "write_cards", signature = (path, hdu, cards, *, is_alone=false))]
+fn write_cards(py: Python<'_>, path: &str, hdu: usize, cards: &Bound<'_, PyAny>, is_alone: bool) -> PyResult<()> {
     let cards = self::cards(Some(cards))?;
     change(py, path, || {
-        let mut file = writing::change(path, hdu, "to write its header")?;
+        let mut file = change_header(path, hdu, is_alone)?;
         cards::put_all(&mut file, &cards)?;
         writing::finish(file, "writing a header")
     })
 }
 
+fn change_header(path: &str, hdu: usize, is_alone: bool) -> bolide_base::Result<File> {
+    let open = if is_alone {
+        writing::change_alone
+    } else {
+        writing::change
+    };
+    open(path, hdu, "to write its header")
+}
+
+/// Take a keyword out of the header of an HDU. `is_alone` is the same as for [`write_cards`].
 #[pyfunction]
-fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str) -> PyResult<()> {
+#[pyo3(signature = (path, hdu, key, *, is_alone=false))]
+fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str, is_alone: bool) -> PyResult<()> {
     change(py, path, || {
         let key = cards::clean_key(key)?;
         if cards::is_structural(&key) {
@@ -994,7 +1007,7 @@ fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str) -> PyResult<()>
                 "Refusing to delete structural FITS keyword: {key}"
             )));
         }
-        let mut file = writing::change(path, hdu, "to write its header")?;
+        let mut file = change_header(path, hdu, is_alone)?;
         cards::remove(&mut file, &key)?;
         writing::finish(file, "deleting a keyword")
     })

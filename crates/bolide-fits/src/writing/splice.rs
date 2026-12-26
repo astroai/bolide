@@ -70,14 +70,13 @@ pub fn places(fits: &Fits) -> Result<Vec<Place>> {
     (0..count).map(place).collect()
 }
 
-/// Create a file of these pieces.
-pub fn assemble(path: &str, pieces: &[Piece]) -> Result<()> {
-    let out = OpenOptions::new().write(true).create_new(true).open(path);
-    let out = Out {
-        file: out.map_err(|error| Error::io(path.as_ref(), &error))?,
-        path,
-        at: 0,
-    };
+/// Create a file of these pieces, or put them behind what a file has already.
+pub fn assemble(path: &str, pieces: &[Piece], at_end: bool) -> Result<()> {
+    let failed = |error: io::Error| Error::io(path.as_ref(), &error);
+    let file = OpenOptions::new().write(true).create_new(!at_end).open(path);
+    let file = file.map_err(failed)?;
+    let at = file.metadata().map_err(failed)?.len();
+    let out = Out { file, path, at };
     pieces.iter().try_fold(out, |out, piece| match piece {
         Piece::Bytes(bytes) => out.write(bytes),
         Piece::Part { path, from, to } => out.copy(path, *from, *to),
@@ -234,7 +233,7 @@ mod tests {
                 cells: cells(5),
             },
         ];
-        assemble(&new, &pieces).unwrap();
+        assemble(&new, &pieces, false).unwrap();
         let found = std::fs::read(&new).unwrap();
         let mut wanted = b"start".to_vec();
         for row in 0..700 {
@@ -242,7 +241,16 @@ mod tests {
             wanted.extend([&a[..3], b, &a[5..48]].concat());
         }
         assert!(found == wanted);
+        let rest = Piece::Part {
+            path: a.clone(),
+            from: 42_000,
+            to: None,
+        };
+        assemble(&new, &[rest], true).unwrap();
+        wanted.extend(&bytes[42_000..]);
+        assert!(std::fs::read(&new).unwrap() == wanted);
         std::fs::remove_file(&new).unwrap();
+        assert!(assemble(&new, &[Piece::Bytes(vec![0])], true).is_err());
         // What the files or their rows do not have.
         for piece in [
             Piece::Rows {
@@ -266,7 +274,7 @@ mod tests {
                 to: None,
             },
         ] {
-            assert!(assemble(&new, &[piece]).is_err());
+            assert!(assemble(&new, &[piece], false).is_err());
             std::fs::remove_file(&new).unwrap();
         }
         assert!(places(&Fits::open(&a).unwrap()).unwrap()[0].header == bytes[..2880]);

@@ -58,6 +58,19 @@ pub fn begin_with(file: std::fs::File, path: &str, begin: Instant) -> Result<Fil
 /// Open a file to change one of its HDUs, counted from the one that the name asks for. `what` says what for. A name means
 /// the same as for a reader, except that nobody can change a section of an image.
 pub fn change(path: &str, hdu: usize, what: &str) -> Result<File> {
+    let file = open(path, hdu, what)?;
+    refuse_short_data(&file, path, hdu)?;
+    Ok(file)
+}
+
+/// The same for the header of the last HDU, in a file that ends with it, and gets the data later.
+pub fn change_alone(path: &str, hdu: usize, what: &str) -> Result<File> {
+    let mut file = open(path, hdu, what)?;
+    file.is_alone = true;
+    Ok(file)
+}
+
+fn open(path: &str, hdu: usize, what: &str) -> Result<File> {
     let cannot =
         |why: &dyn std::fmt::Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
     let name = names::parse(path)?;
@@ -93,7 +106,6 @@ pub fn change(path: &str, hdu: usize, what: &str) -> Result<File> {
         .ok_or(Fail(status::BAD_HDU_NUM))
         .and_then(|number| file.move_to(number));
     moved.map_err(|fail| failed(format_args!("Could not move to HDU {hdu} of {path}"), fail))?;
-    refuse_short_data(&file, path, hdu)?;
     Ok(file)
 }
 
