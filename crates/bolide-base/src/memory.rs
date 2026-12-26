@@ -12,13 +12,15 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::lock::{Lock, process};
-use crate::{Error, Result};
+use crate::{Error, Result, direct};
 
 /// Memory starts at a multiple of this many bytes. With less, JAX makes a copy.
 pub const ALIGNED: usize = 64;
 /// The allocator gives smaller blocks again without a new page.
 const SMALLEST: usize = 256 << 10;
-/// Blocks from 4 MB on are made of large pages, if the system has them. Those have 2 MB.
+/// Blocks from 1 MB on begin where a page does, so that a disk can write to them.
+const LONG: usize = direct::LEAST as usize;
+/// Those from 4 MB on are made of large pages, if the system has them. Those have 2 MB.
 const LARGE: usize = 4 << 20;
 const PAGE: usize = 2 << 20;
 /// No more bytes than this wait for somebody who needs them, and none for longer than this.
@@ -42,8 +44,8 @@ pub(crate) struct Block {
 unsafe impl Send for Block {}
 
 /// What was freed, with that at the end which was freed last.
-struct Spare<T> {
-    waiting: Vec<(T, Instant)>,
+pub(crate) struct Spare<T> {
+    pub waiting: Vec<(T, Instant)>,
     /// The process where that was. A child process would have to copy every page before it can write to it.
     process: u32,
 }
@@ -58,7 +60,7 @@ impl<T> Default for Spare<T> {
 }
 
 impl<T> Spare<T> {
-    const fn new() -> Spare<T> {
+    pub const fn new() -> Spare<T> {
         Spare {
             waiting: Vec::new(),
             process: 0,
@@ -66,13 +68,13 @@ impl<T> Spare<T> {
     }
 
     /// Those of this process.
-    fn ours(&self) -> &[(T, Instant)] {
+    pub fn ours(&self) -> &[(T, Instant)] {
         if self.process == process() { &self.waiting } else { &[] }
     }
 
     /// Let one more wait, together with those before it that have room among `most` bytes and have not waited for long.
     /// The others are for the caller to free, once the lock is open again.
-    fn put(&mut self, one: T, size: impl Fn(&T) -> usize, most: usize) -> Vec<(T, Instant)> {
+    pub fn put(&mut self, one: T, size: impl Fn(&T) -> usize, most: usize) -> Vec<(T, Instant)> {
         let (now, mut room) = (Instant::now(), most.saturating_sub(size(&one)));
         let stay = self.ours().iter().rev().take_while(|(other, since)| {
             let fits = size(other) <= room;
@@ -256,7 +258,11 @@ fn populate_pages(range: &std::ops::Range<usize>) {
 /// A few sizes only, so that blocks of nearly the same size are the same. Nobody touches the pages at the end that are
 /// not needed.
 fn layout(size: usize) -> Option<Layout> {
-    let align = if size >= LARGE { PAGE } else { ALIGNED };
+    let align = match size {
+        LARGE.. => PAGE,
+        LONG.. => direct::PAGE,
+        _ => ALIGNED,
+    };
     let step = match size.max(1) {
         size if size < SMALLEST => 1,
         size => 1 << (size.ilog2() - 3),

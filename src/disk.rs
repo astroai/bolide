@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bolide_base::direct::{self, Direct, Loaded, Way};
 use bolide_base::file::{look_up, will_need};
 use bolide_base::memory::Buffer;
 use bolide_base::pool;
@@ -218,6 +219,8 @@ pub struct Disk {
     source: AtomicUsize,
     /// How sure it is that reads are round trips through a network.
     far: AtomicU32,
+    /// Reads of the image that go past the page cache.
+    direct: Direct,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -281,7 +284,7 @@ impl Disk {
     }
 
     fn new(origin: Origin, size: u64, reading: Reading) -> Disk {
-        let (window, source, far) = Default::default();
+        let (window, source, far, direct) = Default::default();
         Disk {
             origin,
             size,
@@ -289,6 +292,7 @@ impl Disk {
             window,
             source,
             far,
+            direct,
         }
     }
 
@@ -323,9 +327,37 @@ impl Disk {
         self.far.store(far, Relaxed);
     }
 
-    /// Whether the page cache seems to have this range. A few bytes of it tell, if it had all of the last ones.
-    pub fn is_near(&self, range: &Range<u64>) -> Result<bool> {
-        self.is_near_in(range, |at| self.read_one(at, &mut [0]))
+    /// Whether the page cache seems to have these ranges, which are in the order of the file. A few bytes tell, if it had
+    /// all of the last ones.
+    pub fn is_near(&self, ranges: &[Range<u64>]) -> Result<bool> {
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+            return Ok(self.seems_near());
+        };
+        let span = first.start..last.end;
+        if span.end - span.start >= direct::LEAST
+            && let Some(file) = self.file()
+            && let Some(is_near) = direct::seems_cached(file, ranges)
+        {
+            self.source.store(
+                match is_near {
+                    true => NEAR,
+                    false if direct::is_far(file) => FAR_AWAY,
+                    // The next reads will tell.
+                    false => self.source.load(Relaxed).max(NEAR + 1),
+                },
+                Relaxed,
+            );
+            return Ok(is_near);
+        }
+        self.is_near_in(&span, |at| self.read_one(at, &mut [0]))
+    }
+
+    /// The way past the page cache for these ranges, which are in the order of the file, if it is the best one.
+    fn way(&self, ranges: &[Range<u64>]) -> Option<Way<'_>> {
+        let is_there = ranges.last().is_some_and(|last| last.end <= self.size);
+        // Somebody who sets the number of reads wants to see what they do.
+        let file = self.file().filter(|_| is_there && self.reading.readers.is_none())?;
+        self.direct.way(file, ranges)
     }
 
     /// The same, when `look` takes a byte of the file from somewhere and remembers how long that took.
@@ -446,24 +478,27 @@ impl Disk {
         Ok(buffer)
     }
 
-    /// Read these ranges straight to where their bytes belong, and hand them to `turn` in parts. There are at least so
-    /// many `threads`, as long as they have something to do.
+    /// Read this range straight to where its bytes belong, and hand them to `turn` in parts. There are at least so many
+    /// `threads`, as long as they have something to do.
     pub fn read_into(
         &self,
-        wanted: Vec<(Range<u64>, &mut [u8])>,
+        range: Range<u64>,
+        out: &mut [u8],
         threads: usize,
         turn: impl Fn(&mut [u8]) + Sync,
     ) -> Result<()> {
-        let (window, mut jobs) = (self.window.lock().unwrap().take(), Vec::new());
-        for (range, out) in wanted {
-            self.check(&range)?;
-            if let Some(piece) = window.as_ref().and_then(|window| window.part(&range)) {
-                out.copy_from_slice(&piece);
-                turn(out);
-            } else {
-                jobs.extend((range.start..).step_by(LONGEST_TURN).zip(out.chunks_mut(LONGEST_TURN)));
-            }
+        self.check(&range)?;
+        let window = self.window.lock().unwrap().take();
+        if let Some(piece) = window.and_then(|window| window.part(&range)) {
+            out.copy_from_slice(&piece);
+            turn(out);
+            return Ok(());
         }
+        if let Some(way) = self.way(std::slice::from_ref(&range)) {
+            return Ok(way.read_into(range.start, out, threads, turn)?);
+        }
+        let parts = (range.start..).step_by(LONGEST_TURN);
+        let mut jobs: Vec<Read> = parts.zip(out.chunks_mut(LONGEST_TURN)).collect();
         while !jobs.is_empty() {
             jobs = self.do_reads(threads, jobs, &turn)?;
         }
@@ -687,6 +722,8 @@ pub struct Bytes {
 
 enum Memory {
     Own(Vec<Buffer>),
+    /// The same, with bytes that did not come through the page cache.
+    Loaded(Vec<Loaded>),
     /// The page cache has the bytes.
     Map(Map),
     /// The caller has them.
@@ -727,6 +764,19 @@ impl Bytes {
         buffers.push(buffer);
     }
 
+    /// What was read past the page cache.
+    fn of_loaded(loaded: Vec<Loaded>) -> Bytes {
+        let part = |(buffer, loaded): (usize, &Loaded)| Part {
+            range: loaded.range().clone(),
+            buffer,
+            at: 0,
+        };
+        Bytes {
+            parts: loaded.iter().enumerate().map(part).collect(),
+            memory: Memory::Loaded(loaded),
+        }
+    }
+
     /// These bytes of the file, all of which must be in memory.
     pub fn get(&self, range: Range<u64>) -> &[u8] {
         let padded = self.padded(range.start, range.end);
@@ -745,6 +795,7 @@ impl Bytes {
         let part = &self.parts[self.parts.partition_point(|part| part.range.end <= at)];
         let data = match &self.memory {
             Memory::Own(buffers) => &buffers[part.buffer][part.at..],
+            Memory::Loaded(loaded) => &loaded[part.buffer].and_more()[part.at..],
             Memory::Map(map) => &map.bytes()[part.at..],
             Memory::Shared(data) => &(**data).as_ref()[part.at..],
         };
@@ -764,6 +815,7 @@ impl Bytes {
     pub fn room(&self) -> usize {
         match &self.memory {
             Memory::Own(buffers) => buffers.iter().map(|buffer| buffer.len()).sum(),
+            Memory::Loaded(loaded) => loaded.iter().map(Loaded::room).sum(),
             _ => 0,
         }
     }
@@ -798,7 +850,8 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn new(disk: Disk, tiles: Range<u64>, keep: Keep) -> Store {
+    pub fn new(mut disk: Disk, tiles: Range<u64>, keep: Keep) -> Store {
+        disk.direct = Direct::new(tiles.clone());
         let (spent, mut all, buying) = Default::default();
         if matches!(disk.origin, Origin::Memory(_)) && disk.can_map(&tiles) {
             all = disk.map(&tiles).map_or_else(|_| OnceLock::new(), OnceLock::from);
@@ -855,7 +908,7 @@ impl Store {
         // Only the pages that a request touches have a price, and one more read stands for the mapping itself.
         let of_pages = (length(span) / MAPPING).saturating_add(gap).min(price / MAPPING);
         let can_be_mapped = first != First::Rents && spent >= of_pages && self.disk.can_map(&self.tiles);
-        let is_mapped = can_be_mapped && self.disk.is_near(span)?;
+        let is_mapped = can_be_mapped && self.disk.is_near(ranges)?;
         let rents = first == First::Rents || first == First::RentsAll && bytes >= length(&self.tiles);
         if (spent < price || rents || self.keep == Keep::Mapped) && !is_mapped {
             return Ok(None);

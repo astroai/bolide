@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, Scope, panicking, scope};
 
+use bolide_base::direct;
 use bolide_base::memory::Buffer;
 use bolide_base::pool;
 
@@ -151,6 +152,33 @@ impl Disk {
         }
         let error = ahead.state.into_inner().unwrap().error;
         error.map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    /// The same past the page cache, or the jobs again if that is not the best way for them.
+    #[allow(clippy::type_complexity)]
+    pub fn read_past_cache<T: Send>(
+        &self,
+        threads: usize,
+        jobs: Vec<(T, Vec<Range<u64>>)>,
+        prepare: &(impl Fn(&mut T) + Sync),
+        work: &(impl Fn(T, &Bytes) -> Result<()> + Sync),
+    ) -> Result<Result<()>, Vec<(T, Vec<Range<u64>>)>> {
+        let ranges = || jobs.iter().flat_map(|(_, ranges)| ranges);
+        let (first, last) = (
+            ranges().map(|range| range.start).min(),
+            ranges().map(|range| range.end).max(),
+        );
+        if last.unwrap_or(0) - first.unwrap_or(0) < direct::LEAST {
+            return Err(jobs);
+        }
+        let Some(way) = self.way(&merge(ranges().cloned().collect(), 0)) else {
+            return Err(jobs);
+        };
+        let jobs = jobs.into_iter().map(|(what, ranges)| (what, merge(ranges, way.gap())));
+        Ok(way.read_each(jobs.collect(), threads, |mut what, loaded| {
+            prepare(&mut what);
+            work(what, &Bytes::of_loaded(loaded))
+        }))
     }
 
     /// Read these ranges into a buffer, one after the other, or take them from the window.

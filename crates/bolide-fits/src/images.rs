@@ -42,7 +42,8 @@ fn failed(image: &Image, error: &bolide::Error) -> Error {
 /// All pixels of an image.
 pub fn read_whole(image: &Image, is_raw: bool, threads: usize) -> Result<Array> {
     let (to, shape) = (type_of(image, is_raw), &image.layout().grid.shape);
-    let mut array = Array::new(dtype(to), shape)?;
+    let place = image.place(to, is_raw).unwrap_or(0);
+    let mut array = Array::for_bytes_at(place, dtype(to), shape)?;
     image
         .read(to, is_raw, &vec![0; shape.len()], shape, threads, array.bytes_mut())
         .map_err(|error| failed(image, &error))?;

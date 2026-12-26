@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub use crate::memory::ALIGNED;
 use crate::memory::Block;
-use crate::{Error, Result};
+use crate::{Error, Result, direct};
 
 /// The types of numbers that libraries have. All have all of them, except for `BFloat16`, which NumPy lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,9 +151,12 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    fn new(size: usize) -> Result<Memory> {
-        let block = Block::new(size)?;
-        let start = block.start;
+    /// The bytes begin so many behind the place where a page does.
+    fn new(size: usize, skip: usize) -> Result<Memory> {
+        let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
+        let block = Block::new(size.checked_add(skip).ok_or_else(no_room)?)?;
+        // SAFETY: the block has so many more bytes.
+        let start = unsafe { block.start.add(skip) };
         // Whatever is there now counts as written. So a reader gets the memory as plain bytes, without the time that it
         // would take to set them to 0 first.
         // SAFETY: the empty code has access to the memory, and leaves it as it is.
@@ -187,9 +190,17 @@ pub struct Array {
 impl Array {
     /// Room for so many numbers. The bytes in it can be anything until somebody has written all of them.
     pub fn new(dtype: DType, shape: &[usize]) -> Result<Array> {
-        let memory = Arc::new(Memory::new(bytes_for(dtype, shape)?)?);
+        Array::for_bytes_at(0, dtype, shape)
+    }
+
+    /// The same for numbers that come from this place of a file. If there are many, and nothing speaks against it, a disk
+    /// can write them straight to where they belong (see [`direct`](crate::direct)).
+    pub fn for_bytes_at(at: u64, dtype: DType, shape: &[usize]) -> Result<Array> {
+        let size = bytes_for(dtype, shape)?;
+        let is_long = size as u64 >= direct::LEAST && at.is_multiple_of(ALIGNED as u64);
+        let skip = if is_long { at as usize % direct::PAGE } else { 0 };
         Ok(Array {
-            memory,
+            memory: Arc::new(Memory::new(size, skip)?),
             dtype,
             shape: shape.to_vec(),
             is_read_only: false,

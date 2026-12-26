@@ -185,6 +185,21 @@ impl Image {
         self.store.disk().file()
     }
 
+    /// Where the numbers are in the file, if [`Image::read`] has nothing to do but to turn their bytes. A disk can write
+    /// them straight to memory that [`fits`](bolide_base::direct::Direct::fits) to that place.
+    pub fn place(&self, to: Type, is_raw: bool) -> Option<u64> {
+        let layout = &self.layout;
+        let first = layout.tiles.first()?;
+        let request = Request {
+            layout,
+            kernels: *self.kernels.lock().unwrap(),
+            to,
+            is_raw,
+        };
+        let is_plain = !layout.is_compressed && request.writer(0).keeps_bits(layout.kind);
+        is_plain.then_some(first.start)
+    }
+
     /// About how many bytes of memory the image takes.
     pub fn memory(&self) -> usize {
         self.layout.tiles.len() * size_of::<Tile>() + self.index.memory() + self.store.copied()
@@ -389,7 +404,7 @@ impl Image {
     fn size_of_parts(&self, span: &Range<u64>, bytes: usize) -> Result<usize> {
         let disk = self.store.disk();
         // A small request is a single part. It makes no difference then, and the answer can take a read.
-        let is_far = bytes > PART && !disk.is_near(span)? && disk.is_far();
+        let is_far = bytes > PART && !disk.is_near(std::slice::from_ref(span))? && disk.is_far();
         Ok(if is_far { FAR_PART } else { PART })
     }
 
@@ -433,7 +448,9 @@ impl Image {
         };
         let held = store.pay(&span, &ranges(&rows), first)?;
         if held.is_none() && is_direct {
-            return store.disk().read_into(rows, threads, |numbers| writer.turn(numbers));
+            return store
+                .disk()
+                .read_into(span, out, threads, |numbers| writer.turn(numbers));
         }
         // In the order of the file, no two parts need the same bytes.
         rows.sort_unstable_by_key(|(range, _)| range.start);
@@ -592,6 +609,17 @@ impl Image {
         // As long as the page cache has everything, nobody waits for it. When a disk or a server turns out to have the
         // bytes of some parts, those that are left are read ahead.
         let (disk, only_one) = (self.store.disk(), parts.len() == 1);
+        let parts = if held.is_some() {
+            parts
+        } else {
+            match disk.read_past_cache(threads, parts, &prepare, &with_bytes) {
+                Ok(done) => {
+                    Scratch::forget_large_ones();
+                    return done;
+                }
+                Err(parts) => parts,
+            }
+        };
         let is_near = || held.is_some() || only_one || disk.seems_near();
         let (mut done, mut left) = (Ok(()), parts);
         if is_near() {

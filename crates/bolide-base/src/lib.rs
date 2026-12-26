@@ -17,6 +17,8 @@ pub mod array;
 pub mod arrow;
 #[allow(unsafe_code)]
 mod clock;
+#[allow(unsafe_code)]
+pub mod direct;
 mod error;
 #[allow(unsafe_code)]
 pub mod file;

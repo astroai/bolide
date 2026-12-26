@@ -54,6 +54,15 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<bolide_base::Error> for Error {
+    fn from(error: bolide_base::Error) -> Error {
+        match error {
+            bolide_base::Error::Argument(text) => Error::Argument(text),
+            other => Error::File(other.text().to_owned()),
+        }
+    }
+}
+
 /// An [`Error::File`] with a formatted text.
 macro_rules! file_error {
     ($($text:tt)*) => { $crate::Error::File(format!($($text)*)) };
