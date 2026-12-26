@@ -116,6 +116,10 @@ pub trait Source: Send + Sync {
     /// Say that these bytes are needed soon, so that they can come while something else happens.
     fn prepare(&self, _range: Range<u64>) {}
 
+    /// Say the same about some ranges that somebody reads now, one after the other. It takes hardly any time if the first of
+    /// them is in memory, because then they all count as if they were.
+    fn begin(&self, _ranges: &[Range<u64>]) {}
+
     /// Which version of a file this is, if it is one.
     fn version(&self) -> Option<Version> {
         None
@@ -363,6 +367,13 @@ impl Source for File {
         }
     }
 
+    fn begin(&self, ranges: &[Range<u64>]) {
+        // From far away, `read_at` takes what is around a range along.
+        if !self.is_far() {
+            begin(&self.file, self.version.size, ranges);
+        }
+    }
+
     fn version(&self) -> Option<Version> {
         Some(self.version)
     }
@@ -416,6 +427,10 @@ impl<T: Source + ?Sized> Source for Arc<T> {
 
     fn prepare(&self, range: Range<u64>) {
         (**self).prepare(range);
+    }
+
+    fn begin(&self, ranges: &[Range<u64>]) {
+        (**self).begin(ranges);
     }
 
     fn version(&self) -> Option<Version> {

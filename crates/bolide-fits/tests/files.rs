@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bolide_base::Error;
 use bolide_fits::images::{self, Cutouts};
-use bolide_fits::{Fits, Held, Kind, Which, about, cards};
+use bolide_fits::{Fits, Held, Kind, Needs, Which, about, cards};
 use common::{BLOCK, Random, Temporary, hdu};
 
 mod common;
@@ -110,7 +110,9 @@ fn images_by_number_and_by_name() {
     ] {
         assert_eq!(read(Some(missing)), None);
     }
-    let error = Fits::open_image_of(temporary.name(), &Which::Number(4)).err().unwrap();
+    let error = Fits::open_image_of(temporary.name(), &Which::Number(4), Needs::All)
+        .err()
+        .unwrap();
     assert_eq!(error, Error::File("Could not read image parameters".into()));
     // An extension in the name moves the numbers.
     let fits = Fits::open(&format!("{}[2]", temporary.name())).unwrap();

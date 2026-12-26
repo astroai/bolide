@@ -6,10 +6,10 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 
-use crate::lock::Lock;
+use crate::lock::{Lock, process};
 
 /// All values together take no more bytes than this, unless somebody sets another limit.
 const MOST: usize = 256 << 20;
@@ -19,8 +19,10 @@ const MOST_SEEN: usize = 64 << 10;
 const PART: usize = 8;
 
 static LIMIT: AtomicUsize = AtomicUsize::new(MOST);
-/// About how many bytes all values take now.
+/// So many bytes all values take now, and maybe one that comes or goes at this moment.
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
+/// The [`process`] in which that is right. A child can have lost what a thread of its parent had locked.
+static COUNTED: AtomicU32 = AtomicU32::new(1);
 /// Counts the uses of all values, so that they have an order.
 static USES: AtomicU64 = AtomicU64::new(1);
 /// Everybody who has kept something.
@@ -130,12 +132,13 @@ where
             make_room(limit - bytes.max(limit / PART));
         }
         let used = USES.fetch_add(1, Relaxed);
+        // As soon as it is there, another thread can let it go again.
+        TAKEN.fetch_add(bytes, Relaxed);
         let mut values = self.0.values.lock();
         let is_listed = std::mem::replace(&mut values.is_listed, true);
         let old = values.kept.insert(key, Kept { value, bytes, used });
         self.0.count.store(values.kept.len(), Relaxed);
         drop(values);
-        TAKEN.fetch_add(bytes, Relaxed);
         if let Some(old) = &old {
             give_back(old.bytes);
         }
@@ -196,6 +199,9 @@ fn make_room(most: usize) {
     all.iter().for_each(|keeper| keeper.uses(&mut uses));
     uses.sort_unstable();
     let mut taken = uses.iter().map(|(_, bytes)| bytes).sum::<usize>();
+    if COUNTED.swap(process(), Relaxed) != process() {
+        TAKEN.store(taken, Relaxed);
+    }
     let mut last = None;
     for (used, bytes) in uses {
         // Those that were used at the same time go together.
@@ -205,17 +211,17 @@ fn make_room(most: usize) {
         (last, taken) = (Some(used), taken - bytes);
     }
     if let Some(last) = last {
-        all.iter().for_each(|keeper| keeper.forget(last));
+        // Others may have used some of these meanwhile, or let them go.
+        give_back(all.iter().map(|keeper| keeper.forget(last)).sum());
     }
-    TAKEN.store(taken, Relaxed);
 }
 
 /// Any [`Recent`], for those that do not know its types.
 trait Keeper: Send + Sync {
     /// Add the number of the last use and the bytes of every value.
     fn uses(&self, uses: &mut Vec<(u64, usize)>);
-    /// Let everything go that nobody has used after this one.
-    fn forget(&self, last: u64);
+    /// Let everything go that nobody has used after this one, and say how many bytes that took.
+    fn forget(&self, last: u64) -> usize;
 }
 
 impl<K: Copy + Eq + Hash + Send, V: Send> Keeper for Shelf<K, V> {
@@ -223,12 +229,12 @@ impl<K: Copy + Eq + Hash + Send, V: Send> Keeper for Shelf<K, V> {
         uses.extend(self.values.lock().kept.values().map(|kept| (kept.used, kept.bytes)));
     }
 
-    fn forget(&self, last: u64) {
+    fn forget(&self, last: u64) -> usize {
         let mut values = self.values.lock();
         let old: Vec<_> = values.kept.extract_if(|_, kept| kept.used <= last).collect();
         self.count.store(values.kept.len(), Relaxed);
         drop(values);
-        drop(old);
+        old.iter().map(|(_, kept)| kept.bytes).sum()
     }
 }
 

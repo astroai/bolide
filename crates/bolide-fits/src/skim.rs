@@ -6,7 +6,7 @@
 use bolide_base::{Result, Source};
 use bolide_compat::cards::Card;
 
-use crate::fits::BLOCK;
+use crate::fits::{BLOCK, begin_at};
 
 const CARD: usize = 80;
 /// Read so much of a header at first, and so much where the last HDUs were small images, because more of them will
@@ -38,6 +38,7 @@ impl Skim {
             }
             self.bytes.resize(count, 0);
             self.start = start;
+            begin_at(source, start);
             source
                 .read_at(&mut self.bytes, start)
                 .inspect_err(|_| self.bytes.clear())?;

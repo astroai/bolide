@@ -13,7 +13,7 @@ use pyo3::{intern, wrap_pyfunction};
 use super::away;
 use super::headers::Headers;
 use crate::images::{self, Cutouts};
-use crate::{Fits, Held, Which};
+use crate::{Fits, Held, Needs, Which};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ImageReader>()?;
@@ -54,7 +54,11 @@ fn give_all(py: Python<'_>, arrays: Vec<Array>) -> PyResult<Objects<'_>> {
 #[pyo3(signature = (filename, hdu, *, raw=false))]
 fn read_image<'py>(py: Python<'py>, filename: &str, hdu: Which, raw: bool) -> PyResult<Bound<'py, PyAny>> {
     let array = away(py, || {
-        images::read_whole(&*Fits::open_image_of(filename, &hdu)?, raw, pool::available())
+        images::read_whole(
+            &*Fits::open_image_of(filename, &hdu, Needs::All)?,
+            raw,
+            pool::available(),
+        )
     })?;
     give(py, array)
 }

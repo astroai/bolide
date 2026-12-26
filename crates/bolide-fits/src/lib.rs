@@ -23,4 +23,4 @@ mod skim;
 pub mod tables;
 pub mod writing;
 
-pub use fits::{Fits, Hdu, Held, Kind, Which};
+pub use fits::{Fits, Hdu, Held, Kind, Needs, Which};

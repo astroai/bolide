@@ -35,9 +35,32 @@ const FIRST_BLOCKS: u64 = 2;
 const MOST_BLOCKS: u64 = 64;
 /// Most headers are not longer than this.
 const MOST_HEADERS: u64 = 1 << 14;
-/// What comes first for an image in the first or the second HDU. The first one is not compressed, so no table follows its
-/// header.
-const FIRST_READS: [&[Range<u64>]; 2] = [slice::from_ref(&(0..MOST_HEADERS)), &disk::FIRST_READS];
+/// What comes first for somebody who opens a file. The first image is never compressed, so no table follows its header, and
+/// a part of it can be anywhere.
+fn first_reads(hdu: i64, needs: Needs) -> &'static [Range<u64>] {
+    match (hdu, needs) {
+        (0, Needs::Some) => slice::from_ref(&(0..MOST_HEADERS)),
+        _ => &disk::FIRST_READS,
+    }
+}
+
+/// Let a disk begin with the header here and what follows it. Whoever opened the file has done that for the first ones.
+pub(crate) fn begin_at(source: &dyn Source, start: u64) {
+    if start >= disk::FIRST_READS[1].end {
+        source
+            .begin(&disk::FIRST_READS.map(|range| start.saturating_add(range.start)..start.saturating_add(range.end)));
+    }
+}
+
+/// What somebody needs of an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Needs {
+    /// All of its pixels.
+    All,
+    /// Some of them, or nobody knows.
+    Some,
+}
+
 /// What a name can lack, in the order in which CFITSIO tries it.
 const ENDINGS: [&str; 7] = [".gz", ".bz2", ".Z", ".z", ".zip", "-z", "-gz"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,7 +250,7 @@ impl Fits {
                 ..Fits::in_memory(bytes)
             }
         } else {
-            Fits::new(find_file(parts.path, name, &[])?, name)?
+            Fits::new(find_file(parts.path, name, &disk::FIRST_READS)?, name)?
         };
         fits.check(name)?;
         if !parts.rest.is_empty() && !parts.has_section {
@@ -242,17 +265,17 @@ impl Fits {
     /// Open the file at this path. Brackets in it are a part of the path, and no extension or section.
     pub fn open_path(path: &str) -> Result<Fits> {
         errors::clear();
-        let fits = Fits::new(files::open(path)?, path)?;
+        let fits = Fits::new(files::open_for(path, &disk::FIRST_READS)?, path)?;
         fits.check(path)?;
         Ok(fits)
     }
 
     /// The image in an HDU of what a name asks for.
-    pub fn open_image_of(name: &str, hdu: &Which) -> Result<Arc<Image>> {
+    pub fn open_image_of(name: &str, hdu: &Which, needs: Needs) -> Result<Arc<Image>> {
         // The first two HDUs are found without everything that the headers say, which takes longer than a small image.
         if let &Which::Number(number @ 0..=1) = hdu
             && names::is_plain(name)
-            && let Ok(file) = find_file(name, name, FIRST_READS[number as usize])
+            && let Ok(file) = find_file(name, name, first_reads(number, needs))
         {
             let (mut fits, was_seen) = Fits::begin(file);
             if let Some(image) = fits.known_image(number) {
@@ -606,6 +629,9 @@ impl Fits {
     /// Read a header, of which the first bytes may be `known`.
     fn read(&self, index: usize, start: u64, known: &[u8]) -> Done<Hdu> {
         let size = self.source.size();
+        if known.is_empty() {
+            begin_at(&*self.source, start);
+        }
         let mut more = |cards: &mut Vec<Card>| {
             let at = start + cards.len() as u64 * CARD;
             // As many as there are already.

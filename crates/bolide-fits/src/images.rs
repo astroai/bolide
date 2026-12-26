@@ -6,7 +6,7 @@ use bolide::Image;
 use bolide::numbers::Type;
 use bolide_base::{Array, DType, Error, Result, pool, stores};
 
-use crate::{Fits, Which, about, names};
+use crate::{Fits, Needs, Which, about, names};
 
 /// The type of the numbers that a caller gets for those of an image.
 pub fn dtype(to: Type) -> DType {
@@ -154,7 +154,7 @@ pub fn check_axes(image: &Image) -> Result<usize> {
 
 /// The image in an HDU of a file, which has rows and columns.
 pub fn open_with_two_axes(name: &str, hdu: &Which) -> Result<Arc<Image>> {
-    let image = Fits::open_image_of(name, hdu)?;
+    let image = Fits::open_image_of(name, hdu, Needs::Some)?;
     check_axes(&image)?;
     Ok(image)
 }
@@ -168,7 +168,7 @@ pub fn read_if_there(name: &str, hdu: Option<Which>, is_raw: bool) -> Option<Arr
         Some(hdu) => hdu,
         None => Which::Number(about::first_with_data(&Fits::open(name).ok()?).ok()??),
     };
-    let image = Fits::open_image_of(name, &hdu).ok()?;
+    let image = Fits::open_image_of(name, &hdu, Needs::All).ok()?;
     read_whole(&image, is_raw, pool::available()).ok()
 }
 
@@ -184,7 +184,7 @@ pub fn cut_if_there(
     if !names::is_plain(name) || corners.is_empty() {
         return None;
     }
-    let image = Fits::open_image_of(name, hdu).ok()?;
+    let image = Fits::open_image_of(name, hdu, Needs::Some).ok()?;
     Cutouts::new(image, corners, width, height).ok()?.read(threads).ok()
 }
 
@@ -199,7 +199,7 @@ pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
     };
     let mut arrays: Vec<Option<Array>> = names.iter().map(|_| None).collect();
     pool::run_each(names.iter().zip(&mut arrays).collect(), files, |(name, array)| {
-        let image = Fits::open_image_of(name, &Which::Number(hdu));
+        let image = Fits::open_image_of(name, &Which::Number(hdu), Needs::All);
         let read = image.and_then(|image| read_one_of(names.len(), &image, false, of_each));
         *array = Some(read.map_err(|error| error.at(format_args!("Error reading {name}")))?);
         Ok(())
