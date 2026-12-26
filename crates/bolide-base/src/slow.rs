@@ -204,6 +204,10 @@ impl<S: Source> Source for Timed<S> {
         self.0.prepare(range);
     }
 
+    fn begin(&self, ranges: &[Range<u64>]) {
+        self.0.begin(ranges);
+    }
+
     fn version(&self) -> Option<Version> {
         self.0.version()
     }

@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bolide_base::direct::{self, Direct, Loaded, Way};
-use bolide_base::file::{self, Source as _, Version, look_up, will_need, will_need_from_afar};
+use bolide_base::file::{self, Source as _, Version, look_up, read_from_afar, will_need, will_need_from_afar};
 use bolide_base::memory::{ALIGNED, Buffer};
 use bolide_base::pool;
 use bolide_map::Map;
@@ -482,9 +482,9 @@ impl Disk {
         }
     }
 
-    /// How much the system may know about what comes next, if this source takes hints. Those for a file system that is a
-    /// program (FUSE) get lost, and threads have to wait there instead. All that are known to be at the other end of a
-    /// network take them.
+    /// How much the system may know about what comes next, if this source takes hints. All storage that is known to be at the
+    /// other end of a network does. Where only slow answers tell that, most hints may get lost, and threads have to wait
+    /// instead.
     fn known(&self, source: usize) -> Option<u64> {
         match source {
             NEAR => None,
@@ -855,6 +855,7 @@ impl Disk {
 
     fn read_at(&self, at: u64, bytes: &mut [u8]) -> Result<()> {
         let done = match &self.origin {
+            Origin::File(file, _) if self.is_remote => read_from_afar(file, bytes, at),
             Origin::File(file, _) => file.read_exact_at(bytes, at),
             Origin::Memory(all) => {
                 bytes.copy_from_slice(&(**all).as_ref()[at as usize..][..bytes.len()]);

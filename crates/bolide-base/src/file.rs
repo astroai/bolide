@@ -13,7 +13,7 @@ use bolide_map::Map;
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
 use crate::lock::Lock;
-use crate::{Error, Result, clock, direct};
+use crate::{Error, Result, clock, direct, mounts};
 
 /// Bytes that are copied at once.
 const COPIED: usize = 256 << 10;
@@ -21,6 +21,9 @@ const COPIED: usize = 256 << 10;
 const AT_ONCE: usize = 512 << 10;
 /// The same for storage at the other end of a network, where each of them is a request.
 const AT_ONCE_FAR: usize = 1 << 20;
+/// If a program is the file system (FUSE), Linux asks it for no more than so many bytes at once, and forgets the rest of a
+/// longer hint.
+const AT_ONCE_FROM_PROGRAM: usize = 128 << 10;
 /// How often to look again at a symbolic link that leads nowhere because somebody replaces it at this moment.
 const TRIES: usize = 10;
 
@@ -343,7 +346,12 @@ impl Source for File {
         }
         // It tries again after a signal and after a short read. The standard library reads no more at once than macOS
         // allows.
-        self.file.read_exact_at(out, at).map_err(|error| match error.kind() {
+        let done = if self.is_far() {
+            read_from_afar(&self.file, out, at)
+        } else {
+            self.file.read_exact_at(out, at)
+        };
+        done.map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof => {
                 let (path, size, end) = (
                     self.path.display(),
@@ -455,9 +463,10 @@ pub const AROUND: u64 = 256 << 10;
 /// The most that comes ahead of time for somebody who reads one thing after the other.
 const MOST_AHEAD: u64 = 8 << 20;
 
-/// Whether each read of a file is a round trip through a network, as far as the size of its blocks tells.
+/// Whether each read of a file is a round trip through a network, as far as the size of its blocks and its file system
+/// tell.
 pub fn is_far(about: &Metadata) -> bool {
-    about.blksize() >= LARGE_BLOCKS
+    about.blksize() >= LARGE_BLOCKS || mounts::is_program(about.dev())
 }
 
 /// Tell the system to read only what somebody asks for. From storage that [is far away](is_far), it would bring a whole
@@ -523,7 +532,25 @@ pub fn begin(file: &std::fs::File, size: u64, ranges: &[Range<u64>]) {
 
 /// The same for a file that [is far away](is_far).
 pub fn will_need_from_afar(file: &std::fs::File, range: Range<u64>) {
-    hint(file, range, AT_ONCE_FAR);
+    let at_once = if is_from_program(file) {
+        AT_ONCE_FROM_PROGRAM
+    } else {
+        AT_ONCE_FAR
+    };
+    hint(file, range, at_once);
+}
+
+/// Fill `out` with the bytes of a file that [is far away](is_far). If a program brings them, the system asks for one part
+/// after the other during a read, but for all of them at the same time when it knows about them before.
+pub fn read_from_afar(file: &std::fs::File, out: &mut [u8], at: u64) -> io::Result<()> {
+    if out.len() > AT_ONCE_FROM_PROGRAM && is_from_program(file) {
+        hint(file, at..at.saturating_add(out.len() as u64), AT_ONCE_FROM_PROGRAM);
+    }
+    file.read_exact_at(out, at)
+}
+
+fn is_from_program(file: &std::fs::File) -> bool {
+    file.metadata().is_ok_and(|about| mounts::is_program(about.dev()))
 }
 
 fn hint(file: &std::fs::File, range: Range<u64>, at_once: usize) {

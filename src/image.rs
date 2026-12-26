@@ -31,11 +31,13 @@ const MOST_PIXELS: usize = 1 << 20;
 const PART: usize = 1 << 20;
 /// They are larger when every read is a round trip through a network.
 const FAR_PART: usize = 1 << 22;
-/// A request for so many bytes of a plain image takes less time from the mapped page cache than with reads, if a single
-/// thread is at work, and if there are several. The second numbers are for a system that shows pages slowly.
-const MAPPED_BY_ONE: [u64; 2] = [1 << 18, 1 << 20];
+/// A request for so many bytes of a plain image takes less time from the mapped page cache than with reads, if few threads
+/// are at work, and if there are more. The second numbers are for a system that shows pages slowly.
+const MAPPED_BY_FEW: [u64; 2] = [1 << 18, 1 << 20];
 const MAPPED_BY_MANY: [u64; 2] = [1 << 22, u64::MAX];
-/// Otherwise a map only pays after so many requests, or after one if a single thread is at work.
+/// So few threads hardly wait for each other when all of them ask such a system for the next page.
+const FEW_THREADS: usize = 4;
+/// Otherwise a map only pays after so many requests, or after one if few threads are at work.
 const READS_BEFORE_MAPPING: u64 = 3;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
@@ -544,17 +546,17 @@ impl Image {
         let is_one = starts.len() == shape.len() && boxes.is_whole;
         if is_one {
             let (_work, is_alone) = AtWork::begin();
-            let (length, is_single) = (span.end - span.start, is_alone && threads == 1);
-            let [least, least_if_slow] = if is_single { MAPPED_BY_ONE } else { MAPPED_BY_MANY };
+            let (length, are_few) = (span.end - span.start, is_alone && threads <= FEW_THREADS);
+            let [least, least_if_slow] = if are_few { MAPPED_BY_FEW } else { MAPPED_BY_MANY };
             let shows_quickly = length >= least && store.disk().shows_quickly(&span);
-            let first = match (shows_quickly || length >= least_if_slow, is_single) {
+            let first = match (shows_quickly || length >= least_if_slow, are_few) {
                 (true, _) => First::Buys,
                 (false, true) => First::Rents(1),
                 (false, false) => First::Rents(READS_BEFORE_MAPPING),
             };
             if let Some(held) = store.pay(&span, slice::from_ref(&span), first)? {
                 // Where the system shows pages slowly, threads that ask for many at once wait for each other.
-                return copy(held, shows_quickly || is_single, out);
+                return copy(held, shows_quickly || is_alone && threads == 1, out);
             }
             let (kind, turn) = (layout.kind, |numbers: &mut [u8]| writer.turn(numbers));
             let write = |stored: &[u8], out: &mut [u8]| {
