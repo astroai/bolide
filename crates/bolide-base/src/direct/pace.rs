@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::lock::Lock;
+use crate::memory;
 
 /// What a disk has shown counts for so long. Then other processes may have left it, or come to it.
 const WHILE: Duration = Duration::from_secs(60);
@@ -110,29 +111,13 @@ pub fn is_huge(bytes: u64) -> bool {
     // Which memory others use changes all the time, but not by orders of magnitude.
     let memory = match MEMORY.load(Relaxed) {
         0 => {
-            let memory = memory().unwrap_or(u64::MAX);
+            let memory = memory::available().unwrap_or(u64::MAX);
             MEMORY.store(memory, Relaxed);
             memory
         }
         memory => memory,
     };
     bytes > memory / 2
-}
-
-/// The memory that this process can use, if the system tells: what the machine has left, or less in a container.
-fn memory() -> Option<u64> {
-    let number = |text: &str| text.trim().trim_end_matches(" kB").trim().parse::<u64>().ok();
-    let about = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let left = about.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let of_container = [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ];
-    let limits = of_container
-        .iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok());
-    let least = limits.filter_map(|text| number(&text)).min().unwrap_or(u64::MAX);
-    Some(number(left)?.saturating_mul(1 << 10).min(least))
 }
 
 #[cfg(test)]

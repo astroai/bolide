@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 use crate::lock::{Lock, process};
 use crate::{Error, Result, direct};
 
+mod largest;
+mod small;
+
+use small::Small;
+
 /// Memory starts at a multiple of this many bytes. With less, JAX makes a copy.
 pub const ALIGNED: usize = 64;
 /// Smaller blocks wait in [`SMALL`], because there can be many of them.
@@ -29,11 +34,8 @@ const PAGE: usize = 2 << 20;
 const MOST: usize = 256 << 20;
 static KEPT: AtomicUsize = AtomicUsize::new(MOST);
 const LONGEST: Duration = Duration::from_secs(10);
-/// All small blocks together take no more than one of so many parts of that. There are this many sizes of them.
+/// All small blocks together take no more than one of so many parts of that.
 const PART_FOR_SMALL: usize = 4;
-const SMALL_SIZES: usize = 8 * (SMALLEST / SMALL_PAGE).ilog2() as usize;
-/// After so many small blocks, look which of them nobody needs.
-const LOOK: u32 = 256;
 /// The same for a [`Buffer`]. Nobody gets one that is so many times larger than what they need, unless it is small.
 const LARGEST_BUFFER: usize = 8 << 20;
 const MOST_IN_BUFFERS: usize = 64 << 20;
@@ -54,22 +56,6 @@ unsafe impl Send for Block {}
 pub(crate) struct Spare<T> {
     pub waiting: Vec<(T, Instant)>,
     /// The process where that was. A child process would have to copy every page before it can write to it.
-    process: u32,
-}
-
-/// Small blocks that were freed. Whoever frees a batch of cutouts gives back hundreds at once, and an allocator hands their
-/// pages back to the system. The next batch would wait for new ones, for longer than it takes to read it.
-struct Small {
-    /// Those of each size, with that at the end which was freed last.
-    waiting: [Vec<Block>; SMALL_SIZES],
-    /// So many of each size have waited all the time since then.
-    idle: [usize; SMALL_SIZES],
-    since: Option<Instant>,
-    /// What all of them take.
-    bytes: usize,
-    /// How many have come since the last look.
-    count: u32,
-    /// As in [`Spare`].
     process: u32,
 }
 
@@ -113,90 +99,16 @@ impl<T> Spare<T> {
     }
 }
 
-impl Default for Small {
-    fn default() -> Small {
-        Small::new()
-    }
-}
-
-impl Small {
-    const fn new() -> Small {
-        Small {
-            waiting: [const { Vec::new() }; SMALL_SIZES],
-            idle: [0; SMALL_SIZES],
-            since: None,
-            bytes: 0,
-            count: 0,
-            process: 0,
-        }
-    }
-
-    /// The place of a size among those that [`layout`] makes, which are eight for each power of two.
-    fn place(size: usize) -> usize {
-        let power = size.ilog2();
-        8 * (power - SMALL_PAGE.ilog2()) as usize + (size >> (power - 3)) - 8
-    }
-
-    fn take(&mut self, size: usize) -> Option<Block> {
-        if self.process != process() {
-            return None;
-        }
-        let place = Small::place(size);
-        let block = self.waiting[place].pop()?;
-        self.bytes -= size;
-        self.idle[place] = self.idle[place].min(self.waiting[place].len());
-        Some(block)
-    }
-
-    /// Let one more wait if there is room for it among `most` bytes. What comes back is for the caller to free, once the
-    /// lock is open again.
-    fn put(&mut self, block: Block, most: usize) -> Vec<Block> {
-        if self.process != process() {
-            // They belong to the parent. To free them would copy their pages.
-            std::mem::forget(std::mem::take(self));
-            self.process = process();
-        }
-        let size = block.layout.size();
-        if self.bytes + size > most {
-            return vec![block];
-        }
-        self.bytes += size;
-        self.waiting[Small::place(size)].push(block);
-        self.count += 1;
-        if self.count.is_multiple_of(LOOK) {
-            self.idle()
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Those that nobody has needed for a while.
-    fn idle(&mut self) -> Vec<Block> {
-        if self.process != process() {
-            return Vec::new();
-        }
-        let now = Instant::now();
-        let since = *self.since.get_or_insert(now);
-        if now.duration_since(since) < LONGEST {
-            return Vec::new();
-        }
-        let mut idle = Vec::new();
-        for (waiting, count) in self.waiting.iter_mut().zip(&mut self.idle) {
-            idle.extend(waiting.drain(..*count));
-            *count = waiting.len();
-        }
-        self.bytes -= idle.iter().map(|block| block.layout.size()).sum::<usize>();
-        self.since = Some(now);
-        idle
-    }
-}
-
 impl Block {
     pub fn new(size: usize) -> Result<Block> {
         let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
         let layout = layout(size).ok_or_else(no_room)?;
         if (SMALL_PAGE..SMALLEST).contains(&layout.size()) {
             if let Some(block) = SMALL.lock().take(layout.size()) {
+                return Ok(block);
+            }
+        } else if layout.size() > MOST {
+            if let Some(block) = largest::take(layout) {
                 return Ok(block);
             }
         } else if layout.size() >= SMALLEST {
@@ -215,6 +127,17 @@ impl Block {
         Ok(Block { start, layout })
     }
 
+    /// Let the system take the pages if it runs out of memory, for as long as nobody writes to them. For small pages, this
+    /// costs as much time as new ones, and then the result is false.
+    fn lend(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.layout.size() >= LARGE && has_large_pages() {
+            // SAFETY: these pages are ours, and nobody needs any more what is there.
+            return unsafe { libc::madvise(self.start.as_ptr().cast(), self.layout.size(), libc::MADV_FREE) } == 0;
+        }
+        false
+    }
+
     fn free(&mut self) {
         // SAFETY: `new` allocated it with this layout, and it is freed only once.
         unsafe { dealloc(self.start.as_ptr(), self.layout) };
@@ -224,23 +147,22 @@ impl Block {
 impl Drop for Block {
     fn drop(&mut self) {
         let (size, most) = (self.layout.size(), KEPT.load(Relaxed));
-        if !(SMALL_PAGE..=most).contains(&size) {
+        let is_largest = size > MOST && most == MOST;
+        if !is_largest && !(SMALL_PAGE..=most).contains(&size) {
             return self.free();
         }
         let us = Block {
             start: self.start,
             layout: self.layout,
         };
+        if is_largest {
+            return largest::put(us);
+        }
         if size < SMALLEST {
             let old = SMALL.lock().put(us, most / PART_FOR_SMALL);
             return free(old);
         }
-        #[cfg(target_os = "linux")]
-        if size >= LARGE && has_large_pages() {
-            // The system may take them if it runs out of memory. For small pages, this costs as much time as new ones.
-            // SAFETY: these pages are ours, and nobody needs any more what is there.
-            unsafe { libc::madvise(self.start.as_ptr().cast(), size, libc::MADV_FREE) };
-        }
+        us.lend();
         let old = BLOCKS.lock().put(us, |block| block.layout.size(), most);
         free(old.into_iter().map(|(block, _)| block));
         let idle = SMALL.lock().idle();
@@ -270,8 +192,25 @@ pub fn clear() {
     } else {
         std::mem::forget(small);
     }
+    largest::clear();
     let buffers = std::mem::take(&mut BUFFERS.lock().waiting);
     drop(buffers);
+}
+
+/// The memory that this process can use, if the system tells: what the machine has left, or less in a container.
+pub(crate) fn available() -> Option<u64> {
+    let number = |text: &str| text.trim().trim_end_matches(" kB").trim().parse::<u64>().ok();
+    let about = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let left = about.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let of_container = [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ];
+    let limits = of_container
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok());
+    let least = limits.filter_map(|text| number(&text)).min().unwrap_or(u64::MAX);
+    Some(number(left)?.saturating_mul(1 << 10).min(least))
 }
 
 /// Bytes to read a file into, or for anything else that takes the place of all of them. They hold what the last one who
@@ -401,7 +340,7 @@ mod tests {
     use super::*;
 
     /// The tests share the list.
-    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn waiting() -> usize {
         let blocks = BLOCKS.lock();
