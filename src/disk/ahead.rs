@@ -576,19 +576,17 @@ mod tests {
         let file = file("large", 0);
         file.set_len(100 << 20).unwrap();
         for threads in [1, 3] {
-            let ranges = |job: u64| {
-                (0..30)
-                    .map(|i| (30 * job + i) << 20..((30 * job + i) << 20) + 900_000)
-                    .collect()
-            };
-            let jobs = (0..3).map(|job| ((), ranges(job))).collect();
+            let range = |i: u64| i << 20..(i << 20) + 900_000;
+            let ranges = |job: u64| (30 * job..30 * (job + 1)).map(range);
+            let jobs = (0..3).map(|job| (job, ranges(job).collect())).collect();
             disk(&file, None)
                 .read_ahead(
                     threads,
                     jobs,
-                    |()| (),
-                    |(), bytes| {
-                        assert_eq!(bytes.parts.len(), 30);
+                    |_| (),
+                    |job, bytes| {
+                        // When the storage is slow, some of them come together.
+                        ranges(job).for_each(|range| assert_eq!(bytes.get(range).len(), 900_000));
                         Ok(())
                     },
                 )

@@ -3,7 +3,6 @@
 //! at the end, because some tiles are decoded together.
 
 use std::ops::Range;
-use std::slice;
 use std::sync::Arc;
 
 use bolide_base::recent::{self, Recent};
@@ -228,7 +227,7 @@ pub fn finish(request: &Request, bytes: &Bytes, outputs: &mut [&mut [u8]], room:
     let mut gzipped = Gzipped {
         request,
         bytes,
-        tiles: room.gzipped.iter(),
+        tiles: &room.gzipped,
         wanted: &room.wanted,
         outputs,
         rooms: room.rooms.chunks_exact_mut(size).take(rooms).collect(),
@@ -246,7 +245,8 @@ pub fn finish(request: &Request, bytes: &Bytes, outputs: &mut [&mut [u8]], room:
 struct Gzipped<'a, 'r, 'o> {
     request: &'r Request<'r>,
     bytes: &'a Bytes,
-    tiles: slice::Iter<'r, (usize, Range<usize>)>,
+    /// Those that are left.
+    tiles: &'r [(usize, Range<usize>)],
     wanted: &'r [Segment],
     outputs: &'r mut [&'o mut [u8]],
     rooms: Vec<&'a mut [u8]>,
@@ -256,19 +256,27 @@ struct Gzipped<'a, 'r, 'o> {
 }
 
 impl<'a, 'r> Jobs<'a> for Gzipped<'a, 'r, '_> {
-    type Label = &'r (usize, Range<usize>);
+    /// Tiles that are the same in the file, one after the other. In a mask every second one can be like the one before.
+    type Label = &'r [(usize, Range<usize>)];
 
     fn next(&mut self) -> Option<Job<'a, Self::Label>> {
-        let tile = self.tiles.next().filter(|_| self.result.is_ok())?;
+        let (first, others) = self.tiles.split_first().filter(|_| self.result.is_ok())?;
+        let layout = self.request.layout;
+        let packed = |tile: usize| self.bytes.get(layout.tiles[tile].range());
+        let is_same =
+            |tile: usize| layout.grid.pixels(tile) == layout.grid.pixels(first.0) && packed(tile) == packed(first.0);
+        let n = others.iter().take_while(|(tile, _)| is_same(*tile)).count();
+        let (label, rest) = self.tiles.split_at(1 + n);
+        self.tiles = rest;
         Some(Job {
-            packed: self.bytes.get(self.request.layout.tiles[tile.0].range()),
+            packed: packed(first.0),
             out: self.rooms.pop().expect("there is one for each that is under way"),
-            label: tile,
+            label,
         })
     }
 
     fn done(&mut self, job: Job<'a, Self::Label>, result: Result<(usize, usize), Trouble>) {
-        let &(tile, ref wanted) = job.label;
+        let tile = job.label[0].0;
         let mut more = Vec::new();
         let data = match result {
             Ok((_, size)) => Ok(&job.out[..size]),
@@ -279,10 +287,12 @@ impl<'a, 'r> Jobs<'a> for Gzipped<'a, 'r, '_> {
             }
             Err(trouble) => Err(trouble),
         };
-        let segments = &self.wanted[wanted.clone()];
-        let written = data
-            .map_err(|_| damaged(tile))
-            .and_then(|data| write(self.request, tile, data, segments, self.outputs, self.sorted));
+        let written = data.map_err(|_| damaged(tile)).and_then(|data| {
+            job.label.iter().try_for_each(|(tile, wanted)| {
+                let segments = &self.wanted[wanted.clone()];
+                write(self.request, *tile, data, segments, self.outputs, self.sorted)
+            })
+        });
         self.result = std::mem::replace(&mut self.result, Ok(())).and(written);
         self.rooms.push(job.out);
     }
