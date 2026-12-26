@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +26,9 @@ const LONGEST_TURN: usize = 1 << 19;
 const SHORTEST_READ: u64 = 1 << 16;
 /// It takes this many times less to use the page cache's own copy of some bytes than to make another one.
 const MAPPING: u64 = 8;
+/// A read through a network counts as much as so many from memory, and all of them count no more than this together.
+const FAR: u32 = 2;
+const MOST_FAR: u32 = 4 * FAR;
 /// No system has smaller pages.
 const PAGE: u64 = 1 << 12;
 /// One byte of so many tells whether the page cache has them, but there are never more samples than this.
@@ -129,8 +132,8 @@ pub struct Disk {
     window: Mutex<Option<Piece>>,
     /// Where the last reads came from.
     source: AtomicUsize,
-    /// Whether any read was a round trip through a network.
-    was_far: AtomicBool,
+    /// How sure it is that reads are round trips through a network.
+    far: AtomicU32,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -190,14 +193,14 @@ impl Disk {
     }
 
     fn new(origin: Origin, size: u64, reading: Reading) -> Disk {
-        let (window, source, was_far) = Default::default();
+        let (window, source, far) = Default::default();
         Disk {
             origin,
             size,
             reading,
             window,
             source,
-            was_far,
+            far,
         }
     }
 
@@ -221,7 +224,15 @@ impl Disk {
 
     fn remember(&self, effort: &Effort) {
         self.source.store(effort.source(), Relaxed);
-        self.was_far.fetch_or(self.is_far(), Relaxed);
+        // The system can hold up a single read for as long as a network does.
+        // If two threads count at once, one of them does not matter.
+        let far = self.far.load(Relaxed);
+        let far = if self.is_far() {
+            MOST_FAR.min(far + FAR)
+        } else {
+            far.saturating_sub(1)
+        };
+        self.far.store(far, Relaxed);
     }
 
     /// Whether the page cache seems to have this range. A few bytes of it tell, if it had all of the last ones.
@@ -358,7 +369,7 @@ impl Disk {
             Origin::File(_) => self.size.next_multiple_of(PAGE),
             Origin::Memory(_) => self.size,
         };
-        range.end + PADDING as u64 <= end && !self.was_far.load(Relaxed)
+        range.end + PADDING as u64 <= end && self.far.load(Relaxed) <= FAR
     }
 
     #[allow(unsafe_code)]
@@ -368,7 +379,7 @@ impl Disk {
                 let size = (range.end - range.start) as usize + PADDING;
                 // SAFETY: the numbers of an image become other numbers, and decoders check every place that they find in
                 // their streams.
-                let map = unsafe { Map::new(file, range.start..range.start + size as u64) }?;
+                let map = unsafe { Map::new(file.clone(), range.start..range.start + size as u64) }?;
                 (Memory::Map(map), 0)
             }
             Origin::Memory(bytes) => (Memory::Shared(bytes.clone()), range.start as usize),
@@ -709,7 +720,7 @@ mod tests {
         };
         let store = Store::new(Disk::open(&path, reading).unwrap(), 100..900, keep);
         // As if it came through a network.
-        store.disk.was_far.store(true, Relaxed);
+        store.disk.far.store(MOST_FAR, Relaxed);
         std::fs::remove_file(&path).unwrap();
         let range = 100..101;
         let count = (0..5000)

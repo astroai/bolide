@@ -182,7 +182,7 @@ impl File {
     /// the result is None.
     pub fn look(&self) -> Option<Look<'_>> {
         // SAFETY: the comment at `Look::bytes` says what the caller has to know.
-        let map = || unsafe { Map::new(&self.file, 0..self.version.size) }.ok();
+        let map = || unsafe { Map::new(self.file.clone(), 0..self.version.size) }.ok();
         let map = self.map.get_or_init(map).as_ref()?;
         map.prepare();
         Some(Look { file: self, map })

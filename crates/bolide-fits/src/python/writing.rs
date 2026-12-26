@@ -697,10 +697,11 @@ fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyRes
     away(py, || splice::assemble(path, &pieces))
 }
 
+/// The number of tiles, the rows of each, the bytes of the heap, those of the longest block of every column, and the codecs.
+type OfPacked = (usize, usize, u64, Vec<usize>, Vec<&'static str>);
+
 /// Compress a table, and write the data of the new one from the byte `at` of the file `out`, which exists.
-///
-/// Returns what its header has to say: the number of tiles, the rows of each, the bytes of the heap, those of the longest
-/// block of every column, and the codecs.
+/// Returns what its header has to say.
 #[pyfunction]
 fn pack_table(
     py: Python<'_>,
@@ -710,7 +711,7 @@ fn pack_table(
     at: u64,
     codecs: Vec<String>,
     rows: usize,
-) -> PyResult<(usize, usize, u64, Vec<usize>, Vec<&'static str>)> {
+) -> PyResult<OfPacked> {
     let made = away(py, || packed::pack(path, hdu, out, at, &codecs, rows))?;
     Ok((made.tiles, made.rows, made.heap, made.longest, made.codecs))
 }

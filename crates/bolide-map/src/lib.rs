@@ -8,6 +8,9 @@
 //! with zeros. After its work it asks [`Map::is_whole`], and throws away what it has made if not. Nothing jumps out of the
 //! handler, so it is safe for all that happens to be on the stack.
 //!
+//! A file that ends within a page has zeros up to the end of that page, and nobody gets a signal. So the question is also
+//! whether the file is as long as before.
+//!
 //! All other errors on the bus go to the handler that was there before, and else end the process as they always did.
 //! Others can put their handler in front of this one. PyTorch does so in the workers of its `DataLoader`. So
 //! [`Map::prepare`] looks whether ours is still the first one, which takes a tenth of a microsecond.
@@ -19,6 +22,7 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::ptr;
+use std::sync::Arc;
 
 /// A part of a file in memory.
 pub struct Map {
@@ -28,6 +32,9 @@ pub struct Map {
     /// Where the part is among them.
     part: Range<usize>,
     watch: signal::Watch,
+    file: Arc<File>,
+    /// The bytes that the file has to have.
+    least: u64,
 }
 
 // SAFETY: nobody writes to the pages, and the marks are atomic.
@@ -46,7 +53,7 @@ impl Map {
     /// Another program can write to the file at any time, and the bytes change while somebody looks at them. So they may
     /// be copied, and be made into numbers. But nothing that needs to be right to be safe, such as an index that is checked
     /// first and used later, may come from them.
-    pub unsafe fn new(file: &File, range: Range<u64>) -> io::Result<Map> {
+    pub unsafe fn new(file: Arc<File>, range: Range<u64>) -> io::Result<Map> {
         let no_place = || io::Error::from(io::ErrorKind::InvalidInput);
         let page = signal::page_size() as u64;
         let first = range.start / page * page;
@@ -56,6 +63,7 @@ impl Map {
         let size = size.and_then(|size| size.checked_next_multiple_of(page as usize));
         let (size, first_byte) = (size.ok_or_else(no_place)?, (range.start - first) as usize);
         let offset = libc::off_t::try_from(first).map_err(|_| no_place())?;
+        let least = file.metadata()?.len().min(range.end);
         // SAFETY: the system chooses a place that nobody uses.
         let start = unsafe {
             libc::mmap(
@@ -82,6 +90,8 @@ impl Map {
             size,
             part,
             watch,
+            file,
+            least,
         })
     }
 
@@ -98,9 +108,9 @@ impl Map {
     }
 
     /// Whether everything that anybody saw was in the file. If not, some of it was 0 instead, and the map is of no use any
-    /// more.
+    /// more. This takes less than a microsecond.
     pub fn is_whole(&self) -> bool {
-        !self.watch.is_lost()
+        !self.watch.is_lost() && self.file.metadata().is_ok_and(|about| about.len() >= self.least)
     }
 }
 

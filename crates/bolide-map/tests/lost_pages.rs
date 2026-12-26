@@ -4,24 +4,25 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
+use std::sync::Arc;
 
 use bolide_map::Map;
 
 const SIZE: usize = 5_000_000;
 
 /// A file that is gone when nobody needs it any more, and its bytes.
-fn file(name: &str) -> (File, Vec<u8>) {
+fn file(name: &str) -> (Arc<File>, Vec<u8>) {
     let path = std::env::temp_dir().join(format!("bolide-map-{}-{name}", std::process::id()));
     let bytes: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8 + 1).collect();
     fs::write(&path, &bytes).unwrap();
     let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
     fs::remove_file(path).unwrap();
-    (file, bytes)
+    (Arc::new(file), bytes)
 }
 
-fn map(file: &File, range: std::ops::Range<u64>) -> Map {
+fn map(file: &Arc<File>, range: std::ops::Range<u64>) -> Map {
     // SAFETY: the bytes are only compared.
-    unsafe { Map::new(file, range) }.unwrap()
+    unsafe { Map::new(file.clone(), range) }.unwrap()
 }
 
 #[test]
@@ -40,11 +41,11 @@ fn any_part_of_a_file() {
     }
     // SAFETY: as above.
     unsafe {
-        assert!(Map::new(&file, 7..7).is_err());
+        assert!(Map::new(file.clone(), 7..7).is_err());
         #[expect(clippy::reversed_empty_ranges, reason = "a damaged file can have one")]
-        let wrong = Map::new(&file, 9..7);
+        let wrong = Map::new(file.clone(), 9..7);
         assert!(wrong.is_err());
-        assert!(Map::new(&file, 0..u64::MAX).is_err());
+        assert!(Map::new(file.clone(), 0..u64::MAX).is_err());
     }
 }
 
@@ -74,12 +75,22 @@ fn what_is_cut_off_is_empty() {
     assert!(again.bytes() == &bytes[..100_000] && again.is_whole());
 }
 
+/// The system fills up the last page with zeros, and nobody gets a signal.
+#[test]
+fn a_few_bytes_less_are_too_few() {
+    let (file, bytes) = file("few");
+    let (whole, start) = (map(&file, 0..SIZE as u64), map(&file, 0..SIZE as u64 - 200));
+    file.set_len(SIZE as u64 - 200).unwrap();
+    assert!(whole.bytes()[SIZE - 100..].iter().all(|&byte| byte == 0) && !whole.is_whole());
+    assert!(start.bytes() == &bytes[..SIZE - 200] && start.is_whole());
+}
+
 #[test]
 fn there_are_only_so_many() {
     let (file, _) = file("many");
     // SAFETY: nobody looks at the bytes.
     let maps: Vec<_> = (0..1100)
-        .map_while(|_| unsafe { Map::new(&file, 0..10) }.ok())
+        .map_while(|_| unsafe { Map::new(file.clone(), 0..10) }.ok())
         .collect();
     assert!((900..=1024).contains(&maps.len()));
     drop(maps);
