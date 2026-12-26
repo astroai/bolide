@@ -1,14 +1,33 @@
 //! Numbers from lists of Python.
 
-use bolide_base::python::{self, Library};
-use bolide_base::{Array, DType};
+use bolide_base::python::{self, Library, View};
+use bolide_base::{Array, DType, Error, pool};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList};
 use pyo3::wrap_pyfunction;
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(copy_tensor, module)?)?;
     module.add_function(wrap_pyfunction!(join_tensors, module)?)?;
     module.add_function(wrap_pyfunction!(numbers_of_list, module)?)
+}
+
+/// A copy of a tensor without gaps, for PyTorch. It lies in memory that is used again, because the first use of new
+/// memory takes longer than the copy.
+#[pyfunction]
+fn copy_tensor<'py>(tensor: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    const PART: usize = 1 << 20;
+    let (py, view) = (tensor.py(), View::of(tensor)?);
+    let copy = py.detach(|| {
+        let mut copy = Array::new(view.dtype(), view.shape())?;
+        let parts = copy.bytes_mut().chunks_mut(PART).zip(view.bytes()?.chunks(PART));
+        pool::run_each(parts.collect(), usize::MAX, |(out, from)| {
+            out.copy_from_slice(from);
+            Ok::<_, Error>(())
+        })?;
+        Ok::<_, Error>(copy)
+    })?;
+    copy.into_python(py, Library::PyTorch)
 }
 
 /// The numbers of all tensors in a list as one tensor of PyTorch, and where each of them begins and the last one ends,

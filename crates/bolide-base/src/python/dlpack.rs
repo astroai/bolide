@@ -62,11 +62,15 @@ pub struct Exchange {
     make: *const c_void,
     /// Gives a tensor of its own for the same memory. If it fails, it raises an error of Python and does not return 0.
     pub share: unsafe extern "C" fn(*mut ffi::PyObject, *mut *mut Versioned) -> c_int,
-    take: *const c_void,
+    /// Makes a tensor of the library from a struct, which is its own from then on. Errors are as above.
+    take: Option<unsafe extern "C" fn(*mut Versioned, *mut *mut ffi::PyObject) -> c_int>,
     /// The same without an owner, so only for as long as nobody else gets to do anything.
     pub look: Option<unsafe extern "C" fn(*mut ffi::PyObject, *mut Tensor) -> c_int>,
     stream: *const c_void,
 }
+
+// SAFETY: nobody writes to a table of functions, and Python says when one of them may be called.
+unsafe impl Sync for Exchange {}
 
 impl Exchange {
     /// Those for objects of a type. A subclass has none, although Python finds the same ones there, because it can have
@@ -162,52 +166,83 @@ unsafe extern "C" fn forget(capsule: *mut ffi::PyObject) {
     }
 }
 
-pub fn capsule<'py>(py: Python<'py>, array: &Array, is_new: bool) -> PyResult<Bound<'py, PyAny>> {
-    let (nothing, shape) = (std::ptr::null_mut(), array.shape().iter().map(|&n| n as i64).collect());
-    let tensor = Tensor {
-        data: array.memory.start().cast(),
-        device: [CPU, 0],
-        ndim: array.shape().len() as i32,
-        dtype: Type::of(array.dtype()),
-        shape: std::ptr::null_mut(),
-        // None are needed when there are no gaps. PyTorch and JAX take that, as version 1.1 of DLPack and all before
-        // it say.
-        strides: std::ptr::null_mut(),
-        byte_offset: 0,
-    };
-    let _memory = array.memory.clone();
-    let (pointer, name): (*mut c_void, _) = if is_new {
-        let flags = if array.is_read_only() { READ_ONLY } else { 0 };
-        let managed = Versioned {
+impl Tensor {
+    /// What a library needs to know about an array, but for the shape, which has to stay where it is.
+    fn of(array: &Array) -> Tensor {
+        Tensor {
+            data: array.memory.start().cast(),
+            device: [CPU, 0],
+            ndim: array.shape().len() as i32,
+            dtype: Type::of(array.dtype()),
+            shape: std::ptr::null_mut(),
+            // None are needed when there are no gaps. PyTorch and JAX take that, as version 1.1 of DLPack and all
+            // before it say.
+            strides: std::ptr::null_mut(),
+            byte_offset: 0,
+        }
+    }
+}
+
+fn shape(array: &Array) -> Vec<i64> {
+    array.shape().iter().map(|&n| n as i64).collect()
+}
+
+/// The struct since version 1.0, for whoever calls its deleter.
+fn lend(array: &Array) -> *mut Versioned {
+    let lease = Box::leak(Box::new(Lease {
+        managed: Versioned {
             version: [1, 0],
-            context: nothing,
+            context: std::ptr::null_mut(),
             deleter: Some(end_new),
-            flags,
-            tensor,
-        };
-        let lease = Box::leak(Box::new(Lease {
-            managed,
-            _memory,
-            shape,
-        }));
-        lease.managed.tensor.shape = lease.shape.as_mut_ptr();
-        lease.managed.context = (&raw mut *lease).cast();
-        ((&raw mut lease.managed).cast(), NEW)
-    } else {
-        let managed = Managed {
-            tensor,
-            context: nothing,
+            flags: if array.is_read_only() { READ_ONLY } else { 0 },
+            tensor: Tensor::of(array),
+        },
+        _memory: array.memory.clone(),
+        shape: shape(array),
+    }));
+    lease.managed.tensor.shape = lease.shape.as_mut_ptr();
+    lease.managed.context = (&raw mut *lease).cast();
+    &raw mut lease.managed
+}
+
+/// The struct before version 1.0.
+fn lend_old(array: &Array) -> *mut Managed {
+    let lease = Box::leak(Box::new(Lease {
+        managed: Managed {
+            tensor: Tensor::of(array),
+            context: std::ptr::null_mut(),
             deleter: Some(end_old),
-        };
-        let lease = Box::leak(Box::new(Lease {
-            managed,
-            _memory,
-            shape,
-        }));
-        lease.managed.tensor.shape = lease.shape.as_mut_ptr();
-        lease.managed.context = (&raw mut *lease).cast();
-        ((&raw mut lease.managed).cast(), OLD)
+        },
+        _memory: array.memory.clone(),
+        shape: shape(array),
+    }));
+    lease.managed.tensor.shape = lease.shape.as_mut_ptr();
+    lease.managed.context = (&raw mut *lease).cast();
+    &raw mut lease.managed
+}
+
+pub fn capsule<'py>(py: Python<'py>, array: &Array, is_new: bool) -> PyResult<Bound<'py, PyAny>> {
+    let (pointer, name): (*mut c_void, _) = if is_new {
+        (lend(array).cast(), NEW)
+    } else {
+        (lend_old(array).cast(), OLD)
     };
     // SAFETY: the pointer is not null, and `forget` knows both names.
     unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyCapsule_New(pointer, name.as_ptr(), Some(forget))) }
+}
+
+impl Exchange {
+    /// The array as a tensor of the library, if it can do that in C.
+    pub fn give<'py>(&self, py: Python<'py>, array: &Array) -> Option<PyResult<Bound<'py, PyAny>>> {
+        let take = self.take?;
+        let mut made = std::ptr::null_mut();
+        // SAFETY: the struct is the library's from here on, also if it fails, and what it makes is ours.
+        unsafe {
+            let made = match take(lend(array), &raw mut made) {
+                0 => made,
+                _ => std::ptr::null_mut(),
+            };
+            Some(Bound::from_owned_ptr_or_err(py, made))
+        }
+    }
 }

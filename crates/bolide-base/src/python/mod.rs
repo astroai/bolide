@@ -20,6 +20,7 @@ use pyo3::types::PyTuple;
 use pyo3::{ffi, intern};
 
 use crate::{Array, DType, Error};
+use dlpack::Exchange;
 pub use join::join;
 pub use view::View;
 
@@ -126,6 +127,12 @@ impl Array {
         static JAX: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         static NUMPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         if library == Library::PyTorch {
+            static EXCHANGE: PyOnceLock<Option<&'static Exchange>> = PyOnceLock::new();
+            let exchange =
+                EXCHANGE.get_or_try_init(py, || Exchange::of(py.import("torch")?.getattr("Tensor")?.cast()?))?;
+            if let Some(made) = exchange.and_then(|exchange| exchange.give(py, &self)) {
+                return made;
+            }
             // A capsule needs no Python object of ours in between.
             let is_new = self.is_read_only();
             return function(py, &TORCH, "torch.utils.dlpack", "from_dlpack")?
