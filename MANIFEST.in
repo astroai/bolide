@@ -5,6 +5,11 @@ graft src
 graft include
 graft engines
 graft compat
+graft crates
 prune tests
 prune compat/tests
+prune crates/bolide-base/tests
+prune crates/bolide-fits/tests
+prune crates/bolide-map/tests
+prune crates/bolide-pack/tests
 global-exclude *.so

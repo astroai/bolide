@@ -189,7 +189,7 @@ fn parse_header<'py>(
 }
 
 /// Keywords with their values, and all cards.
-type Contents = (Py<PyDict>, Py<PyList>);
+type Contents = (Py<PyDict>, Py<PyTuple>);
 
 /// The headers of a file that somebody asked for, as objects of Python.
 #[derive(Default)]
@@ -202,8 +202,7 @@ impl Fact for Parsed {
     }
 }
 
-/// Makes headers: objects of a subclass of dict, with the list of the cards as `_cards`, and the number of changes since
-/// as `_version`.
+/// Makes headers: objects of a subclass of dict, with a tuple of the cards as `_cards`.
 pub(super) struct Headers<'a, 'py> {
     header: &'a Bound<'py, PyType>,
     card: &'a Bound<'py, PyType>,
@@ -225,7 +224,7 @@ impl<'a, 'py> Headers<'a, 'py> {
         })
     }
 
-    /// The caller can change what it gets, so each one gets a copy. The cards themselves never change.
+    /// The caller can change what it gets, so each one gets a dict of its own. The cards never change.
     pub(super) fn of(&self, fits: &Fits, hdu: &Hdu) -> PyResult<Bound<'py, PyAny>> {
         let py = self.header.py();
         let parsed = fits.file().map(|file| file.known::<Parsed>());
@@ -238,7 +237,7 @@ impl<'a, 'py> Headers<'a, 'py> {
             Some(kept) => kept,
             None => {
                 let mapping = PyDict::new(py);
-                let cards = fill(&cards::text(hdu.header.cards()), self.card.clone(), &mapping)?;
+                let cards = fill(&cards::text(hdu.header.cards()), self.card.clone(), &mapping)?.to_tuple();
                 if let Some(parsed) = parsed {
                     let kept = (mapping.clone().unbind(), cards.clone().unbind());
                     let old = parsed.0.lock().insert(hdu.index, kept);
@@ -256,8 +255,7 @@ impl<'a, 'py> Headers<'a, 'py> {
         if unsafe { ffi::PyDict_Update(out.as_ptr(), mapping.as_ptr()) } < 0 {
             return Err(PyErr::fetch(py));
         }
-        out.setattr(intern!(py, "_version"), 0)?;
-        out.setattr(intern!(py, "_cards"), cards.get_slice(0, cards.len()))?;
+        out.setattr(intern!(py, "_cards"), cards)?;
         Ok(out)
     }
 }

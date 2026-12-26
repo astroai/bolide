@@ -25,7 +25,7 @@ use bolide_compat::storage::Storage;
 use bolide_compat::structure::{DATA_UNDEFINED, IMAGE_HDU};
 use bolide_compat::{errors, status};
 
-use crate::{checksums, fits, names};
+use crate::{Fits, checksums, fits, names};
 
 /// Why something could not be written.
 pub(crate) fn failed(what: impl std::fmt::Display, fail: Fail) -> Error {
@@ -37,22 +37,22 @@ pub(crate) fn failed(what: impl std::fmt::Display, fail: Fail) -> Error {
 
 /// Create a file where none is.
 pub fn create(path: &str) -> Result<File> {
+    names::refuse_programs(path)?;
     let begin = Instant::now();
     let file = OpenOptions::new().read(true).write(true).create_new(true).open(path);
     let file = file.map_err(|error| Error::Internal(format!("Could not create FITS file {path}: {error}")))?;
     begin_with(file, path, begin)
 }
 
-/// Write to a file that was just created.
+/// Write to a file that was just created. Its name should be one that [`names::refuse_programs`] accepts.
 pub fn begin_with(file: std::fs::File, path: &str, begin: Instant) -> Result<File> {
-    names::refuse_programs(path)?;
     errors::clear();
     let storage = Storage::disk(file, begin).map_err(|error| Error::io(path.as_ref(), &error))?;
     Ok(File::new(path.as_bytes(), storage, true))
 }
 
-/// Open a file to change one of its HDUs, counted from 0. `what` says what for. A name means the same as for a reader,
-/// except that nobody can change a section of an image.
+/// Open a file to change one of its HDUs, counted from the one that the name asks for. `what` says what for. A name means
+/// the same as for a reader, except that nobody can change a section of an image.
 pub fn change(path: &str, hdu: usize, what: &str) -> Result<File> {
     let cannot =
         |why: &dyn std::fmt::Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
@@ -63,6 +63,11 @@ pub fn change(path: &str, hdu: usize, what: &str) -> Result<File> {
             "an edit cannot be limited to the section of an image; see write_subset",
         );
     }
+    let hdu = if name.rest.is_empty() {
+        hdu
+    } else {
+        hdu.saturating_add(Fits::open(path)?.first())
+    };
     errors::clear();
     let begin = Instant::now();
     let file = OpenOptions::new().read(true).write(true).open(name.path);

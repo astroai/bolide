@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Reads pixels of FITS images without reading or decoding the rest"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE", "LICENSE-CFITSIO"]
+license-files = ["LICENSE", "LICENSE-CFITSIO", "LICENSE-CRATES"]
 requires-python = ">=3.11"
 dependencies = []
 
@@ -21,13 +21,20 @@ bolide = "bolide.cli:main"
 [tool.setuptools]
 package-dir = { "" = "python" }
 packages = ["bolide"]
-package-data = { bolide = ["*.c", "*.toml", "machine.x86_64"] }
+package-data = { bolide = ["*.c", "*.toml", "machine.x86_64", "_native.pyi", "py.typed"] }
 
 # A plain C library next to core.py, so one wheel serves every Python from 3.11 on.
 [[tool.setuptools-rust.ext-modules]]
 target = "bolide._core"
 binding = "NoBinding"
 debug = false # also for `pip install -e .`, which would otherwise build it without any optimization
+
+# Arrays, threads and FITS files for Python, with the stable interface of Python 3.11.
+[[tool.setuptools-rust.ext-modules]]
+target = "bolide._native"
+path = "crates/bolide-python/Cargo.toml"
+binding = "PyO3"
+debug = false
 
 [tool.distutils.bdist_wheel]
 py-limited-api = "cp311"

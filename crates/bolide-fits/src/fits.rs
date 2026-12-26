@@ -358,13 +358,11 @@ impl Fits {
 
     /// An HDU, counted from [`Fits::first`]. `reader` is who asks, for the message.
     pub fn hdu(&self, number: i64, reader: &str) -> Result<Arc<Hdu>> {
-        let index = self.index(number);
+        let cannot = || format!("{reader}: could not move to HDU");
+        let index = self.index(number).ok_or_else(|| Error::File(cannot()))?;
         errors::clear();
-        let hdu = index.map_or(Ok(None), |index| self.load(index));
-        // The messages of CFITSIO say nothing that helps.
-        hdu.ok()
-            .flatten()
-            .ok_or_else(|| Error::File(format!("{reader}: could not move to HDU")))
+        let hdu = self.load(index).map_err(|fail| error(cannot(), fail))?;
+        hdu.ok_or_else(|| Error::File(cannot()))
     }
 
     /// The HDU with this index, or None behind the last one.

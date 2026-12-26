@@ -21,7 +21,6 @@ use super::progress::Progress;
 use super::{away, raised};
 use crate::Fits;
 use crate::checksums::{self, Answer};
-use crate::writing;
 use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Payload, Row, Texts};
 use crate::writing::images::Stream;
@@ -30,6 +29,7 @@ use crate::writing::packed;
 use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::splice::{self, Piece};
 use crate::writing::tables::{self, Format, New, Null, Schema};
+use crate::{names, writing};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_file, module)?)?;
@@ -529,6 +529,7 @@ fn begin(py: Python<'_>, path: &str, replaces: Option<bool>) -> PyResult<(File, 
     let Some(replaces) = replaces else {
         return Ok((away(py, || writing::create(path))?, None));
     };
+    names::refuse_programs(path).map_err(raised)?;
     let start = Instant::now();
     let draft = py.detach(|| Draft::new(path.as_ref(), replaces, ENDING));
     let (draft, file) = draft.map_err(|error| os_error(path.as_ref(), error))?;
