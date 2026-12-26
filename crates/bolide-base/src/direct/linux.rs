@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::{io, slice, thread};
 
 use super::{Direct, PAGE, Way};
@@ -38,6 +38,10 @@ const FAR: Depth = Depth {
     reads: 64,
     bytes: 64 << 20,
 };
+/// Ranges for several jobs come with one read if that has no more bytes than this.
+const SHARED: u64 = 256 << 10;
+/// When so many jobs for each thread have their bytes, no new reads begin.
+const ENOUGH: usize = 8;
 /// A queue has room for so many reads.
 const QUEUE: usize = 128;
 /// So many queues wait for the next request. To give one back can take the system 50 milliseconds.
@@ -186,7 +190,8 @@ impl Drop for Room {
 
 /// Bytes of a range of a file. At least a page of others follows them.
 pub struct Loaded {
-    room: Room,
+    /// Ranges that are close to each other come with one read, and share its memory.
+    room: Arc<Room>,
     range: Range<u64>,
     skip: usize,
 }
@@ -197,7 +202,7 @@ impl Loaded {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.and_more()[..(self.range.end - self.range.start) as usize]
+        &self.and_more()[..self.size()]
     }
 
     /// The bytes, and what follows them in memory. Those can be anything.
@@ -205,8 +210,13 @@ impl Loaded {
         &self.room.bytes()[self.skip..]
     }
 
+    /// About how much memory they take.
     pub fn room(&self) -> usize {
-        self.room.size
+        self.size() + PAGE
+    }
+
+    fn size(&self) -> usize {
+        (self.range.end - self.range.start) as usize
     }
 }
 
@@ -219,13 +229,13 @@ struct Read {
     needed: usize,
 }
 
-// SAFETY: whoever has it may write to the memory, as `Job` says.
+// SAFETY: whoever has it may write to the memory, as `Block` says.
 unsafe impl Send for Read {}
 
 impl Read {
     /// The same through the page cache.
     fn as_usual(&self, file: &File) -> Result<()> {
-        // SAFETY: as `Job` says, the memory is there, and nobody else has it. All of it counts as written.
+        // SAFETY: as `Block` says, the memory is there, and nobody else has it. All of it counts as written.
         let out = unsafe { slice::from_raw_parts_mut(self.to.as_ptr(), self.needed) };
         let read = file.read_exact_at(out, self.at);
         read.map_err(|error| Error::File(format!("reading byte {}: {error}", self.at)))
@@ -246,18 +256,28 @@ fn cut(at: u64, to: NonNull<u8>, needed: usize, most: usize) -> impl Iterator<It
     })
 }
 
-/// What somebody does with bytes of the file.
+/// Some bytes of the file that come together.
 ///
 /// # Safety
-/// The memory of the reads has to stay where it is until the job is dropped, even if the job itself moves, and nobody else
-/// may look at it or write to it before.
-unsafe trait Job: Send {
+/// The memory of the reads has to stay where it is until the block is dropped, even if the block itself moves, and nobody
+/// else may look at it or write to it before.
+unsafe trait Block: Send {
+    /// What somebody can do once some blocks are there. Jobs have numbers in the order of the file.
+    type Job: Send;
+
     /// Set memory aside, and say which reads fill it. There is at least one.
     fn begin(&mut self, deep: Depth) -> Result<Vec<Read>>;
+
+    /// All reads are done. Add the jobs that have everything now to `ready`.
+    fn end(self, ready: &mut VecDeque<(usize, Self::Job)>);
+
+    /// The number of the first job that needs it.
+    fn job(&self) -> usize;
 }
 
 /// A part of the memory of the caller.
 struct Part<'a> {
+    number: usize,
     at: u64,
     out: NonNull<u8>,
     size: usize,
@@ -270,7 +290,17 @@ struct Part<'a> {
 unsafe impl Send for Part<'_> {}
 
 // SAFETY: the memory belongs to the caller, or to a `Room` of its own.
-unsafe impl Job for Part<'_> {
+unsafe impl Block for Part<'_> {
+    type Job = Self;
+
+    fn end(self, ready: &mut VecDeque<(usize, Self)>) {
+        ready.push_back((self.number, self));
+    }
+
+    fn job(&self) -> usize {
+        self.number
+    }
+
     fn begin(&mut self, deep: Depth) -> Result<Vec<Read>> {
         let (end, page) = (self.at + self.size as u64, PAGE as u64);
         // Whole pages go to their place.
@@ -359,8 +389,9 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
     let ends = (0..).map(|i| size.min(first + i * deep.read));
     let count = 1 + size.saturating_sub(first).div_ceil(deep.read);
     let mut start = 0;
-    let parts = ends.take(count).map(|end| {
+    let parts = ends.take(count).enumerate().map(|(number, end)| {
         let part = Part {
+            number,
             at: at + start as u64,
             // SAFETY: the parts lie next to each other in `out`.
             out: unsafe { all.add(start) },
@@ -372,36 +403,62 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
         part
     });
     let parts: Vec<Part> = parts.filter(|part| part.size > 0).collect();
+    let (threads, none) = (threads.min(parts.len()), VecDeque::new());
     let finish = |mut part: Part| {
         work(part.finish());
         Ok(())
     };
     match Unshared::new(out) {
-        Some(_unshared) => run(way, parts, threads, deep, finish),
-        None => run_as_usual(way.file, parts, threads, deep, finish),
+        Some(_unshared) => run(way, parts, none, threads, deep, finish),
+        None => run_as_usual(way.file, parts, none, threads, deep, finish),
     }
 }
 
-/// Ranges that become bytes, for somebody who works with them.
-struct Ranges<T> {
-    what: T,
-    ranges: Vec<Range<u64>>,
-    loaded: Vec<Loaded>,
+/// A job whose ranges are on their way. They can come in any order.
+struct Pending<T> {
+    what: Option<T>,
+    loaded: Vec<Option<Loaded>>,
+    missing: usize,
 }
 
-// SAFETY: each `Room` has pages of its own.
-unsafe impl<T: Send> Job for Ranges<T> {
+/// Ranges that are close to each other in the file, for one job or for several ones.
+struct Shared<'a, T> {
+    range: Range<u64>,
+    /// The jobs, and the places of the ranges among those that each of them needs.
+    users: Vec<(usize, usize, Range<u64>)>,
+    room: Option<Room>,
+    jobs: &'a [Mutex<Pending<T>>],
+}
+
+// SAFETY: the `Room` has pages of its own, and jobs get it when nothing is on its way any more.
+unsafe impl<T: Send> Block for Shared<'_, T> {
+    type Job = (T, Vec<Loaded>);
+
     fn begin(&mut self, deep: Depth) -> Result<Vec<Read>> {
-        let (mut reads, page) = (Vec::new(), PAGE as u64);
-        for range in std::mem::take(&mut self.ranges) {
-            let first = range.start / page * page;
-            let needed = (range.end - first) as usize;
-            let room = Room::new(needed.next_multiple_of(PAGE) + PAGE)?;
-            reads.extend(cut(first, room.start, needed, deep.read));
-            let skip = (range.start - first) as usize;
-            self.loaded.push(Loaded { room, range, skip });
+        let needed = (self.range.end - self.range.start) as usize;
+        let room = self.room.insert(Room::new(needed.next_multiple_of(PAGE) + PAGE)?);
+        Ok(cut(self.range.start, room.start, needed, deep.read).collect())
+    }
+
+    fn end(self, ready: &mut VecDeque<(usize, Self::Job)>) {
+        let Some(room) = self.room.map(Arc::new) else {
+            return;
+        };
+        for (number, place, range) in self.users {
+            let mut job = self.jobs[number].lock().unwrap_or_else(PoisonError::into_inner);
+            let skip = (range.start - self.range.start) as usize;
+            let room = room.clone();
+            job.loaded[place] = Some(Loaded { room, range, skip });
+            job.missing -= 1;
+            if job.missing == 0 {
+                let loaded = std::mem::take(&mut job.loaded).into_iter().flatten().collect();
+                ready.extend(job.what.take().map(|what| (number, (what, loaded))));
+            }
         }
-        Ok(reads)
+    }
+
+    fn job(&self) -> usize {
+        self.users.iter().map(|(number, ..)| *number).min().unwrap_or(0)
     }
 }
 
@@ -411,13 +468,49 @@ pub fn read_each<T: Send, E: From<Error> + Send>(
     threads: usize,
     work: impl Fn(T, Vec<Loaded>) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
-    let jobs = jobs.into_iter().map(|(what, ranges)| Ranges {
-        what,
-        ranges,
-        loaded: Vec::new(),
+    let (mut users, mut ready, threads) = (Vec::new(), VecDeque::new(), threads.min(jobs.len()));
+    let pending = jobs.into_iter().enumerate().map(|(number, (what, ranges))| {
+        let missing = ranges.len();
+        users.extend(
+            ranges
+                .into_iter()
+                .enumerate()
+                .map(|(place, range)| (number, place, range)),
+        );
+        let what = if missing > 0 {
+            Some(what)
+        } else {
+            ready.push_back((number, (what, Vec::new())));
+            None
+        };
+        let loaded = (0..missing).map(|_| None).collect();
+        Mutex::new(Pending { what, loaded, missing })
     });
-    run(way, jobs.collect(), threads, depth(way), |job| {
-        work(job.what, job.loaded)
+    let pending: Vec<_> = pending.collect();
+    users.sort_by_key(|(_, _, range)| range.start);
+    // What fits into one read, and what is so close to it that another read would take longer.
+    let (page, mut blocks) = (PAGE as u64, Vec::<Shared<T>>::new());
+    for (number, place, range) in users {
+        let start = range.start / page * page;
+        let last = blocks.last_mut().filter(|block| {
+            let end = range.end.max(block.range.end);
+            range.start <= block.range.end + way.gap() && end - block.range.start <= SHARED
+        });
+        match last {
+            Some(block) => {
+                block.range.end = block.range.end.max(range.end);
+                block.users.push((number, place, range));
+            }
+            None => blocks.push(Shared {
+                range: start..range.end,
+                users: vec![(number, place, range)],
+                room: None,
+                jobs: &pending,
+            }),
+        }
+    }
+    run(way, blocks, ready, threads, depth(way), |(what, loaded)| {
+        work(what, loaded)
     })
 }
 
@@ -532,11 +625,11 @@ impl Queue {
     }
 }
 
-enum Slot<J> {
-    Waiting(J),
+enum Slot<B> {
+    Waiting(B),
     /// Some reads are on their way or about to be.
     Begun {
-        job: J,
+        block: B,
         reads: Vec<Read>,
         left: usize,
     },
@@ -544,77 +637,103 @@ enum Slot<J> {
 }
 
 /// What all threads know about a request.
-struct State<J, E> {
-    slots: Vec<Slot<J>>,
-    /// The first job that has not begun.
+struct State<B: Block, E> {
+    slots: Vec<Slot<B>>,
+    /// The first block that has not begun, and how many are not there yet.
     next: usize,
+    missing: usize,
     /// Reads and bytes that are on their way, and how many threads wait for one of them each.
     flying: usize,
     bytes: isize,
     waiting: usize,
-    /// What went wrong, in the first job where something did. Then nothing new begins.
+    /// Jobs that have everything, with their numbers.
+    ready: VecDeque<(usize, B::Job)>,
+    /// What went wrong, in the first job where something did. Those before it are still done, so that this is always the
+    /// same error, in whatever order the disk answers.
     error: Option<(usize, E)>,
+    /// A thread has panicked, so some things are never done.
+    is_broken: bool,
 }
 
-/// The reads for some jobs.
-struct Reads<'a, J: Job, E> {
+impl<B: Block, E> State<B, E> {
+    /// Whether nobody needs this job any more, because it went wrong, or one before it.
+    fn is_over(&self, job: usize) -> bool {
+        self.error.as_ref().is_some_and(|(first, _)| *first <= job)
+    }
+
+    fn fail(&mut self, job: usize, error: E) {
+        if !self.is_over(job) {
+            self.error = Some((job, error));
+        }
+    }
+}
+
+/// The reads for some blocks.
+struct Reads<'a, B: Block, E> {
     way: &'a Way<'a>,
     queue: ManuallyDrop<Queue>,
     deep: Depth,
-    state: Mutex<State<J, E>>,
+    /// So many jobs at once, which are ready, are enough for all threads.
+    enough: usize,
+    state: Mutex<State<B, E>>,
+    /// Some jobs are ready, or there will be no more of them.
+    come: Condvar,
 }
 
-/// The number of a read has that of its job, and this many bits for its place among those of the job.
+/// The number of a read has that of its block, and this many bits for its place among those of the block.
 const PLACES: u32 = 32;
 
-/// Jobs whose bytes are there, with their numbers.
-type Ready<J> = VecDeque<(usize, J)>;
-
-impl<J: Job, E: From<Error>> Reads<'_, J, E> {
-    fn state(&self) -> MutexGuard<'_, State<J, E>> {
+impl<B: Block, E: From<Error>> Reads<'_, B, E> {
+    fn state(&self) -> MutexGuard<'_, State<B, E>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn fail(&self, i: usize, error: E) {
+    /// The next block, as long as there is room for it. It is also time for one when nobody has anything to do.
+    fn next(&self) -> Option<(usize, B)> {
         let mut state = self.state();
-        if state.error.as_ref().is_none_or(|(first, _)| i < *first) {
-            state.error = Some((i, error));
+        while let Some(Slot::Waiting(block)) = state.slots.get(state.next)
+            && state.is_over(block.job())
+        {
+            let i = state.next;
+            state.slots[i] = Slot::Done;
+            state.next += 1;
+            state.missing -= 1;
         }
-    }
-
-    /// The next job, as long as there is room for what it reads. A thread that has nothing else to do gets it in any case.
-    fn next(&self, is_busy: bool) -> Option<(usize, J)> {
-        let mut state = self.state();
-        if state.error.is_some() || state.next == state.slots.len() {
+        if state.next == state.slots.len() {
             return None;
         }
-        let has_room = state.flying < self.deep.reads && state.bytes < self.deep.bytes as isize;
-        if !has_room && (is_busy || state.flying > state.waiting) {
+        // Whoever cannot keep up with the disk does not need more bytes.
+        let has_room =
+            state.flying < self.deep.reads && state.bytes < self.deep.bytes as isize && state.ready.len() < self.enough;
+        if !has_room && (!state.ready.is_empty() || state.flying > state.waiting) {
             return None;
         }
         let i = state.next;
         state.next += 1;
         match std::mem::replace(&mut state.slots[i], Slot::Done) {
-            Slot::Waiting(job) => Some((i, job)),
+            Slot::Waiting(block) => Some((i, block)),
             _ => unreachable!("nobody else has begun it"),
         }
     }
 
-    /// Ask for everything that a job needs. Jobs that are complete meanwhile go to `ready`.
-    fn begin(&self, i: usize, mut job: J, ready: &mut Ready<J>) {
-        let reads = match job.begin(self.deep) {
+    /// Ask for everything in a block.
+    fn begin(&self, i: usize, mut block: B) {
+        let reads = match block.begin(self.deep) {
             Ok(reads) => reads,
-            Err(error) => return self.fail(i, error.into()),
+            Err(error) => {
+                let mut state = self.state();
+                state.missing -= 1;
+                state.fail(block.job(), error.into());
+                return self.come.notify_all();
+            }
         };
-        if reads.is_empty() {
-            return ready.push_back((i, job));
-        }
         let (all, left) = (reads.clone(), reads.len());
-        self.state().slots[i] = Slot::Begun { job, reads, left };
+        self.state().slots[i] = Slot::Begun { block, reads, left };
         let mut next = 0;
         while next < all.len() {
             let (rest, first) = (&all[next..], (i as u64) << PLACES | next as u64);
-            // SAFETY: the job stays in its slot until all of its reads are done. `drop` waits for them if nobody else does.
+            // SAFETY: the block stays in its slot until all of its reads are done. `drop` waits for them if nobody else
+            // does.
             match unsafe { self.queue.send(self.way.direct, rest, first) } {
                 Ok(sent) => {
                     let mut state = self.state();
@@ -623,100 +742,125 @@ impl<J: Job, E: From<Error>> Reads<'_, J, E> {
                     next += sent;
                 }
                 // The queue is full. One read that is done makes room for another one.
-                Err(libc::EAGAIN) if self.state().flying > 0 => match self.wait() {
-                    Some(job) => ready.extend(job),
-                    None => thread::yield_now(),
-                },
+                Err(libc::EAGAIN) if self.state().flying > 0 => {
+                    if !self.wait() {
+                        thread::yield_now();
+                    }
+                }
                 // The disk cannot do this.
                 Err(_) => {
-                    let job = self.arrived(i, rest[0].as_usual(self.way.file));
-                    ready.extend(job.map(|job| (i, job)));
+                    self.arrived(i, rest[0].as_usual(self.way.file));
                     next += 1;
                 }
             }
         }
     }
 
-    /// Take note that a read of a job is done. The last one of them gives the job back.
-    fn arrived(&self, i: usize, done: Result<()>) -> Option<J> {
-        if let Err(error) = done {
-            self.fail(i, error.into());
-        }
+    /// Take note that a read of a block is done. With the last one of them, some jobs can be ready.
+    fn arrived(&self, i: usize, done: Result<()>) {
         let mut state = self.state();
-        if let Slot::Begun { left, .. } = &mut state.slots[i] {
-            *left -= 1;
-            if *left > 0 {
-                return None;
-            }
+        let Slot::Begun { block, left, .. } = &mut state.slots[i] else {
+            unreachable!("it has begun")
+        };
+        let job = block.job();
+        *left -= 1;
+        let is_there = *left == 0;
+        if let Err(error) = done {
+            state.fail(job, error.into());
         }
-        match std::mem::replace(&mut state.slots[i], Slot::Done) {
-            Slot::Begun { job, .. } => Some(job),
-            _ => unreachable!("it has begun"),
+        if is_there && let Slot::Begun { block, .. } = std::mem::replace(&mut state.slots[i], Slot::Done) {
+            state.missing -= 1;
+            let before = state.ready.len();
+            block.end(&mut state.ready);
+            if state.missing == 0 || state.ready.len() > before + 1 {
+                self.come.notify_all();
+            } else if state.ready.len() > before {
+                self.come.notify_one();
+            }
         }
     }
 
-    /// Wait for a read, and return its job if that was the last one for it. The first None is for a thread that finds
-    /// nothing to wait for.
-    fn wait(&self) -> Option<Option<(usize, J)>> {
+    /// Wait for a read. The result is false, at once, if other threads wait for all of them.
+    fn wait(&self) -> bool {
         {
             let mut state = self.state();
             if state.flying <= state.waiting {
-                return None;
+                return false;
             }
             state.waiting += 1;
         }
         let (number, result) = self.queue.wait();
         let (i, place) = ((number >> PLACES) as usize, number as usize % (1 << PLACES));
-        let (read, has_failed) = {
+        let (read, is_over) = {
             let mut state = self.state();
             state.waiting -= 1;
             state.flying -= 1;
-            let Slot::Begun { reads, .. } = &state.slots[i] else {
+            let Slot::Begun { reads, block, .. } = &state.slots[i] else {
                 unreachable!("this read was missing")
             };
-            let read = reads[place];
+            let (read, job) = (reads[place], block.job());
             state.bytes -= read.length as isize;
-            (read, state.error.is_some())
+            (read, state.is_over(job))
         };
-        let done = if has_failed || result >= read.needed as i64 {
+        let done = if is_over || result >= read.needed as i64 {
             Ok(())
         } else {
             // The usual way works, or it knows what is wrong.
             read.as_usual(self.way.file)
         };
-        Some(self.arrived(i, done).map(|job| (i, job)))
-    }
-
-    fn finish(&self, i: usize, job: J, finish: impl Fn(J) -> Result<(), E>) {
-        let has_failed = self.state().error.is_some();
-        if !has_failed && let Err(error) = finish(job) {
-            self.fail(i, error);
-        }
+        self.arrived(i, done);
+        true
     }
 
     /// What each thread does.
-    fn work(&self, finish: impl Fn(J) -> Result<(), E>) {
-        let mut ready = Ready::new();
+    fn work(&self, finish: impl Fn(B::Job) -> Result<(), E>) {
         loop {
             // The disk gets its next reads first.
-            while let Some((i, job)) = self.next(!ready.is_empty()) {
-                self.begin(i, job, &mut ready);
+            while let Some((i, block)) = self.next() {
+                self.begin(i, block);
             }
-            if let Some((i, job)) = ready.pop_front() {
-                self.finish(i, job, &finish);
+            let mut state = self.state();
+            if state.is_broken {
+                // Only `drop` waits for the reads that are on their way.
+                return;
+            }
+            if let Some((number, job)) = state.ready.pop_front() {
+                let is_over = state.is_over(number);
+                drop(state);
+                if !is_over && let Err(error) = finish(job) {
+                    self.state().fail(number, error);
+                }
                 continue;
             }
-            match self.wait() {
-                Some(job) => ready.extend(job),
-                None => return,
+            if state.missing == 0 {
+                return;
             }
+            if state.flying > state.waiting || state.next < state.slots.len() {
+                drop(state);
+                self.wait();
+                continue;
+            }
+            // Each read has somebody who waits for it. It can bring something to do for several threads.
+            drop(self.come.wait(state).unwrap_or_else(PoisonError::into_inner));
         }
     }
 }
 
-impl<J: Job, E> Drop for Reads<'_, J, E> {
+/// If a thread panics, the others do not wait for what it would have done.
+struct Watch<'a, 'b, B: Block, E: From<Error>>(&'a Reads<'b, B, E>);
+
+impl<B: Block, E: From<Error>> Drop for Watch<'_, '_, B, E> {
     fn drop(&mut self) {
-        // Usually there are none left. After a panic, the memory has to stay until the disk is done with it.
+        if thread::panicking() {
+            self.0.state().is_broken = true;
+            self.0.come.notify_all();
+        }
+    }
+}
+
+impl<B: Block, E> Drop for Reads<'_, B, E> {
+    fn drop(&mut self) {
+        // Usually there are none left. After an error or a panic, the memory has to stay until the disk is done with it.
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         for _ in 0..std::mem::take(&mut state.flying) {
             self.queue.wait();
@@ -726,46 +870,59 @@ impl<J: Job, E> Drop for Reads<'_, J, E> {
     }
 }
 
-/// Do all reads for these jobs, and finish each of them once its bytes are there.
-fn run<J: Job, E: From<Error> + Send>(
+/// Do all reads for these blocks, and finish each job once its bytes are there. Some are `ready` from the start.
+fn run<B: Block, E: From<Error> + Send>(
     way: &Way,
-    jobs: Vec<J>,
+    blocks: Vec<B>,
+    ready: VecDeque<(usize, B::Job)>,
     threads: usize,
     deep: Depth,
-    finish: impl Fn(J) -> Result<(), E> + Sync,
+    finish: impl Fn(B::Job) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
-    let threads = threads.min(jobs.len());
     let Some(queue) = Queue::take() else {
-        return run_as_usual(way.file, jobs, threads, deep, finish);
+        return run_as_usual(way.file, blocks, ready, threads, deep, finish);
     };
     let reads = Reads {
         way,
         queue: ManuallyDrop::new(queue),
         deep,
+        enough: ENOUGH * threads,
         state: Mutex::new(State {
-            slots: jobs.into_iter().map(Slot::Waiting).collect(),
             next: 0,
+            missing: blocks.len(),
+            slots: blocks.into_iter().map(Slot::Waiting).collect(),
             flying: 0,
             bytes: 0,
             waiting: 0,
+            ready,
             error: None,
+            is_broken: false,
         }),
+        come: Condvar::new(),
     };
-    pool::run(threads, threads, |_| reads.work(&finish));
+    pool::run(threads, threads, |_| {
+        let _watch = Watch(&reads);
+        reads.work(&finish);
+    });
     let error = reads.state().error.take();
     error.map_or(Ok(()), |(_, error)| Err(error))
 }
 
 /// The same through the page cache, for a system that does not let us have a queue.
-fn run_as_usual<J: Job, E: From<Error> + Send>(
+fn run_as_usual<B: Block, E: From<Error> + Send>(
     file: &File,
-    jobs: Vec<J>,
+    blocks: Vec<B>,
+    ready: VecDeque<(usize, B::Job)>,
     threads: usize,
     deep: Depth,
-    finish: impl Fn(J) -> Result<(), E> + Sync,
+    finish: impl Fn(B::Job) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
-    pool::run_each(jobs, threads, |mut job| {
-        job.begin(deep)?.iter().try_for_each(|read| read.as_usual(file))?;
-        finish(job)
+    let finish_all = |ready: VecDeque<(usize, B::Job)>| ready.into_iter().try_for_each(|(_, job)| finish(job));
+    finish_all(ready)?;
+    pool::run_each(blocks, threads, |mut block| {
+        block.begin(deep)?.iter().try_for_each(|read| read.as_usual(file))?;
+        let mut ready = VecDeque::new();
+        block.end(&mut ready);
+        finish_all(ready)
     })
 }
