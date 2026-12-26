@@ -1,21 +1,31 @@
-//! One pool of threads for everything that a process does at the same time.
+//! The threads for everything that a process does at the same time.
 //!
 //! The thread that calls [`run`] works as well, so nobody waits for a thread that has not woken up yet, and a slow core
 //! simply takes fewer pieces. Threads that have nothing to do look for the next call for a moment before they sleep,
 //! because a table is often one call for each of its columns.
 //!
-//! A child process that comes from `fork` has none of these threads. It gets a pool of its own when it needs one.
+//! In a machine with several processors, each of them has its own pool, and a call gets the threads of the one that its
+//! caller runs on. The system would send new threads to any core that has nothing to do. But what the threads of one call
+//! write, they often write again in the next one, or the caller reads it. If it has to come from the other processor each
+//! time, four threads can take longer than one. Only a call with more threads than one processor has cores gets some that
+//! run anywhere.
+//!
+//! A child process that comes from `fork` has none of these threads. It gets others when it needs some.
 
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use crate::memory;
+
+#[path = "pool/near.rs"]
+mod near;
+use near::Group;
 
 /// More threads than this do not help any more.
 const MOST: usize = 64;
@@ -29,10 +39,12 @@ const LOOKS: usize = 200;
 static SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The most threads of one call, or 0 for all.
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
-static POOL: AtomicPtr<Pool> = AtomicPtr::new(std::ptr::null_mut());
+static POOLS: AtomicPtr<Pools> = AtomicPtr::new(std::ptr::null_mut());
+/// How many threads of all pools do not sleep.
+static AWAKE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    /// Whether this thread is one of the pool. All others may be busy as well, so if it waited for them, all of them
+    /// Whether this thread is one of a pool. All others may be busy as well, so if it waited for them, all of them
     /// could wait for each other.
     static IS_WORKER: Cell<bool> = const { Cell::new(false) };
 }
@@ -46,7 +58,7 @@ pub fn run(n: usize, threads: usize, work: impl Fn(usize) + Sync) {
     if helpers == 0 {
         return (0..n).for_each(work);
     }
-    pool().run(n, helpers, &work);
+    pools().here(helpers).run(n, helpers, &work);
 }
 
 /// The same for `work` that can fail. After an error, nothing new begins. It returns the error of the first one that
@@ -134,21 +146,19 @@ pub fn available() -> usize {
     }
 }
 
-/// The threads of the pool, and the caller.
+/// The threads of a pool, and the caller.
 pub fn size() -> usize {
-    static DEFAULT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static DEFAULT: OnceLock<usize> = OnceLock::new();
     match SIZE.load(Ordering::Relaxed) {
         0 => *DEFAULT.get_or_init(|| processors().min(MOST)),
         size => size,
     }
 }
 
-/// Whether threads of the pool look for work, or do some. Before the last one of them sleeps, it sees to the memory that
+/// Whether threads of a pool look for work, or do some. Before the last one of them sleeps, it sees to the memory that
 /// waits.
 pub(crate) fn is_awake() -> bool {
-    let known = POOL.load(Ordering::Acquire);
-    // SAFETY: it was leaked.
-    !known.is_null() && unsafe { &*known }.awake.load(Ordering::Relaxed) > 0
+    AWAKE.load(Ordering::Relaxed) > 0
 }
 
 thread_local! {
@@ -236,9 +246,9 @@ struct Pool {
     /// How many batches wait, to look at without the lock.
     batches: AtomicUsize,
     looking: AtomicUsize,
-    /// How many threads do not sleep.
-    awake: AtomicUsize,
     workers: AtomicUsize,
+    /// Whether somebody has started its threads, or does so now.
+    has_begun: AtomicBool,
 }
 
 #[derive(Default)]
@@ -247,9 +257,35 @@ struct Waiting {
     asleep: usize,
 }
 
-/// The pool of this process. It stays until the process ends, because threads of other libraries may run until then.
-fn pool() -> &'static Pool {
-    let known = POOL.load(Ordering::Acquire);
+/// The pools of a process, whose threads start when somebody needs them.
+struct Pools {
+    /// Its threads run on any core.
+    anywhere: Pool,
+    /// One for each group of cores, by its number.
+    near: [Pool; GROUPS],
+}
+
+/// No machine that has more of them needs more than this.
+const GROUPS: usize = 16;
+
+impl Pools {
+    /// The pool for a call from this thread that wants so many others.
+    fn here(&'static self, helpers: usize) -> &'static Pool {
+        let near = near::here().filter(|(number, group)| *number < GROUPS && helpers < group.threads);
+        let (pool, group) = match near {
+            Some((number, group)) => (&self.near[number], Some(group)),
+            None => (&self.anywhere, None),
+        };
+        if !pool.has_begun.load(Ordering::Relaxed) && !pool.has_begun.swap(true, Ordering::Relaxed) {
+            pool.start(group);
+        }
+        pool
+    }
+}
+
+/// The pools of this process. They stay until the process ends, because threads of other libraries may run until then.
+fn pools() -> &'static Pools {
+    let known = POOLS.load(Ordering::Acquire);
     if !known.is_null() {
         // SAFETY: it was leaked below.
         return unsafe { &*known };
@@ -257,29 +293,20 @@ fn pool() -> &'static Pool {
     static FORKS: Once = Once::new();
     extern "C" fn forget() {
         // The child has none of the threads. What they have locked, nobody opens again, so all of it is left behind.
-        POOL.store(std::ptr::null_mut(), Ordering::Release);
+        POOLS.store(std::ptr::null_mut(), Ordering::Release);
+        AWAKE.store(0, Ordering::Relaxed);
     }
     FORKS.call_once(|| {
-        // SAFETY: `forget` only stores a pointer, which a child may do.
+        // SAFETY: `forget` only stores a pointer and a number, which a child may do.
         unsafe { libc::pthread_atfork(None, None, Some(forget)) };
     });
-    let new: *mut Pool = Box::leak(Box::default());
-    match POOL.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => {
-            // SAFETY: it was leaked above.
-            let pool: &'static Pool = unsafe { &*new };
-            for _ in 1..size() {
-                // Where no more threads are allowed, there are fewer, and the caller does the rest.
-                let name = thread::Builder::new().name("bolide".into());
-                pool.awake.fetch_add(1, Ordering::Relaxed);
-                if name.spawn(|| pool.work()).is_err() {
-                    pool.awake.fetch_sub(1, Ordering::Relaxed);
-                    break;
-                }
-                pool.workers.fetch_add(1, Ordering::Relaxed);
-            }
-            pool
-        }
+    let new: *mut Pools = Box::leak(Box::new(Pools {
+        anywhere: Pool::default(),
+        near: Default::default(),
+    }));
+    match POOLS.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+        // SAFETY: it was leaked above.
+        Ok(_) => unsafe { &*new },
         Err(other) => {
             // SAFETY: nobody else has seen ours, and the other one was leaked.
             unsafe {
@@ -291,6 +318,26 @@ fn pool() -> &'static Pool {
 }
 
 impl Pool {
+    /// Start its threads, which stay with this group of cores.
+    fn start(&'static self, group: Option<&'static Group>) {
+        let count = group.map_or(usize::MAX, |group| group.threads).min(size());
+        for _ in 1..count {
+            let work = move || {
+                if let Some(group) = group {
+                    group.stay();
+                }
+                self.work();
+            };
+            // Where no more threads are allowed, there are fewer, and the caller does the rest.
+            AWAKE.fetch_add(1, Ordering::Relaxed);
+            if thread::Builder::new().name("bolide".into()).spawn(work).is_err() {
+                AWAKE.fetch_sub(1, Ordering::Relaxed);
+                break;
+            }
+            self.workers.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn run(&self, n: usize, helpers: usize, work: &(dyn Fn(usize) + Sync)) {
         // SAFETY: this only forgets how long `work` lives. Nobody calls it after this function has returned.
         let work = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync), *const (dyn Fn(usize) + Sync)>(work) };
@@ -342,11 +389,11 @@ impl Pool {
             let batch = self.look().unwrap_or_else(|| {
                 // Whoever lets memory wait from now on sees to it, and what waits already is for this thread. Both hold
                 // the same lock when they look, so one of them knows about the other.
-                if self.awake.fetch_sub(1, Ordering::Relaxed) == 1 {
+                if AWAKE.fetch_sub(1, Ordering::Relaxed) == 1 {
                     memory::settle();
                 }
                 let batch = self.sleep();
-                self.awake.fetch_add(1, Ordering::Relaxed);
+                AWAKE.fetch_add(1, Ordering::Relaxed);
                 batch
             });
             batch.take_part();
