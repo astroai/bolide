@@ -529,7 +529,7 @@ impl Fits {
     fn disk(&self) -> bolide::Result<Disk> {
         match (self.source.whole(), &self.file) {
             (Some(bytes), _) => Ok(Disk::from_memory(bytes)),
-            (None, Some(file)) => Ok(Disk::from_known(file.file().clone(), file.size(), READING)),
+            (None, Some(file)) => Ok(Disk::of(file, READING)),
             (None, None) => Err(bolide::Error::File("its bytes are not here".into())),
         }
     }

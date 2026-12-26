@@ -11,6 +11,7 @@ use bolide_map::Map;
 
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
+use crate::lock::Lock;
 use crate::{Error, Result};
 
 /// Bytes that are copied at once.
@@ -123,6 +124,8 @@ pub fn check(range: &Range<u64>, size: u64) -> Result<usize> {
 pub struct File {
     pub(crate) file: Arc<std::fs::File>,
     path: PathBuf,
+    /// If each read is a round trip through a network, what the system knows about the next ones.
+    ahead: Option<Lock<Ahead>>,
     pub(crate) version: Version,
     pub(crate) known: Known,
     /// All of it, or None if the system has no place for that.
@@ -178,9 +181,14 @@ impl File {
     }
 
     fn with(file: std::fs::File, about: &Metadata, path: PathBuf) -> File {
+        let is_far = is_far(about);
+        if is_far {
+            read_nothing_else(&file);
+        }
         File {
             file: Arc::new(file),
             path,
+            ahead: is_far.then(Lock::default),
             version: Version::of(about),
             known: Known::default(),
             map: OnceLock::new(),
@@ -193,6 +201,11 @@ impl File {
 
     pub fn file(&self) -> &Arc<std::fs::File> {
         &self.file
+    }
+
+    /// Whether each read is a round trip through a network.
+    pub fn is_far(&self) -> bool {
+        self.ahead.is_some()
     }
 
     /// What somebody has found out about this version of the file, for as long as it is open. It begins as
@@ -257,6 +270,12 @@ impl Source for File {
     }
 
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        if let Some(ahead) = &self.ahead {
+            let next = ahead
+                .lock()
+                .next(at..at.saturating_add(out.len() as u64), self.version.size);
+            self.prepare(next);
+        }
         // It tries again after a signal and after a short read. The standard library reads no more at once than macOS
         // allows.
         self.file.read_exact_at(out, at).map_err(|error| match error.kind() {
@@ -331,6 +350,60 @@ impl<T: Source + ?Sized> Source for Arc<T> {
 
     fn whole(&self) -> Option<Shared> {
         (**self).whole()
+    }
+}
+
+/// Storage that keeps files in blocks of this size is at the other end of a network.
+const LARGE_BLOCKS: u64 = 1 << 20;
+/// A read from there also takes what is around it, so many bytes together, because that takes hardly longer.
+pub const AROUND: u64 = 256 << 10;
+/// The most that comes ahead of time for somebody who reads one thing after the other.
+const MOST_AHEAD: u64 = 8 << 20;
+
+/// Whether each read of a file is a round trip through a network, as far as the size of its blocks tells.
+pub fn is_far(about: &Metadata) -> bool {
+    about.blksize() >= LARGE_BLOCKS
+}
+
+/// Tell the system to read only what somebody asks for. From storage that [is far away](is_far), it would bring a whole
+/// block of some megabytes for every small read, which takes several times as long as the read alone.
+pub fn read_nothing_else(file: &std::fs::File) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: this only gives advice about a file that is open.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = file;
+}
+
+/// What the system reads ahead, now that it does not decide that itself any more.
+#[derive(Default)]
+struct Ahead {
+    /// What it knows about.
+    known: Range<u64>,
+    /// So much more it gets to know next time.
+    more: u64,
+}
+
+impl Ahead {
+    /// What the system should begin to read when somebody wants this range of a file with so many bytes.
+    fn next(&mut self, wanted: Range<u64>, size: u64) -> Range<u64> {
+        let known = &mut self.known;
+        if !(known.start..=known.end).contains(&wanted.start) || known.is_empty() {
+            *known = wanted.start / AROUND * AROUND..wanted.end.next_multiple_of(AROUND).min(size);
+            self.more = AROUND;
+            return known.clone();
+        }
+        // Whoever comes that far reads one thing after the other.
+        let end = wanted.end.saturating_add(self.more / 2);
+        if end <= known.end || known.end >= size {
+            return 0..0;
+        }
+        self.more = (4 * self.more).min(MOST_AHEAD);
+        let start = std::mem::replace(&mut known.end, end.saturating_add(self.more).min(size));
+        start..known.end
     }
 }
 
@@ -427,6 +500,27 @@ mod tests {
         std::fs::write(&path, &bytes[..9_999]).unwrap();
         assert!(matches!(file.read_range(0..10_000), Err(Error::File(_))));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn small_reads_bring_what_is_around_them() {
+        let (mut ahead, block, size) = (Ahead::default(), AROUND, 100 * AROUND + 5);
+        assert_eq!(ahead.next(10..20, size), 0..block);
+        assert!(ahead.next(20..5000, size).is_empty());
+        // Somewhere else, and at the end.
+        assert_eq!(ahead.next(7 * block + 9..8 * block + 9, size), 7 * block..9 * block);
+        assert_eq!(ahead.next(100 * block..size, size), 100 * block..size);
+        assert!(ahead.next(100 * block..size, size).is_empty());
+        // One read after the other. The next bytes are always on their way.
+        let mut known = ahead.next(0..1000, size);
+        for i in 0..1000 {
+            let wanted = i * 9999..(i + 1) * 9999;
+            let next = ahead.next(wanted.clone(), size);
+            assert!(next.is_empty() || next.start == known.end);
+            known.end = known.end.max(next.end);
+            assert!(known.end >= wanted.end + block / 2);
+            assert!(known.end <= wanted.end + 3 * MOST_AHEAD);
+        }
     }
 
     #[test]

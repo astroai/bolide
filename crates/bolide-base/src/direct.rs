@@ -44,8 +44,6 @@ const FAR_GAP: u64 = 512 << 10;
 /// something that is wanted, unless each read is a round trip.
 const MOST_MORE: u64 = 3;
 const FAR_MOST_MORE: u64 = 64;
-/// Storage that keeps files in blocks of this size is at the other end of a network.
-const LARGE_BLOCKS: u64 = 1 << 20;
 /// So many places in a range tell whether the page cache has it.
 const SAMPLES: u64 = 4;
 
@@ -97,16 +95,7 @@ fn somewhere(end: u64) -> u64 {
 
 /// Whether each read of this file is a round trip through a network, as far as the size of its blocks tells.
 pub fn is_far(file: &File) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        file.metadata().is_ok_and(|about| about.blksize() >= LARGE_BLOCKS)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        false
-    }
+    file.metadata().is_ok_and(|about| file::is_far(&about))
 }
 
 impl Direct {

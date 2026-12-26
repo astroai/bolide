@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bolide_base::direct::{self, Direct, Loaded, Way};
-use bolide_base::file::{look_up, will_need};
+use bolide_base::file::{self, Source as _, look_up, will_need};
 use bolide_base::memory::Buffer;
 use bolide_base::pool;
 use bolide_map::Map;
@@ -212,6 +212,9 @@ enum Origin {
 pub struct Disk {
     origin: Origin,
     pub size: u64,
+    /// Whether the storage is at the other end of a network, as far as it tells. The bytes can be in the page cache even
+    /// so.
+    is_remote: bool,
     reading: Reading,
     /// What [`Disk::read`] read last, as long as somebody may still need it.
     window: Mutex<Option<Piece>>,
@@ -251,10 +254,15 @@ impl Disk {
     pub fn open(path: &Path, reading: Reading) -> Result<Disk> {
         let open = || {
             // Opening a pipe would wait for its other end.
-            if !look_up(path)?.is_file() {
+            let about = look_up(path)?;
+            if !about.is_file() {
                 return Err(std::io::Error::other("not a file"));
             }
-            File::open(path)
+            let file = File::open(path)?;
+            if file::is_far(&about) {
+                file::read_nothing_else(&file);
+            }
+            Ok(file)
         };
         let (file, effort) = Effort::of(1, 0, open);
         let file = file.map_err(|error| file_error!("{error}"))?;
@@ -269,25 +277,31 @@ impl Disk {
         if !about.is_file() {
             return Err(file_error!("not a file"));
         }
-        Ok(Disk::from_known(file, about.len(), reading))
+        Ok(Disk::new(
+            Origin::File(file),
+            about.len(),
+            file::is_far(&about),
+            reading,
+        ))
     }
 
-    /// The same for somebody who knows that it is a file, and how many bytes it has.
-    pub fn from_known(file: Arc<File>, size: u64, reading: Reading) -> Disk {
-        Disk::new(Origin::File(file), size, reading)
+    /// The same for a file about which somebody knows more.
+    pub fn of(file: &file::File, reading: Reading) -> Disk {
+        Disk::new(Origin::File(file.file().clone()), file.size(), file.is_far(), reading)
     }
 
     /// Use the bytes of a file that is in memory.
     pub fn from_memory(bytes: Shared) -> Disk {
         let size = (*bytes).as_ref().len() as u64;
-        Disk::new(Origin::Memory(bytes), size, Reading::default())
+        Disk::new(Origin::Memory(bytes), size, false, Reading::default())
     }
 
-    fn new(origin: Origin, size: u64, reading: Reading) -> Disk {
+    fn new(origin: Origin, size: u64, is_remote: bool, reading: Reading) -> Disk {
         let (window, source, far, direct) = Default::default();
         Disk {
             origin,
             size,
+            is_remote,
             reading,
             window,
             source,
@@ -341,7 +355,7 @@ impl Disk {
             self.source.store(
                 match is_near {
                     true => NEAR,
-                    false if direct::is_far(file) => FAR_AWAY,
+                    false if self.is_remote => FAR_AWAY,
                     // The next reads will tell.
                     false => self.source.load(Relaxed).max(NEAR + 1),
                 },
@@ -386,8 +400,8 @@ impl Disk {
     /// Read a range of a header, a table or an index. What follows it is read as well, so that the next call may not
     /// have to: on shared storage, every read is a round trip. To read several ranges in one go, read all of them first.
     pub fn read(&self, range: Range<u64>) -> Result<Piece> {
-        let least = SHORTEST_READ.max(SOURCES[self.source.load(Relaxed)].gap);
-        self.read_at_least(least, range)
+        let shortest = if self.is_remote { file::AROUND } else { SHORTEST_READ };
+        self.read_at_least(shortest.max(SOURCES[self.source.load(Relaxed)].gap), range)
     }
 
     /// The same for somebody who knows how much of what follows is worth a read: at least so many bytes.
@@ -397,6 +411,12 @@ impl Disk {
         if let Some(piece) = window.as_ref().and_then(|window| window.part(&range)) {
             return Ok(piece);
         }
+        // A whole small file takes hardly longer than a part of it.
+        let least = if self.is_remote && self.size <= file::AROUND {
+            file::AROUND
+        } else {
+            least
+        };
         let end = range.end.max(range.start.saturating_add(least).min(self.size));
         let mut data = room((end - range.start) as usize)?;
         let effort = self.read_exact(&mut [(range.start, &mut data)])?;
