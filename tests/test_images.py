@@ -264,7 +264,7 @@ def test_files_that_are_larger_than_the_memory(tmp_path):
     paths = [tmp_path / name for name in ("end.fits", "bytes.fits", "tiles.fits", "damaged.fits")]
     paths[0].write_bytes(b"SIMPLE  =                    T".ljust(80) + b"BITPIX  =                   16".ljust(2800))
     os.truncate(paths[0], 10**11)
-    for path, (width, rows) in zip(paths[1:], [(10**6, 10**5), (8, 4 * 10**7), (8, 15 * 10**6)], strict=True):
+    for path, (width, rows) in zip(paths[1:], [(10**6, 10**5), (8, 7 * 10**7), (8, 15 * 10**6)], strict=True):
         torchfits.write(str(path), torch.zeros(4, 5, dtype=torch.int16), compress="RICE_1", tile_shape=(1, 5))
         put_cards(path, *(f"{name:8}= {number:>20}" for name, number in dict(NAXIS1=width, NAXIS2=rows).items()))
         put_cards(path, f"ZNAXIS2 = {rows:>20}", "PCOUNT  =                    0")
@@ -272,7 +272,7 @@ def test_files_that_are_larger_than_the_memory(tmp_path):
         os.truncate(path, 5760)
         os.truncate(path, size + width * rows)
     done = subprocess.run([sys.executable, "-c", OPEN, *paths], capture_output=True, text=True)
-    errors = "has no END", "no room for 100000", "no memory for a table of 40000000 tiles", "tile 0: it has no data"
+    errors = "has no END", "no room for 100000", "no memory for a table of 70000000 tiles", "tile 0: it has no data"
     lines = done.stdout.splitlines()
     assert len(lines) == len(errors), done.stderr
     assert all(error in line for error, line in zip(errors, lines, strict=True)), lines

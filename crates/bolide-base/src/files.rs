@@ -7,6 +7,7 @@
 use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -100,6 +101,12 @@ fn share() -> usize {
 /// A file whose last change is less than some seconds old does not stay open, and neither does one on a file system
 /// whose times say too little. There another change could go unnoticed.
 pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
+    open_for(path, &[])
+}
+
+/// The same for somebody who needs these ranges next. If the file was not open yet, a disk [begins](file::begin) with them
+/// at once.
+pub fn open_for(path: impl AsRef<Path>, first: &[Range<u64>]) -> Result<Arc<File>> {
     let path = path.as_ref();
     let now = clock::now();
     let about = find(path)?;
@@ -125,7 +132,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
             return Ok(file);
         }
     }
-    let file = Arc::new(File::open_found(path.into(), &about)?);
+    let file = Arc::new(File::open_found(path.into(), &about, first)?);
     if clock::is_settled(&file.version, now, &file.file) {
         let mut open = list();
         let used = open.uses;

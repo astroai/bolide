@@ -412,7 +412,7 @@ impl Layout {
             ));
         }
         let table_size = row_size.saturating_mul(rows);
-        let table = disk.read(start..start.saturating_add(table_size))?;
+        let table = disk.read_alone(start..start.saturating_add(table_size))?;
         let mut tiles = Vec::new();
         let no_memory = |_| file_error!("there is no memory for a table of {rows} tiles");
         tiles.try_reserve_exact(rows as usize).map_err(no_memory)?;

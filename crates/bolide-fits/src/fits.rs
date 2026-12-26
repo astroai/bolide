@@ -6,10 +6,11 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::slice;
 use std::sync::{Arc, OnceLock};
 
 use bolide::Image;
-use bolide::disk::{Disk, Keep, Reading};
+use bolide::disk::{self, Disk, Keep, Reading};
 use bolide::image::Options;
 use bolide_base::file::Bytes;
 use bolide_base::files::{self, Fact};
@@ -34,6 +35,9 @@ const FIRST_BLOCKS: u64 = 2;
 const MOST_BLOCKS: u64 = 64;
 /// Most headers are not longer than this.
 const MOST_HEADERS: u64 = 1 << 14;
+/// What comes first for an image in the first or the second HDU. The first one is not compressed, so no table follows its
+/// header.
+const FIRST_READS: [&[Range<u64>]; 2] = [slice::from_ref(&(0..MOST_HEADERS)), &disk::FIRST_READS];
 /// What a name can lack, in the order in which CFITSIO tries it.
 const ENDINGS: [&str; 7] = [".gz", ".bz2", ".Z", ".z", ".zip", "-z", "-gz"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,12 +165,12 @@ pub(crate) fn error(what: impl std::fmt::Display, Fail(status): Fail) -> Error {
 }
 
 /// The file at this path, which can lack some endings. `name` is what the caller asked for.
-fn find_file(path: &str, name: &str) -> Result<Arc<File>> {
+fn find_file(path: &str, name: &str, first: &[Range<u64>]) -> Result<Arc<File>> {
     let place = |ending: &str| match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(format!("{rest}{ending}")),
         _ => PathBuf::from(format!("{path}{ending}")),
     };
-    let mut file = files::open(place(""));
+    let mut file = files::open_for(place(""), first);
     if let Err(Error::Missing(_)) = file {
         let packed = ENDINGS.iter().find_map(|ending| files::open(place(ending)).ok());
         file = packed.map_or(file, Ok);
@@ -223,7 +227,7 @@ impl Fits {
                 ..Fits::in_memory(bytes)
             }
         } else {
-            Fits::new(find_file(parts.path, name)?, name)?
+            Fits::new(find_file(parts.path, name, &[])?, name)?
         };
         fits.check(name)?;
         if !parts.rest.is_empty() && !parts.has_section {
@@ -248,7 +252,7 @@ impl Fits {
         // The first two HDUs are found without everything that the headers say, which takes longer than a small image.
         if let &Which::Number(number @ 0..=1) = hdu
             && names::is_plain(name)
-            && let Ok(file) = find_file(name, name)
+            && let Ok(file) = find_file(name, name, FIRST_READS[number as usize])
         {
             let (mut fits, was_seen) = Fits::begin(file);
             if let Some(image) = fits.known_image(number) {
@@ -270,7 +274,6 @@ impl Fits {
         }
         let disk = self.disk().ok()?;
         if !was_seen {
-            // An image in the first HDU is not compressed, and no table follows its header.
             let start = if index == 0 {
                 disk.read_at_least(MOST_HEADERS, 0..2)
             } else {

@@ -30,8 +30,13 @@ use crate::{Error, Result, file_error};
 const LONGEST_READ: usize = 1 << 20;
 /// These parts are smaller when something else happens to the bytes, which should still be in the processor's cache.
 const LONGEST_TURN: usize = 1 << 19;
-/// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter, and so are most tables.
-const SHORTEST_READ: u64 = 1 << 16;
+/// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter.
+const SHORTEST_READ: u64 = 1 << 15;
+/// If a disk has to bring them, it brings so many together. While it is busy with the rest, somebody can read what has
+/// come first. In a compressed image, a table follows the header, and nobody knows how long it is before that.
+const SOON: u64 = 1 << 17;
+/// What a disk can [begin](file::begin) with when somebody opens a file for one of its images.
+pub const FIRST_READS: [Range<u64>; 2] = [0..SHORTEST_READ, SHORTEST_READ..SOON];
 /// It takes this many times less to use the page cache's own copy of some bytes than to make another one. For files from
 /// far away it is the other way around, because the system cannot show many of their pages at once.
 const MAPPING: u64 = 8;
@@ -47,6 +52,9 @@ const LEAST_KNOWN: u64 = KNOWN / 128;
 const KNOWN_FROM_AFAR: u64 = 128 << 20;
 /// So many short reads are one piece of work, unless each of them is a round trip.
 const READS_AT_ONCE: usize = 64;
+/// If a disk brings this many ranges soon, it takes less time to map the file and to wait for its pages than to read each
+/// of them.
+const MAPPED_SOON: usize = 32;
 /// The system reads so many bytes in one go, and needs no hint for that.
 const AT_ONCE: u64 = 1 << 19;
 /// When fewer than one of so many reads had to wait, the page cache has nearly everything.
@@ -257,6 +265,12 @@ impl Piece {
         (part.end <= self.data.len()).then(|| Piece { part, ..self.clone() })
     }
 
+    /// Everything from here on that was read together, if this place is in it or right behind it.
+    fn from(&self, start: u64) -> Option<Piece> {
+        let end = self.start + self.data.len() as u64;
+        (start <= end).then(|| self.part(&(start..end)))?
+    }
+
     /// Bytes of memory that stay as long as this piece does.
     pub fn memory(&self) -> usize {
         self.data.len()
@@ -454,12 +468,32 @@ impl Disk {
     /// Read a range of a header, a table or an index. What follows it is read as well, so that the next call may not
     /// have to: on shared storage, every read is a round trip. To read several ranges in one go, read all of them first.
     pub fn read(&self, range: Range<u64>) -> Result<Piece> {
-        let shortest = if self.is_remote { file::AROUND } else { SHORTEST_READ };
-        self.read_at_least(shortest.max(SOURCES[self.source.load(Relaxed)].gap), range)
+        self.read_with(range, self.shortest(), SOON)
     }
 
     /// The same for somebody who knows how much of what follows is worth a read: at least so many bytes.
     pub fn read_at_least(&self, least: u64, range: Range<u64>) -> Result<Piece> {
+        self.read_with(range, least, 0)
+    }
+
+    /// The same when nothing is worth it, unless a read is a round trip.
+    pub fn read_alone(&self, range: Range<u64>) -> Result<Piece> {
+        let least = if self.is_remote || self.is_far() {
+            self.shortest()
+        } else {
+            0
+        };
+        self.read_with(range, least, 0)
+    }
+
+    fn shortest(&self) -> u64 {
+        let shortest = if self.is_remote { file::AROUND } else { SHORTEST_READ };
+        shortest.max(SOURCES[self.source.load(Relaxed)].gap)
+    }
+
+    /// Read this range, and at least so many bytes behind what the last read has of it. A disk should begin to bring so
+    /// many `soon`.
+    fn read_with(&self, range: Range<u64>, least: u64, soon: u64) -> Result<Piece> {
         self.check(&range)?;
         let mut window = self.window.lock().unwrap();
         if let Some(piece) = window.as_ref().and_then(|window| window.part(&range)) {
@@ -471,12 +505,23 @@ impl Disk {
         } else {
             least
         };
-        let end = range.end.max(range.start.saturating_add(least).min(self.size));
+        let known = window.as_ref().and_then(|last| last.from(range.start));
+        let from = range.start + known.as_ref().map_or(0, |known| known.len() as u64);
+        let after = |bytes| range.end.max(from.saturating_add(bytes).min(self.size));
+        let end = after(least);
         let mut data = room((end - range.start) as usize)?;
-        let effort = self.read_exact(&mut [(range.start, &mut data)])?;
+        let (start, rest) = data.split_at_mut((from - range.start) as usize);
+        if let Some(known) = &known {
+            start.copy_from_slice(known);
+        } else if !self.is_remote
+            && end < after(soon)
+            && let Some(file) = self.file()
+        {
+            file::begin(file, self.size, &[from..end, end..after(soon)]);
+        }
+        let effort = self.read_exact(&mut [(from, rest)])?;
         // The system reads ahead. So when it has what follows the last read, that says nothing about the rest.
-        let follows = |last: &Piece| (last.start..=last.start + last.data.len() as u64).contains(&range.start);
-        if effort.source() > NEAR || !window.as_ref().is_some_and(follows) {
+        if effort.source() > NEAR || known.is_none() {
             self.remember(&effort);
         }
         let all = window.insert(Piece {
@@ -699,6 +744,16 @@ impl Disk {
             }
         }
         will_need(file, whole);
+    }
+
+    /// Let a disk in this machine bring these ranges, if they are many, but not more than it can work on at once.
+    fn brings(&self, ranges: &[Range<u64>]) -> bool {
+        let is_disk = !self.is_remote && !self.is_far() && self.file().is_some() && self.reading.readers.is_none();
+        let pays = ranges.len() >= MAPPED_SOON && ranges.iter().map(weight).sum::<u64>() <= KNOWN;
+        if is_disk && pays {
+            self.hint(ranges);
+        }
+        is_disk && pays
     }
 
     /// Fill `bytes`, and remember where they came from.
@@ -1012,7 +1067,7 @@ impl Store {
             (length(span) / MAPPING).saturating_add(gap).min(price / MAPPING)
         };
         let can_be_mapped = first != First::Rents && spent >= of_pages && self.disk.can_map(&self.tiles);
-        let is_mapped = can_be_mapped && self.disk.is_near(ranges)?;
+        let is_mapped = can_be_mapped && (self.disk.is_near(ranges)? || self.disk.brings(ranges));
         let rents = first == First::Rents || first == First::RentsAll && bytes >= length(&self.tiles);
         if (spent < price || rents || self.keep == Keep::Mapped) && !is_mapped {
             return Ok(None);

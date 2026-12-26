@@ -149,11 +149,11 @@ impl File {
     pub fn open(path: impl Into<PathBuf>) -> Result<File> {
         let path = path.into();
         let about = find(&path)?;
-        File::open_found(path, &about)
+        File::open_found(path, &about, &[])
     }
 
-    /// Open the file at a path where somebody has just found this.
-    pub(crate) fn open_found(path: PathBuf, about: &Metadata) -> Result<File> {
+    /// Open the file at a path where somebody has just found this, for somebody who needs some ranges of it next.
+    pub(crate) fn open_found(path: PathBuf, about: &Metadata, first: &[Range<u64>]) -> Result<File> {
         let now = clock::now();
         let open = || {
             // Opening a pipe would wait for its other end.
@@ -178,6 +178,9 @@ impl File {
             unreachable!()
         };
         let (about, file) = open().map_err(|error| Error::io(&path, &error))?;
+        if !is_far(&about) {
+            begin(&file, about.len(), first);
+        }
         Ok(File::with(file, &about, path, now))
     }
 
@@ -446,6 +449,19 @@ impl Ahead {
 /// something else, and whoever comes for them later waits less or not at all. It is only a hint.
 pub fn will_need(file: &std::fs::File, range: Range<u64>) {
     hint(file, range, AT_ONCE);
+}
+
+/// Let a disk in this machine bring these ranges of a file with so many bytes, one after the other, if the page cache does
+/// not have the first of them. When a thread waits for a small range, a disk that is told of a longer one behind it brings
+/// both, and the thread can go on as soon as the small one is there.
+pub fn begin(file: &std::fs::File, size: u64, ranges: &[Range<u64>]) {
+    let is_cold = |first: &Range<u64>| direct::is_cached(file, first.start) == Some(false);
+    if ranges.first().is_some_and(is_cold) {
+        let ranges = ranges.iter().map(|range| range.start..range.end.min(size));
+        ranges
+            .filter(|range| !range.is_empty())
+            .for_each(|range| will_need(file, range));
+    }
 }
 
 /// The same for a file that [is far away](is_far).

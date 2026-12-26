@@ -555,21 +555,20 @@ mod tests {
     #[test]
     fn a_short_read_takes_what_follows_along() {
         let disk = disk(&file("short", 100_000), None);
-        for (range, least) in [
-            (5..7, 20_000),
-            (19_000..20_005, 0),
-            (20_004..20_005, 0),
-            (99_990..100_000, 1 << 20),
+        for (range, least, window) in [
+            (5..7, 20_000, 5..20_005),
+            (19_000..20_005, 0, 5..20_005),
+            // What the last read has is not read again.
+            (20_004..20_006, 500, 20_004..20_505),
+            (20_500..30_000, 0, 20_500..30_000),
+            (30_000..30_001, 0, 30_000..30_001),
+            (40_000..40_001, 0, 40_000..40_001),
+            (99_990..100_000, 1 << 20, 99_990..100_000),
         ] {
             assert_eq!(*disk.read_at_least(least, range.clone()).unwrap(), content(&range));
-            let window = disk.window.lock().unwrap().clone().unwrap();
-            assert_eq!(
-                (window.start, window.data.len() as u64),
-                match least {
-                    0 => (5, 20_000),
-                    _ => (range.start, least.min(100_000 - range.start)),
-                }
-            );
+            let last = disk.window.lock().unwrap().clone().unwrap();
+            assert_eq!(last.start..last.start + last.data.len() as u64, window);
+            assert_eq!(**last.data, *content(&window));
         }
         assert!(disk.read_at_least(0, 99_990..100_001).is_err());
     }
