@@ -60,7 +60,8 @@ impl<'a, F: Fn(usize, &mut [u8]) + Sync> Pieces<'a, F> {
 }
 
 /// Write so many bytes from `at` on, where the file has nothing yet. `make` gets the distance of each piece from `at`,
-/// and memory that has anything and that it has to fill, on up to `threads` threads. A piece has `piece` bytes, except for the last one.
+/// and memory that it has to fill, because there can be anything in it. It runs on up to `threads` threads. A piece has
+/// `piece` bytes, except for the last one.
 ///
 /// Many bytes go past the page cache, if the disk seems to take them quicker than that. After an error, the file can have
 /// its new length already.

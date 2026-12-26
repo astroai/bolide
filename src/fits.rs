@@ -40,7 +40,8 @@ impl Header {
                 }
                 return Err(file_error!("there is no FITS header at byte {start}"));
             }
-            for block in bytes[size as usize..].chunks_exact(BLOCK as usize) {
+            let (blocks, _) = bytes[size as usize..].as_chunks::<{ BLOCK as usize }>();
+            for block in blocks {
                 size += BLOCK;
                 let (cards, _) = block.as_chunks();
                 let end = cards.iter().position(|card| card.starts_with(b"END     "));
