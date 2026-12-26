@@ -292,6 +292,11 @@ impl Column {
         })
     }
 
+    /// Bytes for each element of its arrays.
+    pub fn size_of_elements(&self) -> u64 {
+        self.elements.map_or(1, Kind::size) as u64
+    }
+
     /// The number of elements of an array in the heap and its first byte there, or None when the column does not hold
     /// arrays.
     pub fn descriptor(&self, row: &[u8]) -> Option<(u64, u64)> {

@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use crate::disk::Disk;
+use crate::disk::{Disk, Piece};
 use crate::fits::{Column, Header};
 use crate::hcompress;
 use crate::kernels::Scaling;
@@ -24,6 +24,8 @@ const LONGEST_RUN: u64 = 4095;
 const PLIO_SHIFT: i32 = 32768;
 /// More pixels than this are never decoded at once. HCOMPRESS_1 can store so many equal ones in a few bytes.
 const LARGEST_TILE: u64 = 1 << 28;
+/// The number of bits of a tile has 32 bits.
+const LONGEST_TILE: u64 = u32::MAX as u64 / 8;
 /// An image with more damaged tiles than this cannot be opened, because an error for each would take a lot of memory.
 const MOST_DAMAGED: usize = 1 << 20;
 /// Pixels in the tiles into which a plain image is cut.
@@ -218,13 +220,12 @@ pub enum Coding {
     Hcompress { wide: bool, smooth: bool },
 }
 
-/// One tile: where its bytes are in the file, and what its pixels mean before BSCALE and BZERO are applied.
+/// One tile: where its bytes are in the file, and how they are stored.
 #[derive(Clone, Copy, Debug)]
 pub struct Tile {
     pub start: u64,
     pub len: u32,
     pub coding: Coding,
-    pub scaling: Scaling,
 }
 
 impl Tile {
@@ -235,13 +236,7 @@ impl Tile {
     /// What stands for a tile that cannot be read.
     fn without_bytes(start: u64) -> Tile {
         let (len, coding) = (0, Coding::Plain(Kind::U8));
-        let (scale, zero, blank) = (1.0, 0.0, None);
-        Tile {
-            start,
-            len,
-            coding,
-            scaling: Scaling { scale, zero, blank },
-        }
+        Tile { start, len, coding }
     }
 }
 
@@ -276,8 +271,19 @@ impl Dither {
     }
 }
 
+/// What turns the stored integers of each tile into values, before BSCALE and BZERO are applied.
+enum Scalings {
+    /// All tiles have the same.
+    Same(Scaling),
+    /// The one of a tile is in its row of the table. Few tiles are needed at a time, so it is only read then.
+    Table {
+        rows: Piece,
+        row_size: usize,
+        columns: Columns,
+    },
+}
+
 /// Everything that is known about an image before any pixel is decoded.
-#[derive(Debug)]
 pub struct Layout {
     pub hdu: usize,
     pub grid: Grid,
@@ -285,6 +291,7 @@ pub struct Layout {
     /// The type of the stored numbers, which BITPIX or ZBITPIX names, and the one that can hold their values.
     pub kind: Kind,
     pub values: Type,
+    scalings: Scalings,
     /// BSCALE and BZERO, which come on top of the scaling of each tile. CFITSIO applies them twice when both together
     /// are 1 and 0.
     scale: (f64, f64),
@@ -292,6 +299,10 @@ pub struct Layout {
     pub rice: Rice,
     pub dither: Option<Dither>,
     pub tiles: Vec<Tile>,
+    /// The range of the file from the first byte of a tile to the last one.
+    pub span: Range<u64>,
+    /// The number of tiles with `Coding::Rice`.
+    pub with_rice: usize,
     /// Which tiles have a damaged row in the table, and what is wrong with it. They have no bytes.
     damaged: Vec<(usize, Error)>,
     /// Where the header and the table are in the file. They tell this image from others.
@@ -355,11 +366,6 @@ impl Layout {
                 start: first + (y * grid.width + x) as u64 * size,
                 len: (grid.pixels(i) as u64 * size) as u32, // a tile has at most `PLAIN_TILE` pixels
                 coding: Coding::Plain(kind),
-                scaling: Scaling {
-                    scale: 1.0,
-                    zero: 0.0,
-                    blank,
-                },
             }
         };
         Ok(Layout {
@@ -367,10 +373,13 @@ impl Layout {
             is_compressed: false,
             kind,
             values: type_of_values(kind, scale, blank.is_some()),
+            scalings: Scalings::Same(Scaling { blank, ..Scaling::NONE }),
             scale,
             rice: Rice::DEFAULT,
             dither: None,
             tiles: (0..grid.tiles()).map(tile).collect(),
+            span: first..first + grid.size() as u64 * size,
+            with_rice: 0,
             damaged: Vec::new(),
             grid,
             head: start - header.size..start,
@@ -404,7 +413,7 @@ impl Layout {
         }
         let table_size = row_size.saturating_mul(rows);
         let table = disk.read(start..start.saturating_add(table_size))?;
-        let (mut tiles, mut damaged) = (Vec::new(), Vec::new());
+        let mut tiles = Vec::new();
         let no_memory = |_| file_error!("there is no memory for a table of {rows} tiles");
         tiles.try_reserve_exact(rows as usize).map_err(no_memory)?;
         let grid = Grid::compressed(shape, tile.iter().map(|&tile| tile as usize).collect());
@@ -414,23 +423,16 @@ impl Layout {
         check_end(disk, &grid, end)?;
         let rice = rice(header)?;
         let heap = start.saturating_add(header.size("THEAP", Some(table_size))?);
-        let columns = Columns::new(header, rice, heap)?;
-        for (i, row) in table.chunks_exact(row_size as usize).take(grid.tiles()).enumerate() {
-            let tile = columns.tile(row, grid.pixels(i) as u64, disk.size);
-            tiles.push(tile.unwrap_or_else(|error| {
-                damaged.push((i, file_error!("tile {i}: {error}")));
-                Tile::without_bytes(heap)
-            }));
-            if damaged.len() > MOST_DAMAGED {
-                break;
-            }
-        }
+        let row_size = row_size as usize;
+        let columns = Columns::new(header, rice, heap, &table[..row_size])?;
+        let mut damaged = columns.tiles(&table, row_size, &grid, disk.size, &mut tiles);
         // When this is true for all tiles, the header is wrong, and nobody should make room for the pixels it promises.
         if damaged.len() > MOST_DAMAGED || !damaged.is_empty() && damaged.len() == tiles.len() {
             return Err(damaged.swap_remove(0).1);
         }
+        let (bytes, span) = together(&tiles);
         // If tiles could share bytes, a small file could claim any number of pixels.
-        if tiles.iter().map(|tile| u64::from(tile.len)).sum::<u64>() > disk.size {
+        if bytes > disk.size {
             return Err(file_error!("the tiles overlap"));
         }
         let scale = (
@@ -448,6 +450,13 @@ impl Layout {
             scale,
             rice,
             dither: Dither::new(header, columns.is_quantized)?,
+            scalings: Scalings::Table {
+                rows: table,
+                row_size,
+                columns,
+            },
+            span,
+            with_rice: tiles.iter().filter(|tile| tile.coding == Coding::Rice).count(),
             tiles,
             damaged,
             head: start - header.size..start + table_size,
@@ -462,9 +471,25 @@ impl Layout {
         }
     }
 
+    /// Bytes of memory that all of this takes.
+    pub fn memory(&self) -> usize {
+        let table = match &self.scalings {
+            Scalings::Same(_) => 0,
+            Scalings::Table { rows, .. } => rows.memory(),
+        };
+        self.tiles.len() * size_of::<Tile>() + table
+    }
+
     /// What turns the stored integers of a tile into values, or into the numbers to which BSCALE and BZERO apply.
     pub fn scaling(&self, tile: usize, is_raw: bool) -> Scaling {
-        let how = self.tiles[tile].scaling;
+        let how = match &self.scalings {
+            Scalings::Same(how) => *how,
+            Scalings::Table {
+                rows,
+                row_size,
+                columns,
+            } => columns.scaling_of(&rows[tile * row_size..][..*row_size]),
+        };
         if is_raw || self.scale == (1.0, 0.0) {
             return how;
         }
@@ -481,6 +506,16 @@ impl Layout {
             blank,
         }
     }
+}
+
+/// The number of bytes in these tiles, and the range of the file that holds all of them.
+fn together(tiles: &[Tile]) -> (u64, Range<u64>) {
+    let (mut bytes, mut first, mut last) = (0, u64::MAX, 0);
+    for tile in tiles {
+        let Range { start, end } = tile.range();
+        (bytes, first, last) = (bytes + end - start, first.min(start), last.max(end));
+    }
+    (bytes, first.min(last)..last)
 }
 
 /// Refuse a file that was cut off in the data of an image, also when the pixels that somebody wants are still there.
@@ -580,6 +615,43 @@ struct Columns {
     kind: Kind,
     /// Whether integers stand for floats.
     is_quantized: bool,
+    /// Whether the rows say what the integers of a tile mean, for the tiles in each of the two columns.
+    has_scaling: [bool; 2],
+    /// Whether the second column, if there is one, can say where the bytes of a tile are.
+    other_is_sound: bool,
+}
+
+/// The tiles as nearly all of them are: the codec has packed them, nothing is wrong with them, and they have more bytes
+/// than the largest one needs. That is much quicker to see than what is wrong with any other.
+struct Usual {
+    column: Column,
+    /// Bytes for each thing that the column counts.
+    size: u64,
+    coding: Coding,
+    heap: u64,
+    least: u64,
+    /// Bytes in the file from the start of the heap on.
+    room: u64,
+}
+
+impl Usual {
+    /// Add the tile of a row, or else say that it is an unusual one.
+    #[inline(always)]
+    fn add(&self, row: &[u8], tiles: &mut Vec<Tile>) -> bool {
+        let Some((count, offset)) = self.column.descriptor(row) else {
+            return false;
+        };
+        let len = count.saturating_mul(self.size);
+        let is_usual = len >= self.least && len <= LONGEST_TILE && offset <= self.room && len <= self.room - offset;
+        if is_usual {
+            tiles.push(Tile {
+                start: self.heap + offset,
+                len: len as u32,
+                coding: self.coding,
+            });
+        }
+        is_usual
+    }
 }
 
 /// A number that has a column in the table, or a keyword when it is the same for all tiles.
@@ -599,7 +671,8 @@ impl Number {
 }
 
 impl Columns {
-    fn new(header: &Header, rice: Rice, heap: u64) -> Result<Columns> {
+    /// All rows are like the first one.
+    fn new(header: &Header, rice: Rice, heap: u64, first: &[u8]) -> Result<Columns> {
         let columns = header.columns()?;
         let column = |name: &str| columns.get(name).copied();
         let number = |name: &str| {
@@ -657,7 +730,7 @@ impl Columns {
                 .first_integer(name)
                 .or_else(|| Some(header.first_number(name)? as i64))
         };
-        Ok(Columns {
+        let columns = Columns {
             heap,
             compressed: column("COMPRESSED_DATA").map(|column| (column, coding)),
             other: plain.or(packed.filter(|_| kind.is_float())),
@@ -669,23 +742,50 @@ impl Columns {
             int_size,
             kind,
             is_quantized,
+            has_scaling: [false; 2],
+            other_is_sound: false,
+        };
+        Ok(Columns {
+            has_scaling: [false, true].map(|is_other| columns.scaling(first, is_other).is_some()),
+            other_is_sound: Columns::find(first, columns.other).is_some(),
+            ..columns
         })
     }
 
-    /// The tile of a row.
-    fn tile(&self, row: &[u8], pixels: u64, file_size: u64) -> Result<Tile> {
-        let unreadable = || file_error!("its row in the table cannot be read");
-        // Where the array of this row is in the heap, unless it is empty.
-        let find = |place: Option<(Column, Coding)>| -> Result<_> {
-            let Some((column, coding)) = place else { return Ok(None) };
-            let (count, offset) = column.descriptor(row).ok_or_else(unreadable)?;
-            let len = count.saturating_mul(column.elements.map_or(1, Kind::size) as u64);
-            Ok((len > 0).then_some((len, offset, coding)))
-        };
-        let (compressed, other) = (find(self.compressed)?, find(self.other)?);
-        let (len, offset, coding) = compressed.or(other).ok_or_else(|| file_error!("it has no data"))?;
-        // Every pixel takes some room, so no header can claim more of them than the file has bytes for.
-        let least = match coding {
+    /// Add the tiles of all rows, and return which of them are damaged, but not many more than an image may have.
+    fn tiles(
+        &self,
+        table: &[u8],
+        row_size: usize,
+        grid: &Grid,
+        file_size: u64,
+        tiles: &mut Vec<Tile>,
+    ) -> Vec<(usize, Error)> {
+        let mut damaged = Vec::new();
+        if grid.tiles() == 0 {
+            return damaged;
+        }
+        let usual = self.usual(grid.pixels(0) as u64, file_size);
+        let mut rows = table.chunks_exact(row_size).take(grid.tiles()).enumerate();
+        while damaged.len() <= MOST_DAMAGED {
+            let next = match &usual {
+                Some(usual) => rows.find(|(_, row)| !usual.add(row, tiles)),
+                None => rows.next(),
+            };
+            let Some((i, row)) = next else { break };
+            let tile = self.tile(row, grid.pixels(i) as u64, file_size);
+            tiles.push(tile.unwrap_or_else(|error| {
+                damaged.push((i, file_error!("tile {i}: {error}")));
+                Tile::without_bytes(self.heap)
+            }));
+        }
+        damaged
+    }
+
+    /// How many bytes so many pixels need at least. Every pixel takes some room, so no header can claim more of them than
+    /// the file has bytes for.
+    fn least(&self, coding: Coding, pixels: u64) -> Result<u64> {
+        Ok(match coding {
             Coding::Rice => self.rice.least_bits(pixels).div_ceil(8),
             Coding::Plain(kind) => pixels * kind.size() as u64,
             _ if pixels > LARGEST_TILE => {
@@ -695,20 +795,62 @@ impl Columns {
             Coding::Bzip2(_) => pixels.div_ceil(MOST_BZIP2_INFLATION),
             Coding::Plio { .. } => Kind::I16.size() as u64 * pixels.div_ceil(LONGEST_RUN),
             Coding::Hcompress { .. } => hcompress::LEAST_BYTES,
+        })
+    }
+
+    /// What nearly all tiles are like if none has more pixels than this, unless something is unusual about the columns.
+    fn usual(&self, pixels: u64, file_size: u64) -> Option<Usual> {
+        let (column, coding) = self.compressed?;
+        (self.other_is_sound && self.has_scaling[0]).then_some(())?;
+        Some(Usual {
+            column,
+            size: column.size_of_elements(),
+            coding,
+            heap: self.heap,
+            least: self.least(coding, pixels).ok()?.max(1),
+            room: file_size.checked_sub(self.heap)?,
+        })
+    }
+
+    /// Where a column says that the bytes of a tile are: their number, and the first one in the heap. There can be none.
+    fn find(row: &[u8], place: Option<(Column, Coding)>) -> Option<(u64, u64)> {
+        let Some((column, _)) = place else { return Some((0, 0)) };
+        let (count, offset) = column.descriptor(row)?;
+        Some((count.saturating_mul(column.size_of_elements()), offset))
+    }
+
+    /// The tile of a row.
+    fn tile(&self, row: &[u8], pixels: u64, file_size: u64) -> Result<Tile> {
+        let unreadable = || file_error!("its row in the table cannot be read");
+        let find = |place| Columns::find(row, place).ok_or_else(unreadable);
+        let (compressed, other) = (find(self.compressed)?, find(self.other)?);
+        let is_other = compressed.0 == 0;
+        let ((len, offset), place) = if is_other {
+            (other, self.other)
+        } else {
+            (compressed, self.compressed)
         };
-        if len < least || len > u64::from(u32::MAX / 8) {
+        let coding = place.filter(|_| len > 0).map(|(_, coding)| coding);
+        let coding = coding.ok_or_else(|| file_error!("it has no data"))?;
+        if len < self.least(coding, pixels)? || len > LONGEST_TILE {
             return Err(file_error!("{len} bytes cannot hold {pixels} pixels"));
         }
         let start = self.heap.saturating_add(offset);
         if start.saturating_add(len) > file_size {
             return Err(file_error!("it reaches past the end of the file"));
         }
-        Ok(Tile {
-            start,
-            len: len as u32,
-            coding,
-            scaling: self.scaling(row, compressed.is_none()).ok_or_else(unreadable)?,
-        })
+        if !self.has_scaling[usize::from(is_other)] {
+            return Err(unreadable());
+        }
+        let len = len as u32;
+        Ok(Tile { start, len, coding })
+    }
+
+    /// What the integers of a tile mean that has this row.
+    fn scaling_of(&self, row: &[u8]) -> Scaling {
+        let is_other = Columns::find(row, self.compressed).is_none_or(|(len, _)| len == 0);
+        // A row without this has no tile.
+        self.scaling(row, is_other).unwrap_or(Scaling::NONE)
     }
 
     fn scaling(&self, row: &[u8], is_other: bool) -> Option<Scaling> {

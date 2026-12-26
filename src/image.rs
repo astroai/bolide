@@ -12,7 +12,7 @@ use bolide_base::stores;
 use crate::disk::{Bytes, Disk, First, Keep, Reading, Store, in_parallel, merge, middle_of};
 use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
-use crate::layout::{Coding, Layout, Tile};
+use crate::layout::{Coding, Layout};
 use crate::numbers::{Request, Type};
 use crate::plain::{Boxes, Piece};
 use crate::plan::{Chunk, Job, Place, Segment, TileCell, places, split, walk};
@@ -160,14 +160,12 @@ impl Image {
             (None, None) => Layout::read(&disk, options.hdu, 0, 0)?,
         };
         let index = Index::new(&layout, options.cell_px, saved)?;
-        let tiles = layout.tiles.iter().map(|tile| tile.range());
-        let tiles = tiles.reduce(|all, tile| all.start.min(tile.start)..all.end.max(tile.end));
         let kept = (layout.is_compressed && options.keep != Keep::Nothing).then(Kept::default);
         let keep = match options.keep {
             Keep::Mapped if layout.is_compressed => Keep::Nothing,
             keep => keep,
         };
-        let store = Store::new(disk, tiles.unwrap_or(0..0), keep, layout.is_compressed);
+        let store = Store::new(disk, layout.span.clone(), keep, layout.is_compressed);
         Ok(Image {
             layout,
             index,
@@ -209,7 +207,7 @@ impl Image {
 
     /// About how many bytes of memory the image takes, without the tiles in [`Kept`], which have a limit of their own.
     pub fn memory(&self) -> usize {
-        self.layout.tiles.len() * size_of::<Tile>() + self.index.memory() + self.store.copied()
+        self.layout.memory() + self.index.memory() + self.store.copied()
     }
 
     /// Complete the index, on up to `threads` threads.

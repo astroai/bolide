@@ -256,6 +256,11 @@ impl Piece {
         let part = place(range.start)?..place(range.end)?;
         (part.end <= self.data.len()).then(|| Piece { part, ..self.clone() })
     }
+
+    /// Bytes of memory that stay as long as this piece does.
+    pub fn memory(&self) -> usize {
+        self.data.len()
+    }
 }
 
 impl Deref for Piece {

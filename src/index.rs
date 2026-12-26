@@ -87,6 +87,7 @@ pub struct Index {
     pub cell_px: usize,
     /// Whether the caller chose the size of the cells.
     is_fixed: bool,
+    /// Nothing at all for an image without any tiles that should have states.
     tiles: Vec<OnceLock<Box<[State]>>>,
     /// The number of tiles that should have states and do not have them yet.
     missing: AtomicUsize,
@@ -116,15 +117,13 @@ impl Index {
             }
             cell_px
         };
-        let rice = layout.tiles.iter().filter(|tile| tile.coding == Coding::Rice);
+        let tiles = if layout.with_rice > 0 { layout.tiles.len() } else { 0 };
         Ok(Index {
             cell_px: cell_px.unwrap_or_else(automatic),
             is_fixed,
-            tiles: std::iter::repeat_with(OnceLock::new).take(layout.tiles.len()).collect(),
-            missing: AtomicUsize::new(rice.count()),
-            visited: std::iter::repeat_with(AtomicBool::default)
-                .take(layout.tiles.len())
-                .collect(),
+            tiles: std::iter::repeat_with(OnceLock::new).take(tiles).collect(),
+            missing: AtomicUsize::new(layout.with_rice),
+            visited: std::iter::repeat_with(AtomicBool::default).take(tiles).collect(),
             count: AtomicUsize::new(0),
             saved,
         })
@@ -138,7 +137,7 @@ impl Index {
     /// The states of a tile. Cell `i` is between `[i]` and `[i + 1]`. None as long as nobody touched the tile, and
     /// always for a tile that is not compressed with RICE_1.
     pub fn states(&self, tile: usize) -> Option<&[State]> {
-        self.tiles[tile].get().map(|states| &**states)
+        self.tiles.get(tile)?.get().map(|states| &**states)
     }
 
     /// Whether [`Index::load`] can still find something.

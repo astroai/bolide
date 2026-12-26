@@ -94,6 +94,13 @@ pub struct Scaling {
 }
 
 impl Scaling {
+    /// The integers are the values, and none is missing.
+    pub const NONE: Scaling = Scaling {
+        scale: 1.0,
+        zero: 0.0,
+        blank: None,
+    };
+
     /// Whether integers of up to 32 bits can be missing pixels, and which one it is then. A number that does not fit
     /// into 32 bits is no pixel's.
     pub fn small_blank(&self) -> (bool, i32) {
