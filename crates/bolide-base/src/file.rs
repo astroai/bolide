@@ -1,0 +1,422 @@
+//! Files that are read at an offset, from any number of threads.
+
+use std::fs::Metadata;
+use std::io;
+use std::ops::Range;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use bolide_map::Map;
+
+use crate::array::Shared;
+use crate::files::{self, Fact, Known};
+use crate::{Error, Result};
+
+/// Bytes that are copied at once.
+const COPIED: usize = 256 << 10;
+
+/// One version of one file. Every change of a file, of its name or of its rights sets the last of these times, and no
+/// program can set it back. So two versions that are equal have the same bytes, as exactly as the file system tells the
+/// time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Version {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub modified_ns: i64,
+    pub changed_ns: i64,
+}
+
+impl Version {
+    pub fn of(about: &Metadata) -> Version {
+        let ns = |seconds: i64, rest: i64| seconds.wrapping_mul(1_000_000_000).wrapping_add(rest);
+        Version {
+            device: about.dev(),
+            inode: about.ino(),
+            size: about.size(),
+            modified_ns: ns(about.mtime(), about.mtime_nsec()),
+            changed_ns: ns(about.ctime(), about.ctime_nsec()),
+        }
+    }
+
+    /// The version that a path leads to now.
+    pub fn at(path: &Path) -> Result<Version> {
+        let about = std::fs::metadata(path).map_err(|error| Error::io(path, &error))?;
+        Ok(Version::of(&about))
+    }
+}
+
+/// Where the bytes of a file come from: a disk, memory, or a server that sends parts of a file.
+pub trait Source: Send + Sync {
+    fn size(&self) -> u64;
+
+    /// Fill `out` with the bytes from `at` on. It is an error if there are fewer.
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()>;
+
+    /// Bytes that are in memory already, if it takes no copy to get them.
+    fn view(&self, _range: Range<u64>) -> Option<&[u8]> {
+        None
+    }
+
+    /// Say that these bytes are needed soon, so that they can come while something else happens.
+    fn prepare(&self, _range: Range<u64>) {}
+
+    /// Which version of a file this is, if it is one.
+    fn version(&self) -> Option<Version> {
+        None
+    }
+
+    /// All bytes, if they are in memory.
+    fn whole(&self) -> Option<Shared> {
+        None
+    }
+
+    /// The bytes of a range, in memory of their own. A small file can claim to be larger than the memory.
+    fn read_range(&self, range: Range<u64>) -> Result<Vec<u8>> {
+        let size = check(&range, self.size())?;
+        let mut bytes = Vec::new();
+        let no_room = |_| Error::Memory(format!("there is no room for {size} bytes of the file"));
+        bytes.try_reserve_exact(size).map_err(no_room)?;
+        bytes.resize(size, 0);
+        self.read_at(&mut bytes, range.start)?;
+        Ok(bytes)
+    }
+}
+
+/// The length of a range that lies within so many bytes.
+pub fn check(range: &Range<u64>, size: u64) -> Result<usize> {
+    let length = range.end.checked_sub(range.start).filter(|_| range.end <= size);
+    let length = length.and_then(|length| usize::try_from(length).ok());
+    length.ok_or_else(|| {
+        let Range { start, end } = range;
+        Error::File(format!(
+            "the file has {size} bytes, and none for {start} to {end}: is it complete?"
+        ))
+    })
+}
+
+/// A file that is open for reading.
+pub struct File {
+    pub(crate) file: Arc<std::fs::File>,
+    path: PathBuf,
+    pub(crate) version: Version,
+    pub(crate) known: Known,
+    /// All of it, or None if the system has no place for that.
+    map: OnceLock<Option<Map>>,
+}
+
+/// A look at a file where the system has it.
+pub struct Look<'a> {
+    file: &'a File,
+    map: &'a Map,
+}
+
+impl File {
+    pub fn open(path: impl Into<PathBuf>) -> Result<File> {
+        let path = path.into();
+        let open = || {
+            // Opening a pipe would wait for its other end.
+            if !std::fs::metadata(&path)?.is_file() {
+                return Err(io::Error::other("this is not a file"));
+            }
+            for tries in 0.. {
+                let file = std::fs::File::open(&path);
+                match file.as_ref().err().and_then(io::Error::raw_os_error) {
+                    // This process has as many open files as it may.
+                    Some(libc::EMFILE) if tries == 0 => files::clear(),
+                    // macOS says so when somebody replaces a symbolic link at this moment.
+                    Some(libc::EINVAL) if cfg!(target_os = "macos") && tries < 10 => std::thread::yield_now(),
+                    _ => return file,
+                }
+            }
+            unreachable!()
+        };
+        let file = open().map_err(|error| Error::io(&path, &error))?;
+        File::new(file, path)
+    }
+
+    /// Read from a file that is open already.
+    pub fn new(file: std::fs::File, path: impl Into<PathBuf>) -> Result<File> {
+        let path = path.into();
+        let about = file.metadata().map_err(|error| Error::io(&path, &error))?;
+        let version = Version::of(&about);
+        Ok(File {
+            file: Arc::new(file),
+            path,
+            version,
+            known: Known::default(),
+            map: OnceLock::new(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn file(&self) -> &Arc<std::fs::File> {
+        &self.file
+    }
+
+    /// What somebody has found out about this version of the file, for as long as it is open. It begins as
+    /// `T::default()`.
+    pub fn known<T: Fact>(&self) -> Arc<T> {
+        self.known.get()
+    }
+
+    /// Whether its path still leads to the version that was opened.
+    pub fn is_current(&self) -> bool {
+        Version::at(&self.path).is_ok_and(|version| version == self.version)
+    }
+
+    /// Whether nobody has written to the file since it was opened, whatever its path leads to now.
+    pub fn is_unchanged(&self) -> bool {
+        self.file
+            .metadata()
+            .is_ok_and(|about| Version::of(&about) == self.version)
+    }
+
+    /// Show the whole file without a copy, for one request. That pays for many small parts, or for a few bytes of each row.
+    /// The first look at a page takes about a quarter of a microsecond, and the next ones take nothing, because the file
+    /// stays in this place as long as it is open. That needs addresses and no memory, but some systems have none left. Then
+    /// the result is None.
+    pub fn look(&self) -> Option<Look<'_>> {
+        // SAFETY: the comment at `Look::bytes` says what the caller has to know.
+        let map = || unsafe { Map::new(self.file.clone(), 0..self.version.size) }.ok();
+        let map = self.map.get_or_init(map).as_ref()?;
+        map.prepare();
+        Some(Look { file: self, map })
+    }
+
+    /// The same file as it is now, with nothing known about it.
+    pub fn again(&self) -> Result<File> {
+        let file = self.file.try_clone().map_err(|error| Error::io(&self.path, &error))?;
+        File::new(file, &self.path)
+    }
+}
+
+impl<'a> Look<'a> {
+    /// The bytes of the file. Another program can change them at any time, so make numbers of them, and take nothing from
+    /// them that has to stay as it is, such as a place that was checked.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.map.bytes()
+    }
+
+    /// Ask this before the numbers go anywhere. What is not in the file any more, or could not be read, is 0.
+    pub fn check(&self) -> Result<()> {
+        if self.map.is_whole() {
+            return Ok(());
+        }
+        Err(Error::File(format!(
+            "{}: a part of the file is gone since it was opened, or cannot be read",
+            self.file.path.display()
+        )))
+    }
+}
+
+impl Source for File {
+    fn size(&self) -> u64 {
+        self.version.size
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        // It tries again after a signal and after a short read. The standard library reads no more at once than macOS
+        // allows.
+        self.file.read_exact_at(out, at).map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => {
+                let (path, size, end) = (
+                    self.path.display(),
+                    self.version.size,
+                    at.saturating_add(out.len() as u64),
+                );
+                Error::File(format!(
+                    "{path}: the file ends before byte {end}. It had {size} bytes when it was opened"
+                ))
+            }
+            _ => Error::io(&self.path, &error),
+        })
+    }
+
+    fn prepare(&self, range: Range<u64>) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // Linux reads no more for each call than a disk reads ahead, and forgets the rest. That is 128 KB on most.
+            const AT_ONCE: usize = 128 << 10;
+            let end = range.end.min(self.version.size);
+            for at in (range.start..end).step_by(AT_ONCE) {
+                let length = (end - at).min(AT_ONCE as u64);
+                // SAFETY: this only gives advice about a file that is open.
+                unsafe {
+                    libc::posix_fadvise(
+                        self.file.as_raw_fd(),
+                        at as libc::off_t,
+                        length as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    )
+                };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = range;
+    }
+
+    fn version(&self) -> Option<Version> {
+        Some(self.version)
+    }
+}
+
+/// A file that somebody has in memory.
+pub struct Bytes(pub Shared);
+
+impl Source for Bytes {
+    fn size(&self) -> u64 {
+        (*self.0).as_ref().len() as u64
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        let range = at..at.saturating_add(out.len() as u64);
+        check(&range, self.size())?;
+        out.copy_from_slice(&(*self.0).as_ref()[at as usize..][..out.len()]);
+        Ok(())
+    }
+
+    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
+        check(&range, self.size()).ok()?;
+        Some(&(*self.0).as_ref()[range.start as usize..range.end as usize])
+    }
+
+    fn whole(&self) -> Option<Shared> {
+        Some(self.0.clone())
+    }
+}
+
+impl<T: Source + ?Sized> Source for Arc<T> {
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        (**self).read_at(out, at)
+    }
+
+    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
+        (**self).view(range)
+    }
+
+    fn prepare(&self, range: Range<u64>) {
+        (**self).prepare(range);
+    }
+
+    fn version(&self) -> Option<Version> {
+        (**self).version()
+    }
+
+    fn whole(&self) -> Option<Shared> {
+        (**self).whole()
+    }
+}
+
+/// Copy a range of one file to another place in another file. Where the system can do that alone, the bytes do not pass
+/// through this program, and some file systems share them between the two files.
+pub fn copy(from: &std::fs::File, range: Range<u64>, to: &std::fs::File, mut at: u64) -> io::Result<()> {
+    let mut range = range;
+    #[cfg(target_os = "linux")]
+    while !range.is_empty() {
+        use std::os::fd::AsRawFd;
+        let (Ok(mut start), Ok(mut place)) = (i64::try_from(range.start), i64::try_from(at)) else {
+            break;
+        };
+        let count = usize::try_from(range.end - range.start).unwrap_or(usize::MAX);
+        // SAFETY: both files are open, and the two numbers stay until the call returns.
+        let done = unsafe { libc::copy_file_range(from.as_raw_fd(), &mut start, to.as_raw_fd(), &mut place, count, 0) };
+        // The other way knows what the error is, or that the file has ended.
+        let Some(done) = u64::try_from(done).ok().filter(|&done| done > 0) else {
+            break;
+        };
+        range.start += done;
+        at += done;
+    }
+    let mut room = vec![
+        0;
+        usize::try_from(range.end.saturating_sub(range.start))
+            .unwrap_or(COPIED)
+            .min(COPIED)
+    ];
+    while !range.is_empty() {
+        let count = usize::try_from(range.end - range.start).unwrap_or(COPIED).min(COPIED);
+        from.read_exact_at(&mut room[..count], range.start)?;
+        to.write_all_at(&room[..count], at)?;
+        range.start += count as u64;
+        at += count as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temporary(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("bolide-base-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn bytes_come_from_everywhere() {
+        let bytes: Vec<u8> = (0..=255).cycle().take(10_000).collect();
+        let path = temporary("read", &bytes);
+        let file = File::open(&path).unwrap();
+        let sources: [&dyn Source; 2] = [&file, &Bytes(Arc::new(bytes.clone()))];
+        for source in sources {
+            assert_eq!(source.size(), 10_000);
+            assert_eq!(source.read_range(4000..9000).unwrap(), bytes[4000..9000]);
+            assert!(matches!(source.read_range(9999..10_001), Err(Error::File(_))));
+            let backwards = Range { start: 5, end: 4 };
+            assert!(matches!(source.read_range(backwards), Err(Error::File(_))));
+            assert!(source.read_at(&mut [0; 2], 9_999).is_err());
+            assert!(source.read_at(&mut [0; 2], u64::MAX).is_err());
+        }
+        std::fs::write(&path, &bytes[..9_999]).unwrap();
+        assert!(matches!(file.read_range(0..10_000), Err(Error::File(_))));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_range_goes_to_another_place() {
+        let bytes: Vec<u8> = (0..=250).cycle().take(700_000).collect();
+        let (path, other) = (temporary("copy", &bytes), temporary("copied", b"start"));
+        let from = std::fs::File::open(&path).unwrap();
+        let to = std::fs::File::options().read(true).write(true).open(&other).unwrap();
+        copy(&from, 1000..699_000, &to, 5).unwrap();
+        copy(&from, 7..7, &to, 0).unwrap();
+        let copied = std::fs::read(&other).unwrap();
+        assert!(copied.starts_with(b"start") && copied[5..] == bytes[1000..699_000]);
+        assert_eq!(
+            copy(&from, 0..700_001, &to, 0).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(other).unwrap();
+    }
+
+    #[test]
+    fn a_changed_file_has_another_version() {
+        let path = temporary("version", b"one");
+        let file = File::open(&path).unwrap();
+        assert!(file.is_current());
+        let new = temporary("version-new", b"two");
+        std::fs::rename(new, &path).unwrap();
+        assert!(!file.is_current());
+        assert_eq!(file.read_range(0..3).unwrap(), b"one");
+        std::fs::remove_file(path).unwrap();
+        assert!(!file.is_current());
+    }
+
+    #[test]
+    fn what_is_no_file_does_not_open() {
+        assert!(matches!(File::open("/no/such/file"), Err(Error::Missing(_))));
+        assert!(matches!(File::open(std::env::temp_dir()), Err(Error::File(_))));
+    }
+}

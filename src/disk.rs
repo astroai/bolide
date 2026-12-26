@@ -8,12 +8,12 @@ use std::hint::black_box;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use memmap2::{Mmap, MmapOptions};
+use bolide_map::Map;
 
 use crate::kernels::PADDING;
 use crate::{Result, file_error};
@@ -26,6 +26,9 @@ const LONGEST_TURN: usize = 1 << 19;
 const SHORTEST_READ: u64 = 1 << 16;
 /// It takes this many times less to use the page cache's own copy of some bytes than to make another one.
 const MAPPING: u64 = 8;
+/// A read through a network counts as much as so many from memory, and all of them count no more than this together.
+const FAR: u32 = 2;
+const MOST_FAR: u32 = 4 * FAR;
 /// No system has smaller pages.
 const PAGE: u64 = 1 << 12;
 /// One byte of so many tells whether the page cache has them, but there are never more samples than this.
@@ -106,7 +109,8 @@ pub struct Reading {
 pub enum Keep {
     /// None. Every request reads from the file.
     Nothing,
-    /// The one that the page cache has.
+    /// The one that the page cache has, if the image is not compressed. Otherwise decoding takes so much longer than a
+    /// copy that every request reads from the file.
     Mapped,
     /// The one that the page cache has, or else one in memory.
     Copied,
@@ -116,7 +120,7 @@ pub enum Keep {
 pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 enum Origin {
-    File(File),
+    File(Arc<File>),
     Memory(Shared),
 }
 
@@ -128,8 +132,8 @@ pub struct Disk {
     window: Mutex<Option<Piece>>,
     /// Where the last reads came from.
     source: AtomicUsize,
-    /// Whether any read was a round trip through a network.
-    was_far: AtomicBool,
+    /// How sure it is that reads are round trips through a network.
+    far: AtomicU32,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -167,14 +171,14 @@ impl Disk {
             File::open(path)
         };
         let file = open().map_err(|error| file_error!("{error}"))?;
-        let disk = Disk::from_file(file, reading)?;
+        let disk = Disk::from_file(Arc::new(file), reading)?;
         let (reads, bytes, time) = (1, 0, start.elapsed());
         disk.remember(&Effort { reads, bytes, time });
         Ok(disk)
     }
 
-    /// Read from a file that is open already.
-    pub fn from_file(file: File, reading: Reading) -> Result<Disk> {
+    /// Read from a file that is open already, and that others may read as well.
+    pub fn from_file(file: Arc<File>, reading: Reading) -> Result<Disk> {
         let about = file.metadata().map_err(|error| file_error!("{error}"))?;
         if !about.is_file() {
             return Err(file_error!("not a file"));
@@ -189,14 +193,14 @@ impl Disk {
     }
 
     fn new(origin: Origin, size: u64, reading: Reading) -> Disk {
-        let (window, source, was_far) = Default::default();
+        let (window, source, far) = Default::default();
         Disk {
             origin,
             size,
             reading,
             window,
             source,
-            was_far,
+            far,
         }
     }
 
@@ -220,7 +224,15 @@ impl Disk {
 
     fn remember(&self, effort: &Effort) {
         self.source.store(effort.source(), Relaxed);
-        self.was_far.fetch_or(self.is_far(), Relaxed);
+        // The system can hold up a single read for as long as a network does.
+        // If two threads count at once, one of them does not matter.
+        let far = self.far.load(Relaxed);
+        let far = if self.is_far() {
+            MOST_FAR.min(far + FAR)
+        } else {
+            far.saturating_sub(1)
+        };
+        self.far.store(far, Relaxed);
     }
 
     /// Whether the page cache seems to have this range. A few bytes of it tell, if it had all of the last ones.
@@ -357,7 +369,7 @@ impl Disk {
             Origin::File(_) => self.size.next_multiple_of(PAGE),
             Origin::Memory(_) => self.size,
         };
-        range.end + PADDING as u64 <= end && !self.was_far.load(Relaxed)
+        range.end + PADDING as u64 <= end && self.far.load(Relaxed) <= FAR
     }
 
     #[allow(unsafe_code)]
@@ -365,9 +377,9 @@ impl Disk {
         let (memory, at) = match &self.origin {
             Origin::File(file) => {
                 let size = (range.end - range.start) as usize + PADDING;
-                // SAFETY: nobody may change the file as long as the image is open, and `Store::all` notices when it got
-                // shorter.
-                let map = unsafe { MmapOptions::new().offset(range.start).len(size).map(file) }?;
+                // SAFETY: the numbers of an image become other numbers, and decoders check every place that they find in
+                // their streams.
+                let map = unsafe { Map::new(file.clone(), range.start..range.start + size as u64) }?;
                 (Memory::Map(map), 0)
             }
             Origin::Memory(bytes) => (Memory::Shared(bytes.clone()), range.start as usize),
@@ -464,7 +476,7 @@ pub struct Bytes {
 enum Memory {
     Own(Vec<u8>),
     /// The page cache has the bytes.
-    Map(Mmap),
+    Map(Map),
     /// The caller has them.
     Shared(Shared),
 }
@@ -500,11 +512,19 @@ impl Bytes {
         let part = &self.parts[self.parts.partition_point(|part| part.range.end <= at)];
         let data = match &self.memory {
             Memory::Own(data) => data.as_slice(),
-            Memory::Map(data) => data,
+            Memory::Map(map) => map.bytes(),
             Memory::Shared(data) => (**data).as_ref(),
         };
         let size = (part.range.end - part.range.start) as usize + PADDING;
         (part.range.clone(), &data[part.at..part.at + size])
+    }
+
+    /// An error if somebody saw zeros instead of bytes that the file does not have any more, or that nobody could read.
+    pub fn check(&self) -> Result<()> {
+        match &self.memory {
+            Memory::Map(map) if !map.is_whole() => Err(file_error!("a part of the file is gone since it was opened")),
+            _ => Ok(()),
+        }
     }
 
     /// Room for this many bytes is set aside.
@@ -567,14 +587,14 @@ impl Store {
         let (Origin::File(file), Some(Memory::Map(map))) = (&self.disk.origin, all.map(|all| &all.memory)) else {
             return Ok(all);
         };
-        // Reading a page that is not in the file any more would end the process.
+        map.prepare();
         let has_changed = || file.metadata().map(|now| now.len()).ok() != Some(self.disk.size);
         if !self.disk.reading.is_checked && has_changed() {
             return Err(file_error!("its size has changed since it was opened"));
         }
         let look = |at: u64| {
             let start = Instant::now();
-            black_box(map[(at - self.tiles.start) as usize]);
+            black_box(map.bytes()[(at - self.tiles.start) as usize]);
             let (reads, bytes, time) = (1, 1, start.elapsed());
             self.disk.remember(&Effort { reads, bytes, time });
             Ok(())
@@ -700,7 +720,7 @@ mod tests {
         };
         let store = Store::new(Disk::open(&path, reading).unwrap(), 100..900, keep);
         // As if it came through a network.
-        store.disk.was_far.store(true, Relaxed);
+        store.disk.far.store(MOST_FAR, Relaxed);
         std::fs::remove_file(&path).unwrap();
         let range = 100..101;
         let count = (0..5000)

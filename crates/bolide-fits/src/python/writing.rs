@@ -1,0 +1,1122 @@
+//! New files, and changes to files, from what Python has.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
+
+use bolide::encode::Codec;
+use bolide_base::publish::Draft;
+use bolide_base::python::{View, os_error};
+use bolide_base::{DType, Error, Numbers, files, pool};
+use bolide_compat::compressed::Dithering;
+use bolide_compat::file::File;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::{intern, wrap_pyfunction};
+
+use super::progress::Progress;
+use super::{away, raised};
+use crate::Fits;
+use crate::checksums::{self, Answer};
+use crate::writing;
+use crate::writing::cards::{self, Entry, Header, Value};
+use crate::writing::columns::{Payload, Row, Texts};
+use crate::writing::images::Stream;
+use crate::writing::images::{self, Compression};
+use crate::writing::packed;
+use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
+use crate::writing::splice::{self, Piece};
+use crate::writing::tables::{self, Format, New, Null, Schema};
+
+pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(write_file, module)?)?;
+    module.add_function(wrap_pyfunction!(write_table, module)?)?;
+    module.add_function(wrap_pyfunction!(read_places, module)?)?;
+    module.add_function(wrap_pyfunction!(assemble_file, module)?)?;
+    module.add_function(wrap_pyfunction!(pack_table, module)?)?;
+    module.add_function(wrap_pyfunction!(unpack_table, module)?)?;
+    module.add_function(wrap_pyfunction!(append_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(insert_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(update_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(delete_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(rename_columns, module)?)?;
+    module.add_function(wrap_pyfunction!(drop_columns, module)?)?;
+    module.add_function(wrap_pyfunction!(write_cards, module)?)?;
+    module.add_function(wrap_pyfunction!(delete_key, module)?)?;
+    module.add_function(wrap_pyfunction!(write_checksums, module)?)?;
+    module.add_function(wrap_pyfunction!(write_datasum, module)?)?;
+    module.add_function(wrap_pyfunction!(verify_checksums, module)?)?;
+    module.add_class::<ImageStream>()?;
+    module.add_class::<TableStream>()
+}
+
+// ---- keywords ----
+
+/// A value of a keyword. Numbers of other libraries are none, because nobody knows how many of their digits count.
+fn value(key: &str, object: &Bound<'_, PyAny>) -> PyResult<Value<'static>> {
+    if object.is_none() {
+        Ok(Value::Nothing)
+    } else if let Ok(object) = object.cast::<PyBool>() {
+        Ok(Value::Logical(object.is_true()))
+    } else if let Ok(object) = object.cast::<PyString>() {
+        // A lone surrogate has no bytes, and is no ASCII either.
+        Ok(Value::Text(object.to_string_lossy().into_owned().into()))
+    } else if object.is_instance_of::<PyInt>() {
+        match object.extract() {
+            Ok(number) => Ok(Value::Integer(number)),
+            Err(_) => Ok(Value::Large(object.str()?.to_string_lossy().into_owned().into())),
+        }
+    } else if object.is_instance_of::<PyFloat>() {
+        Ok(Value::Real(object.extract()?))
+    } else if let Ok(object) = object.cast::<PyComplex>() {
+        Ok(Value::Complex(object.real(), object.imag()))
+    } else {
+        Err(PyRuntimeError::new_err(format!(
+            "Unsupported FITS header value type for key '{key}': expected str, bool, int, float, complex, or None"
+        )))
+    }
+}
+
+/// Keywords from a mapping.
+fn keys(mapping: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<Entry>> {
+    let Some(mapping) = mapping else { return Ok(Vec::new()) };
+    let entry = |(key, object): (Bound<'_, PyAny>, Bound<'_, PyAny>)| {
+        let key: String = key.extract()?;
+        Entry::new(&key, value(&key, &object)?, "").map_err(raised)
+    };
+    mapping.iter().map(entry).collect()
+}
+
+/// Keywords from a list of cards: objects with a key, a value and maybe a comment, or tuples.
+fn cards(list: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Entry>> {
+    let Some(list) = list else { return Ok(Vec::new()) };
+    let mut entries = Vec::new();
+    for card in list.try_iter()? {
+        let card = card?;
+        let py = card.py();
+        let (key, object, comment) = if card.hasattr(intern!(py, "key"))? {
+            let comment = card.getattr_opt(intern!(py, "comment"))?;
+            (
+                card.getattr(intern!(py, "key"))?,
+                card.getattr(intern!(py, "value"))?,
+                comment,
+            )
+        } else {
+            let parts = card.cast::<PyTuple>()?;
+            if parts.len() < 2 {
+                let text = "header card tuples must be (key, value[, comment])";
+                return Err(PyRuntimeError::new_err(text));
+            }
+            (parts.get_item(0)?, parts.get_item(1)?, parts.get_item(2).ok())
+        };
+        let (key, comment): (String, String) = (
+            key.extract()?,
+            comment.map_or(Ok(String::new()), |text| text.extract())?,
+        );
+        let is_text = matches!(key.trim().to_ascii_uppercase().as_str(), "HISTORY" | "COMMENT" | "");
+        if is_text && !object.is_none() && !object.is_instance_of::<PyString>() {
+            let (key, kind) = (key.trim().to_ascii_uppercase(), object.get_type().name()?);
+            return Err(PyRuntimeError::new_err(format!("{key} text must be a str, got {kind}")));
+        }
+        entries.push(Entry::new(&key, value(&key, &object)?, &comment).map_err(raised)?);
+    }
+    Ok(entries)
+}
+
+// ---- columns ----
+
+/// The values of a column, which stay where Python has them if they can.
+enum Column {
+    Numbers(View),
+    /// Truth values, and which of them are missing.
+    Logicals(View, View),
+    /// Texts of so many bytes.
+    Fixed(View),
+    Texts(Texts<'static>),
+    Arrays(Vec<View>),
+    Missing,
+}
+
+impl Column {
+    /// `format` is what the caller says that the column is.
+    fn new(name: &str, object: &Bound<'_, PyAny>, format: Option<Format>) -> PyResult<Column> {
+        let py = object.py();
+        if object.is_none() {
+            return Ok(Column::Missing);
+        }
+        let is_text = format.is_some_and(|format| format.letter == b'A' && !format.is_array);
+        let is_array = format.is_some_and(|format| format.is_array);
+        let mut object = object.clone();
+        if let Some(bytes) = object.getattr_opt(intern!(py, "_fits_fixed_bytes"))? {
+            if format.is_none() || is_text {
+                return Column::fixed(name, &bytes);
+            }
+            object = object.call_method0(intern!(py, "tolist"))?;
+        }
+        let is_list = object.is_instance_of::<PyList>() || object.is_instance_of::<PyTuple>();
+        let first = if is_list { first_of(&object)? } else { None };
+        let is_str =
+            |object: &Bound<'_, PyAny>| object.is_instance_of::<PyString>() || object.is_instance_of::<PyBytes>();
+        if is_array || (!is_text && first.as_ref().is_some_and(|first| !is_str(first))) {
+            return Column::arrays(name, &object);
+        } else if is_list && (is_text || first.is_some()) {
+            return Column::texts(name, &object);
+        } else if is_str(&object) {
+            return Column::texts(name, PyTuple::new(py, [object])?.as_any());
+        } else if is_list {
+            return Ok(Column::Arrays(Vec::new()));
+        }
+        let numbers = View::of(&object).map_err(|error| wrong_column(py, name, &error))?;
+        if is_text {
+            // A column of texts without any row can be an array of anything.
+            if numbers.count() > 0 {
+                let text = format!("column '{name}' has a character TFORM ('A') but non-string values");
+                return Err(PyValueError::new_err(text));
+            }
+            return Ok(Column::Texts(Texts::List {
+                bytes: Vec::new(),
+                ends: Vec::new(),
+            }));
+        }
+        Ok(Column::Numbers(numbers))
+    }
+
+    /// Texts of a fixed size, as the rows of an array of bytes.
+    fn fixed(name: &str, bytes: &Bound<'_, PyAny>) -> PyResult<Column> {
+        let view = View::of(bytes)?;
+        if view.dtype() != DType::UInt8 || view.shape().len() != 2 || !view.is_contiguous() {
+            let text = "fixed-width strings must be a C-contiguous (rows, width) uint8 CPU array";
+            return Err(PyRuntimeError::new_err(format!("column '{name}': {text}")));
+        }
+        Ok(Column::Fixed(view))
+    }
+
+    fn arrays(name: &str, list: &Bound<'_, PyAny>) -> PyResult<Column> {
+        let mut arrays = Vec::with_capacity(list.len()?);
+        for row in list.try_iter()? {
+            let row = row?;
+            if row.is_none() {
+                let text = "VLA column has a None row but no dtype context: pass an empty typed array instead";
+                return Err(PyRuntimeError::new_err(format!("column '{name}': {text}")));
+            }
+            let view = View::of(&row).map_err(|error| wrong_column(list.py(), name, &error))?;
+            if view.shape().len() > 1 {
+                return Err(PyRuntimeError::new_err(format!(
+                    "column '{name}': VLA column rows must be 1D"
+                )));
+            }
+            arrays.push(view);
+        }
+        Ok(Column::Arrays(arrays))
+    }
+
+    fn texts(name: &str, list: &Bound<'_, PyAny>) -> PyResult<Column> {
+        let (mut bytes, mut ends) = (Vec::new(), Vec::with_capacity(list.len()?));
+        for text in list.try_iter()? {
+            let text = text?;
+            if let Ok(text) = text.cast::<PyString>() {
+                bytes.extend_from_slice(text.to_string_lossy().as_bytes());
+            } else if let Ok(text) = text.cast::<PyBytes>() {
+                bytes.extend_from_slice(text.as_bytes());
+            } else if !text.is_none() {
+                let kind = text.get_type().name()?;
+                return Err(PyTypeError::new_err(format!(
+                    "column '{name}' holds texts, and not {kind}"
+                )));
+            }
+            ends.push(bytes.len());
+        }
+        Ok(Column::Texts(Texts::List { bytes, ends }))
+    }
+
+    /// How many rows it has, unless it stands for missing values.
+    fn rows(&self) -> Option<usize> {
+        match self {
+            Column::Numbers(view) | Column::Logicals(view, _) | Column::Fixed(view) => {
+                Some(view.shape().first().copied().unwrap_or(1))
+            }
+            Column::Texts(texts) => Some(texts.count()),
+            Column::Arrays(rows) => Some(rows.len()),
+            Column::Missing => None,
+        }
+    }
+
+    /// Say which of the truth values are missing.
+    fn with_nulls(self, name: &str, mask: &Bound<'_, PyAny>) -> PyResult<Column> {
+        let wrong = |why: String| Err(PyValueError::new_err(format!("column '{name}': {why}")));
+        let Column::Numbers(values) = self else {
+            return wrong("only truth values have nulls apart from them".into());
+        };
+        let mask = View::of(mask)?;
+        for view in [&values, &mask] {
+            if view.dtype() != DType::Bool {
+                return wrong(format!(
+                    "logical values and their nulls are bool, not {}",
+                    view.dtype().name()
+                ));
+            }
+        }
+        if values.count() != mask.count() {
+            return wrong(format!("{} null flags for {} values", mask.count(), values.count()));
+        }
+        Ok(Column::Logicals(values, mask))
+    }
+
+    /// The values for whoever writes them. It takes texts away, and shows everything else.
+    fn payload(&mut self) -> bolide_base::Result<Payload<'_>> {
+        Ok(match self {
+            Column::Numbers(view) => Payload::Numbers(view),
+            Column::Logicals(view, nulls) => Payload::Logicals(view, nulls),
+            Column::Fixed(view) => match *view.shape() {
+                // Texts without any character are there all the same.
+                [rows, 0] => Payload::Texts(Texts::List {
+                    bytes: Vec::new(),
+                    ends: vec![0; rows],
+                }),
+                ref shape => Payload::Texts(Texts::Fixed {
+                    bytes: view.bytes()?.into(),
+                    size: shape[1],
+                }),
+            },
+            Column::Texts(texts) => {
+                let none = Texts::List {
+                    bytes: Vec::new(),
+                    ends: Vec::new(),
+                };
+                Payload::Texts(std::mem::replace(texts, none))
+            }
+            Column::Arrays(rows) => Payload::Arrays(rows.iter().map(row).collect()),
+            Column::Missing => Payload::Missing,
+        })
+    }
+}
+
+fn row(view: &View) -> Row<'_> {
+    let dtype = view.dtype();
+    let bytes = match view.bytes() {
+        Ok(bytes) if !view.is_swapped() => Cow::Borrowed(bytes),
+        _ => {
+            let mut bytes = vec![0; view.count() * dtype.size()];
+            view.copy_to(&mut bytes);
+            if view.is_swapped() {
+                bytes.chunks_exact_mut(dtype.unit()).for_each(<[u8]>::reverse);
+            }
+            Cow::Owned(bytes)
+        }
+    };
+    Row { dtype, bytes }
+}
+
+/// The first element that is not None.
+fn first_of<'py>(list: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    for object in list.try_iter()? {
+        let object = object?;
+        if !object.is_none() {
+            return Ok(Some(object));
+        }
+    }
+    Ok(None)
+}
+
+fn wrong_column(py: Python<'_>, name: &str, error: &PyErr) -> PyErr {
+    let text = format!("column '{name}': {}", error.value(py));
+    if error.is_instance_of::<PyTypeError>(py) {
+        PyTypeError::new_err(text)
+    } else {
+        PyRuntimeError::new_err(text)
+    }
+}
+
+/// Columns from a mapping. Truth values have those that are missing in another one.
+fn columns(
+    mapping: &Bound<'_, PyDict>,
+    nulls: Option<&Bound<'_, PyDict>>,
+    format: impl Fn(&str) -> Option<Format>,
+) -> PyResult<Vec<(String, Column)>> {
+    for name in nulls.iter().flat_map(|nulls| nulls.keys()) {
+        if !mapping.contains(&name)? {
+            let text = format!("logical_nulls names column '{name}', which the table does not have");
+            return Err(PyValueError::new_err(text));
+        }
+    }
+    let column = |(name, object): (Bound<'_, PyAny>, Bound<'_, PyAny>)| {
+        let nulls = nulls.map(|nulls| nulls.get_item(&name)).transpose()?.flatten();
+        let name: String = name.extract()?;
+        let mut column = Column::new(&name, &object, format(&name))?;
+        if let Some(nulls) = nulls {
+            column = column.with_nulls(&name, &nulls)?;
+        }
+        Ok((name, column))
+    };
+    mapping.iter().map(column).collect()
+}
+
+// ---- schemas ----
+
+fn schema(column: &str, object: &Bound<'_, PyAny>, is_ascii: bool) -> PyResult<Schema> {
+    let Ok(object) = object.cast::<PyDict>() else {
+        return Ok(Schema::default());
+    };
+    // Every name has the one of its keyword as well.
+    let get = |name: &str| match object.get_item(name)? {
+        Some(value) => Ok(Some(value)),
+        None => object.get_item(format!("t{name}")),
+    };
+    let text = |name: &str| get(name)?.map(|text| text.extract::<String>()).transpose();
+    let real = |name: &str| object.get_item(name)?.map(|value| real(&value)).transpose();
+    let format = object.get_item("format")?.or(object.get_item("tform")?);
+    let null = match get("null")? {
+        Some(null) if is_ascii && null.is_instance_of::<PyString>() => Some(Null::Text(null.extract()?)),
+        Some(null) => Some(Null::Number(whole(column, &null)?)),
+        None => None,
+    };
+    Ok(Schema {
+        format: format.map(|format| format.extract()).transpose()?,
+        unit: text("unit")?.unwrap_or_default(),
+        null,
+        scale: real("bscale")?,
+        zero: real("bzero")?,
+        dim: text("dim")?.unwrap_or_default(),
+    })
+}
+
+/// A whole number, which may be a text from a header.
+fn whole(column: &str, object: &Bound<'_, PyAny>) -> PyResult<i64> {
+    if object.is_instance_of::<PyInt>() {
+        return object.extract();
+    }
+    let number = if object.is_instance_of::<PyFloat>() {
+        let number: f64 = object.extract()?;
+        (number == number.trunc() && (-2f64.powi(63)..2f64.powi(63)).contains(&number)).then_some(number as i64)
+    } else {
+        object
+            .extract::<String>()
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+    };
+    number.ok_or_else(|| PyValueError::new_err(format!("column '{column}': a null is a whole number, not {object:?}")))
+}
+
+fn real(object: &Bound<'_, PyAny>) -> PyResult<f64> {
+    match object.extract::<String>() {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|_| PyValueError::new_err(format!("'{text}' is no number"))),
+        Err(_) => object.extract(),
+    }
+}
+
+// ---- files ----
+
+/// Everything that a table needs, taken from Python.
+struct Table {
+    columns: Vec<(String, Column)>,
+    schemas: Vec<Schema>,
+}
+
+impl Table {
+    fn new(
+        mapping: &Bound<'_, PyDict>,
+        nulls: Option<&Bound<'_, PyDict>>,
+        schemas: Option<&Bound<'_, PyDict>>,
+        is_ascii: bool,
+    ) -> PyResult<Table> {
+        let mut found = HashMap::new();
+        for (name, object) in schemas.iter().flat_map(|schemas| schemas.iter()) {
+            let name: String = name.extract()?;
+            if !mapping.contains(&name)? {
+                return Err(PyRuntimeError::new_err(format!("Schema column missing data: {name}")));
+            }
+            let place = found.len();
+            let schema = schema(&name, &object, is_ascii)?;
+            let format = schema.format.as_deref().map(Format::new).transpose().map_err(raised)?;
+            found.insert(name, (place, schema, format));
+        }
+        if schemas.is_some() && found.len() != mapping.len() {
+            return Err(PyRuntimeError::new_err("Schema/data column count mismatch"));
+        }
+        let mut columns = columns(mapping, nulls, |name| found.get(name)?.2)?;
+        // The schema says in which order they come.
+        columns.sort_by_key(|(name, _)| found.get(name).map(|(place, ..)| *place));
+        let schema = |(name, _): &(String, Column)| found.remove(name).map_or_else(Schema::default, |found| found.1);
+        let schemas = columns.iter().map(schema).collect();
+        Ok(Table { columns, schemas })
+    }
+
+    fn write(mut self, file: &mut File, header: Header<'_>, is_ascii: bool, checksum: bool) -> bolide_base::Result<()> {
+        let mut columns = Vec::new();
+        for ((name, column), schema) in self.columns.iter_mut().zip(self.schemas) {
+            columns.push(New {
+                name: name.clone(),
+                payload: column.payload()?,
+                schema,
+            });
+        }
+        tables::add(file, columns, header, is_ascii, checksum, pool::available())
+    }
+}
+
+/// An HDU for `write_file`: an object with some attributes, or a mapping that has them.
+struct Hdu<'py>(Bound<'py, PyAny>);
+
+impl<'py> Hdu<'py> {
+    fn get(&self, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let value = match self.0.cast::<PyDict>() {
+            Ok(mapping) => mapping.get_item(name)?,
+            Err(_) => self.0.getattr_opt(name)?,
+        };
+        Ok(value.filter(|value| !value.is_none()))
+    }
+
+    fn mapping(&self, name: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.get(name)?.map(|value| Ok(value.cast_into()?)).transpose()
+    }
+
+    fn pixels(&self) -> PyResult<Option<View>> {
+        let pixels = match self.0.getattr_opt(intern!(self.0.py(), "to_tensor"))? {
+            Some(make) => Some(make.call0()?),
+            None => self.get("data")?,
+        };
+        pixels.map(|pixels| View::of(&pixels)).transpose()
+    }
+}
+
+/// How an image is compressed, from the options that the caller has for it.
+fn compression(codec: Codec, options: Option<&Bound<'_, PyDict>>) -> PyResult<Compression> {
+    let get = |name: &str| {
+        options
+            .map(|options| options.get_item(name))
+            .transpose()
+            .map(Option::flatten)
+    };
+    // The axes of a header are the other way round.
+    let tile = get("tile_dims")?
+        .map(|sides| sides.extract::<Vec<usize>>())
+        .transpose()?;
+    let method = get("quantize_method")?.map_or(Ok(0), |method| method.extract::<i32>())?;
+    Ok(Compression {
+        codec,
+        tile: tile.map(|sides| sides.into_iter().rev().collect()),
+        level: get("quantize_level")?.map(|level| level.extract()).transpose()?,
+        dithering: match method {
+            -1 => Dithering::No,
+            0 | 1 => Dithering::Subtractive,
+            2 => Dithering::SubtractiveButZero,
+            _ => return Err(PyValueError::new_err(format!("{method} is no way to dither"))),
+        },
+        seed: match get("dither_seed")?.map_or(Ok(0), |seed| seed.extract())? {
+            seed @ 0..=10_000 => seed,
+            seed => {
+                return Err(PyValueError::new_err(format!(
+                    "dither_seed is at most 10000, not {seed}"
+                )));
+            }
+        },
+    })
+}
+
+/// The name of a new file until it is complete. When a program dies meanwhile, whoever finds such a file can tell what it
+/// is by its name.
+const ENDING: &str = ".tmp.fits";
+
+/// A file that begins now: at once under its name if nothing has it, or beside it. In the second case it gets the name
+/// when it is complete, and with `replaces` in place of the file that has it.
+fn begin(py: Python<'_>, path: &str, replaces: Option<bool>) -> PyResult<(File, Option<Draft>)> {
+    let Some(replaces) = replaces else {
+        return Ok((away(py, || writing::create(path))?, None));
+    };
+    let start = Instant::now();
+    let draft = py.detach(|| Draft::new(path.as_ref(), replaces, ENDING));
+    let (draft, file) = draft.map_err(|error| os_error(path.as_ref(), error))?;
+    Ok((away(py, || writing::begin_with(file, path, start))?, Some(draft)))
+}
+
+fn finish(py: Python<'_>, file: File, draft: Option<Draft>, path: &str, lasts: bool, what: &str) -> PyResult<()> {
+    away(py, || writing::finish(file, what))?;
+    let Some(draft) = draft else { return Ok(()) };
+    py.detach(|| draft.publish(lasts))
+        .map_err(|error| os_error(path.as_ref(), error))
+}
+
+/// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the new
+/// one is complete. Without it, nothing may be there. If the file `lasts`, it survives a power failure.
+///
+/// Each has the pixels of an image in `data`, or what its method `to_tensor()` returns, or the columns of a table in
+/// `_raw_data`, with `_schema` and `_logical_nulls`. `header` has its keywords, and `_cards` more of them with their
+/// comments. With an algorithm, images are compressed as `_compression` says, and an empty HDU comes before all others.
+#[pyfunction]
+#[pyo3(signature = (path, hdus, *, checksum=false, algorithm=None, replace=None, lasts=false))]
+fn write_file(
+    py: Python<'_>,
+    path: &str,
+    hdus: &Bound<'_, PyAny>,
+    checksum: bool,
+    algorithm: Option<&str>,
+    replace: Option<bool>,
+    lasts: bool,
+) -> PyResult<()> {
+    let codec = algorithm.map(images::codec).transpose().map_err(raised)?;
+    let mut headers = Vec::new();
+    for hdu in hdus.try_iter()? {
+        let hdu = Hdu(hdu?);
+        // Whatever is wrong with a header should be known before there is a file.
+        let keys = keys(hdu.mapping("header")?.as_ref())?;
+        let cards = cards(hdu.get("_cards")?.as_ref())?;
+        headers.push((hdu, keys, cards));
+    }
+    let (mut file, draft) = begin(py, path, replace)?;
+    if codec.is_some() {
+        away(py, || images::add(&mut file, None, Header::default(), checksum, 1))?;
+    }
+    for (hdu, keys, cards) in headers {
+        let header = Header {
+            keys: &keys,
+            cards: &cards,
+            was_compressed: codec.is_some(),
+        };
+        let threads = pool::available();
+        if let Some(columns) = hdu.mapping("_raw_data")? {
+            let nulls = hdu.mapping("_logical_nulls")?;
+            let table = Table::new(&columns, nulls.as_ref(), hdu.mapping("_schema")?.as_ref(), false)?;
+            let header = Header {
+                was_compressed: false,
+                ..header
+            };
+            away(py, || table.write(&mut file, header, false, checksum))?;
+            continue;
+        }
+        let pixels = hdu.pixels()?;
+        let options = hdu.mapping("_compression")?;
+        let how = codec
+            .flatten()
+            .map(|codec| compression(codec, options.as_ref()))
+            .transpose()?;
+        let progress = Progress::of_thread();
+        away(py, || match (&pixels, &how) {
+            (Some(pixels), Some(how)) => {
+                images::add_compressed(&mut file, pixels, how, header, threads, &mut |more, done| {
+                    progress.add(more as u64, done as u64)
+                })?;
+                if checksum {
+                    writing::sum_up(&mut file, threads)
+                } else {
+                    Ok(())
+                }
+            }
+            _ => {
+                let pixels = pixels.as_ref().map(|pixels| pixels as &dyn Numbers);
+                images::add(&mut file, pixels, header, checksum, threads)
+            }
+        })?;
+    }
+    finish(py, file, draft, path, lasts, "a new FITS file")
+}
+
+/// Create a file with one table. `replace` and `lasts` are those of `write_file`. `schema` has a mapping for each column, with its `format`, `unit`,
+/// `null`, `bscale`, `bzero` and `dim`.
+#[pyfunction]
+#[pyo3(signature = (path, columns, header=None, *, schema=None, ascii=false, cards=None, checksum=false,
+                    logical_nulls=None, replace=None, lasts=false))]
+#[expect(clippy::too_many_arguments, reason = "all but two have names in Python")]
+fn write_table(
+    py: Python<'_>,
+    path: &str,
+    columns: &Bound<'_, PyDict>,
+    header: Option<&Bound<'_, PyDict>>,
+    schema: Option<&Bound<'_, PyDict>>,
+    ascii: bool,
+    cards: Option<&Bound<'_, PyAny>>,
+    checksum: bool,
+    logical_nulls: Option<&Bound<'_, PyDict>>,
+    replace: Option<bool>,
+    lasts: bool,
+) -> PyResult<()> {
+    let (keys, cards) = (keys(header)?, self::cards(cards)?);
+    let table = Table::new(columns, logical_nulls, schema, ascii)?;
+    let (mut file, draft) = begin(py, path, replace)?;
+    away(py, || {
+        images::add(&mut file, None, Header::default(), checksum, 1)?;
+        let header = Header {
+            keys: &keys,
+            cards: &cards,
+            was_compressed: false,
+        };
+        table.write(&mut file, header, ascii, checksum)
+    })?;
+    finish(py, file, draft, path, lasts, "a new FITS table")
+}
+
+/// Where an HDU begins, where its data begin, where the next HDU does, and the header.
+type PyPlace<'py> = (u64, u64, u64, Bound<'py, PyBytes>);
+
+/// Where each HDU of a file begins, where its data begin, where the next HDU does, and its header as the file has it.
+/// If the file is packed as a whole, all of that is about the file inside.
+#[pyfunction]
+fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<PyPlace<'py>>> {
+    let places = away(py, || splice::places(&Fits::open(path)?))?;
+    let place = |place: splice::Place| {
+        (
+            place.start,
+            place.data.start,
+            place.data.end,
+            PyBytes::new(py, &place.header),
+        )
+    };
+    Ok(places.into_iter().map(place).collect())
+}
+
+/// Create a file, where none is, of pieces.
+///
+/// A piece is bytes, or `(path, start, end)` for a range of a FITS file, which goes to the end of it with None, or
+/// `(count, tables, cells)` for the rows of a table. Those take their cells, `(table, start, size)` each, from the same
+/// rows of others, which are `(path, first byte, bytes of a row)`.
+#[pyfunction]
+fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyResult<()> {
+    let piece = |piece: PyResult<Bound<'_, PyAny>>| {
+        let piece = piece?;
+        if let Ok(bytes) = piece.cast::<PyBytes>() {
+            return Ok(Piece::Bytes(bytes.as_bytes().to_vec()));
+        }
+        if let Ok((path, from, to)) = piece.extract() {
+            return Ok(Piece::Part { path, from, to });
+        }
+        let (count, tables, cells): (usize, Vec<_>, Vec<_>) = piece.extract()?;
+        let table = |(path, from, size)| splice::Rows { path, from, size };
+        let cell = |(table, start, size)| splice::Cells { table, start, size };
+        let (tables, cells) = (
+            tables.into_iter().map(table).collect(),
+            cells.into_iter().map(cell).collect(),
+        );
+        PyResult::Ok(Piece::Rows { count, tables, cells })
+    };
+    let pieces: Vec<Piece> = pieces.try_iter()?.map(piece).collect::<PyResult<_>>()?;
+    away(py, || splice::assemble(path, &pieces))
+}
+
+/// The number of tiles, the rows of each, the bytes of the heap, those of the longest block of every column, and the codecs.
+type OfPacked = (usize, usize, u64, Vec<usize>, Vec<&'static str>);
+
+/// Compress a table, and write the data of the new one from the byte `at` of the file `out`, which exists.
+/// Returns what its header has to say.
+#[pyfunction]
+fn pack_table(
+    py: Python<'_>,
+    path: &str,
+    hdu: usize,
+    out: &str,
+    at: u64,
+    codecs: Vec<String>,
+    rows: usize,
+) -> PyResult<OfPacked> {
+    let made = away(py, || packed::pack(path, hdu, out, at, &codecs, rows))?;
+    Ok((made.tiles, made.rows, made.heap, made.longest, made.codecs))
+}
+
+/// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and ends
+/// there. Returns where the file ends then.
+#[pyfunction]
+fn unpack_table(py: Python<'_>, path: &str, hdu: usize, out: &str, at: u64) -> PyResult<u64> {
+    away(py, || packed::unpack(path, hdu, out, at))
+}
+
+// ---- changes ----
+
+/// Change a file. What is known about it is wrong from then on.
+fn change<T: Send>(py: Python<'_>, path: &str, work: impl FnOnce() -> bolide_base::Result<T> + Send) -> PyResult<T> {
+    away(py, || {
+        files::forget(path);
+        let done = work();
+        files::forget(path);
+        done
+    })
+}
+
+/// Rows for a table, taken from Python.
+struct NewRows {
+    columns: Vec<(String, Column)>,
+    rows: usize,
+}
+
+impl NewRows {
+    fn new(mapping: &Bound<'_, PyDict>, nulls: Option<&Bound<'_, PyDict>>) -> PyResult<NewRows> {
+        let columns = columns(mapping, nulls, |_| None)?;
+        let rows = columns.iter().find_map(|(_, column)| column.rows()).unwrap_or(0);
+        Ok(NewRows { columns, rows })
+    }
+
+    fn batch(&mut self, stored: Stored) -> bolide_base::Result<Batch<'_>> {
+        let columns = self
+            .columns
+            .iter_mut()
+            .map(|(name, column)| Ok((name.clone(), column.payload()?)));
+        Ok(Batch {
+            columns: columns.collect::<bolide_base::Result<_>>()?,
+            rows: self.rows,
+            stored,
+        })
+    }
+}
+
+/// How rows get into a table.
+fn way(may_widen: bool, most_heap: u64) -> Way {
+    Way {
+        threads: pool::available(),
+        most_heap,
+        may_widen,
+    }
+}
+
+/// Add rows to a table. Columns that are not there get no values, and those with None get missing ones. `stored` names
+/// columns whose values are what the file has, whatever TSCAL and TZERO say.
+///
+/// Without `may_widen`, it returns False and changes nothing when a table with arrays of different lengths gets so much
+/// of them that all rows have to become longer.
+#[pyfunction]
+#[pyo3(signature = (path, hdu, columns, *, logical_nulls=None, stored=Vec::new(), may_widen=true, most_heap=MOST_SHORT))]
+#[expect(clippy::too_many_arguments, reason = "all but three have names in Python")]
+fn append_rows(
+    py: Python<'_>,
+    path: &str,
+    hdu: usize,
+    columns: &Bound<'_, PyDict>,
+    logical_nulls: Option<&Bound<'_, PyDict>>,
+    stored: Vec<String>,
+    may_widen: bool,
+    most_heap: u64,
+) -> PyResult<bool> {
+    let mut new = NewRows::new(columns, logical_nulls)?;
+    let work = || rows::append(path, hdu, new.batch(Stored::Those(stored))?, way(may_widen, most_heap));
+    change(py, path, work)
+}
+
+/// The same for rows that come before the one with the number `first`, counted from 0.
+#[pyfunction]
+#[pyo3(signature = (path, hdu, first, columns, *, logical_nulls=None, stored=Vec::new(), may_widen=true,
+                    most_heap=MOST_SHORT))]
+#[expect(clippy::too_many_arguments, reason = "all but four have names in Python")]
+fn insert_rows(
+    py: Python<'_>,
+    path: &str,
+    hdu: usize,
+    first: usize,
+    columns: &Bound<'_, PyDict>,
+    logical_nulls: Option<&Bound<'_, PyDict>>,
+    stored: Vec<String>,
+    may_widen: bool,
+    most_heap: u64,
+) -> PyResult<bool> {
+    let mut new = NewRows::new(columns, logical_nulls)?;
+    let work = || {
+        rows::insert(
+            path,
+            hdu,
+            first,
+            new.batch(Stored::Those(stored))?,
+            way(may_widen, most_heap),
+        )
+    };
+    change(py, path, work)
+}
+
+/// The same for rows that are there already, from the one with the number `first` on. Other columns stay as they are.
+#[pyfunction]
+#[pyo3(signature = (path, hdu, first, columns, *, logical_nulls=None, stored=Vec::new(), may_widen=true,
+                    most_heap=MOST_SHORT))]
+#[expect(clippy::too_many_arguments, reason = "all but four have names in Python")]
+fn update_rows(
+    py: Python<'_>,
+    path: &str,
+    hdu: usize,
+    first: usize,
+    columns: &Bound<'_, PyDict>,
+    logical_nulls: Option<&Bound<'_, PyDict>>,
+    stored: Vec<String>,
+    may_widen: bool,
+    most_heap: u64,
+) -> PyResult<bool> {
+    let mut new = NewRows::new(columns, logical_nulls)?;
+    let work = || {
+        rows::update(
+            path,
+            hdu,
+            first,
+            new.batch(Stored::Those(stored))?,
+            way(may_widen, most_heap),
+        )
+    };
+    change(py, path, work)
+}
+
+/// Delete up to `count` rows from the one with the number `first` on, counted from 0.
+#[pyfunction]
+fn delete_rows(py: Python<'_>, path: &str, hdu: usize, first: usize, count: usize) -> PyResult<()> {
+    change(py, path, || rows::delete(path, hdu, first, count))
+}
+
+/// Give columns other names, from a mapping of the old ones to the new ones.
+#[pyfunction]
+fn rename_columns(py: Python<'_>, path: &str, hdu: usize, names: HashMap<String, String>) -> PyResult<()> {
+    change(py, path, || rows::rename(path, hdu, &names))
+}
+
+#[pyfunction]
+fn drop_columns(py: Python<'_>, path: &str, hdu: usize, names: Vec<String>) -> PyResult<()> {
+    change(py, path, || rows::drop(path, hdu, &names))
+}
+
+/// Write keywords into the header of an HDU, from cards with a key, a value and a comment. What follows from the data
+/// stays as it is.
+#[pyfunction]
+#[pyo3(name = "write_cards")]
+fn write_cards(py: Python<'_>, path: &str, hdu: usize, cards: &Bound<'_, PyAny>) -> PyResult<()> {
+    let cards = self::cards(Some(cards))?;
+    change(py, path, || {
+        let mut file = writing::change(path, hdu, "to write its header")?;
+        cards::put_all(&mut file, &cards)?;
+        writing::finish(file, "writing a header")
+    })
+}
+
+#[pyfunction]
+fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str) -> PyResult<()> {
+    change(py, path, || {
+        let key = cards::clean_key(key)?;
+        if cards::is_structural(&key) {
+            return Err(Error::Internal(format!(
+                "Refusing to delete structural FITS keyword: {key}"
+            )));
+        }
+        let mut file = writing::change(path, hdu, "to write its header")?;
+        cards::remove(&mut file, &key)?;
+        writing::finish(file, "deleting a keyword")
+    })
+}
+
+/// Write DATASUM and CHECKSUM of an HDU, or bring them up to date.
+#[pyfunction]
+fn write_checksums(py: Python<'_>, path: &str, hdu: usize) -> PyResult<()> {
+    change(py, path, || {
+        let mut file = writing::change(path, hdu, "to write its checksums")?;
+        writing::sum_up(&mut file, pool::available())?;
+        writing::finish(file, "writing FITS checksums")
+    })
+}
+
+/// What DATASUM and CHECKSUM of an HDU say: 1 if they are right, -1 if not, and 0 if they are not there.
+#[pyfunction]
+fn verify_checksums(py: Python<'_>, path: &str, hdu: i64) -> PyResult<(i32, i32)> {
+    let progress = Progress::of_thread();
+    let answers = away(py, || {
+        checksums::verify(&Fits::open(path)?, hdu, pool::available(), |more, done| {
+            progress.add(more, done)
+        })
+    })?;
+    let number = |answer| match answer {
+        Answer::Unknown => 0,
+        Answer::Right => 1,
+        Answer::Wrong => -1,
+    };
+    Ok((number(answers.0), number(answers.1)))
+}
+
+/// Write a DATASUM that the caller has computed, and bring CHECKSUM up to date if there is one.
+#[pyfunction]
+fn write_datasum(py: Python<'_>, path: &str, hdu: usize, sum: &str) -> PyResult<()> {
+    change(py, path, || {
+        let mut file = writing::change(path, hdu, "to write its checksums")?;
+        writing::set_datasum(&mut file, sum)?;
+        writing::finish(file, "writing FITS checksums")
+    })
+}
+
+// ---- streams ----
+
+/// A file that is open until somebody closes it. No two threads can write to it at the same time.
+struct Open<T>(Mutex<Option<T>>);
+
+impl<T: Send> Open<T> {
+    fn new(stream: T) -> Open<T> {
+        Open(Mutex::new(Some(stream)))
+    }
+
+    fn with<R>(&self, name: &str, work: impl FnOnce(&mut Option<T>) -> PyResult<R>) -> PyResult<R> {
+        // Whoever has it needs Python to come to an end, so nobody waits here.
+        match self.0.try_lock() {
+            Ok(mut stream) => work(&mut stream),
+            Err(_) => Err(PyRuntimeError::new_err(format!("{name} is in use by another thread"))),
+        }
+    }
+
+    /// Do something with the file, unless it is closed.
+    fn go_on<R: Send>(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        work: impl FnOnce(&mut T) -> bolide_base::Result<R> + Send,
+    ) -> PyResult<R> {
+        self.with(name, |stream| match stream {
+            Some(stream) => away(py, || work(stream)),
+            None => Err(PyRuntimeError::new_err(format!("{name} is closed"))),
+        })
+    }
+
+    /// Close it. Nothing happens the second time.
+    fn close(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        work: impl FnOnce(T) -> bolide_base::Result<()> + Send,
+    ) -> PyResult<()> {
+        self.with(name, |stream| match stream.take() {
+            Some(stream) => away(py, || work(stream)),
+            None => Ok(()),
+        })
+    }
+}
+
+/// A new file with one compressed image, whose rows come one block after the other.
+#[pyclass(frozen, module = "bolide")]
+struct ImageStream {
+    stream: Open<Stream>,
+    /// So many rows make a row of tiles. All blocks but the last one have a multiple of them.
+    #[pyo3(get)]
+    tile_rows: usize,
+}
+
+#[pymethods]
+impl ImageStream {
+    /// `reserve` makes room for so many more cards.
+    #[new]
+    #[pyo3(signature = (path, shape, dtype, algorithm, options=None, header=None, reserve=0))]
+    #[expect(clippy::too_many_arguments, reason = "an image has all of them")]
+    fn new(
+        py: Python<'_>,
+        path: &str,
+        shape: Vec<usize>,
+        dtype: &str,
+        algorithm: &str,
+        options: Option<&Bound<'_, PyDict>>,
+        header: Option<&Bound<'_, PyDict>>,
+        reserve: usize,
+    ) -> PyResult<ImageStream> {
+        let codec = images::codec(algorithm).map_err(raised)?;
+        let codec = codec.ok_or_else(|| PyValueError::new_err("a compressed image stream needs an algorithm"))?;
+        let dtype = DType::named(dtype).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "Unsupported storage dtype for a compressed image stream: {dtype}"
+            ))
+        })?;
+        let (how, keys) = (compression(codec, options)?, keys(header)?);
+        let header = Header {
+            keys: &keys,
+            cards: &[],
+            was_compressed: true,
+        };
+        let stream = away(py, || Stream::create(path, dtype, &shape, &how, header, reserve))?;
+        Ok(ImageStream {
+            tile_rows: stream.tile_rows(),
+            stream: Open::new(stream),
+        })
+    }
+
+    /// Write the rows from `first` on, which are those that follow the last ones.
+    fn write(&self, py: Python<'_>, block: &Bound<'_, PyAny>, first: usize) -> PyResult<()> {
+        let (view, progress) = (View::of(block)?, Progress::of_thread());
+        self.stream.go_on(py, "the stream", |stream| {
+            stream.write(&view, first, pool::available(), &mut |more, done| {
+                progress.add(more as u64, done as u64)
+            })
+        })
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.stream.close(py, "the stream", Stream::finish)
+    }
+}
+
+/// A table whose rows come one batch after the other.
+#[pyclass(frozen, module = "bolide")]
+struct TableStream {
+    stream: Open<rows::Stream>,
+    path: String,
+    rows: AtomicUsize,
+    /// The bytes of a row.
+    #[pyo3(get)]
+    row_bytes: usize,
+}
+
+impl TableStream {
+    fn go_on(
+        &self,
+        py: Python<'_>,
+        work: impl FnOnce(&mut rows::Stream) -> bolide_base::Result<()> + Send,
+    ) -> PyResult<()> {
+        self.stream.go_on(py, "the stream", |stream| {
+            work(stream)?;
+            self.rows.store(stream.rows(), Relaxed);
+            Ok(())
+        })
+    }
+}
+
+#[pymethods]
+impl TableStream {
+    #[new]
+    fn new(py: Python<'_>, path: String, hdu: usize) -> PyResult<TableStream> {
+        let stream = change(py, &path, || rows::Stream::open(&path, hdu))?;
+        Ok(TableStream {
+            path,
+            rows: stream.rows().into(),
+            row_bytes: stream.row_bytes(),
+            stream: Open::new(stream),
+        })
+    }
+
+    /// Add rows, whose values are what the file has, whatever TSCAL and TZERO say.
+    #[pyo3(signature = (columns, logical_nulls=None))]
+    fn write(
+        &self,
+        py: Python<'_>,
+        columns: &Bound<'_, PyDict>,
+        logical_nulls: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        let mut new = NewRows::new(columns, logical_nulls)?;
+        self.go_on(py, |stream| {
+            stream.append(new.batch(Stored::All)?, way(true, MOST_SHORT))
+        })
+    }
+
+    /// Add rows as their bytes, from an array with one axis for the rows and one for the bytes.
+    fn write_bytes(&self, py: Python<'_>, rows: &Bound<'_, PyAny>) -> PyResult<()> {
+        let view = View::of(rows)?;
+        let bytes = view
+            .bytes()
+            .ok()
+            .filter(|_| view.dtype() == DType::UInt8 && view.shape().len() == 2);
+        let bytes = bytes.ok_or_else(|| PyValueError::new_err("rows are a C-contiguous 2-D uint8 CPU array"))?;
+        let width = view.shape()[1];
+        if !bytes.is_empty() && width != self.row_bytes {
+            let text = format!("rows are {width} bytes wide, the table's are {}", self.row_bytes);
+            return Err(PyValueError::new_err(text));
+        }
+        self.go_on(py, |stream| stream.append_bytes(bytes))
+    }
+
+    /// So many rows does the table have, also when the file is closed.
+    #[getter]
+    fn num_rows(&self) -> usize {
+        self.rows.load(Relaxed)
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.stream.close(py, "the stream", |stream| {
+            let done = stream.finish();
+            files::forget(&self.path);
+            done
+        })
+    }
+}

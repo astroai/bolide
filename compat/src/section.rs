@@ -345,7 +345,7 @@ fn decoder(file: &File) -> Done<Image> {
     } else {
         let handle = file.storage().file().and_then(|file| file.try_clone().ok());
         let handle = handle.ok_or(Fail(status::READ_ERROR))?;
-        Disk::from_file(handle, Reading::default()).and_then(|disk| Image::from(disk, &options(start)))
+        Disk::from_file(Arc::new(handle), Reading::default()).and_then(|disk| Image::from(disk, &options(start)))
     };
     image.or_else(|error| fail(status::DATA_DECOMPRESSION_ERR, error.to_string()))
 }

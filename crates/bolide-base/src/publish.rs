@@ -1,0 +1,321 @@
+//! New files that get their name only once they are complete, so that nobody ever finds a part of one, and a file that
+//! they replace stays as it is until then.
+
+use std::collections::hash_map::RandomState;
+use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::hash::BuildHasher;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// How many symbolic links may lead from one to another, as in Linux.
+const MOST_LINKS: usize = 40;
+
+/// A file that somebody writes for `target`. Without `publish`, it is gone when this is dropped.
+#[derive(Debug)]
+pub struct Draft {
+    path: PathBuf,
+    target: PathBuf,
+    replaces: bool,
+}
+
+impl Draft {
+    /// Create an empty file beside `target`, under a hidden name that ends with `ending`. If `target` is a symbolic
+    /// link, the file that it leads to is meant. What is there already may be replaced, or is an error.
+    pub fn new(target: &Path, replaces: bool, ending: &str) -> io::Result<(Draft, fs::File)> {
+        let target = follow(target)?;
+        let old = match fs::symlink_metadata(&target) {
+            Ok(_) if !replaces => return Err(exists()),
+            Ok(old) => {
+                refuse_other_things(&old)?;
+                Some(old.permissions())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let name = target
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_string_lossy()
+            .into_owned();
+        let folder = target.parent().unwrap_or(Path::new(""));
+        loop {
+            // A child process begins with the same random state, but has another id.
+            let number = RandomState::new().hash_one(std::process::id());
+            let path = folder.join(format!(".{name}.{number:016x}{ending}"));
+            let file = match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                file => file?,
+            };
+            let draft = Draft { path, target, replaces };
+            if let Some(old) = old.filter(|old| file.metadata().is_ok_and(|new| new.permissions() != *old)) {
+                file.set_permissions(old)?;
+            }
+            return Ok((draft, file));
+        }
+    }
+
+    /// Where the file is until it is published.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Give the file its name, after everything is written. If it `lasts`, it is there after a power failure as well,
+    /// which takes a lot longer.
+    pub fn publish(self, lasts: bool) -> io::Result<()> {
+        publish(&self.path, &self.target, self.replaces, lasts)
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        // After it was published, there is nothing.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Give the file `path` the name `target` in one step, in place of the file that has it, or only if there is none.
+/// Both are in the same folder.
+pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Result<()> {
+    if lasts {
+        fs::File::open(path)?.sync_all()?;
+    }
+    if replaces {
+        replace(path, target)
+    } else {
+        name(path, target)
+    }?;
+    if lasts {
+        let folder = target.parent().filter(|folder| !folder.as_os_str().is_empty());
+        fs::File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Some file systems (ext4, btrfs) write a file to the disk at once when it is renamed to the name of another one, which
+/// takes longer than everything else. They do not when the two exchange their names, and the old file goes afterwards.
+fn replace(path: &Path, target: &Path) -> io::Result<()> {
+    if exchange(path, target).is_err() {
+        // There is no file yet, or the file system cannot do it.
+        if let Ok(old) = fs::symlink_metadata(target) {
+            refuse_other_things(&old)?;
+        }
+        return fs::rename(path, target);
+    }
+    // What had the name was a file before. Somebody may have put another thing there since then.
+    if let Err(error) = refuse_other_things(&fs::symlink_metadata(path)?) {
+        exchange(path, target)?;
+        return Err(error);
+    }
+    fs::remove_file(path)
+}
+
+/// Give a file a name that nothing has.
+fn name(path: &Path, target: &Path) -> io::Result<()> {
+    match rename(path, target, Rename::IfNew) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {}
+        done => return done,
+    }
+    match fs::hard_link(path, target) {
+        Ok(()) => return fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+        Err(_) => {}
+    }
+    // This file system knows no way to do both in one step.
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(exists());
+    }
+    fs::rename(path, target)
+}
+
+fn exists() -> io::Error {
+    io::Error::from_raw_os_error(libc::EEXIST)
+}
+
+/// The path that a chain of symbolic links leads to, whether something is there or not.
+fn follow(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..MOST_LINKS {
+        let Ok(next) = fs::read_link(&path) else {
+            return Ok(path);
+        };
+        path = path.parent().unwrap_or(Path::new("")).join(next);
+    }
+    Err(io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+/// Only a file is replaced, and never a folder, a pipe or a device.
+fn refuse_other_things(about: &fs::Metadata) -> io::Result<()> {
+    if about.is_file() {
+        return Ok(());
+    }
+    Err(if about.is_dir() {
+        io::Error::from_raw_os_error(libc::EISDIR)
+    } else {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this is no regular file, and stays as it is",
+        )
+    })
+}
+
+/// Give each of two files the name of the other one, in one step, so that nobody ever finds one of the names without a
+/// file. Not every system can do that, and not every file system.
+pub fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    rename(a, b, Rename::Both)
+}
+
+#[derive(Clone, Copy)]
+enum Rename {
+    /// Each gets the name of the other.
+    Both,
+    /// Nothing has the new name yet.
+    IfNew,
+}
+
+fn rename(from: &Path, to: &Path, how: Rename) -> io::Result<()> {
+    let name = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(io::Error::from);
+    let (from, to) = (name(from)?, name(to)?);
+    #[cfg(target_os = "linux")]
+    let failed = {
+        let how = match how {
+            Rename::Both => libc::RENAME_EXCHANGE,
+            Rename::IfNew => libc::RENAME_NOREPLACE,
+        };
+        // SAFETY: both are strings with an end, and stay until the call returns.
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                how,
+            ) != 0
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let failed = {
+        let how = match how {
+            Rename::Both => libc::RENAME_SWAP,
+            Rename::IfNew => libc::RENAME_EXCL,
+        };
+        // SAFETY: both are strings with an end, and stay until the call returns.
+        unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), how) != 0 }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err(io::ErrorKind::Unsupported.into());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if failed {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    /// A folder of its own for each test.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let folder = std::env::temp_dir().join(format!("bolide-publish-{}-{name}", std::process::id()));
+            fs::create_dir(&folder).unwrap();
+            Folder(folder)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let names = fs::read_dir(&self.0).unwrap();
+            let mut names: Vec<_> = names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(target: &Path, replaces: bool, text: &str) -> io::Result<()> {
+        let (draft, mut file) = Draft::new(target, replaces, ".tmp")?;
+        file.write_all(text.as_bytes())?;
+        draft.publish(text == "lasts")
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_another() {
+        let folder = Folder::new("new");
+        let path = folder.0.join("a");
+        write(&path, false, "one").unwrap();
+        assert_eq!(
+            write(&path, false, "two").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        // Somebody was faster.
+        let (draft, _) = Draft::new(&folder.0.join("b"), false, ".tmp").unwrap();
+        fs::write(folder.0.join("b"), "theirs").unwrap();
+        assert_eq!(draft.publish(false).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(folder.0.join("b")).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one");
+        assert_eq!(folder.names(), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_its_permissions_and_its_links() {
+        let folder = Folder::new("replace");
+        let (path, link) = (folder.0.join("a"), folder.0.join("link"));
+        fs::write(&path, "one").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("a", &link).unwrap();
+        write(&link, true, "lasts").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "lasts");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        // A link may lead to where nothing is yet, but not to itself.
+        symlink("c", folder.0.join("dangling")).unwrap();
+        write(&folder.0.join("dangling"), true, "three").unwrap();
+        assert_eq!(fs::read_to_string(folder.0.join("c")).unwrap(), "three");
+        symlink("loop", folder.0.join("loop")).unwrap();
+        assert!(write(&folder.0.join("loop"), true, "four").is_err());
+        assert_eq!(folder.names(), ["a", "c", "dangling", "link", "loop"]);
+    }
+
+    #[test]
+    fn nothing_but_a_file_is_replaced() {
+        let folder = Folder::new("other");
+        let path = folder.0.join("a");
+        fs::write(&path, "one").unwrap();
+        let (draft, _) = Draft::new(&path, true, ".tmp").unwrap();
+        // Somebody puts a folder there before the new file is ready.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(draft.publish(false).unwrap_err().raw_os_error(), Some(libc::EISDIR));
+        assert_eq!(
+            write(&path, true, "two").unwrap_err().raw_os_error(),
+            Some(libc::EISDIR)
+        );
+        assert!(path.is_dir());
+        assert_eq!(folder.names(), ["a"]);
+    }
+
+    #[test]
+    fn nothing_stays_of_a_draft_that_is_given_up() {
+        let folder = Folder::new("draft");
+        let (draft, _) = Draft::new(&folder.0.join("a"), false, ".tmp").unwrap();
+        assert!(draft.path().exists());
+        drop(draft);
+        assert!(folder.names().is_empty());
+        assert!(Draft::new(&folder.0.join("no/such"), false, ".tmp").is_err());
+    }
+}

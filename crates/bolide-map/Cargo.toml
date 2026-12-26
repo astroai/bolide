@@ -1,0 +1,16 @@
+[package]
+name = "bolide-map"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Files in memory without a copy, which give an error and no crash when another program cuts them off"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

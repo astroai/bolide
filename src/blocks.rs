@@ -1,7 +1,8 @@
 //! Blocks of bytes, as compressed tables hold them: a column of some rows, or one array of variable length. Other than
 //! the tiles of images, they are always wanted as a whole, and as the big-endian bytes that a file has.
 
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use bolide_pack::Deflate;
+use flate2::{Crc, Decompress, FlushDecompress, Status};
 
 use crate::encode;
 use crate::rice::{self, Rice, State};
@@ -37,41 +38,29 @@ pub fn gunzip(packed: &[u8], out: &mut [u8]) -> Result<()> {
 }
 
 /// Packs one block after the other with gzip, in the same memory.
-pub struct Gzip(Compress);
-
-impl Default for Gzip {
-    fn default() -> Self {
-        // CFITSIO uses level 1 of zlib. That of zlib-rs makes real images 1.5 times as large.
-        Gzip(Compress::new_gzip(Compression::new(2), 15))
-    }
-}
+#[derive(Default)]
+pub struct Gzip(Deflate);
 
 impl Gzip {
+    /// What zlib writes at its fastest level on Unix.
+    const START: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 3];
+
     /// The room that is always enough for a block.
     pub fn most(bytes: usize) -> usize {
-        bytes + bytes / 7 + 64
+        Gzip::START.len() + Deflate::most(bytes) + 8
     }
 
-    /// Return how many bytes it takes, or None when the room is too small.
-    pub fn pack(&mut self, bytes: &[u8], out: &mut [u8]) -> Option<usize> {
-        let Gzip(deflate) = self;
-        deflate.reset();
-        loop {
-            let before = (deflate.total_in(), deflate.total_out());
-            let (rest, room) = (&bytes[before.0 as usize..], &mut out[before.1 as usize..]);
-            // The library takes 4 GB at most at a time, and must not finish before the last ones.
-            let (now, flush) = match rest.split_at_checked(u32::MAX as usize) {
-                Some((now, _)) => (now, FlushCompress::None),
-                None => (rest, FlushCompress::Finish),
-            };
-            let status = deflate.compress(now, room, flush).ok()?;
-            let after = (deflate.total_in(), deflate.total_out());
-            match status {
-                Status::StreamEnd => return Some(after.1 as usize),
-                _ if after == before => return None,
-                _ => {}
-            }
-        }
+    /// Return how many bytes it takes in `out`, which has [`Gzip::most`] of them.
+    pub fn pack(&mut self, bytes: &[u8], out: &mut [u8]) -> usize {
+        let (start, out) = out.split_at_mut(Gzip::START.len());
+        start.copy_from_slice(&Gzip::START);
+        let end = self.0.pack(bytes, out);
+        let mut sum = Crc::new();
+        sum.update(bytes);
+        // The size counts up to 2^32 and then from 0 again.
+        let about = [sum.sum(), bytes.len() as u32].map(u32::to_le_bytes);
+        out[end..end + 8].copy_from_slice(about.as_flattened());
+        start.len() + end + 8
     }
 }
 

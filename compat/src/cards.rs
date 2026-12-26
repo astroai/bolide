@@ -6,7 +6,7 @@
 use std::fmt::Write;
 
 use crate::errors::{Done, Fail, fail, fail_line, push, push_line};
-use crate::status;
+use crate::{decimal, status};
 
 pub type Card = [u8; 80];
 
@@ -655,10 +655,21 @@ pub fn printf(text: &mut String, number: f64, letter: u8, digits: usize) {
     let _ = match letter {
         // Most numbers without decimals are integers, which is much faster. Only they do not know -0.
         b'f' if digits == 0 && number as i32 as f64 == number && number != 0.0 => write!(text, "{}", number as i32),
-        b'f' => write!(text, "{number:.digits$}"),
+        b'f' => match decimal::scaled(number, digits as i32).filter(|_| digits < 20) {
+            Some(scaled) => {
+                text.push_str(if number.is_sign_negative() { "-" } else { "" });
+                decimal::push(text, scaled, digits + 1);
+                if digits > 0 {
+                    text.insert(text.len() - digits, '.');
+                }
+                Ok(())
+            }
+            None => write!(text, "{number:.digits$}"),
+        },
         b'E' => {
             let exponent = with_exponent(text, number, digits);
-            write!(text, "E{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs())
+            push_exponent(text, exponent);
+            Ok(())
         }
         _ => {
             let digits = digits.max(1);
@@ -674,13 +685,30 @@ pub fn printf(text: &mut String, number: f64, letter: u8, digits: usize) {
             if is_short {
                 return;
             }
-            write!(text, "E{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs())
+            push_exponent(text, exponent);
+            Ok(())
         }
     };
 }
 
+fn push_exponent(text: &mut String, exponent: i32) {
+    text.push_str(if exponent < 0 { "E-" } else { "E+" });
+    decimal::push(text, exponent.unsigned_abs().into(), 2);
+}
+
 /// Write a number as `1.23`, and return the exponent that belongs to it.
 fn with_exponent(text: &mut String, number: f64, decimals: usize) -> i32 {
+    if number != 0.0
+        && let Some((digits, exponent)) = decimal::digits(number, decimals + 1)
+    {
+        text.push_str(if number.is_sign_negative() { "-" } else { "" });
+        let start = text.len();
+        decimal::push(text, digits, 0);
+        if decimals > 0 {
+            text.insert(start + 1, '.');
+        }
+        return exponent;
+    }
     let _ = write!(text, "{number:.decimals$e}");
     let end = text.rfind('e').unwrap_or(text.len());
     let exponent = text.get(end + 1..).and_then(|exponent| exponent.parse().ok());

@@ -22,7 +22,9 @@ const PIXELS_AT_ONCE: usize = 1 << 15;
 const MOST_PIXELS: usize = 1 << 20;
 /// When the file is not in memory, a large request is carried out in parts with this many bytes of output.
 const LARGEST_PART: usize = 1 << 26;
-/// The parts for a plain image are smaller, so that its numbers are still in the processor's cache when they are
+/// The parts are smaller when it is, so that the tiles are still in the processor's cache when they are decoded.
+const NEAR_PART: usize = 1 << 22;
+/// The parts for a plain image are smaller still, so that its numbers are still in the processor's cache when they are
 /// converted. That is only good when the next read does not have to wait long.
 const PLAIN_PART: usize = 1 << 20;
 /// A single request for so many bytes of a plain image takes less time from the mapped page cache than with reads.
@@ -128,7 +130,11 @@ impl Image {
         let index = Index::new(&layout, options.cell_px, saved)?;
         let tiles = layout.tiles.iter().map(|tile| tile.range());
         let tiles = tiles.reduce(|all, tile| all.start.min(tile.start)..all.end.max(tile.end));
-        let store = Store::new(disk, tiles.unwrap_or(0..0), options.keep);
+        let keep = match options.keep {
+            Keep::Mapped if layout.is_compressed => Keep::Nothing,
+            keep => keep,
+        };
+        let store = Store::new(disk, tiles.unwrap_or(0..0), keep);
         let (kernels, spare) = Default::default();
         Ok(Image {
             layout,
@@ -301,7 +307,8 @@ impl Image {
             parts = if is_fast { threads * PARTS_PER_THREAD } else { threads };
         }
         if held.is_none() {
-            parts = parts.max(bytes.div_ceil(LARGEST_PART));
+            let is_near = bytes > NEAR_PART && self.store.disk().is_near(&span)?;
+            parts = parts.max(bytes.div_ceil(if is_near { NEAR_PART } else { LARGEST_PART }));
         }
         let parts = split(&layout.grid, jobs, row_size, parts);
         let parts: Vec<(Vec<Place>, Vec<&mut [u8]>)> = parts.into_iter().map(|jobs| jobs.into_iter().unzip()).collect();
@@ -366,7 +373,7 @@ impl Image {
             let each = pieces.len().div_ceil(parts);
             return in_parallel(threads, pieces.chunks_mut(each).collect(), |pieces| {
                 boxes.copy(&writer, held, pieces);
-                Ok(())
+                held.check()
             });
         }
         let mut rows = boxes.pieces(1, size, out);
@@ -529,7 +536,11 @@ impl Image {
         if held.is_none() {
             self.store.read(ranges, &mut scratch.bytes)?;
         }
-        let result = work(&mut scratch.chunk, held.unwrap_or(&scratch.bytes), &mut scratch.room)?;
+        let bytes = held.unwrap_or(&scratch.bytes);
+        let result = work(&mut scratch.chunk, bytes, &mut scratch.room);
+        // That says more than an error about zeros in a stream.
+        bytes.check()?;
+        let result = result?;
         if scratch.memory() <= LARGEST_SPARE {
             self.spare.lock().unwrap().push(scratch);
         }

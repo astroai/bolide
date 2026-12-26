@@ -244,6 +244,11 @@ impl File {
 
     /// Write the keywords DATASUM and CHECKSUM, or bring them up to date (`ffpcks`).
     pub fn set_checksums(&mut self) -> Done {
+        self.set_checksums_with(None)
+    }
+
+    /// The same, without a look at the data when somebody knows their sum already.
+    pub fn set_checksums_with(&mut self, sum: Option<u32>) -> Done {
         let now = now();
         let comment = format!("HDU checksum updated {now}");
         let data_comment = format!("data unit checksum updated {now}");
@@ -251,12 +256,17 @@ impl File {
         let old = self.text_or(b"DATASUM", b"         0", &data_comment)?;
         let size = whole_records(self.size());
         self.finish()?;
-        // Where the file ended too early, it has zeros now, which count nothing, and one record that is filled up. That can
-        // be a lot more than the file had, so do not read all of it.
-        let (start, end) = (self.layout.datastart, self.next_start());
-        let last = size.max(end - RECORD);
-        let sum = self.sum(start, size.min(end), 0)?;
-        let sum = self.sum(last.max(start), end, sum)?;
+        let sum = match sum {
+            Some(sum) => sum,
+            None => {
+                // Where the file ended too early, it has zeros now, which count nothing, and one record that is filled
+                // up. That can be a lot more than the file had, so do not read all of it.
+                let (start, end) = (self.layout.datastart, self.next_start());
+                let last = size.max(end - RECORD);
+                let sum = self.sum(start, size.min(end), 0)?;
+                self.sum(last.max(start), end, sum)?
+            }
+        };
         if sum != sum_from(&old) {
             let text = sum.to_string();
             self.change_key(b"DATASUM", Value::Text(text.as_bytes()), Some(data_comment.as_bytes()))?;

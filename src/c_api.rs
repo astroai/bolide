@@ -215,7 +215,7 @@ pub unsafe extern "C" fn bl_open_file(
             }
             let own = BorrowedFd::borrow_raw(file).try_clone_to_owned();
             let own = own.map_err(|error| file_error!("the descriptor {file}: {error}"))?;
-            Image::from(Disk::from_file(own.into(), options.reading)?, options)
+            Image::from(Disk::from_file(Arc::new(own.into()), options.reading)?, options)
         })
     }
 }
@@ -494,8 +494,10 @@ pub unsafe extern "C" fn bl_gzip(bytes: *const u8, n: i64, packed: *mut u8, n_ro
     run(|| {
         // SAFETY: the caller says so.
         let (bytes, packed) = unsafe { (block(bytes, n)?, room(packed, n_room)?) };
-        let size = GZIP.with_borrow_mut(|gzip| gzip.pack(bytes, packed));
-        *n_packed = size.ok_or_else(too_small)? as i64;
+        if packed.len() < Gzip::most(bytes.len()) {
+            return Err(too_small());
+        }
+        *n_packed = GZIP.with_borrow_mut(|gzip| gzip.pack(bytes, packed)) as i64;
         Ok(())
     })
 }

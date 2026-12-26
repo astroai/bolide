@@ -1,0 +1,23 @@
+[package]
+name = "bolide-fits"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "FITS files: headers, images and tables"
+license = "MIT"
+
+[features]
+# The functions for Python, and `register()`, which adds them to a module.
+python = ["dep:pyo3", "bolide-base/python"]
+
+[dependencies]
+bolide = { path = "../.." }
+bolide-base = { path = "../bolide-base" }
+bolide-compat = { path = "../../compat" }
+pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
