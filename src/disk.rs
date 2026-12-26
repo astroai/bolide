@@ -63,6 +63,11 @@ const READS_AT_ONCE: usize = 64;
 const MAPPED_SOON: usize = 32;
 /// The system reads so many bytes in one go, and needs no hint for that.
 const AT_ONCE: u64 = 1 << 19;
+/// No disk needs less time than this, so much for each read, and a quarter of a nanosecond for each byte.
+const NO_DISK: Duration = Duration::from_micros(5);
+const NO_DISK_EACH: Duration = Duration::from_nanos(500);
+/// Reads of fewer bytes are short.
+const SHORT: usize = 1 << 16;
 /// When fewer than one of so many reads had to wait, the page cache has nearly everything.
 const FEW_WAIT: u32 = 8;
 /// A compressed image is mapped when requests with many small pieces have cost so many times as much as to read everything
@@ -163,13 +168,24 @@ struct Effort {
 impl Effort {
     /// Measure so many reads of `bytes` bytes together, or anything else that takes some from the file.
     fn of<T>(reads: usize, bytes: usize, read: impl FnOnce() -> T) -> (T, Effort) {
-        let (start, before) = (Instant::now(), pool::waits());
+        // To ask the system takes as long as a short read from memory. If a disk brings such a read, what this thread has
+        // waited for since the last question counts as well.
+        let before = if bytes > SHORT {
+            pool::waits()
+        } else {
+            pool::last_waits()
+        };
+        let start = Instant::now();
         let result = read();
         let time = start.elapsed();
         let (reads, bytes) = (reads as u32, bytes as u64);
-        let waited = before
-            .zip(pool::waits())
-            .map(|(before, after)| u32::try_from(after - before).unwrap_or(reads).min(reads));
+        let no_disk = NO_DISK + NO_DISK_EACH * reads + Duration::from_nanos(bytes / 4);
+        let waited = if time < no_disk {
+            Some(0)
+        } else {
+            let waits = before.zip(pool::waits()).map(|(before, after)| after - before);
+            waits.map(|waits| u32::try_from(waits).unwrap_or(reads).min(reads))
+        };
         let effort = Effort {
             reads,
             bytes,
@@ -248,6 +264,8 @@ enum Origin {
 pub struct Disk {
     origin: Origin,
     pub size: u64,
+    /// So many bytes from the start on were in memory or on their way when somebody opened the file.
+    begun: u64,
     /// Whether the storage is at the other end of a network, as far as it tells. The bytes can be in the page cache even
     /// so.
     is_remote: bool,
@@ -339,7 +357,10 @@ impl Disk {
     /// The same for a file about which somebody knows more.
     pub fn of(file: &file::File, reading: Reading) -> Disk {
         let origin = Origin::File(file.file().clone(), file.opened());
-        Disk::new(origin, file.size(), file.is_far(), reading)
+        Disk {
+            begun: file.begun(),
+            ..Disk::new(origin, file.size(), file.is_far(), reading)
+        }
     }
 
     /// Use the bytes of a file that is in memory.
@@ -353,6 +374,7 @@ impl Disk {
         Disk {
             origin,
             size,
+            begun: 0,
             is_remote,
             reading,
             window,
@@ -544,6 +566,7 @@ impl Disk {
             start.copy_from_slice(known);
         } else if !self.is_remote
             && end < after(soon)
+            && end > self.begun
             && let Some(file) = self.file()
         {
             file::begin(file, self.size, &[from..end, end..after(soon)]);

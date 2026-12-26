@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use crate::disk::{Disk, Piece, merge};
-use crate::fits::{Column, Header};
+use crate::fits::{Column, Header, Numbered};
 use crate::hcompress;
 use crate::kernels::Scaling;
 use crate::numbers::{Kind, Type, UNSIGNED};
@@ -405,7 +405,7 @@ impl Layout {
         // Without these keywords, every row of the image is a tile.
         let tile = (0..shape.len()).map(|i| {
             let default = if i + 1 == shape.len() { shape[i] } else { 1 };
-            header.size(&format!("ZTILE{}", shape.len() - i), Some(default as u64))
+            header.size(&Numbered::new("ZTILE", shape.len() - i), Some(default as u64))
         });
         let tile: Vec<u64> = tile.collect::<Result<_>>()?;
         if tile.contains(&0) {
@@ -593,9 +593,9 @@ fn shape(header: &Header, name: &str, most: usize) -> Result<Vec<usize>> {
             "{name} = {axes}, but an image can have {most} axes at most"
         ));
     }
-    let shape: Vec<u64> = (1..=axes)
+    let shape: Vec<u64> = (1..=axes as usize)
         .rev()
-        .map(|axis| header.size(&format!("{name}{axis}"), None))
+        .map(|axis| header.size(&Numbered::new(name, axis), None))
         .collect::<Result<_>>()?;
     let bytes = shape
         .iter()
@@ -629,10 +629,10 @@ fn type_of_values(kind: Kind, (scale, zero): (f64, f64), has_blank: bool) -> Typ
 
 /// A parameter of the codec. The header gives it a name, or else its place counts.
 fn parameter(header: &Header, wanted: &str, place: usize) -> Result<Option<i64>> {
-    let name = |i: usize| header.text(&format!("ZNAME{i}"));
+    let name = |i: usize| header.text(&Numbered::new("ZNAME", i));
     let named = (1..=9).find(|&i| name(i) == Some(wanted));
     let place = named.or_else(|| Some(place).filter(|&place| name(place).is_none()));
-    place.map_or(Ok(None), |place| header.integer(&format!("ZVAL{place}")))
+    place.map_or(Ok(None), |place| header.integer(&Numbered::new("ZVAL", place)))
 }
 
 /// The parameters of RICE_1. Files with another codec have none, and get the defaults.

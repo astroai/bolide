@@ -168,6 +168,8 @@ pub struct File {
     path: PathBuf,
     /// If each read is a round trip through a network, what the system knows about the next ones.
     ahead: Option<Lock<Ahead>>,
+    /// See [`File::begun`].
+    begun: u64,
     pub(crate) version: Version,
     /// When that was, by [`clock::now`].
     opened: Option<i64>,
@@ -223,8 +225,11 @@ impl File {
             unreachable!()
         };
         let (about, file) = open().map_err(|error| Error::io(&path, &error))?;
-        let file = File::with(file, &about, path, now);
+        let mut file = File::with(file, &about, path, now);
         file.begin_with(first, more);
+        file.begun = first
+            .iter()
+            .fold(0, |end, next| if next.start <= end { end.max(next.end) } else { end });
         Ok(file)
     }
 
@@ -262,6 +267,7 @@ impl File {
             file: Arc::new(file),
             path,
             ahead: is_far.then(Lock::default),
+            begun: 0,
             version: Version::of(about),
             opened: now,
             known: Known::default(),
@@ -293,6 +299,12 @@ impl File {
     /// Whether each read is a round trip through a network.
     pub fn is_far(&self) -> bool {
         self.ahead.is_some()
+    }
+
+    /// So many bytes from the start on were in memory when this was opened, or on their way there, because somebody
+    /// wanted them [first](files::open_for).
+    pub fn begun(&self) -> u64 {
+        self.begun
     }
 
     /// What somebody has found out about this version of the file, for as long as it is open. It begins as

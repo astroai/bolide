@@ -141,6 +141,10 @@ pub(crate) fn is_awake() -> bool {
     !known.is_null() && unsafe { &*known }.awake.load(Ordering::Relaxed) > 0
 }
 
+thread_local! {
+    static LAST_WAITS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
 /// How often this thread has waited for something, such as a disk, or None if the system does not tell. It does not
 /// count when another one took its processor.
 pub fn waits() -> Option<u64> {
@@ -150,10 +154,17 @@ pub fn waits() -> Option<u64> {
         // SAFETY: the system fills all of it when it returns 0.
         let usage =
             unsafe { (libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) == 0).then(|| usage.assume_init()) };
-        usage.and_then(|usage| usage.ru_nvcsw.try_into().ok())
+        let waits = usage.and_then(|usage| usage.ru_nvcsw.try_into().ok());
+        LAST_WAITS.set(waits);
+        waits
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     None
+}
+
+/// What [`waits`] has told this thread the last time. That takes no time at all.
+pub fn last_waits() -> Option<u64> {
+    LAST_WAITS.get()
 }
 
 /// Ask for another number of threads than there are processors, before the first call that needs them. Later it only

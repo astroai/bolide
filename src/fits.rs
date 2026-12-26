@@ -3,7 +3,9 @@
 //! Every number comes from the file, so each one is checked before it is used as a size or a position.
 
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
+use std::ops::{Deref, RangeInclusive};
+
+use bolide_pack::wide::{Work, with_widest_vectors};
 
 use crate::disk::{Disk, Piece};
 use crate::numbers::Kind;
@@ -11,10 +13,13 @@ use crate::{Result, file_error};
 
 const BLOCK: u64 = 2880;
 const CARD: usize = 80;
+const CARDS: usize = BLOCK as usize / CARD;
 /// The highest number that a keyword such as NAXIS or TFIELDS can have.
 const MOST: u64 = 999;
 /// The search for END gives up after so many cards. A damaged file can have none, and any size.
 const MOST_CARDS: usize = 1 << 20;
+/// A header begins with room for the names of so many blocks.
+const FIRST_BLOCKS: usize = 16;
 /// So many names are compared in one go.
 const TOGETHER: usize = 32;
 
@@ -41,11 +46,13 @@ impl Header {
                 return Err(file_error!("there is no FITS header at byte {start}"));
             }
             let (blocks, _) = bytes[size as usize..].as_chunks::<{ BLOCK as usize }>();
+            names.reserve(blocks.len().min(FIRST_BLOCKS) * CARDS);
             for block in blocks {
                 size += BLOCK;
+                let mut all = [0; CARDS];
                 let (cards, _) = block.as_chunks();
-                let end = cards.iter().position(|card| card.starts_with(b"END     "));
-                names.extend(cards[..end.unwrap_or(cards.len())].iter().map(name_of));
+                let end = with_widest_vectors(Names { cards, names: &mut all });
+                names.extend_from_slice(&all[..end.unwrap_or(CARDS)]);
                 if end.is_some() {
                     let header = Header { bytes, names, size };
                     header.check()?;
@@ -85,7 +92,7 @@ impl Header {
         expect(1, "BITPIX", if is_table { 8..=8 } else { -64..=64 })?;
         let axes = expect(2, "NAXIS", if is_table { 2..=2 } else { 0..=MOST as i64 })? as usize;
         for axis in 1..=axes {
-            expect(2 + axis, &format!("NAXIS{axis}"), 0..=i64::MAX)?;
+            expect(2 + axis, &Numbered::new("NAXIS", axis), 0..=i64::MAX)?;
         }
         if is_table {
             expect(5, "PCOUNT", 0..=i64::MAX)?;
@@ -103,16 +110,15 @@ impl Header {
 
     /// What is on the cards with this keyword, in the order of the file: numbers and words without the comment, and
     /// text with its quotes.
-    fn values(&self, name: &str) -> impl DoubleEndedIterator<Item = &str> {
-        let wanted = first_bytes(name.as_bytes());
-        let groups = self.names.chunks(TOGETHER).zip(self.cards().chunks(TOGETHER));
-        let has_name = move |names: &[u64]| names.iter().fold(false, |has, &this| has | (this == wanted));
-        groups
-            .filter(move |(names, _)| has_name(names))
-            .flat_map(move |(names, cards)| {
-                let cards = names.iter().zip(cards).filter(move |(this, _)| **this == wanted);
-                cards.filter_map(move |(_, card)| value(card, name))
-            })
+    fn values(&self, name: &str) -> impl Iterator<Item = &str> {
+        let (wanted, mut from) = (first_bytes(name.as_bytes()), 0);
+        let cards = std::iter::from_fn(move || {
+            let names = &self.names[from..];
+            let place = from + with_widest_vectors(Search { names, wanted })?;
+            from = place + 1;
+            Some(&self.cards()[place])
+        });
+        cards.filter_map(move |card| value(card, name))
     }
 
     /// Whether the first card with this name says so. CFITSIO looks only at the first letter.
@@ -144,7 +150,7 @@ impl Header {
     /// The last number with this name, as CFITSIO reads it for plain images. It takes nothing but a number, and 0 for
     /// an empty card.
     pub fn last_number(&self, name: &str) -> Option<f64> {
-        self.values(name).next_back().and_then(number)
+        self.values(name).last().and_then(number)
     }
 
     /// The first and the last integer with this name. Neither a decimal point nor quotes are allowed.
@@ -153,7 +159,7 @@ impl Header {
     }
 
     pub fn last_integer(&self, name: &str) -> Option<i64> {
-        self.values(name).next_back()?.parse().ok()
+        self.values(name).last()?.parse().ok()
     }
 
     pub fn integer(&self, name: &str) -> Result<Option<i64>> {
@@ -179,7 +185,7 @@ impl Header {
 
     /// PCOUNT or GCOUNT. When a header has one of them twice, the last one counts.
     pub fn count(&self, name: &str, default: u64) -> Result<u64> {
-        let count = self.values(name).next_back();
+        let count = self.values(name).last();
         count.map_or(Ok(default), |count| {
             let number = count.parse();
             number.map_err(|_| file_error!("{name} = {count} is not a count"))
@@ -191,7 +197,7 @@ impl Header {
         let axes = self.size("NAXIS", None)?.min(MOST);
         let mut size = Some(u64::from(axes > 0));
         for axis in 1..=axes {
-            let length = self.size(&format!("NAXIS{axis}"), None)?;
+            let length = self.size(&Numbered::new("NAXIS", axis as usize), None)?;
             // Random groups say with a first axis of 0 what they are. It does not count.
             if axis > 1 || length > 0 || !self.is_true("GROUPS") {
                 size = size.and_then(|size| size.checked_mul(length));
@@ -207,8 +213,8 @@ impl Header {
     /// The columns of a binary table by their names, in capitals.
     pub fn columns(&self) -> Result<HashMap<String, Column>> {
         let (mut columns, mut start) = (HashMap::new(), 0_usize);
-        for i in 1..=self.size("TFIELDS", None)?.min(MOST) {
-            let form = self.text(&format!("TFORM{i}")).unwrap_or_default();
+        for i in 1..=self.size("TFIELDS", None)?.min(MOST) as usize {
+            let form = self.text(&Numbered::new("TFORM", i)).unwrap_or_default();
             let (count, rest) = form.split_at(form.find(|c: char| !c.is_ascii_digit()).unwrap_or(form.len()));
             let kind = *rest.as_bytes().first().unwrap_or(&b' ');
             let width = match kind {
@@ -221,7 +227,7 @@ impl Header {
             };
             let count = if count.is_empty() { Some(1) } else { count.parse().ok() };
             let count = count.map(|count: usize| if kind == b'X' { count.div_ceil(8) } else { count });
-            if let Some(name) = self.text(&format!("TTYPE{i}")) {
+            if let Some(name) = self.text(&Numbered::new("TTYPE", i)) {
                 let elements = match rest.as_bytes().get(1) {
                     Some(b'B') => Some(Kind::U8),
                     Some(b'I') => Some(Kind::I16),
@@ -248,11 +254,10 @@ fn first_bytes(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(first)
 }
 
-/// The same for the name of a card, which ends before a blank or a `=`.
-fn name_of(card: &[u8; CARD]) -> u64 {
+/// The same for the name of a card that begins with this word. It ends before a blank or a `=`.
+#[inline(always)]
+fn name_of(word: u64) -> u64 {
     const EACH: u64 = u64::from_le_bytes([1; 8]);
-    let (word, _) = card.split_first_chunk().expect("a card has 80 characters");
-    let word = u64::from_le_bytes(*word);
     // The highest bit of the first byte that is `c`. One behind it can have that bit as well, even if it is not.
     let is = |c: u8| {
         let same = word ^ (EACH * u64::from(c));
@@ -261,6 +266,73 @@ fn name_of(card: &[u8; CARD]) -> u64 {
     let ends = is(b' ') | is(b'=');
     // All bits below that one, or all of them if there is none.
     word & ((ends & ends.wrapping_neg()) >> 7).wrapping_sub(1)
+}
+
+/// Take the names of the cards in a block, see [`name_of`], and find out which one is END.
+struct Names<'a> {
+    cards: &'a [[u8; CARD]],
+    names: &'a mut [u64; CARDS],
+}
+
+impl Work for Names<'_> {
+    type Result = Option<usize>;
+
+    #[inline(always)]
+    fn run(self) -> Option<usize> {
+        const END: u64 = u64::from_le_bytes(*b"END     ");
+        let mut words = [0; CARDS];
+        for (word, card) in words.iter_mut().zip(self.cards) {
+            *word = u64::from_le_bytes(*card.first_chunk().expect("a card has 80 characters"));
+        }
+        for (name, word) in self.names.iter_mut().zip(words) {
+            *name = name_of(word);
+        }
+        let (names, wanted) = (&words, END);
+        Search { names, wanted }.run()
+    }
+}
+
+/// Find the first of these names that is like another one.
+struct Search<'a> {
+    names: &'a [u64],
+    wanted: u64,
+}
+
+impl Work for Search<'_> {
+    type Result = Option<usize>;
+
+    #[inline(always)]
+    fn run(self) -> Option<usize> {
+        let is_it = |name: &u64| *name == self.wanted;
+        let has_it = |names: &[u64]| names.iter().fold(false, |has, name| has | is_it(name));
+        let start = self.names.chunks(TOGETHER).position(has_it)? * TOGETHER;
+        Some(start + self.names[start..].iter().position(is_it)?)
+    }
+}
+
+/// A keyword with a number below 1000 behind it, such as NAXIS1.
+pub struct Numbered {
+    text: [u8; 16],
+    length: usize,
+}
+
+impl Numbered {
+    pub fn new(word: &str, number: usize) -> Numbered {
+        let digits = [number / 100 % 10, number / 10 % 10, number % 10].map(|digit| b'0' + digit as u8);
+        let digits = &digits[usize::from(number < 100) + usize::from(number < 10)..];
+        let (mut text, length) = ([0; 16], word.len() + digits.len());
+        text[..word.len()].copy_from_slice(word.as_bytes());
+        text[word.len()..length].copy_from_slice(digits);
+        Numbered { text, length }
+    }
+}
+
+impl Deref for Numbered {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        std::str::from_utf8(&self.text[..self.length]).expect("it was made of text")
+    }
 }
 
 /// What a card with this name says: a number or a word without the comment, or text with its quotes. None when the card
@@ -376,8 +448,14 @@ mod tests {
             {
                 let all: Vec<_> = header.cards().iter().filter_map(|card| value(card, name)).collect();
                 assert_eq!(values(name), all, "{name}");
-                assert_eq!(header.values(name).next_back(), all.last().copied(), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn a_keyword_has_its_number() {
+        for number in [1, 9, 10, 99, 100, 101, 999] {
+            assert_eq!(*Numbered::new("ZNAXIS", number), format!("ZNAXIS{number}"));
         }
     }
 

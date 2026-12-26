@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::{Arc, OnceLock};
 
@@ -198,13 +198,16 @@ fn find_file(
     first: &[Range<u64>],
     more: impl FnOnce(&File) -> Vec<Range<u64>>,
 ) -> Result<Arc<File>> {
-    let place = |ending: &str| match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => PathBuf::from(home).join(format!("{rest}{ending}")),
-        _ => PathBuf::from(format!("{path}{ending}")),
-    };
-    let mut file = files::open_with(place(""), first, more);
+    let at_home = || Some(PathBuf::from(std::env::var_os("HOME")?).join(path.strip_prefix("~/")?));
+    let at_home = if path.starts_with("~/") { at_home() } else { None };
+    let place = at_home.as_deref().unwrap_or(Path::new(path));
+    let mut file = files::open_with(place, first, more);
     if let Err(Error::Missing(_)) = file {
-        let packed = ENDINGS.iter().find_map(|ending| files::open(place(ending)).ok());
+        let packed = ENDINGS.iter().find_map(|ending| {
+            let mut place = place.as_os_str().to_owned();
+            place.push(ending);
+            files::open(place).ok()
+        });
         file = packed.map_or(file, Ok);
     }
     file.map_err(|error| {
