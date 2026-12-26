@@ -301,3 +301,46 @@ pub fn split<'a>(grid: &Grid, jobs: Vec<Job<'a>>, row_size: usize, count: usize)
     parts.retain(|part| !part.is_empty());
     parts
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_tiles_are_those_that_a_walk_finds() {
+        let mut found = [0; 2];
+        for (shape, tile) in [
+            (vec![7, 10], vec![2, 10]),
+            (vec![7, 10], vec![3, 4]),
+            (vec![6, 5], vec![1, 5]),
+            (vec![1, 9], vec![1, 2]),
+            (vec![3, 7, 10], vec![1, 2, 10]),
+            (vec![3, 7, 10], vec![2, 2, 10]),
+        ] {
+            let grid = Grid::compressed(shape.clone(), tile);
+            let (height, all) = (shape[shape.len() - 2], shape[shape.len() - 1]);
+            for (y, end) in (0..height).flat_map(|y| (y + 1..=height).map(move |end| (y, end))) {
+                for (x, width) in [(0, all), (0, all - 1), (1, all - 1)] {
+                    let (rows, depth) = (end - y, 0);
+                    let place = Place { y, x, rows, depth };
+                    let (mut tiles, mut is_whole) = (Vec::new(), true);
+                    walk(&grid, &[place], width, |tile, pixels, segments| {
+                        tiles.push(tile);
+                        is_whole &= segments.iter().map(|segment| segment.n).sum::<usize>() == pixels;
+                        Ok(())
+                    })
+                    .unwrap();
+                    let whole = grid.whole_tiles(&place, width);
+                    let expected = (is_whole && width == all && shape.len() == 2).then_some(tiles);
+                    assert_eq!(
+                        whole.clone().map(Iterator::collect),
+                        expected,
+                        "{grid:?}, {place:?}, {width}"
+                    );
+                    found[usize::from(whole.is_some())] += 1;
+                }
+            }
+        }
+        assert!(found[0] > 100 && found[1] > 20, "{found:?}");
+    }
+}

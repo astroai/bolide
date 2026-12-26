@@ -15,6 +15,8 @@ use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use crate::memory;
+
 /// More threads than this do not help any more.
 const MOST: usize = 64;
 /// How long a thread without work looks for more before it sleeps. Waking it takes far longer than a small column, on a
@@ -131,6 +133,14 @@ pub fn size() -> usize {
     }
 }
 
+/// Whether threads of the pool look for work, or do some. Before the last one of them sleeps, it sees to the memory that
+/// waits.
+pub(crate) fn is_awake() -> bool {
+    let known = POOL.load(Ordering::Acquire);
+    // SAFETY: it was leaked.
+    !known.is_null() && unsafe { &*known }.awake.load(Ordering::Relaxed) > 0
+}
+
 /// How often this thread has waited for something, such as a disk, or None if the system does not tell. It does not
 /// count when another one took its processor.
 pub fn waits() -> Option<u64> {
@@ -205,6 +215,8 @@ struct Pool {
     /// How many batches wait, to look at without the lock.
     batches: AtomicUsize,
     looking: AtomicUsize,
+    /// How many threads do not sleep.
+    awake: AtomicUsize,
     workers: AtomicUsize,
 }
 
@@ -238,7 +250,9 @@ fn pool() -> &'static Pool {
             for _ in 1..size() {
                 // Where no more threads are allowed, there are fewer, and the caller does the rest.
                 let name = thread::Builder::new().name("bolide".into());
+                pool.awake.fetch_add(1, Ordering::Relaxed);
                 if name.spawn(|| pool.work()).is_err() {
+                    pool.awake.fetch_sub(1, Ordering::Relaxed);
                     break;
                 }
                 pool.workers.fetch_add(1, Ordering::Relaxed);
@@ -304,7 +318,16 @@ impl Pool {
     fn work(&self) {
         IS_WORKER.set(true);
         loop {
-            let batch = self.look().unwrap_or_else(|| self.sleep());
+            let batch = self.look().unwrap_or_else(|| {
+                // Whoever lets memory wait from now on sees to it, and what waits already is for this thread. Both hold
+                // the same lock when they look, so one of them knows about the other.
+                if self.awake.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    memory::settle();
+                }
+                let batch = self.sleep();
+                self.awake.fetch_add(1, Ordering::Relaxed);
+                batch
+            });
             batch.take_part();
         }
     }

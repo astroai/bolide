@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::lock::{Lock, process};
-use crate::{Error, Result, direct};
+use crate::{Error, Result, direct, pool};
 
 mod largest;
 mod small;
@@ -30,6 +30,8 @@ const LONG: usize = direct::LEAST as usize;
 /// Those from 4 MB on are made of large pages, if the system has them. Those have 2 MB.
 const LARGE: usize = 4 << 20;
 const PAGE: usize = 2 << 20;
+/// So many bytes are lent at a time, because nobody can take the block meanwhile.
+const LENT_AT_ONCE: usize = 8 << 20;
 /// No more bytes than this wait for somebody who needs them, and none for longer than this.
 const MOST: usize = 256 << 20;
 static KEPT: AtomicUsize = AtomicUsize::new(MOST);
@@ -47,6 +49,8 @@ const SMALLEST_BUFFER: usize = 64 << 10;
 pub(crate) struct Block {
     pub start: NonNull<u8>,
     layout: Layout,
+    /// So many bytes the system can take, if it needs them, while the block waits.
+    lent: usize,
 }
 
 // SAFETY: a `Block` owns its bytes.
@@ -124,17 +128,23 @@ impl Block {
             // SAFETY: these pages are ours, and this only says what kind of pages would be best.
             unsafe { libc::madvise(start.as_ptr().cast(), layout.size(), libc::MADV_HUGEPAGE) };
         }
-        Ok(Block { start, layout })
+        Ok(Block { start, layout, lent: 0 })
     }
 
-    /// Let the system take the pages if it runs out of memory, for as long as nobody writes to them. For small pages, this
-    /// costs as much time as new ones, and then the result is false.
-    fn lend(&self) -> bool {
+    /// Whether the system should be able to take more of it. This is for blocks of large pages.
+    fn is_to_lend(&self) -> bool {
+        self.layout.size() >= LARGE && self.lent < self.layout.size()
+    }
+
+    /// Let the system take some more of its pages if it runs out of memory, for as long as nobody writes to them. The
+    /// result is false if it does not do that.
+    fn lend(&mut self) -> bool {
+        let next = self.lent..self.layout.size().min(self.lent + LENT_AT_ONCE);
+        self.lent = next.end;
         #[cfg(target_os = "linux")]
-        if self.layout.size() >= LARGE && has_large_pages() {
-            // SAFETY: these pages are ours, and nobody needs any more what is there.
-            return unsafe { libc::madvise(self.start.as_ptr().cast(), self.layout.size(), libc::MADV_FREE) } == 0;
-        }
+        // SAFETY: these pages are ours, and nobody needs any more what is there.
+        return unsafe { libc::madvise(self.start.add(next.start).as_ptr().cast(), next.len(), libc::MADV_FREE) } == 0;
+        #[cfg(not(target_os = "linux"))]
         false
     }
 
@@ -154,20 +164,46 @@ impl Drop for Block {
         let us = Block {
             start: self.start,
             layout: self.layout,
+            lent: 0,
         };
-        if is_largest {
-            return largest::put(us);
-        }
         if size < SMALLEST {
             let old = SMALL.lock().put(us, most / PART_FOR_SMALL);
             return free(old);
         }
-        us.lend();
-        let old = BLOCKS.lock().put(us, |block| block.layout.size(), most);
-        free(old.into_iter().map(|(block, _)| block));
-        let idle = SMALL.lock().idle();
-        free(idle);
+        if is_largest {
+            largest::put(us);
+        } else {
+            let old = BLOCKS.lock().put(us, |block| block.layout.size(), most);
+            free(old.into_iter().map(|(block, _)| block));
+            let idle = SMALL.lock().idle();
+            free(idle);
+        }
+        if size >= LARGE && !pool::is_awake() {
+            settle();
+        }
     }
+}
+
+/// Let the system take what waits here if it runs out of memory.
+///
+/// This interrupts every processor that runs a thread of this process, once for each large page. So as long as threads
+/// of the [`pool`] are awake, it is left to them, and the last one calls this before it sleeps. A loop that reads one
+/// image after the other never waits for it then. With small pages, new ones are as good as those that come back.
+pub(crate) fn settle() {
+    if !has_large_pages() {
+        return;
+    }
+    loop {
+        let mut spare = BLOCKS.lock();
+        if spare.process != process() {
+            break;
+        }
+        let Some((block, _)) = spare.waiting.iter_mut().find(|(block, _)| block.is_to_lend()) else {
+            break;
+        };
+        block.lend();
+    }
+    largest::settle();
 }
 
 fn free(blocks: impl IntoIterator<Item = Block>) {
@@ -317,16 +353,22 @@ fn populate_pages(#[cfg_attr(not(target_os = "linux"), expect(unused))] range: &
 /// A few sizes only, so that blocks of nearly the same size are the same. Nobody touches the pages at the end that are
 /// not needed.
 fn layout(size: usize) -> Option<Layout> {
+    let step = match size {
+        SMALL_PAGE.. => 1 << (size.ilog2() - 3),
+        _ => 1,
+    };
+    let size = size.max(1).checked_next_multiple_of(step)?;
     let align = match size {
         LARGE.. => PAGE,
         LONG.. => direct::PAGE,
         _ => ALIGNED,
     };
-    let step = match size.max(1) {
-        size if size < SMALL_PAGE => 1,
-        size => 1 << (size.ilog2() - 3),
-    };
-    Layout::from_size_align(size.max(1).checked_next_multiple_of(step)?, align).ok()
+    Layout::from_size_align(size, align).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_large_pages() -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -389,6 +431,29 @@ mod tests {
         // What takes less than a page does not wait.
         drop(Block::new(SMALL_PAGE - 1).unwrap());
         assert_eq!(small(), 0);
+    }
+
+    #[test]
+    fn large_blocks_are_lent_when_no_thread_is_awake() {
+        let _alone = ALONE.lock();
+        clear();
+        let lent = || BLOCKS.lock().waiting.iter().map(|(block, _)| block.lent).sum::<usize>();
+        for size in [LARGE - PAGE, LARGE - 1, LARGE, LENT_AT_ONCE + 3 * PAGE] {
+            pool::run(100, 2, |_| ());
+            let block = Block::new(size).unwrap();
+            let (size, is_large) = (block.layout.size(), size >= LARGE - 1);
+            assert!(!is_large || block.start.as_ptr().addr().is_multiple_of(PAGE));
+            drop(block);
+            let all = if is_large && has_large_pages() { size } else { 0 };
+            let since = Instant::now();
+            while lent() < all && since.elapsed() < Duration::from_secs(20) {
+                std::thread::yield_now();
+            }
+            assert_eq!((waiting(), lent()), (size, all));
+            clear();
+        }
+        settle();
+        assert_eq!(lent(), 0);
     }
 
     #[test]

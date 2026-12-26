@@ -10,6 +10,7 @@ use crate::fits::{Column, Header};
 use crate::hcompress;
 use crate::kernels::Scaling;
 use crate::numbers::{Kind, Type, UNSIGNED};
+use crate::plan::Place;
 use crate::rice::{Rice, wrap};
 use crate::{Error, Result, file_error};
 
@@ -154,6 +155,18 @@ impl Grid {
     pub fn touched(&self, rows: Range<usize>, columns: Range<usize>) -> usize {
         let count = |range: Range<usize>, tile: usize| range.end.div_ceil(tile) - range.start / tile;
         count(rows, self.tile_height) * count(columns, self.tile_width)
+    }
+
+    /// The tiles of a place that is as wide as the image, if it needs all of each of them. This is for images with two
+    /// axes.
+    pub fn whole_tiles(&self, place: &Place, width: usize) -> Option<Range<usize>> {
+        let (first, end) = (place.y, place.y + place.rows);
+        let is_whole = self.depths == [1]
+            && width == self.width
+            && first.is_multiple_of(self.tile_height)
+            && (end.is_multiple_of(self.tile_height) || end == self.height);
+        let tiles_above = |row: usize| row.div_ceil(self.tile_height) * self.across;
+        is_whole.then(|| tiles_above(first)..tiles_above(end))
     }
 
     /// The number of the tile that holds a pixel.

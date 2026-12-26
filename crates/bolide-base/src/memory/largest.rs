@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Block, available, free};
+use super::{Block, available, free, has_large_pages};
 use crate::lock::{Lock, process};
 
 const WHILE: Duration = Duration::from_secs(2);
@@ -59,7 +59,7 @@ pub fn take(layout: Layout) -> Option<Block> {
 
 pub fn put(block: Block) {
     let size = block.layout.size() as u64;
-    if is_limited() || available().is_none_or(|memory| size > memory / PART) || !block.lend() {
+    if is_limited() || !has_large_pages() || available().is_none_or(|memory| size > memory / PART) {
         return free([block]);
     }
     let (old, is_watched) = {
@@ -78,6 +78,22 @@ pub fn put(block: Block) {
         if watcher.spawn(watch).is_err() {
             LAST.lock().is_watched = false;
             clear();
+        }
+    }
+}
+
+/// See [`super::settle`]. The block goes if the system does not take its pages.
+pub fn settle() {
+    loop {
+        let mut last = LAST.lock();
+        let is_ours = last.process == process();
+        let Some((block, _)) = last.block.as_mut().filter(|(block, _)| is_ours && block.is_to_lend()) else {
+            return;
+        };
+        if !block.lend() {
+            let block = last.take();
+            drop(last);
+            return free(block);
         }
     }
 }

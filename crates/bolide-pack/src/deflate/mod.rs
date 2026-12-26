@@ -455,6 +455,13 @@ mod tests {
                 stream.truncate(size);
                 assert_eq!(unpack(&stream, Wrapper::Zlib, &mut back), Ok((size, bytes.len())));
                 assert!(back == bytes, "case {case}");
+                // Nobody has written to the room of a vector.
+                let mut more = Vec::new();
+                assert_eq!(
+                    unpack_more(&stream, Wrapper::Zlib, bytes.len() + 100, &mut more),
+                    Ok(size)
+                );
+                assert!(more == bytes, "case {case}");
                 stream
             });
             assert!(streams[0] == streams[1], "case {case}");

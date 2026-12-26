@@ -9,7 +9,7 @@
 //! [`literal_steps`] makes it.
 
 use std::hint::assert_unchecked;
-use std::mem::offset_of;
+use std::mem::{MaybeUninit, offset_of};
 use std::ptr;
 
 use super::codes::{self, BlockCodes, Codes, SYMBOLS, double, turned};
@@ -567,7 +567,9 @@ unsafe fn steps(tables: &Whole, ends: &Ends, state: &mut At) {
                     }
                     at.out = end;
                 } else {
-                    to.cast::<[u8; SHORT]>().write(from.cast::<[u8; SHORT]>().read());
+                    // Some of it can lie behind the bytes that are written, and nobody looks at what becomes of that.
+                    to.cast::<[MaybeUninit<u8>; SHORT]>()
+                        .write(from.cast::<[MaybeUninit<u8>; SHORT]>().read());
                     at.out = to.add(length);
                 }
                 at.ahead = later;

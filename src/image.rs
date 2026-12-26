@@ -269,7 +269,8 @@ impl Image {
         let groups = (bytes / LARGEST_GROUP) as usize + 1;
         let parts = tiles.chunks(tiles.len().div_ceil(groups));
         let parts = parts.map(|tiles| (tiles, merge(ranges(tiles), self.store.disk().gap())));
-        self.in_parts(threads, held, parts.collect(), nothing, |tiles, bytes, chunk, _| {
+        let mut parts: Vec<_> = parts.collect();
+        self.in_parts(threads, held, &mut parts, nothing, |tiles, bytes, chunk, _| {
             tiles.chunks(self.visits_at_once()).try_for_each(|tiles| {
                 let visit = |&tile: &usize| {
                     let range = self.layout.tiles[tile].range();
@@ -302,8 +303,8 @@ impl Image {
         let range = self.layout.tile(tile)?.range();
         let held = self.store.pay(&range, slice::from_ref(&range), First::Buys)?;
         let mut stream = Vec::new();
-        let part = (&mut stream, vec![range.clone()]);
-        self.in_parts(1, held, vec![part], nothing, |stream, bytes, _, _| {
+        let mut part = (&mut stream, vec![range.clone()]);
+        self.in_parts(1, held, slice::from_mut(&mut part), nothing, |stream, bytes, _, _| {
             stream.extend_from_slice(bytes.get(range.clone()));
             Ok(())
         })?;
@@ -467,12 +468,12 @@ impl Image {
             }
             held = self.store.pay(&span, &ranges.concat(), First::RentsAll)?;
         }
-        let parts = parts.into_iter().zip(ranges).collect();
+        let mut parts: Vec<_> = parts.into_iter().zip(ranges).collect();
         let prepare = |(_, outputs): &mut (_, Vec<&mut [u8]>)| populate(outputs.iter_mut().map(|out| &mut **out));
         let done = self.in_parts(
             threads,
             held,
-            parts,
+            &mut parts,
             prepare,
             |(places, outputs), bytes, chunk, room| {
                 let mut worker = Worker {
@@ -483,16 +484,17 @@ impl Image {
                     outputs,
                     chunk,
                     room,
-                    has_many_tiles: self.has_many_tiles(&places, width),
+                    has_many_tiles: self.has_many_tiles(places, width),
                     visits: Vec::new(),
                     wanted: Vec::new(),
+                    begins: Vec::new(),
                 };
-                walk(&layout.grid, &places, width, |tile, pixels, segments| {
+                walk(&layout.grid, places, width, |tile, pixels, segments| {
                     worker.add(tile, pixels, segments)
                 })?;
                 worker.visit()?;
                 worker.decode()?;
-                tiles::finish(&worker.request, bytes, &mut worker.outputs, worker.room)
+                tiles::finish(&worker.request, bytes, worker.outputs, worker.room)
             },
         );
         self.store.check(!are_all_ready).and(done)
@@ -600,8 +602,9 @@ impl Image {
             let ranges = if held.is_none() { ranges(rows) } else { Vec::new() };
             (rows, ranges)
         });
+        let mut parts: Vec<_> = parts.collect();
         let prepare = |rows: &mut &mut [Piece]| populate(rows.iter_mut().map(|(_, out)| &mut **out));
-        self.in_parts(threads, held, parts.collect(), prepare, |rows, bytes, _, _| {
+        self.in_parts(threads, held, &mut parts, prepare, |rows, bytes, _, _| {
             boxes.copy(&writer, bytes, rows);
             Ok(())
         })
@@ -693,7 +696,23 @@ impl Image {
         ready: &Ready,
         gap: u64,
     ) -> Result<Vec<Range<u64>>> {
-        let mut ranges = Vec::new();
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        if let [place] = places
+            && ready.count() == 0
+            && let Some(tiles) = self.layout.grid.whole_tiles(place, width)
+        {
+            // That is a part of a whole image. Its tiles are usually in the order of the file.
+            for tile in &self.layout.tiles[tiles] {
+                let next = tile.range();
+                match ranges.last_mut() {
+                    Some(last) if last.start <= next.start && next.start <= last.end.saturating_add(gap) => {
+                        last.end = last.end.max(next.end);
+                    }
+                    _ => ranges.push(next),
+                }
+            }
+            return Ok(merge(ranges, gap));
+        }
         walk(&self.layout.grid, places, width, |tile, _, segments| {
             if ready.get(tile).is_none() {
                 self.ranges_in_tile(tile, segments, has_many_tiles, &mut ranges);
@@ -736,15 +755,17 @@ impl Image {
     /// Do the parts of a request: some work with ranges of the file, which are ignored when all tiles are `held` in
     /// memory. It gets a chunk that is empty, and room for other tiles. If the bytes come from a disk, another thread
     /// does what it can to `prepare` a part.
+    ///
+    /// The parts stay with the caller, because threads that free what another one has allocated wait for each other.
     fn in_parts<T: Send>(
         &self,
         threads: usize,
         held: Option<&Bytes>,
-        parts: Vec<(T, Vec<Range<u64>>)>,
+        parts: &mut [(T, Vec<Range<u64>>)],
         prepare: impl Fn(&mut T) + Sync,
-        work: impl Fn(T, &Bytes, &mut Chunk, &mut Room) -> Result<()> + Sync,
+        work: impl Fn(&mut T, &Bytes, &mut Chunk, &mut Room) -> Result<()> + Sync,
     ) -> Result<()> {
-        let with_bytes = |part: T, bytes: &Bytes| {
+        let with_bytes = |part: &mut T, bytes: &Bytes| {
             let mut scratch = Scratch::new(self.index.cell_px);
             let result = work(part, bytes, &mut scratch.chunk, &mut scratch.room);
             // That says more than an error about zeros in a stream.
@@ -756,46 +777,43 @@ impl Image {
         // As long as the page cache has everything, nobody waits for it. When a disk or a server turns out to have the
         // bytes of some parts, those that are left are read ahead.
         let (disk, only_one) = (self.store.disk(), parts.len() == 1);
-        let parts = if held.is_some() {
-            parts
-        } else {
-            match disk.read_past_cache(threads, parts, &prepare, &with_bytes) {
-                Ok(done) => {
-                    Scratch::forget_large_ones();
-                    return done;
-                }
-                Err(parts) => parts,
-            }
-        };
+        if held.is_none()
+            && let Some(done) = disk.read_past_cache(threads, parts, &prepare, with_bytes)
+        {
+            Scratch::forget_large_ones();
+            return done;
+        }
         let is_near = || held.is_some() || only_one || disk.seems_near();
-        let (mut done, mut left) = (Ok(()), parts);
+        let (mut done, mut left) = (Ok(()), (0..parts.len()).collect());
         if is_near() {
             let far = Mutex::new(Vec::new());
             done = in_parallel(
                 threads,
-                left.into_iter().enumerate().collect(),
+                parts.iter_mut().enumerate().collect(),
                 |(i, (part, ranges))| {
                     if let Some(held) = held {
                         return with_bytes(part, held);
                     }
                     if only_one {
-                        return with_bytes(part, &self.store.read(ranges)?);
+                        return with_bytes(part, &self.store.read(ranges.clone())?);
                     }
                     if is_near()
                         && let Some(bytes) = self.store.read_if_near(ranges.clone())?
                     {
                         return with_bytes(part, &bytes);
                     }
-                    far.lock().unwrap().push((i, (part, ranges)));
+                    far.lock().unwrap().push(i);
                     Ok(())
                 },
             );
-            let mut far = far.into_inner().unwrap();
-            far.sort_unstable_by_key(|(i, _)| *i);
-            left = far.into_iter().map(|(_, part)| part).collect();
+            left = far.into_inner().unwrap();
+            left.sort_unstable();
         }
         if done.is_ok() && !left.is_empty() {
-            done = disk.read_ahead(threads, left, prepare, with_bytes);
+            let is_left = |(i, _): &(usize, _)| left.binary_search(i).is_ok();
+            let parts = parts.iter_mut().enumerate().filter(is_left);
+            let parts = parts.map(|(_, (part, ranges))| (part, std::mem::take(ranges)));
+            done = disk.read_ahead(threads, parts.collect(), |part| prepare(part), with_bytes);
         }
         Scratch::forget_large_ones();
         done
@@ -806,21 +824,23 @@ impl Image {
 fn nothing<T>(_: &mut T) {}
 
 /// Carries out one part of a request.
-struct Worker<'a> {
+struct Worker<'a, 'o> {
     image: &'a Image,
     request: Request<'a>,
     ready: &'a Ready,
     bytes: &'a Bytes,
-    outputs: Vec<&'a mut [u8]>,
+    outputs: &'a mut [&'o mut [u8]],
     chunk: &'a mut Chunk,
     room: &'a mut Room,
     has_many_tiles: bool,
-    /// Tiles that are decoded from their starts, and what is wanted from each of them, in the order of the pixels.
+    /// Tiles that are decoded from their starts, and what is wanted from all of them. That of each tile is in the order
+    /// of its pixels, and begins at one of these places.
     visits: Vec<Visit<'a>>,
-    wanted: Vec<Vec<Segment>>,
+    wanted: Vec<Segment>,
+    begins: Vec<usize>,
 }
 
-impl Worker<'_> {
+impl Worker<'_, '_> {
     /// Read what is wanted from a tile of `tile_px` pixels, now or together with others.
     fn add(&mut self, tile: usize, tile_px: usize, segments: &mut [Segment]) -> Result<()> {
         let layout = &self.image.layout;
@@ -833,7 +853,7 @@ impl Worker<'_> {
                 ready,
                 self.bytes,
                 segments,
-                &mut self.outputs,
+                self.outputs,
                 self.room,
             );
         }
@@ -848,7 +868,8 @@ impl Worker<'_> {
                 n_px,
                 is_whole,
             });
-            self.wanted.push(segments.to_vec());
+            self.begins.push(self.wanted.len());
+            self.wanted.extend_from_slice(segments);
             return if self.visits.len() < self.image.visits_at_once() {
                 Ok(())
             } else {
@@ -880,27 +901,39 @@ impl Worker<'_> {
 
     /// Decode the tiles without states from their starts, and put their values where they are wanted.
     fn visit(&mut self) -> Result<()> {
-        let (layout, visits) = (&self.image.layout, std::mem::take(&mut self.visits));
-        let wanted = std::mem::take(&mut self.wanted);
-        let mut done = vec![0; visits.len()]; // so many of the wanted segments are complete
+        let (visits, wanted) = (&self.visits, &self.wanted);
+        // The next segment of each tile that is not complete yet, and where the last one ends.
+        let mut next = std::mem::take(&mut self.begins);
+        let ends: Vec<usize> = next.iter().skip(1).copied().chain([wanted.len()]).collect();
         // Between two calls of the kernel, nobody uses the pixels of the chunk.
         let (index, buffer) = (&self.image.index, &mut self.chunk.pixels);
         let (request, size) = (&self.request, self.request.to.size());
         let writers: Vec<_> = visits.iter().map(|visit| request.writer(visit.tile)).collect();
-        index.visit(layout, &request.kernels, &visits, buffer, |i, first, stored| {
-            let (end, segments) = (first + stored.len(), &wanted[i][done[i]..]);
-            for segment in segments.iter().take_while(|segment| segment.pixel < end) {
-                let (from, to) = (segment.pixel.max(first), end.min(segment.pixel + segment.n));
-                if from < to {
-                    let at = segment.at + from - segment.pixel;
-                    let out = &mut self.outputs[segment.place][at * size..][..(to - from) * size];
-                    writers[i].integers(from, &stored[from - first..to - first], out)?;
+        index.visit(
+            &self.image.layout,
+            &request.kernels,
+            visits,
+            buffer,
+            |i, first, stored| {
+                let (end, segments) = (first + stored.len(), &wanted[next[i]..ends[i]]);
+                for segment in segments.iter().take_while(|segment| segment.pixel < end) {
+                    let (from, to) = (segment.pixel.max(first), end.min(segment.pixel + segment.n));
+                    if from < to {
+                        let at = segment.at + from - segment.pixel;
+                        let out = &mut self.outputs[segment.place][at * size..][..(to - from) * size];
+                        writers[i].integers(from, &stored[from - first..to - first], out)?;
+                    }
                 }
-            }
-            let is_done = |segment: &&Segment| segment.pixel + segment.n <= end;
-            done[i] += segments.iter().take_while(is_done).count();
-            Ok(())
-        })
+                let is_done = |segment: &&Segment| segment.pixel + segment.n <= end;
+                next[i] += segments.iter().take_while(is_done).count();
+                Ok(())
+            },
+        )?;
+        next.clear();
+        self.begins = next;
+        self.visits.clear();
+        self.wanted.clear();
+        Ok(())
     }
 
     /// Decode the cells of the chunk, and put their values where they are wanted.
