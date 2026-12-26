@@ -13,7 +13,9 @@ use bolide_base::direct;
 use bolide_base::memory::Buffer;
 use bolide_base::pool;
 
-use super::{Bytes, Disk, Effort, FAR_AWAY, KNOWN, LONGEST_TURN, NEAR, Piece, SOURCES, group, merge, weight};
+use super::{
+    Bytes, Disk, Effort, FAR_AWAY, KNOWN, LONGEST_TURN, MORE_FROM_AFAR, NEAR, Piece, SOURCES, group, merge, weight,
+};
 use crate::{Error, Result, file_error};
 
 /// Two are enough for most disks, because one of them reads while the other prepares something. There are twice as many
@@ -360,7 +362,11 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
             state.hinted
         };
         state.hinted = first.max(state.next);
-        let most = self.disk.known(self.source()).unwrap_or(KNOWN);
+        let source = self.source();
+        let most = self.disk.known(source).unwrap_or(KNOWN);
+        if source == FAR_AWAY && state.known > most.saturating_sub(MORE_FROM_AFAR) {
+            return first..state.hinted;
+        }
         while state.known < most
             && let Some((_, range)) = self.ranges.get(state.hinted)
         {

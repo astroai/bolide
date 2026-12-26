@@ -40,7 +40,7 @@ impl Sample {
             direct,
             disk: Disk::known(known.0, known.1),
             is_far: false,
-            is_huge: false,
+            is_sure: false,
             stays: Some(0),
         }
     }
@@ -273,6 +273,68 @@ fn only_cold_ranges_have_a_way_and_only_if_the_disk_keeps_up() {
 }
 
 #[test]
+fn pages_are_found_in_any_way() {
+    let _alone = ALONE.lock();
+    let sample = Sample::new("resident", 4 << 20);
+    if !can_forget(&sample) {
+        return;
+    }
+    let ways = |at| [is_cached(&sample.file, at), system::is_resident(&sample.file, at)];
+    assert_eq!(ways(3 << 20), [Some(false); 2]);
+    // SAFETY: this only gives advice about a file that is open.
+    unsafe { libc::posix_fadvise(sample.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    sample.file.read_exact_at(&mut [0; 9], (3 << 20) + 5000).unwrap();
+    assert_eq!(ways((3 << 20) + 8191), [Some(true); 2]);
+    assert_eq!(ways((3 << 20) + 8192 + 4096), [Some(false); 2]);
+}
+
+#[test]
+fn from_afar_only_the_first_one_comes_past_the_page_cache() {
+    let _alone = ALONE.lock();
+    let sample = Sample::new("afar", (10 << 20) + 77);
+    if !can_forget(&sample) {
+        return;
+    }
+    let (direct, all) = (Direct::new(0..10 << 20), [2880..sample.bytes.len() as u64]);
+    let id = sample.file.metadata().unwrap().ino();
+    let way = || direct.way_from([1, id], true, All, &sample.file, &all);
+    // Only for very long ranges from servers that have shown what they can do.
+    let long = LONG_FROM_AFAR;
+    let is_better = [
+        (Kind::Ceph, All, long),
+        (Kind::Ceph, All, long - 1),
+        (Kind::Ceph, Waits, long),
+        (Kind::Other, All, long),
+    ];
+    let is_better = is_better.map(|(kind, counts, bytes)| is_better_from_afar(kind, counts, bytes));
+    assert_eq!(is_better, [true, false, false, false]);
+    forget();
+    let mut out = Array::for_bytes_at(2880, DType::UInt8, &[sample.bytes.len() - 2880]).unwrap();
+    let mut read = |way: Way, threads| {
+        assert!(way.is_far && way.is_sure && !way.stays());
+        out.bytes_mut().fill(0);
+        way.read_into(2880, out.bytes_mut(), threads, |_| ()).unwrap();
+        assert!(out.bytes() == &sample.bytes[2880..]);
+    };
+    // However slow the disk is, the first one comes past the page cache, and the same process comes through it later.
+    Disk::on(1).note_past(All, 1 << 30, 1e12, 0.0);
+    read(way().unwrap(), 1);
+    assert!([0, 1].iter().all(|_| way().is_none()));
+    // Another process sees what the first one has left there.
+    forget();
+    assert_eq!(seems_cached(&sample.file, &all), Some(false));
+    assert!(way().is_none());
+    // Whoever has read more than the memory can hold does not look for it.
+    read_through_everything();
+    read(way().unwrap(), 3);
+    // Without that page, somebody is the first one again.
+    forget();
+    sample.forget();
+    read(way().unwrap(), 2);
+    forget();
+}
+
+#[test]
 fn what_comes_often_goes_through_the_page_cache() {
     let _alone = ALONE.lock();
     let sample = Sample::new("often", 12 << 20);
@@ -284,7 +346,7 @@ fn what_comes_often_goes_through_the_page_cache() {
     // Three of them together lose nearly as much time as it takes to bring the bytes to the page cache.
     for (times, is_there) in [(3, false), (4, true)] {
         let mut way = sample.way(&direct, (Some(1e9), Some(3e8)));
-        way.is_huge = true;
+        way.is_sure = true;
         way.stays = Some(times);
         way.read_into(0, out.bytes_mut(), 1, |_| ()).unwrap();
         assert!(out.bytes() == sample.bytes);

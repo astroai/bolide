@@ -21,6 +21,10 @@
 //! Most files are read once. Of those that come again and again, a copy from the page cache takes less time than any disk.
 //! So a request that has come often goes there: once the disk has cost as much more as it takes to bring the bytes there.
 //!
+//! At the other end of a network are many disks, and what they bring depends on how much is asked for at the same time.
+//! The page cache cannot take as much as they give, so a very long range comes past it the first time, and through it as
+//! soon as somebody wants it again, also another process.
+//!
 //! [`write_new`] does the same for new parts of files.
 
 use std::fs::File;
@@ -34,6 +38,7 @@ use std::time::{Duration, Instant};
 use bolide_map::Map;
 
 use crate::memory::ALIGNED;
+use crate::mounts::{self, Kind};
 use crate::{Error, Result, file};
 
 #[path = "direct/pace.rs"]
@@ -53,7 +58,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-use pace::{Counts, Disk, is_huge, will_stay};
+use pace::{Counts, Disk, Id, is_huge, will_stay};
 pub use pace::{forget, read_through_everything};
 pub use pieces::{write_new, write_new_bytes};
 pub use system::{Loaded, is_cached, read_if_cached};
@@ -72,6 +77,8 @@ const FAR_GAP: u64 = 512 << 10;
 /// something that is wanted, unless each read is a round trip.
 const MOST_MORE: u64 = 3;
 const FAR_MOST_MORE: u64 = 64;
+/// A range from afar that has fewer bytes takes about as long through the page cache.
+const LONG_FROM_AFAR: u64 = 512 << 20;
 /// So many places in a range tell whether the page cache has it.
 const SAMPLES: u64 = 4;
 /// So many bytes tell how quickly the system shows them.
@@ -94,7 +101,8 @@ pub struct Way<'a> {
     direct: &'a File,
     disk: &'static Disk,
     is_far: bool,
-    is_huge: bool,
+    /// Nobody has to find out whether this is the best way.
+    is_sure: bool,
     /// If the page cache would still have the bytes when somebody wants them again, how often somebody has already.
     stays: Option<u32>,
 }
@@ -149,6 +157,23 @@ fn somewhere(end: u64) -> u64 {
     ((u128::from(next) * u128::from(end)) >> 64) as u64
 }
 
+/// Whether nobody has read this range of a file from afar yet, as far as the page cache tells. Whoever asks is the one who
+/// reads it now, so a page in the middle of it goes there for the others. Few read only some bytes of a file just there.
+fn is_first(file: &File, range: &Range<u64>) -> bool {
+    let place = range.start + (range.end - range.start) / 8 * 5;
+    let is_first = is_cached(file, place) == Some(false);
+    if is_first {
+        file::will_need_from_afar(file, place..place + 1);
+    }
+    is_first
+}
+
+/// Whether so many bytes from afar come past the page cache in less time. That is for those who only bring them to where
+/// they are wanted. Threads that work with them would not wait for all of the time. Of other systems, nobody has seen it.
+fn is_better_from_afar(kind: Kind, counts: Counts, bytes: u64) -> bool {
+    matches!((kind, counts), (Kind::Ceph, Counts::All)) && bytes >= LONG_FROM_AFAR
+}
+
 /// Whether each read of this file is a round trip through a network, as far as the size of its blocks tells.
 pub fn is_far(file: &File) -> bool {
     file.metadata().is_ok_and(|about| file::is_far(&about))
@@ -175,15 +200,31 @@ impl Direct {
     }
 
     fn way_that<'a>(&'a self, counts: Counts, file: &'a File, ranges: &[Range<u64>]) -> Option<Way<'a>> {
-        let (first, last) = (ranges.first()?, ranges.last()?);
-        if last.end - first.start < LEAST {
+        let bytes = ranges.last()?.end - ranges.first()?.start;
+        if bytes < LEAST {
             return None;
         }
         let about = file.metadata().ok()?;
-        let (is_far, is_huge) = (file::is_far(&about), is_huge(self.whole.end - self.whole.start));
-        if is_far && !is_huge {
+        let is_far = file::is_far(&about);
+        let is_better = !is_far || is_better_from_afar(mounts::kind(about.dev()), counts, bytes);
+        if !is_better && !is_huge(self.whole.end - self.whole.start) {
             return None;
         }
+        self.way_from([about.dev(), about.ino()], is_far, counts, file, ranges)
+    }
+
+    /// The same for a file with this number, if nothing speaks against it but how quick its disk is, and who else has read
+    /// these ranges.
+    fn way_from<'a>(
+        &'a self,
+        id: Id,
+        is_far: bool,
+        counts: Counts,
+        file: &'a File,
+        ranges: &[Range<u64>],
+    ) -> Option<Way<'a>> {
+        let all = ranges.first()?.start..ranges.last()?.end;
+        let is_huge = is_huge(self.whole.end - self.whole.start);
         let (gap, most_more) = if is_far {
             (FAR_GAP, FAR_MOST_MORE)
         } else {
@@ -206,19 +247,21 @@ impl Direct {
             return None;
         }
         let direct = self.file.get_or_init(|| system::open(file)).as_ref()?;
-        let stays = will_stay([about.dev(), about.ino()], &(first.start..last.end)).filter(|_| !is_huge);
-        let disk = Disk::on(about.dev());
+        let (stays, disk) = (will_stay(id, &all).filter(|_| !is_huge), Disk::on(id[0]));
         let limit = disk.limit(stays.is_some(), counts, 1);
-        if !is_huge && disk.past(counts).is_some_and(|past| past > limit) {
-            return None;
-        }
-        Some(Way {
+        let is_best = match stays {
+            _ if is_huge => true,
+            Some(times) if is_far => times == 0 && is_first(file, &all),
+            None if is_far => true,
+            _ => disk.past(counts).is_none_or(|past| past <= limit),
+        };
+        is_best.then_some(Way {
             file,
             direct,
             disk,
             is_far,
-            is_huge,
-            stays,
+            is_sure: is_far || is_huge,
+            stays: stays.filter(|_| !is_far),
         })
     }
 

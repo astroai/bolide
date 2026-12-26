@@ -37,11 +37,11 @@ const NEAR: Depth = Depth {
     reads: 16,
     bytes: 16 << 20,
 };
-/// Storage at the other end of a network. It answers slowly, but many reads at once.
+/// Storage at the other end of a network. It answers slowly, but many reads at once, and long ones best.
 const FAR: Depth = Depth {
-    read: 2 << 20,
-    reads: 64,
-    bytes: 64 << 20,
+    read: 4 << 20,
+    reads: 32,
+    bytes: 128 << 20,
 };
 /// Ranges for several jobs come with one read if that has no more bytes than this.
 const SHARED: u64 = 256 << 10;
@@ -75,7 +75,32 @@ pub fn is_cached(file: &File, at: u64) -> Option<bool> {
             CAN_COUNT.store(false, Relaxed);
         }
     }
-    read_if_cached(file, &mut [0], at)
+    read_if_cached(file, &mut [0], at).or_else(|| is_resident(file, at))
+}
+
+/// The same for file systems that only say so about files in the address space. If the file belongs to somebody else, the
+/// answer is always yes.
+pub(super) fn is_resident(file: &File, at: u64) -> Option<bool> {
+    let (page, mut is_here) = (at / PAGE as u64 * PAGE as u64, 0);
+    // SAFETY: the system chooses a free place, nobody reads from it, and it is free again afterwards. The answer for one
+    // page has one byte.
+    let is_told = unsafe {
+        let (anywhere, number) = (std::ptr::null_mut(), file.as_raw_fd());
+        let start = libc::mmap(
+            anywhere,
+            PAGE,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            number,
+            page as libc::off_t,
+        );
+        start != libc::MAP_FAILED && {
+            let is_told = libc::mincore(start, PAGE, &raw mut is_here) == 0;
+            libc::munmap(start, PAGE);
+            is_told
+        }
+    };
+    is_told.then_some(is_here & 1 == 1)
 }
 
 /// Read these bytes unless this thread would have to wait for some of them. The result says if it has, and it is None if the
@@ -418,8 +443,9 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
         });
     }
     let (size, all) = (out.len(), NonNull::from(&mut *out).cast::<u8>());
-    // Each part ends where a read can end.
-    let first = deep.read - (at % PAGE as u64) as usize;
+    // Each part ends where one would end if somebody read all of the file. Servers keep long files in pieces of such a
+    // size, and need two of them for a part that ends elsewhere.
+    let first = deep.read - (at % deep.read as u64) as usize;
     let ends = (0..).map(|i| size.min(first + i * deep.read));
     let count = 1 + size.saturating_sub(first).div_ceil(deep.read);
     let mut start = 0;
@@ -1037,7 +1063,7 @@ fn run<B: Block, E: From<Error> + Send>(
         read_first(way, blocks, &mut ready, deep)?;
         blocks = rest;
     }
-    let limit = match way.is_huge {
+    let limit = match way.is_sure {
         true => f64::INFINITY,
         false => way.disk.limit(way.stays(), counts, threads),
     };
@@ -1055,7 +1081,7 @@ fn run<B: Block, E: From<Error> + Send>(
         start: Instant::now(),
         counts,
         limit,
-        is_known: way.is_huge || known == Some(true),
+        is_known: way.is_sure || known == Some(true),
         enough: ENOUGH * threads,
         state: Mutex::new(State {
             next: 0,

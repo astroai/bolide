@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::lock::Lock;
@@ -347,20 +346,7 @@ pub fn read_through_everything() {
 
 /// Whether so many bytes would hardly stay in memory.
 pub fn is_huge(bytes: u64) -> bool {
-    static MEMORY: AtomicU64 = AtomicU64::new(0);
-    if bytes < LARGE {
-        return false;
-    }
-    // Which memory others use changes all the time, but not by orders of magnitude.
-    let memory = match MEMORY.load(Relaxed) {
-        0 => {
-            let memory = memory::available().unwrap_or(u64::MAX);
-            MEMORY.store(memory, Relaxed);
-            memory
-        }
-        memory => memory,
-    };
-    bytes > memory / 2
+    bytes >= LARGE && bytes > memory::roughly_available() / 2
 }
 
 #[cfg(test)]

@@ -37,6 +37,9 @@ const MAPPED_ALONE: [u64; 2] = [1 << 18, 1 << 20];
 const MAPPED_WITH_OTHERS: [u64; 2] = [1 << 22, u64::MAX];
 /// Otherwise a map only pays after so many requests, or after one if there are no others.
 const READS_BEFORE_MAPPING: u64 = 3;
+/// Of a file at the other end of a network, the system shows each page alone, even if it has them all. That takes as long
+/// as several copies.
+const READS_BEFORE_MAPPING_FROM_AFAR: u64 = 8;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
 /// So many tiles without states are decoded side by side, unless their cells are large.
@@ -549,6 +552,7 @@ impl Image {
             let [least, least_if_slow] = if is_alone { MAPPED_ALONE } else { MAPPED_WITH_OTHERS };
             let shows_quickly = length >= least && store.disk().shows_quickly(&span);
             let first = match (shows_quickly || length >= least_if_slow, is_alone) {
+                _ if store.disk().is_remote() => First::Rents(READS_BEFORE_MAPPING_FROM_AFAR),
                 (true, _) => First::Buys,
                 (false, true) => First::Rents(1),
                 (false, false) => First::Rents(READS_BEFORE_MAPPING),

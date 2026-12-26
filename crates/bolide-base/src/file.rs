@@ -13,18 +13,23 @@ use bolide_map::Map;
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
 use crate::lock::Lock;
-use crate::memory::Buffer;
-use crate::{Error, Result, clock, direct, mounts, pool};
+use crate::memory::{self, Buffer};
+use crate::mounts::{self, Kind};
+use crate::{Error, Result, clock, direct, pool};
 
 /// Bytes that are copied at once.
 const COPIED: usize = 256 << 10;
 /// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
 const AT_ONCE: usize = 512 << 10;
-/// The same for storage at the other end of a network, where each of them is a request.
+/// The same for storage at the other end of a network, where each of them is a request, and for a system with larger ones.
 const AT_ONCE_FAR: usize = 1 << 20;
+const AT_ONCE_FROM_CEPH: usize = 4 << 20;
 /// If a program is the file system (FUSE), Linux asks it for no more than so many bytes at once, and forgets the rest of a
 /// longer hint.
 const AT_ONCE_FROM_PROGRAM: usize = 128 << 10;
+/// So many bytes may be on their way from the other end of a network.
+const KNOWN_FROM_AFAR: u64 = 128 << 20;
+const KNOWN_FROM_CEPH: u64 = 512 << 20;
 /// How often to look again at a symbolic link that leads nowhere because somebody replaces it at this moment.
 const TRIES: usize = 10;
 
@@ -576,7 +581,7 @@ pub fn is_far(about: &Metadata) -> bool {
 }
 
 fn is_far_away(block: u64, device: u64) -> bool {
-    block >= LARGE_BLOCKS || mounts::is_program(device)
+    block >= LARGE_BLOCKS || mounts::kind(device) == Kind::Program
 }
 
 /// Tell the system to read only what somebody asks for. From storage that [is far away](is_far), it would bring a whole
@@ -642,12 +647,24 @@ pub fn begin(file: &std::fs::File, size: u64, ranges: &[Range<u64>]) {
 
 /// The same for a file that [is far away](is_far).
 pub fn will_need_from_afar(file: &std::fs::File, range: Range<u64>) {
-    let at_once = if is_from_program(file) {
-        AT_ONCE_FROM_PROGRAM
-    } else {
-        AT_ONCE_FAR
+    let at_once = match kind_of(file) {
+        Kind::Program => AT_ONCE_FROM_PROGRAM,
+        Kind::Ceph => AT_ONCE_FROM_CEPH,
+        Kind::Other => AT_ONCE_FAR,
     };
-    hint(file, range, at_once);
+    // No request needs two pieces of what the servers keep.
+    let first = range.start..range.end.min((range.start + 1).next_multiple_of(at_once as u64));
+    hint(file, first.clone(), at_once);
+    hint(file, first.end..range.end, at_once);
+}
+
+/// How many bytes such storage may have to bring at the same time for somebody who reads one part after the other.
+pub fn known_from_afar(file: &std::fs::File) -> u64 {
+    match kind_of(file) {
+        // These servers bring more, the more they are asked for, but all of it takes some of the memory meanwhile.
+        Kind::Ceph => KNOWN_FROM_CEPH.min(memory::roughly_available() / 8),
+        _ => KNOWN_FROM_AFAR,
+    }
 }
 
 /// Fill `out` with the bytes of a file that [is far away](is_far). If a program brings them, the system asks for one part
@@ -660,7 +677,11 @@ pub fn read_from_afar(file: &std::fs::File, out: &mut [u8], at: u64) -> io::Resu
 }
 
 fn is_from_program(file: &std::fs::File) -> bool {
-    file.metadata().is_ok_and(|about| mounts::is_program(about.dev()))
+    kind_of(file) == Kind::Program
+}
+
+fn kind_of(file: &std::fs::File) -> Kind {
+    file.metadata().map_or(Kind::Other, |about| mounts::kind(about.dev()))
 }
 
 fn hint(file: &std::fs::File, range: Range<u64>, at_once: usize) {

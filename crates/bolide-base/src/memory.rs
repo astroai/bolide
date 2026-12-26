@@ -9,7 +9,7 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::lock::{Lock, process};
@@ -281,6 +281,20 @@ pub(crate) fn available() -> Option<u64> {
         .filter_map(|path| std::fs::read_to_string(path).ok());
     let least = limits.filter_map(|text| number(&text)).min().unwrap_or(u64::MAX);
     Some(number(left)?.saturating_mul(1 << 10).min(least))
+}
+
+/// About the same, without a question to the system each time. How much others use changes all the time, but not by orders
+/// of magnitude.
+pub(crate) fn roughly_available() -> u64 {
+    static MEMORY: AtomicU64 = AtomicU64::new(0);
+    match MEMORY.load(Relaxed) {
+        0 => {
+            let memory = available().unwrap_or(u64::MAX);
+            MEMORY.store(memory, Relaxed);
+            memory
+        }
+        memory => memory,
+    }
 }
 
 /// Bytes to read a file into, or for anything else that takes the place of all of them. They hold what the last one who

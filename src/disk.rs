@@ -54,8 +54,9 @@ const MOST_FAR: u32 = 4 * FAR;
 /// many, because a disk does not work on more than some hundred at once.
 const KNOWN: u64 = 4 << 20;
 const LEAST_KNOWN: u64 = KNOWN / 128;
-/// The same for a network, where every read takes long, and nearly as many as anybody asks for can be on their way.
-const KNOWN_FROM_AFAR: u64 = 128 << 20;
+/// A network takes far more of them, as [`file::known_from_afar`] says. Each request is a round trip, so the system gets to
+/// know no less than this at once.
+const MORE_FROM_AFAR: u64 = 8 << 20;
 /// So many short reads are one piece of work, unless each of them is a round trip.
 const READS_AT_ONCE: usize = 64;
 /// If a disk brings this many ranges soon, it takes less time to map the file and to wait for its pages than to read each
@@ -514,6 +515,11 @@ impl Disk {
         self.source.load(Relaxed) == FAR_AWAY
     }
 
+    /// Whether the file is at the other end of a network, even if this machine has its bytes by now.
+    pub fn is_remote(&self) -> bool {
+        self.is_remote
+    }
+
     /// Whether the system shows these bytes of the file in less time than it takes to copy them.
     pub fn shows_quickly(&self, range: &Range<u64>) -> bool {
         match &self.origin {
@@ -528,7 +534,7 @@ impl Disk {
     fn known(&self, source: usize) -> Option<u64> {
         match source {
             NEAR => None,
-            FAR_AWAY => self.is_remote.then_some(KNOWN_FROM_AFAR),
+            FAR_AWAY => self.file().filter(|_| self.is_remote).map(file::known_from_afar),
             _ => Some(KNOWN),
         }
     }
@@ -689,7 +695,9 @@ impl Disk {
             (numbers.write)(&piece, out);
             return Ok(true);
         }
-        if let Some(way) = self.way_into(&range) {
+        // From afar, nothing comes past the page cache for somebody who has to put the numbers somewhere else.
+        let may_have_way = numbers.turn.is_some() || !self.is_remote;
+        if let Some(way) = may_have_way.then(|| self.way_into(&range)).flatten() {
             let Some(turn) = numbers.turn else {
                 return Ok(false);
             };
@@ -763,7 +771,8 @@ impl Disk {
         let (source, effort) = (self.source.load(Relaxed), Mutex::<Effort>::default());
         let known = self.known(source);
         let places: Vec<_> = known.map_or(Vec::new(), |_| jobs.iter().map(&place).collect());
-        let hints = Hints::new(self, &places, known.unwrap_or(0));
+        let more = if source == FAR_AWAY { MORE_FROM_AFAR } else { 0 };
+        let hints = Hints::new(self, &places, known.unwrap_or(0), more);
         let length = |place: Range<u64>| place.end - place.start;
         let readers = self.reading.readers.unwrap_or_else(|| match source {
             NEAR => 1,
@@ -947,14 +956,15 @@ fn group(sizes: impl Iterator<Item = u64>, most: u64) -> usize {
 struct Hints<'a> {
     disk: &'a Disk,
     places: &'a [Range<u64>],
-    /// So many bytes of the next ones it may know about.
+    /// So many bytes of the next ones it may know about, and so many more each time, except for the last ones.
     known: u64,
+    more: u64,
     /// The system knows about the reads before this one.
     next: AtomicUsize,
 }
 
 impl Hints<'_> {
-    fn new<'a>(disk: &'a Disk, places: &'a [Range<u64>], known: u64) -> Hints<'a> {
+    fn new<'a>(disk: &'a Disk, places: &'a [Range<u64>], known: u64, more: u64) -> Hints<'a> {
         let next = match places {
             // It learns about a single read soon enough.
             [only] if only.end - only.start <= AT_ONCE => 1,
@@ -964,12 +974,18 @@ impl Hints<'_> {
             disk,
             places,
             known,
+            more,
             next: next.into(),
         }
     }
 
     /// Say what comes for somebody who now does the reads before `end`.
     fn give(&self, end: usize) {
+        self.disk.hint(&self.places[self.news(end)]);
+    }
+
+    /// What the system does not know then, but should.
+    fn news(&self, end: usize) -> Range<usize> {
         let later = self.places.get(end..).unwrap_or_default().iter();
         let mut known = 0;
         let later = later.take_while(|place| {
@@ -978,8 +994,12 @@ impl Hints<'_> {
             is_near
         });
         let end = end.min(self.places.len()) + later.count();
+        let new = self.places.get(self.next.load(Relaxed)..end).unwrap_or_default();
+        if end < self.places.len() && new.iter().map(weight).sum::<u64>() < self.more {
+            return end..end;
+        }
         let first = self.next.fetch_max(end, Relaxed);
-        self.disk.hint(&self.places[first.min(end)..end]);
+        first.min(end)..end
     }
 }
 
@@ -1451,6 +1471,24 @@ mod tests {
         );
         // Even if they were quick.
         assert_eq!([source(1, 1, 90), source(80, 11, 90), source(1, 1, 90_000)], [1, 1, 3]);
+    }
+
+    #[test]
+    fn hints_from_afar_are_for_many_bytes() {
+        let disk = Disk::from_memory(Arc::new(Vec::new()));
+        let places: Vec<_> = (0..32).map(|i| i << 20..(i + 1) << 20).collect();
+        let news = |more: u64| {
+            let hints = Hints::new(&disk, &places, 8 << 20, more << 20);
+            [1, 2, 4, 5, 6, 29].map(|end| hints.news(end)).map(|range| range.len())
+        };
+        // The system knows about the next 8 MB, and gets to know about each new one, or about four together.
+        assert_eq!(news(0), [9, 1, 2, 1, 1, 18]);
+        assert_eq!(news(4), [9, 0, 0, 4, 0, 19]);
+        let hints = Hints::new(&disk, &places[..1], 8 << 20, 0);
+        assert_eq!(
+            [hints.news(1).len(), Hints::new(&disk, &[], 0, 0).news(3).len()],
+            [1, 0]
+        );
     }
 
     #[test]
