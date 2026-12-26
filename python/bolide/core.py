@@ -219,7 +219,6 @@ class Options(C.Structure):
         ("keep", C.c_int32),
         ("readers", C.c_int32),
         ("gap", C.c_int64),
-        ("checked", C.c_int32),
     ]
 
 

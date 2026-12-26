@@ -1,7 +1,9 @@
 //! Images as tensors.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
+use bolide::Image;
 use bolide_base::python::{Library, View};
 use bolide_base::{Array, Error, pool};
 use pyo3::prelude::*;
@@ -156,6 +158,9 @@ impl Corners {
     }
 }
 
+/// What makes an array of an image, or None if it fills one that is there.
+type Work<'a> = dyn FnMut(Arc<Image>) -> bolide_base::Result<Option<Array>> + Send + 'a;
+
 /// What a caller wants to have cut out. See [`Corners`].
 struct Request<'a, 'py> {
     corners: &'a Bound<'py, PyAny>,
@@ -167,10 +172,10 @@ struct Request<'a, 'py> {
 
 impl<'py> Request<'_, 'py> {
     /// Fills `out` and returns None, or returns a new tensor (n, ..., height, width), also when `out` has a type that
-    /// the pixels have to be cast to.
+    /// the pixels have to be cast to. `with` gives the image to the work.
     fn read(
         self,
-        open: impl FnOnce() -> bolide_base::Result<std::sync::Arc<bolide::Image>> + Send,
+        with: impl FnOnce(&mut Work) -> bolide_base::Result<Option<Array>> + Send,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = self.corners.py();
         let corners = Corners::of(self.corners)?;
@@ -181,9 +186,8 @@ impl<'py> Request<'_, 'py> {
         } else {
             pool::available()
         };
-        let array = away(py, || {
-            let corners = corners.numbers()?;
-            let cutouts = Cutouts::new(open()?, corners, width, height)?;
+        let mut work = |image| {
+            let cutouts = Cutouts::new(image, corners.numbers()?, width, height)?;
             let Some(out) = &mut out else {
                 return cutouts.read(threads).map(Some);
             };
@@ -198,7 +202,8 @@ impl<'py> Request<'_, 'py> {
                 Some(to) => cutouts.read_into(to, out.bytes_mut()?, threads).map(|()| None),
                 None => cutouts.read(threads).map(Some),
             }
-        })?;
+        };
+        let array = away(py, || with(&mut work))?;
         array.map(|array| give(py, array)).transpose()
     }
 }
@@ -228,7 +233,7 @@ fn read_cutouts<'py>(
         out,
         threads,
     };
-    request.read(|| images::open_with_two_axes(filename, &hdu))
+    request.read(|work| work(images::open_with_two_axes(filename, &hdu)?))
 }
 
 /// Cutouts from an image in a file on disk, or None if there are none or anything is not as usual, whatever the reason.
@@ -320,7 +325,21 @@ struct ImageReader {
 }
 
 impl ImageReader {
-    fn image(&self) -> bolide_base::Result<std::sync::Arc<bolide::Image>> {
+    /// Do something with the image as it is now.
+    fn with<T>(&self, mut work: impl FnMut(Arc<Image>) -> bolide_base::Result<T>) -> bolide_base::Result<T> {
+        let last = self.held.last().and_then(|fits| fits.image(self.hdu).ok());
+        // Each request looks at the file when it is done, unless that was unpacked. If nobody has written to it until
+        // then, nobody had before, and one question to the system is enough.
+        if let Some(image) = last.filter(|image| image.file().is_some()) {
+            let result = work(image.clone());
+            if result.is_ok() && !image.has_changed() {
+                return result;
+            }
+        }
+        work(self.image()?)
+    }
+
+    fn image(&self) -> bolide_base::Result<Arc<Image>> {
         let changed = |error: Error| {
             let what = "was truncated or changed after it was opened";
             Error::File(format!("SubsetReader: {} {what}: {error}", self.path))
@@ -357,7 +376,7 @@ impl ImageReader {
 
     /// As the function `read_window`.
     fn read<'py>(&self, py: Python<'py>, x1: i64, y1: i64, x2: i64, y2: i64) -> PyResult<Bound<'py, PyAny>> {
-        let array = away(py, || images::read_window(&*self.image()?, [x1, y1, x2, y2]))?;
+        let array = away(py, || self.with(|image| images::read_window(&image, [x1, y1, x2, y2])))?;
         give(py, array)
     }
 
@@ -378,7 +397,7 @@ impl ImageReader {
             out,
             threads,
         };
-        request.read(|| self.image())
+        request.read(|work| self.with(work))
     }
 
     fn close(&self) {

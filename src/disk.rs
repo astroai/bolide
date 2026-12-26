@@ -12,13 +12,13 @@ use std::hint::black_box;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bolide_base::direct::{self, Direct, Loaded, Way};
-use bolide_base::file::{self, Source as _, look_up, will_need, will_need_from_afar};
+use bolide_base::file::{self, Source as _, Version, look_up, will_need, will_need_from_afar};
 use bolide_base::memory::Buffer;
 use bolide_base::pool;
 use bolide_map::Map;
@@ -111,6 +111,17 @@ const SOURCES: [Source; 4] = [
 const NEAR: usize = 0;
 const FAR_AWAY: usize = SOURCES.len() - 1;
 
+fn is_gone() -> Error {
+    file_error!("a part of the file is gone since it was opened")
+}
+
+/// Where to look for one of so many samples of a range: in the middle of its part. The system has often read the beginning
+/// already, because it follows what was read last.
+pub fn middle_of(range: &Range<u64>) -> impl Fn(u64, u64) -> u64 {
+    let (start, length) = (range.start, range.end - range.start);
+    move |i, samples| start + (2 * i + 1) * length / (2 * samples)
+}
+
 /// Whether reads that were planned for one of these need another plan, because their bytes come from the other one.
 fn needs_other_plan(planned: usize, found: usize) -> bool {
     found > planned && (planned == NEAR || found == FAR_AWAY)
@@ -189,8 +200,6 @@ pub struct Reading {
     pub readers: Option<usize>,
     /// Ranges of the file that are closer than this many bytes are read as one.
     pub gap: Option<u64>,
-    /// Whether the caller makes sure before each request that the file has not changed.
-    pub is_checked: bool,
 }
 
 /// Which copy of the compressed image stays, once that has paid off.
@@ -209,7 +218,8 @@ pub enum Keep {
 pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 enum Origin {
-    File(Arc<File>),
+    /// With the version that was opened.
+    File(Arc<File>, Version),
     Memory(Shared),
 }
 
@@ -228,6 +238,8 @@ pub struct Disk {
     far: AtomicU32,
     /// Reads of the image that go past the page cache.
     direct: Direct,
+    /// See [`Disk::has_changed`].
+    has_changed: AtomicBool,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -281,17 +293,14 @@ impl Disk {
         if !about.is_file() {
             return Err(file_error!("not a file"));
         }
-        Ok(Disk::new(
-            Origin::File(file),
-            about.len(),
-            file::is_far(&about),
-            reading,
-        ))
+        let origin = Origin::File(file, Version::of(&about));
+        Ok(Disk::new(origin, about.len(), file::is_far(&about), reading))
     }
 
     /// The same for a file about which somebody knows more.
     pub fn of(file: &file::File, reading: Reading) -> Disk {
-        Disk::new(Origin::File(file.file().clone()), file.size(), file.is_far(), reading)
+        let origin = Origin::File(file.file().clone(), file.opened());
+        Disk::new(origin, file.size(), file.is_far(), reading)
     }
 
     /// Use the bytes of a file that is in memory.
@@ -301,7 +310,7 @@ impl Disk {
     }
 
     fn new(origin: Origin, size: u64, is_remote: bool, reading: Reading) -> Disk {
-        let (window, source, far, direct) = Default::default();
+        let (window, source, far, direct, has_changed) = Default::default();
         Disk {
             origin,
             size,
@@ -311,15 +320,34 @@ impl Disk {
             source,
             far,
             direct,
+            has_changed,
         }
     }
 
     /// The file, unless its bytes are in the memory of the caller.
     pub fn file(&self) -> Option<&File> {
         match &self.origin {
-            Origin::File(file) => Some(file),
+            Origin::File(file, _) => Some(file),
             Origin::Memory(_) => None,
         }
+    }
+
+    /// Ask the system about the file, which other programs can write to at any time. The result is false if a part of it is
+    /// gone since it was opened, and every other change is only remembered.
+    fn look_at_file(&self) -> bool {
+        let Origin::File(file, opened) = &self.origin else {
+            return true;
+        };
+        let now = file.metadata().map(|about| Version::of(&about));
+        if now.as_ref().ok() != Some(opened) {
+            self.has_changed.store(true, Relaxed);
+        }
+        now.is_ok_and(|now| now.size >= opened.size)
+    }
+
+    /// Whether somebody has written to the file since it was opened, as far as the last request has found out.
+    pub fn has_changed(&self) -> bool {
+        self.has_changed.load(Relaxed)
     }
 
     /// Ranges should be read as one when they are closer than this, because one more read costs as much as so many
@@ -369,7 +397,7 @@ impl Disk {
             );
             return Ok(is_near);
         }
-        self.is_near_in(&span, |at| self.read_one(at, &mut [0]))
+        self.is_near_in(&span, middle_of(&span), |at| self.read_one(at, &mut [0]))
     }
 
     /// The way past the page cache for these ranges, which are in the order of the file, if it is the best one.
@@ -380,14 +408,18 @@ impl Disk {
         self.direct.way(file, ranges)
     }
 
-    /// The same, when `look` takes a byte of the file from somewhere and remembers how long that took.
-    fn is_near_in(&self, range: &Range<u64>, look: impl Fn(u64) -> Result<()>) -> Result<bool> {
-        let length = range.end - range.start;
-        let samples = length.div_ceil(SAMPLED).min(MOST_SAMPLES);
+    /// The same, when `place` says where to look for one of so many samples, and `look` takes that byte of the file from
+    /// somewhere and remembers how long it took.
+    fn is_near_in(
+        &self,
+        range: &Range<u64>,
+        place: impl Fn(u64, u64) -> u64,
+        look: impl Fn(u64) -> Result<()>,
+    ) -> Result<bool> {
+        let samples = (range.end - range.start).div_ceil(SAMPLED).min(MOST_SAMPLES);
         for i in 0..samples {
             if self.seems_near() {
-                // The system has often read the beginning already, because it follows what was read last.
-                look(range.start + (2 * i + 1) * length / (2 * samples))?;
+                look(place(i, samples))?;
             }
         }
         Ok(self.seems_near())
@@ -610,7 +642,7 @@ impl Disk {
     fn can_map(&self, range: &Range<u64>) -> bool {
         let end = match self.origin {
             // The last page of a file is filled up with zeros.
-            Origin::File(_) => self.size.next_multiple_of(PAGE),
+            Origin::File(..) => self.size.next_multiple_of(PAGE),
             Origin::Memory(_) => self.size,
         };
         range.end + PADDING as u64 <= end && self.far.load(Relaxed) <= FAR
@@ -619,7 +651,7 @@ impl Disk {
     #[allow(unsafe_code)]
     fn map(&self, range: &Range<u64>) -> std::io::Result<Bytes> {
         let (memory, at) = match &self.origin {
-            Origin::File(file) => {
+            Origin::File(file, _) => {
                 let size = (range.end - range.start) as usize + PADDING;
                 // SAFETY: the numbers of an image become other numbers, and decoders check every place that they find in
                 // their streams.
@@ -649,7 +681,7 @@ impl Disk {
 
     /// Tell the system that these ranges are needed soon.
     fn hint<'r>(&self, ranges: impl IntoIterator<Item = &'r Range<u64>>) {
-        let Origin::File(file) = &self.origin else {
+        let Origin::File(file, _) = &self.origin else {
             return;
         };
         let (gap, mut whole) = (SOURCES[self.source.load(Relaxed)].gap_on_disk, 0..0_u64);
@@ -676,7 +708,7 @@ impl Disk {
         let (done, this) = Effort::of(reads.len(), size, || {
             reads.iter_mut().try_for_each(|(at, bytes)| {
                 let done = match &self.origin {
-                    Origin::File(file) => file.read_exact_at(bytes, *at),
+                    Origin::File(file, _) => file.read_exact_at(bytes, *at),
                     Origin::Memory(all) => {
                         bytes.copy_from_slice(&(**all).as_ref()[*at as usize..][..bytes.len()]);
                         Ok(())
@@ -843,12 +875,17 @@ impl Bytes {
         (part.range.clone(), &data[..size])
     }
 
-    /// An error if somebody saw zeros instead of bytes that the file does not have any more, or that nobody could read.
+    /// An error if somebody saw empty pages instead of those that the file does not have any more, or that nobody could
+    /// read. [`Store::check`] finds the rest.
     pub fn check(&self) -> Result<()> {
         match &self.memory {
-            Memory::Map(map) if !map.is_whole() => Err(file_error!("a part of the file is gone since it was opened")),
+            Memory::Map(map) if map.is_lost() => Err(is_gone()),
             _ => Ok(()),
         }
+    }
+
+    fn is_mapped(&self) -> bool {
+        matches!(self.memory, Memory::Map(_))
     }
 
     /// So many bytes are in memory of their own.
@@ -910,18 +947,15 @@ impl Store {
         }
     }
 
-    /// All tiles, if they are in memory. `span` is about what the caller needs. When the tiles are mapped, and the page
-    /// cache does not have it any more, reading it is faster than waiting for one page after the other.
-    pub fn all(&self, span: &Range<u64>) -> Result<Option<&Bytes>> {
+    /// All tiles, if they are in memory. `span` is about what the caller needs, and `place` says where to look for one of
+    /// so many samples. When the tiles are mapped, and the page cache does not have it any more, reading it is faster than
+    /// waiting for one page after the other. After the work, [`Store::check`] tells whether the bytes were right.
+    pub fn all(&self, span: &Range<u64>, place: impl Fn(u64, u64) -> u64) -> Result<Option<&Bytes>> {
         let all = self.all.get();
-        let (Origin::File(file), Some(Memory::Map(map))) = (&self.disk.origin, all.map(|all| &all.memory)) else {
+        let (Origin::File(..), Some(Memory::Map(map))) = (&self.disk.origin, all.map(|all| &all.memory)) else {
             return Ok(all);
         };
         map.prepare();
-        let has_changed = || file.metadata().map(|now| now.len()).ok() != Some(self.disk.size);
-        if !self.disk.reading.is_checked && has_changed() {
-            return Err(file_error!("its size has changed since it was opened"));
-        }
         let look = |at: u64| {
             // A small cutout takes about as long as a question to the system whether this had to wait.
             let start = Instant::now();
@@ -934,13 +968,30 @@ impl Store {
             });
             Ok(())
         };
-        Ok(if self.disk.is_near_in(span, look)? { all } else { None })
+        let is_near = self.disk.is_near_in(span, place, look)?;
+        Ok(all.filter(|_| is_near))
+    }
+
+    /// All tiles, if they are in memory, whether or not it takes long to get there.
+    pub fn in_memory(&self) -> Option<&Bytes> {
+        self.all.get()
+    }
+
+    /// Do this at the end of each request, because other programs can write to the file while it is at work. Only then it is
+    /// clear whether bytes that came `from_file` were right. The file can also end within a page now, and that gives zeros.
+    pub fn check(&self, from_file: bool) -> Result<()> {
+        let is_whole = self.disk.look_at_file();
+        match self.all.get().filter(|all| from_file && all.is_mapped()) {
+            Some(all) if is_whole => all.check(),
+            Some(_) => Err(is_gone()),
+            None => Ok(()),
+        }
     }
 
     /// Pay for reading these ranges, which are merged already. When it is time to buy, this returns all tiles instead.
     pub fn pay(&self, span: &Range<u64>, ranges: &[Range<u64>], first: First) -> Result<Option<&Bytes>> {
         if self.all.get().is_some() || self.keep == Keep::Nothing {
-            return self.all(span);
+            return self.all(span, middle_of(span));
         }
         let length = |range: &Range<u64>| range.end - range.start;
         let bytes = ranges.iter().map(length).fold(0, u64::saturating_add);
@@ -1084,12 +1135,48 @@ mod tests {
                     .is_none()
             })
             .count();
-        let all = store.all(&range).unwrap();
+        let all = store.all(&range, middle_of(&range)).unwrap();
         assert_eq!(all.is_some(), count < 5000);
         if let Some(all) = all {
             assert_eq!(all.get(100..900), [7; 800]);
         }
         count
+    }
+
+    #[test]
+    fn the_end_of_a_request_shows_what_other_programs_have_done() {
+        let path = std::env::temp_dir().join(format!("bolide-changes-{}", std::process::id()));
+        std::fs::write(&path, [7; 10_000]).unwrap();
+        let open = || {
+            let store = Store::new(
+                Disk::open(&path, Reading::default()).unwrap(),
+                0..10_000,
+                Keep::Mapped,
+                false,
+            );
+            let tiles = 0..10_000;
+            store.all.set(store.disk.map(&tiles).unwrap()).ok().unwrap();
+            store
+        };
+        let end = |store: &Store, from_file| (store.check(from_file).is_ok(), store.disk.has_changed());
+        let store = open();
+        assert_eq!([end(&store, true), end(&store, false)], [(true, false); 2]);
+        let file = File::options().append(true).open(&path).unwrap();
+        file.write_all_at(&[8; 100], 10_000).unwrap();
+        assert_eq!(end(&store, true), (true, true));
+        // Its last page is still there, and has zeros where the bytes were.
+        let store = open();
+        file.set_len(9_990).unwrap();
+        assert!(
+            store
+                .in_memory()
+                .unwrap()
+                .get(9_990..10_000)
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert_eq!([end(&store, true), end(&store, false)], [(false, true), (true, true)]);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

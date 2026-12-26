@@ -38,8 +38,6 @@ const char *bl_error(void);
  *           cache has the file, up to 8 on a disk, and 64 on shared storage (0)
  * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 2 KB, and for 256 KB from
  *           shared storage (-1)
- * checked   1 if the caller asks the system before each request whether the file has changed. Otherwise bl_read asks for
- *           the size of a mapped file itself (0)
  */
 typedef struct {
     int64_t hdu;
@@ -49,7 +47,6 @@ typedef struct {
     int32_t keep;
     int32_t readers;
     int64_t gap;
-    int32_t checked;
 } bl_options;
 
 /* Open an image. This reads the header and the table, and everything else is read when it is first needed. The files

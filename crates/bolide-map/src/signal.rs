@@ -4,7 +4,8 @@
 
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 
 /// The most maps at the same time.
 const MOST: usize = 1024;
@@ -78,6 +79,40 @@ static SEEN: [AtomicPtr<Action>; 16] = [const { AtomicPtr::new(ptr::null_mut()) 
 
 fn address(handler: Handler) -> libc::sighandler_t {
     handler as *const () as libc::sighandler_t
+}
+
+/// See that our handler is still the first one, but not more than once in each tick of the clock of the system, which is a
+/// few milliseconds. It takes longer to ask for the handler than to copy a small part of a file. A handler would have to
+/// come and a page to go within the same tick to get by.
+pub fn stay_first() {
+    /// The tick in which somebody has looked. A child process has not, because it often begins with a handler.
+    static SEEN: AtomicI64 = AtomicI64::new(-1);
+    static FORKS: Once = Once::new();
+    extern "C" fn forget() {
+        SEEN.store(-1, Relaxed);
+    }
+    let now = tick();
+    if SEEN.load(Relaxed) != now {
+        FORKS.call_once(|| {
+            // SAFETY: `forget` only sets a number, which a child may do.
+            unsafe { libc::pthread_atfork(None, None, Some(forget)) };
+        });
+        be_first();
+        SEEN.store(now, Relaxed);
+    }
+}
+
+/// A clock that takes some nanoseconds to read and moves on with each tick, in ns.
+fn tick() -> i64 {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_COARSE;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    const TICK: i64 = 1_000_000;
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the struct is there to be filled.
+    unsafe { libc::clock_gettime(CLOCK, &mut time) };
+    (time.tv_sec * 1_000_000_000 + time.tv_nsec) / TICK
 }
 
 /// See that our handler is the first one.

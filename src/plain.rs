@@ -123,19 +123,40 @@ impl<'a> Boxes<'a> {
         pieces
     }
 
-    /// Copy pieces from these bytes of the file.
+    /// Where to look for one of so many samples: at the first byte of a box in the middle of its part of them, which is
+    /// needed first and may be on its way since [`Boxes::fetch`].
+    pub fn place(&self, sample: u64, samples: u64) -> u64 {
+        let axes = self.shape.len();
+        let boxes = (self.starts.len() / axes) as u64;
+        let i = ((2 * sample + 1) * boxes / (2 * samples)) as usize * axes;
+        self.range(self.corner(&self.starts[i..i + axes]), 1).start
+    }
+
+    /// Get the first rows on their way to the cache. It takes about as long to get one of them from the memory as to do
+    /// everything else for a small box.
+    pub fn fetch(&self, bytes: &Bytes) {
+        let start = self.corner(&self.starts[..self.shape.len()]);
+        let rows = self.shape.iter().product::<usize>() / self.row;
+        self.fetch_rows(bytes, self.range(start, self.row * rows.min(ROWS_AHEAD).min(self.rows)));
+    }
+
+    fn fetch_rows(&self, bytes: &Bytes, range: Range<u64>) {
+        let kind = self.layout.kind;
+        let (row, pitch) = (self.row * kind.size(), self.pitch * kind.size());
+        if row <= LONG_ROW {
+            let rows = bytes.get(range).chunks(pitch).take(ROWS_AHEAD);
+            rows.for_each(|stored| prefetch(&stored[..row.min(ROW_START)]));
+        }
+    }
+
+    /// Copy pieces from these bytes of the file. The first rows are on their way to the cache.
     pub fn copy(&self, writer: &Writer, bytes: &Bytes, pieces: &mut [Piece]) {
         let kind = self.layout.kind;
         let (row, pitch) = (self.row * kind.size(), self.pitch * kind.size());
-        let first_rows = |piece: Option<&Piece>| {
-            if let Some((range, _)) = piece.filter(|_| row <= LONG_ROW) {
-                let rows = bytes.get(range.clone()).chunks(pitch).take(ROWS_AHEAD);
-                rows.for_each(|stored| prefetch(&stored[..row.min(ROW_START)]));
-            }
-        };
-        first_rows(pieces.first());
         for i in 0..pieces.len() {
-            first_rows(pieces.get(i + 1));
+            if let Some((range, _)) = pieces.get(i + 1) {
+                self.fetch_rows(bytes, range.clone());
+            }
             let (range, out) = &mut pieces[i];
             let stored = bytes.get(range.clone());
             // Rows that follow each other are one row.

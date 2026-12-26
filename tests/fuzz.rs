@@ -60,7 +60,6 @@ fn read(random: &mut Random, path: &Path) -> Result<Image> {
         reading: Reading {
             readers: random.pick(&[None, None, Some(1), Some(3)]),
             gap: random.pick(&[None, Some(0), Some(100), Some(u64::MAX)]),
-            is_checked: random.pick(&[false, true]),
         },
     };
     let image = if random.below(4) > 0 {

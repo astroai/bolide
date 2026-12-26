@@ -428,7 +428,7 @@ def test_an_image_in_the_page_cache_is_mapped(compress, tmp_path):
         pytest.fail("it is never mapped")
     check_cutouts(rng, image, expected, n=3)
     os.truncate(path, os.path.getsize(path) - 2880)
-    with pytest.raises(OSError, match="its size has changed"):
+    with pytest.raises(OSError, match="is gone since it was opened"):
         image.cutouts([[0, 0]], 64, 64)
 
 

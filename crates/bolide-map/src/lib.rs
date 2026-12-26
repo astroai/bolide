@@ -13,7 +13,7 @@
 //!
 //! All other errors on the bus go to the handler that was there before, and else end the process as they always did.
 //! Others can put their handler in front of this one. PyTorch does so in the workers of its `DataLoader`. So
-//! [`Map::prepare`] looks whether ours is still the first one, which takes a tenth of a microsecond.
+//! [`Map::prepare`] looks whether ours is still the first one, once in some milliseconds.
 
 mod signal;
 
@@ -97,7 +97,7 @@ impl Map {
 
     /// Do this before each request but the first one, because others can have put their handler in front of ours.
     pub fn prepare(&self) {
-        signal::be_first();
+        signal::stay_first();
     }
 
     /// The bytes of the range. After each request, ask [`Map::is_whole`] whether they were right.
@@ -110,7 +110,13 @@ impl Map {
     /// Whether everything that anybody saw was in the file. If not, some of it was 0 instead, and the map is of no use any
     /// more. This takes less than a microsecond.
     pub fn is_whole(&self) -> bool {
-        !self.watch.is_lost() && self.file.metadata().is_ok_and(|about| about.len() >= self.least)
+        !self.is_lost() && self.file.metadata().is_ok_and(|about| about.len() >= self.least)
+    }
+
+    /// Whether a page was gone when somebody looked at it. This takes no time, but nothing tells here that a file ends
+    /// within a page now. So this is for somebody who asks for the size of the file as well.
+    pub fn is_lost(&self) -> bool {
+        self.watch.is_lost()
     }
 }
 

@@ -36,13 +36,6 @@ const MOST_BLOCKS: u64 = 64;
 const MOST_HEADERS: u64 = 1 << 14;
 /// What a name can lack, in the order in which CFITSIO tries it.
 const ENDINGS: [&str; 7] = [".gz", ".bz2", ".Z", ".z", ".zip", "-z", "-gz"];
-/// A file that others can change is looked at before each use, in `files::open` and in [`Held`](crate::Held).
-const READING: Reading = Reading {
-    readers: None,
-    gap: None,
-    is_checked: true,
-};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Image,
@@ -534,7 +527,7 @@ impl Fits {
     fn disk(&self) -> bolide::Result<Disk> {
         match (self.source.whole(), &self.file) {
             (Some(bytes), _) => Ok(Disk::from_memory(bytes)),
-            (None, Some(file)) => Ok(Disk::of(file, READING)),
+            (None, Some(file)) => Ok(Disk::of(file, Reading::default())),
             (None, None) => Err(bolide::Error::File("its bytes are not here".into())),
         }
     }
@@ -546,7 +539,7 @@ impl Fits {
             index: None,
             cell_px: None,
             keep: self.keep,
-            reading: READING,
+            reading: Reading::default(),
         };
         Image::from(disk, &options)
     }
@@ -836,6 +829,15 @@ impl Held {
             std::mem::forget(old);
         }
         Ok(Some(now))
+    }
+
+    /// The file as the last call found it. Nobody asks the system here whether it is still the same, so this is only for
+    /// work that finds out afterwards. The result is None if it is not known, and then [`Held::now`] tells more.
+    pub fn last(&self) -> Option<Fits> {
+        match &*self.state.lock() {
+            State::Open(fits, owner) if *owner == process() => Some(fits.clone()),
+            _ => None,
+        }
     }
 
     pub fn close(&self) {

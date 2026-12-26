@@ -9,7 +9,7 @@ use bolide_base::lock::Lock;
 use bolide_base::memory::populate;
 use bolide_base::stores;
 
-use crate::disk::{Bytes, Disk, First, Keep, Reading, Store, in_parallel, merge};
+use crate::disk::{Bytes, Disk, First, Keep, Reading, Store, in_parallel, merge, middle_of};
 use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout, Tile};
@@ -294,6 +294,8 @@ impl Image {
     /// Fill `out` with boxes of pixels, as numbers of the type `to`. `starts` holds the lowest pixel of every box, with
     /// a number for each axis, and `shape` is the size of all boxes. The type is a float, or the one that can hold all
     /// values of this image. When BSCALE and BZERO are left out (`is_raw`), it is the type of the stored numbers.
+    ///
+    /// Afterwards, [`Image::has_changed`] says whether the file was still the one that was opened.
     pub fn read(
         &self,
         to: Type,
@@ -322,7 +324,7 @@ impl Image {
             return Err(Error::Argument(text.to_string()));
         }
         if out.is_empty() {
-            return Ok(());
+            return self.look_at_file();
         }
         if out.as_ptr().align_offset(size) != 0 {
             return Err(Error::Argument("the output is not aligned".to_string()));
@@ -335,10 +337,36 @@ impl Image {
             is_long: out.len() >= stores::LONG,
             kept: self.kept.as_ref(),
         };
-        if !layout.is_compressed {
-            return self.read_plain(&request, starts, shape, threads, out);
+        if layout.is_compressed {
+            self.read_tiles(request, starts, shape, threads, out)
+        } else {
+            let done = self.read_plain(&request, starts, shape, threads, out);
+            self.store.check(true).and(done)
         }
-        let (places, width) = (places(&self.layout.grid, starts, shape), shape[shape.len() - 1]);
+    }
+
+    /// Ask the system about the file, as every request does when it is done.
+    pub fn look_at_file(&self) -> Result<()> {
+        self.store.check(false)
+    }
+
+    /// Whether somebody has written to the file since the image was opened, as far as the last request has found out. What
+    /// it has read can be from before that or from later. For a file that somebody has in memory, it is always false.
+    pub fn has_changed(&self) -> bool {
+        self.store.disk().has_changed()
+    }
+
+    /// The same as [`Image::read`] for the tiles of a compressed image. The output is not empty.
+    fn read_tiles(
+        &self,
+        request: Request,
+        starts: &[i64],
+        shape: &[usize],
+        threads: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let (layout, size) = (&self.layout, request.to.size());
+        let (places, width) = (places(&layout.grid, starts, shape), shape[shape.len() - 1]);
         let (bytes, row_size) = (out.len(), width * size);
         let of_place = places[0].rows * row_size;
         let mut jobs: Vec<Job> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
@@ -359,7 +387,7 @@ impl Image {
         let mut held = if are_all_ready {
             Some(&nothing)
         } else {
-            self.store.all(&span)?
+            self.store.all(&span, middle_of(&span))?
         };
         let pixels = match first.coding {
             _ if are_all_ready => bytes / size,
@@ -401,7 +429,7 @@ impl Image {
         }
         let parts = parts.into_iter().zip(ranges).collect();
         let prepare = |(_, outputs): &mut (_, Vec<&mut [u8]>)| populate(outputs.iter_mut().map(|out| &mut **out));
-        self.in_parts(
+        let done = self.in_parts(
             threads,
             held,
             parts,
@@ -426,7 +454,8 @@ impl Image {
                 worker.decode()?;
                 tiles::finish(&worker.request, bytes, &mut worker.outputs, worker.room)
             },
-        )
+        );
+        self.store.check(!are_all_ready).and(done)
     }
 
     /// The size of the parts of a request for `bytes` bytes, which come from this range of the file.
@@ -451,14 +480,17 @@ impl Image {
         let threads = threads.min(bytes / size / COPIED_PER_THREAD + 1);
         let boxes = Boxes::new(layout, starts, shape);
         let span = boxes.span();
-        if let Some(held) = store.all(&span)? {
+        if let Some(bytes) = store.in_memory() {
+            boxes.fetch(bytes);
+        }
+        if let Some(held) = store.all(&span, |sample, samples| boxes.place(sample, samples))? {
             let parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
             let rows = (bytes / size / boxes.row).div_ceil(parts);
             let mut pieces = boxes.pieces(rows, size, out);
             let each = pieces.len().div_ceil(parts);
             return in_parallel(threads, pieces.chunks_mut(each).collect(), |pieces| {
                 boxes.copy(&writer, held, pieces);
-                held.check()
+                Ok(())
             });
         }
         let mut rows = boxes.pieces(1, size, out);

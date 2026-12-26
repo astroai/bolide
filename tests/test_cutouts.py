@@ -1,5 +1,7 @@
 """Cutouts through `bolide._native`, which looks at the objects of Python itself."""
 
+import gzip
+import time
 from pathlib import Path
 
 import pytest
@@ -15,13 +17,19 @@ def pixels():
     return torch.arange(30 * 40, dtype=torch.int16).reshape(30, 40)
 
 
+def file_of(pixels):
+    """The bytes of a FITS file with an image of 16-bit integers."""
+    height, width = pixels.shape
+    texts = ["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", f"NAXIS1  = {width}", f"NAXIS2  = {height}", "END"]
+    header = "".join(f"{text:80}" for text in texts).ljust(2880).encode()
+    big = pixels.reshape(-1, 1).view(torch.uint8).flip(1).flatten()
+    return (header + bytes(big.tolist())).ljust(3 * 2880, b"\0")
+
+
 @pytest.fixture(scope="module")
 def path(tmp_path_factory, pixels):
-    texts = ["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 40", "NAXIS2  = 30", "END"]
-    header = "".join(f"{text:80}" for text in texts).ljust(2880).encode()
     path = tmp_path_factory.mktemp("cutouts") / "image.fits"
-    big = pixels.reshape(-1, 1).view(torch.uint8).flip(1).flatten()
-    path.write_bytes((header + bytes(big.tolist())).ljust(3 * 2880, b"\0"))
+    path.write_bytes(file_of(pixels))
     return str(path)
 
 
@@ -93,3 +101,35 @@ def test_the_quick_way_leaves_what_is_unusual_to_others(path, change):
     asked = {"filename": path, "hdu": 0, "corners": CORNERS, "size": 10, "threads": 1}
     assert native.cut_if_there(**asked) is not None
     assert native.cut_if_there(**{**asked, **change}) is None
+
+
+@pytest.mark.parametrize("pack", [bytes, gzip.compress], ids=["plain", "gzip"])
+def test_an_open_image_sees_every_change(tmp_path, pixels, pack):
+    """Nobody asks the system before a cutout whether the file has changed, but only once, when it is done."""
+    path = tmp_path / "image.fits"
+
+    def write(pixels):
+        time.sleep(0.02)  # the clock of a file system moves on in steps
+        path.write_bytes(pack(file_of(pixels)))
+
+    write(pixels)
+    reader = native.ImageReader(str(path), 0)
+    for now in pixels, pixels + 1, torch.cat([pixels, pixels[:5]]), pixels[:20]:
+        write(now)
+        for _ in range(3):  # at first from the file, and then from the page cache
+            assert torch.equal(reader.read(3, 5, 13, 14), now[5:14, 3:13])
+            assert torch.equal(reader.read(3, 28, 13, 50), now[28:, 3:13])
+            assert torch.equal(
+                reader.read_cutouts([(3, 5), (0, 0)], 10, 9), torch.stack([now[5:14, 3:13], now[:9, :10]])
+            )
+    # An image can have more rows than before, where there were none.
+    assert reader.read(0, 25, 40, 30).shape == (0, 40)
+    write(pixels)
+    assert torch.equal(reader.read(0, 25, 40, 30), pixels[25:])
+    time.sleep(0.02)
+    path.write_bytes(path.read_bytes()[: path.stat().st_size // 4])
+    for _ in range(2):
+        with pytest.raises((OSError, RuntimeError), match="truncated or changed"):
+            reader.read(3, 5, 13, 14)
+    write(pixels)
+    assert torch.equal(reader.read(3, 5, 13, 14), pixels[5:14, 3:13])

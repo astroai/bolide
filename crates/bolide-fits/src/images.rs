@@ -70,11 +70,12 @@ pub fn read_window(image: &Image, [x, y, right, bottom]: [i64; 4]) -> Result<Arr
     }
     let to = type_of(image, false);
     let mut array = Array::new(dtype(to), &shape)?;
-    if !array.bytes().is_empty() {
-        image
-            .read(to, false, &start, &shape, pool::available(), array.bytes_mut())
-            .map_err(|error| failed(image, &error))?;
-    }
+    let done = if array.bytes().is_empty() {
+        image.look_at_file()
+    } else {
+        image.read(to, false, &start, &shape, pool::available(), array.bytes_mut())
+    };
+    done.map_err(|error| failed(image, &error))?;
     Ok(array)
 }
 
@@ -127,12 +128,12 @@ impl Cutouts {
     }
 
     pub fn read_into(&self, to: Type, out: &mut [u8], threads: usize) -> Result<()> {
-        if out.is_empty() {
-            return Ok(());
-        }
-        self.image
-            .read(to, false, &self.starts, &self.shape[1..], threads, out)
-            .map_err(|error| failed(&self.image, &error))
+        let done = if out.is_empty() {
+            self.image.look_at_file()
+        } else {
+            self.image.read(to, false, &self.starts, &self.shape[1..], threads, out)
+        };
+        done.map_err(|error| failed(&self.image, &error))
     }
 }
 

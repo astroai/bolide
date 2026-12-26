@@ -209,6 +209,11 @@ impl File {
         &self.file
     }
 
+    /// The version that was opened.
+    pub fn opened(&self) -> Version {
+        self.version
+    }
+
     /// Whether each read is a round trip through a network.
     pub fn is_far(&self) -> bool {
         self.ahead.is_some()

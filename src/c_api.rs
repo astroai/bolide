@@ -45,7 +45,6 @@ pub struct RawOptions {
     keep: i32,
     readers: i32,
     gap: i64,
-    checked: i32,
 }
 
 /// `bl_about`
@@ -152,7 +151,6 @@ unsafe fn open(
             keep: 1,
             readers: 0,
             gap: -1,
-            checked: 0,
         };
         let options = options.unwrap_or(&default);
         // -1 stands for nothing, and so does 0 where a number has to be positive.
@@ -177,7 +175,6 @@ unsafe fn open(
             reading: Reading {
                 readers: or_none("readers", options.readers.into(), 0)?,
                 gap: or_none("gap", options.gap, -1)?.map(|gap| gap as u64),
-                is_checked: options.checked != 0,
             },
         };
         image.write(Box::into_raw(Box::new(open(&options)?)));
