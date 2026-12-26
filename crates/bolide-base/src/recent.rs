@@ -163,6 +163,8 @@ pub fn clear() {
     make_room(0);
 }
 
+// The newest Rust calls it `try_update`, which older ones do not know.
+#[allow(deprecated)]
 fn give_back(bytes: usize) {
     let less = |taken: usize| Some(taken.saturating_sub(bytes));
     TAKEN.fetch_update(Relaxed, Relaxed, less).ok();
