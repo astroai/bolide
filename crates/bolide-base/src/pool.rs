@@ -90,6 +90,16 @@ pub fn run_each<T: Send, E: Send>(
     })
 }
 
+/// The same parts in another order for [`run_each`], so that those which threads work on at the same time are far away from
+/// each other. Threads that need new pages close to each other, in a mapped file or in new memory, wait for the same lock
+/// of the system.
+pub fn far_apart<T>(parts: Vec<T>, threads: usize) -> Vec<T> {
+    let each = parts.len().div_ceil(threads.max(1)).max(1);
+    let mut parts: Vec<_> = parts.into_iter().enumerate().collect();
+    parts.sort_unstable_by_key(|&(i, _)| (i % each, i));
+    parts.into_iter().map(|(_, part)| part).collect()
+}
+
 /// The processors that this process may use. A container or a job often gets fewer than the machine has.
 pub fn processors() -> usize {
     thread::available_parallelism().map_or(1, |n| n.get())
@@ -432,6 +442,14 @@ mod tests {
         })
         .unwrap();
         assert!(numbers.iter().enumerate().all(|(i, &number)| number == i / 9));
+    }
+
+    #[test]
+    fn neighbours_come_late() {
+        assert_eq!(far_apart((0..10).collect(), 3), [0, 4, 8, 1, 5, 9, 2, 6, 3, 7]);
+        for (n, threads) in [(5, 1), (3, 8), (4, 0)] {
+            assert!(far_apart((0..n).collect(), threads).into_iter().eq(0..n));
+        }
     }
 
     #[test]

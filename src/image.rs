@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use bolide_base::lock::Lock;
 use bolide_base::memory::populate;
-use bolide_base::stores;
+use bolide_base::{pool, stores};
 
 use crate::disk::{Bytes, Disk, First, Keep, Numbers, Reading, Store, in_parallel, merge, middle_of};
 use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
@@ -530,7 +530,8 @@ impl Image {
             let rows = (bytes / size / boxes.row).div_ceil(parts);
             let mut pieces = boxes.pieces(rows, size, out);
             let each = pieces.len().div_ceil(parts);
-            in_parallel(threads, pieces.chunks_mut(each).collect(), |pieces| {
+            let pieces = pool::far_apart(pieces.chunks_mut(each).collect(), threads);
+            in_parallel(threads, pieces, |pieces| {
                 if let (true, [(first, _), ..], [.., (last, _)]) = (shows_all, &*pieces, &*pieces) {
                     held.show(&(first.start..last.end));
                 }
