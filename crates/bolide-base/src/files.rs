@@ -107,6 +107,16 @@ pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
 /// The same for somebody who needs these ranges next. If the file was not open yet, a disk [begins](file::begin) with them
 /// at once.
 pub fn open_for(path: impl AsRef<Path>, first: &[Range<u64>]) -> Result<Arc<File>> {
+    open_with(path, first, |_| Vec::new())
+}
+
+/// The same for somebody who can guess what they need after that. If the first range has to come from a disk or through a
+/// network, `more` is asked for the others, and all of them come at the same time.
+pub fn open_with(
+    path: impl AsRef<Path>,
+    first: &[Range<u64>],
+    more: impl FnOnce(&File) -> Vec<Range<u64>>,
+) -> Result<Arc<File>> {
     let path = path.as_ref();
     let now = clock::now();
     let about = find(path)?;
@@ -132,7 +142,7 @@ pub fn open_for(path: impl AsRef<Path>, first: &[Range<u64>]) -> Result<Arc<File
             return Ok(file);
         }
     }
-    let file = Arc::new(File::open_found(path.into(), &about, first)?);
+    let file = Arc::new(File::open_found(path.into(), &about, first, more)?);
     if clock::is_settled(&file.version, now, &file.file) {
         let mut open = list();
         let used = open.uses;

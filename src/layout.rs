@@ -5,13 +5,14 @@
 
 use std::ops::Range;
 
-use crate::disk::{Disk, Piece};
+use crate::disk::{Disk, Piece, merge};
 use crate::fits::{Column, Header};
 use crate::hcompress;
 use crate::kernels::Scaling;
 use crate::numbers::{Kind, Type, UNSIGNED};
-use crate::plan::Place;
+use crate::plan::{Place, places, walk};
 use crate::rice::{Rice, wrap};
+use crate::tiles;
 use crate::{Error, Result, file_error};
 
 /// DEFLATE cannot pack anything more tightly than this.
@@ -484,6 +485,48 @@ impl Layout {
         }
     }
 
+    /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.
+    pub fn check_boxes(&self, starts: &[i64], shape: &[usize]) -> Result<()> {
+        let image = &self.grid.shape;
+        let fits = |(&side, &most): (&usize, &usize)| side <= most && (side > 0 || most == 0);
+        if shape.len() != image.len() || !shape.iter().zip(image).all(fits) {
+            let text = format!(
+                "boxes of {} pixels do not fit into an image of {}",
+                by(shape),
+                by(image)
+            );
+            return Err(Error::Argument(text));
+        }
+        for start in starts.chunks(shape.len()) {
+            let mut sides = start.iter().zip(image.iter().zip(shape));
+            if start.len() < shape.len() || !sides.all(|(&at, (&most, &side))| (0..=(most - side) as i64).contains(&at))
+            {
+                return Err(Error::Argument(format!(
+                    "the box at {start:?} reaches out of the image"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the file has what these boxes need, in its order. Compressed tiles count as a whole. Ranges that are closer than
+    /// `gap` become one.
+    pub fn ranges_of(&self, starts: &[i64], shape: &[usize], gap: u64) -> Result<Vec<Range<u64>>> {
+        self.check_boxes(starts, shape)?;
+        let (mut places, mut ranges) = (places(&self.grid, starts, shape), Vec::new());
+        places.sort_unstable_by_key(|place| place.y);
+        walk(
+            &self.grid,
+            &places,
+            shape.last().copied().unwrap_or(0),
+            |tile, _, segments| {
+                tiles::locate(self, tile, segments, &mut ranges);
+                Ok(())
+            },
+        )?;
+        Ok(merge(ranges, gap))
+    }
+
     /// Bytes of memory that all of this takes.
     pub fn memory(&self) -> usize {
         let table = match &self.scalings {
@@ -885,4 +928,10 @@ impl Columns {
         };
         Some(Scaling { scale, zero, blank })
     }
+}
+
+/// The sides of a box or an image, for people.
+fn by(shape: &[usize]) -> String {
+    let sides: Vec<String> = shape.iter().map(usize::to_string).collect();
+    sides.join(" x ")
 }

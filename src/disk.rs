@@ -70,7 +70,7 @@ const FEW_WAIT: u32 = 8;
 const PIECES_BEFORE_MAPPING: u64 = 3;
 /// From the other end of a network, a whole file with so many bytes comes in one read, because it takes hardly longer than
 /// a part of it, and the next round trip twice as long.
-const WHOLE_FROM_AFAR: u64 = 2 << 20;
+pub const WHOLE_FROM_AFAR: u64 = 2 << 20;
 /// Between all ranges of a request, so many bytes may come that nobody needs, if there are fewer reads then.
 const BETWEEN_FROM_AFAR: u64 = 4 << 20;
 /// No system has smaller pages.
@@ -585,14 +585,13 @@ impl Disk {
         }
     }
 
-    /// The reads for these ranges. If each is a round trip, a few of them may be farther apart than many.
+    /// The reads for these ranges.
     fn together(&self, ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
-        let ranges = merge(ranges, self.gap());
-        if self.reading.gap.is_some() || !self.is_far() || ranges.len() < 2 {
-            return ranges;
+        if self.is_far() && self.reading.gap.is_none() {
+            reads_from_afar(ranges)
+        } else {
+            merge(ranges, self.gap())
         }
-        let gap = BETWEEN_FROM_AFAR / ranges.len() as u64;
-        merge(ranges, gap)
     }
 
     /// The same as long as the bytes come from the page cache. If they do not, the result can be None. Then the caller
@@ -1252,6 +1251,13 @@ impl Store {
     pub fn copied(&self) -> usize {
         self.all.get().map_or(0, Bytes::room)
     }
+}
+
+/// The reads for these ranges if each of them is a round trip through a network. A few may be farther apart than many.
+pub fn reads_from_afar(ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    let ranges = merge(ranges, SOURCES[FAR_AWAY].gap);
+    let gap = BETWEEN_FROM_AFAR / ranges.len().max(1) as u64;
+    merge(ranges, gap)
 }
 
 /// Put ranges into the order of the file, and make one of those that are closer than `gap` bytes.

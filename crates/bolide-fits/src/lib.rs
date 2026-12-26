@@ -1,7 +1,7 @@
 //! FITS files: headers, images and tables.
 //!
 //! [`names`] says which names of files are allowed and what they ask for. [`fits`] finds the HDUs of a file and
-//! remembers them for as long as the file does not change. [`cards`] turns a header into keywords, values and comments,
+//! remembers them for as long as the file does not change. [`guess`] asks a disk for what the next file will need. [`cards`] turns a header into keywords, values and comments,
 //! and [`about`] answers questions about an HDU. [`images`] reads pixels, which the crate `bolide` decodes, [`tables`]
 //! reads tables, [`writing`] makes files and changes them, and [`checksums`]
 //! tells whether they are as somebody wrote them.
@@ -14,6 +14,7 @@ pub mod about;
 pub mod cards;
 pub mod checksums;
 pub mod fits;
+pub mod guess;
 pub mod images;
 pub mod names;
 #[cfg(feature = "python")]

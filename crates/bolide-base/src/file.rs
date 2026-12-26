@@ -188,11 +188,17 @@ impl File {
     pub fn open(path: impl Into<PathBuf>) -> Result<File> {
         let path = path.into();
         let about = find(&path)?;
-        File::open_found(path, &about, &[])
+        File::open_found(path, &about, &[], |_| Vec::new())
     }
 
-    /// Open the file at a path where somebody has just found this, for somebody who needs some ranges of it next.
-    pub(crate) fn open_found(path: PathBuf, about: &Metadata, first: &[Range<u64>]) -> Result<File> {
+    /// Open the file at a path where somebody has just found this, for somebody who needs some ranges of it next. They can
+    /// come while that thread goes on, and so can `more`, which is only asked for if they are not in memory.
+    pub(crate) fn open_found(
+        path: PathBuf,
+        about: &Metadata,
+        first: &[Range<u64>],
+        more: impl FnOnce(&File) -> Vec<Range<u64>>,
+    ) -> Result<File> {
         let now = clock::now();
         let open = || {
             // Opening a pipe would wait for its other end.
@@ -217,10 +223,27 @@ impl File {
             unreachable!()
         };
         let (about, file) = open().map_err(|error| Error::io(&path, &error))?;
-        if !is_far(&about) {
-            begin(&file, about.len(), first);
+        let file = File::with(file, &about, path, now);
+        file.begin_with(first, more);
+        Ok(file)
+    }
+
+    fn begin_with(&self, first: &[Range<u64>], more: impl FnOnce(&File) -> Vec<Range<u64>>) {
+        let Some(start) = first.first().map(|range| range.start) else {
+            return;
+        };
+        // Some file systems do not tell what is in memory. A few questions too many are nothing for those far away.
+        if direct::is_cached(&self.file, start).unwrap_or(!self.is_far()) {
+            return;
         }
-        Ok(File::with(file, &about, path, now))
+        let more = more(self);
+        if !self.is_far() {
+            first.iter().for_each(|range| self.prepare(range.clone()));
+        } else if !more.is_empty() {
+            // This is what the first read will take. It should not wait for the rest.
+            self.prepare(start..start + AROUND);
+        }
+        more.into_iter().for_each(|range| self.prepare(range));
     }
 
     /// Read from a file that is open already.

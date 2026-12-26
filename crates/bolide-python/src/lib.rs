@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use bolide_base::python::os_error;
 use bolide_base::{files, memory, pool, publish, recent};
+use bolide_fits::guess;
 use pyo3::prelude::*;
 
 /// Files that are open because somebody has used them not long ago.
@@ -18,10 +19,11 @@ fn forget_file(path: PathBuf) {
     files::forget(path);
 }
 
-/// Forget all files.
+/// Forget all files, and what they say about others.
 #[pyfunction]
 fn forget_all_files() {
     files::clear();
+    guess::forget();
 }
 
 /// Give the memory back that waits for the next array, and what was unpacked last.

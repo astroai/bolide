@@ -23,6 +23,7 @@ use bolide_compat::structure::{self, ASCII_TBL, Column, IMAGE_HDU};
 use bolide_compat::{cards, names as compat_names, open, packed, status};
 
 use crate::about::{self, Columns};
+use crate::guess::Guess;
 use crate::names;
 use crate::skim::Skim;
 use crate::tables::{self, Reader, Table};
@@ -39,7 +40,7 @@ const MOST_HEADERS: u64 = 1 << 14;
 /// a part of it can be anywhere.
 fn first_reads(hdu: i64, needs: Needs) -> &'static [Range<u64>] {
     match (hdu, needs) {
-        (0, Needs::Some) => slice::from_ref(&(0..MOST_HEADERS)),
+        (0, Needs::Some | Needs::Boxes { .. }) => slice::from_ref(&(0..MOST_HEADERS)),
         _ => &disk::FIRST_READS,
     }
 }
@@ -54,11 +55,13 @@ pub(crate) fn begin_at(source: &dyn Source, start: u64) {
 
 /// What somebody needs of an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Needs {
+pub enum Needs<'a> {
     /// All of its pixels.
     All,
     /// Some of them, or nobody knows.
     Some,
+    /// So many columns and rows from each of these corners. A corner is a column and a row.
+    Boxes { corners: &'a [i64], size: [i64; 2] },
 }
 
 /// What a name can lack, in the order in which CFITSIO tries it.
@@ -187,13 +190,19 @@ pub(crate) fn error(what: impl std::fmt::Display, Fail(status): Fail) -> Error {
     Error::File(format!("{what} ({text})"))
 }
 
-/// The file at this path, which can lack some endings. `name` is what the caller asked for.
-fn find_file(path: &str, name: &str, first: &[Range<u64>]) -> Result<Arc<File>> {
+/// The file at this path, which can lack some endings. `name` is what the caller asked for. If the file is not in memory,
+/// it begins to come with these ranges, and with those that `more` finds.
+fn find_file(
+    path: &str,
+    name: &str,
+    first: &[Range<u64>],
+    more: impl FnOnce(&File) -> Vec<Range<u64>>,
+) -> Result<Arc<File>> {
     let place = |ending: &str| match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(format!("{rest}{ending}")),
         _ => PathBuf::from(format!("{path}{ending}")),
     };
-    let mut file = files::open_for(place(""), first);
+    let mut file = files::open_with(place(""), first, more);
     if let Err(Error::Missing(_)) = file {
         let packed = ENDINGS.iter().find_map(|ending| files::open(place(ending)).ok());
         file = packed.map_or(file, Ok);
@@ -250,7 +259,7 @@ impl Fits {
                 ..Fits::in_memory(bytes)
             }
         } else {
-            Fits::new(find_file(parts.path, name, &disk::FIRST_READS)?, name)?
+            Fits::new(find_file(parts.path, name, &disk::FIRST_READS, |_| Vec::new())?, name)?
         };
         fits.check(name)?;
         if !parts.rest.is_empty() && !parts.has_section {
@@ -275,14 +284,18 @@ impl Fits {
         // The first two HDUs are found without everything that the headers say, which takes longer than a small image.
         if let &Which::Number(number @ 0..=1) = hdu
             && names::is_plain(name)
-            && let Ok(file) = find_file(name, name, first_reads(number, needs))
         {
-            let (mut fits, was_seen) = Fits::begin(file);
-            if let Some(image) = fits.known_image(number) {
-                return Ok(image);
-            }
-            if let Some(image) = fits.open_first_image(number as usize, was_seen) {
-                return Ok(image);
+            let mut guess = Guess::new(name, number as usize, needs);
+            if let Ok(file) = find_file(name, name, first_reads(number, needs), |file| guess.ranges(file)) {
+                let size = file.size();
+                let (mut fits, was_seen) = Fits::begin(file);
+                if let Some(image) = fits.known_image(number) {
+                    return Ok(image);
+                }
+                if let Some(image) = fits.open_first_image(number as usize, was_seen) {
+                    guess.learn(size, image.layout());
+                    return Ok(image);
+                }
             }
         }
         let fits = Fits::open(name)?;

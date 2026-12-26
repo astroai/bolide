@@ -4,8 +4,8 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 use std::slice;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use bolide_base::lock::Lock;
 use bolide_base::memory::populate;
@@ -31,13 +31,11 @@ const MOST_PIXELS: usize = 1 << 20;
 const PART: usize = 1 << 20;
 /// They are larger when every read is a round trip through a network.
 const FAR_PART: usize = 1 << 22;
-/// A request for so many bytes of a plain image takes less time from the mapped page cache than with reads, if few threads
-/// are at work, and if there are more. The second numbers are for a system that shows pages slowly.
-const MAPPED_BY_FEW: [u64; 2] = [1 << 18, 1 << 20];
-const MAPPED_BY_MANY: [u64; 2] = [1 << 22, u64::MAX];
-/// So few threads hardly wait for each other when all of them ask such a system for the next page.
-const FEW_THREADS: usize = 4;
-/// Otherwise a map only pays after so many requests, or after one if few threads are at work.
+/// A request for so many bytes of a plain image takes less time from the mapped page cache than with reads, if it is the
+/// only one, and if there are others. The second numbers are for a system that shows pages slowly.
+const MAPPED_ALONE: [u64; 2] = [1 << 18, 1 << 20];
+const MAPPED_WITH_OTHERS: [u64; 2] = [1 << 22, u64::MAX];
+/// Otherwise a map only pays after so many requests, or after one if there are no others.
 const READS_BEFORE_MAPPING: u64 = 3;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
@@ -92,7 +90,7 @@ pub struct Cost {
 }
 
 pub struct Image {
-    layout: Layout,
+    layout: Arc<Layout>,
     index: Index,
     store: Store,
     /// Whole tiles that somebody has read more than once, unless nothing may stay.
@@ -190,7 +188,7 @@ impl Image {
         let kept = (layout.is_compressed && options.keep != Keep::Nothing).then(Kept::default);
         let store = Store::new(disk, layout.span.clone(), options.keep, layout.is_compressed);
         Ok(Image {
-            layout,
+            layout: Arc::new(layout),
             index,
             store,
             kept,
@@ -198,7 +196,7 @@ impl Image {
         })
     }
 
-    pub fn layout(&self) -> &Layout {
+    pub fn layout(&self) -> &Arc<Layout> {
         &self.layout
     }
 
@@ -355,7 +353,7 @@ impl Image {
                 "this image can be read as {types}, not as {to:?}"
             )));
         }
-        self.check_boxes(starts, shape)?;
+        self.layout.check_boxes(starts, shape)?;
         let pixels = (starts.len() / shape.len()).checked_mul(shape.iter().product());
         if Some(out.len()) != pixels.and_then(|pixels| pixels.checked_mul(size)) {
             let text = "the output does not have the size of the boxes";
@@ -546,10 +544,10 @@ impl Image {
         let is_one = starts.len() == shape.len() && boxes.is_whole;
         if is_one {
             let (_work, is_alone) = AtWork::begin();
-            let (length, are_few) = (span.end - span.start, is_alone && threads <= FEW_THREADS);
-            let [least, least_if_slow] = if are_few { MAPPED_BY_FEW } else { MAPPED_BY_MANY };
+            let length = span.end - span.start;
+            let [least, least_if_slow] = if is_alone { MAPPED_ALONE } else { MAPPED_WITH_OTHERS };
             let shows_quickly = length >= least && store.disk().shows_quickly(&span);
-            let first = match (shows_quickly || length >= least_if_slow, are_few) {
+            let first = match (shows_quickly || length >= least_if_slow, is_alone) {
                 (true, _) => First::Buys,
                 (false, true) => First::Rents(1),
                 (false, false) => First::Rents(READS_BEFORE_MAPPING),
@@ -615,7 +613,7 @@ impl Image {
     /// What a request takes when the index is complete and the image is not in memory. To find out, tiles that nobody
     /// touched before get their states.
     pub fn explain(&self, starts: &[i64], shape: &[usize]) -> Result<Cost> {
-        self.check_boxes(starts, shape)?;
+        self.layout.check_boxes(starts, shape)?;
         let (mut places, width) = (places(&self.layout.grid, starts, shape), shape[shape.len() - 1]);
         places.sort_unstable_by_key(|place| place.y);
         self.complete(&self.touched(&places, width)?, 1)?;
@@ -640,30 +638,6 @@ impl Image {
         })?;
         cost.cells += others.len() as u64;
         Ok(cost)
-    }
-
-    /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.
-    fn check_boxes(&self, starts: &[i64], shape: &[usize]) -> Result<()> {
-        let image = &self.layout.grid.shape;
-        let fits = |(&side, &most): (&usize, &usize)| side <= most && (side > 0 || most == 0);
-        if shape.len() != image.len() || !shape.iter().zip(image).all(fits) {
-            let text = format!(
-                "boxes of {} pixels do not fit into an image of {}",
-                by(shape),
-                by(image)
-            );
-            return Err(Error::Argument(text));
-        }
-        for start in starts.chunks(shape.len()) {
-            let mut sides = start.iter().zip(image.iter().zip(shape));
-            if start.len() < shape.len() || !sides.all(|(&at, (&most, &side))| (0..=(most - side) as i64).contains(&at))
-            {
-                return Err(Error::Argument(format!(
-                    "the box at {start:?} reaches out of the image"
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// The tiles that a request touches, in the order of the image.
@@ -1005,9 +979,3 @@ impl Worker<'_, '_> {
 
 /// No cell ends here, so a kernel that forgets to write a state is noticed.
 const NOWHERE: State = State { bit: u32::MAX, last: 0 };
-
-/// The sides of a box or an image, for people.
-fn by(shape: &[usize]) -> String {
-    let sides: Vec<String> = shape.iter().map(usize::to_string).collect();
-    sides.join(" x ")
-}

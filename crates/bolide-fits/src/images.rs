@@ -96,27 +96,9 @@ pub struct Cutouts {
 impl Cutouts {
     /// `corners` holds the first column and row of each. All have to lie inside of the image.
     pub fn new(image: Arc<Image>, corners: &[i64], width: i64, height: i64) -> Result<Cutouts> {
-        let of_image = &image.layout().grid.shape;
-        let axes = check_axes(&image)?;
-        let (Ok(wide), Ok(high)) = (usize::try_from(width), usize::try_from(height)) else {
-            return Err(Error::Argument("the size of a cutout cannot be negative".into()));
-        };
-        let most = (of_image[axes - 1] as i64, of_image[axes - 2] as i64);
-        let (corners, _) = corners.as_chunks::<2>();
-        let mut starts = vec![0; corners.len() * axes];
-        for (i, (&[x, y], start)) in corners.iter().zip(starts.chunks_exact_mut(axes)).enumerate() {
-            if x < 0 || y < 0 || x > most.0 - width || y > most.1 - height {
-                return Err(Error::Argument(format!(
-                    "cutout {i} with {width} x {height} pixels at x = {x}, y = {y} reaches outside of the image with \
-                     {} x {} pixels; pass fill= to give the pixels outside a value",
-                    most.0, most.1
-                )));
-            }
-            (start[axes - 1], start[axes - 2]) = (x, y);
-        }
-        let mut shape = vec![corners.len()];
-        shape.extend(&of_image[..axes - 2]);
-        shape.extend([high, wide]);
+        check_axes(&image)?;
+        let (starts, of_each) = boxes(&image.layout().grid.shape, corners, [width, height])?;
+        let shape = [&[corners.len() / 2][..], &of_each].concat();
         Ok(Cutouts { image, starts, shape })
     }
 
@@ -143,6 +125,32 @@ impl Cutouts {
     }
 }
 
+/// The first pixel of each box, with a number for every axis of the image, and the size of all of them. An image with more
+/// than two axes gives all of its planes. `corners` holds the first column and row of each box, and `size` the number of
+/// columns and rows.
+pub(crate) fn boxes(of_image: &[usize], corners: &[i64], [width, height]: [i64; 2]) -> Result<(Vec<i64>, Vec<usize>)> {
+    let (Ok(wide), Ok(high)) = (usize::try_from(width), usize::try_from(height)) else {
+        return Err(Error::Argument("the size of a cutout cannot be negative".into()));
+    };
+    let [outer @ .., rows, columns] = of_image else {
+        return Err(Error::Argument("a cutout needs an image with two axes".into()));
+    };
+    let (axes, most) = (of_image.len(), (*columns as i64, *rows as i64));
+    let (corners, _) = corners.as_chunks::<2>();
+    let mut starts = vec![0; corners.len() * axes];
+    for (i, (&[x, y], start)) in corners.iter().zip(starts.chunks_exact_mut(axes)).enumerate() {
+        if x < 0 || y < 0 || x > most.0 - width || y > most.1 - height {
+            return Err(Error::Argument(format!(
+                "cutout {i} with {width} x {height} pixels at x = {x}, y = {y} reaches outside of the image with {} x {} \
+                 pixels; pass fill= to give the pixels outside a value",
+                most.0, most.1
+            )));
+        }
+        (start[axes - 1], start[axes - 2]) = (x, y);
+    }
+    Ok((starts, [outer, &[high, wide]].concat()))
+}
+
 /// The number of axes, which has to be two for a cutout.
 pub fn check_axes(image: &Image) -> Result<usize> {
     let axes = image.layout().grid.shape.len();
@@ -153,8 +161,8 @@ pub fn check_axes(image: &Image) -> Result<usize> {
 }
 
 /// The image in an HDU of a file, which has rows and columns.
-pub fn open_with_two_axes(name: &str, hdu: &Which) -> Result<Arc<Image>> {
-    let image = Fits::open_image_of(name, hdu, Needs::Some)?;
+pub fn open_with_two_axes(name: &str, hdu: &Which, needs: Needs) -> Result<Arc<Image>> {
+    let image = Fits::open_image_of(name, hdu, needs)?;
     check_axes(&image)?;
     Ok(image)
 }
@@ -184,7 +192,8 @@ pub fn cut_if_there(
     if !names::is_plain(name) || corners.is_empty() {
         return None;
     }
-    let image = Fits::open_image_of(name, hdu, Needs::Some).ok()?;
+    let size = [width, height];
+    let image = Fits::open_image_of(name, hdu, Needs::Boxes { corners, size }).ok()?;
     Cutouts::new(image, corners, width, height).ok()?.read(threads).ok()
 }
 

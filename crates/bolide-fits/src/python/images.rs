@@ -120,7 +120,9 @@ fn read_window<'py>(
     y2: i64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let array = away(py, || {
-        images::read_window(&*images::open_with_two_axes(filename, &hdu)?, [x1, y1, x2, y2])
+        let (corners, size) = (&[x1, y1], [x2.saturating_sub(x1), y2.saturating_sub(y1)]);
+        let image = images::open_with_two_axes(filename, &hdu, Needs::Boxes { corners, size })?;
+        images::read_window(&image, [x1, y1, x2, y2])
     })?;
     give(py, array)
 }
@@ -176,10 +178,10 @@ struct Request<'a, 'py> {
 
 impl<'py> Request<'_, 'py> {
     /// Fills `out` and returns None, or returns a new tensor (n, ..., height, width), also when `out` has a type that
-    /// the pixels have to be cast to. `with` gives the image to the work.
+    /// the pixels have to be cast to. `with` gives the image to the work, and gets to know what that needs of it.
     fn read(
         self,
-        with: impl FnOnce(&mut Work) -> bolide_base::Result<Option<Array>> + Send,
+        with: impl FnOnce(Needs, &mut Work) -> bolide_base::Result<Option<Array>> + Send,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = self.corners.py();
         let corners = Corners::of(self.corners)?;
@@ -207,7 +209,10 @@ impl<'py> Request<'_, 'py> {
                 None => cutouts.read(threads).map(Some),
             }
         };
-        let array = away(py, || with(&mut work))?;
+        let size = [width, height];
+        let needs = corners.numbers();
+        let needs = needs.map_or(Needs::Some, |corners| Needs::Boxes { corners, size });
+        let array = away(py, || with(needs, &mut work))?;
         array.map(|array| give(py, array)).transpose()
     }
 }
@@ -237,7 +242,7 @@ fn read_cutouts<'py>(
         out,
         threads,
     };
-    request.read(|work| work(images::open_with_two_axes(filename, &hdu)?))
+    request.read(|needs, work| work(images::open_with_two_axes(filename, &hdu, needs)?))
 }
 
 /// Cutouts from an image in a file on disk, or None if there are none or anything is not as usual, whatever the reason.
@@ -401,7 +406,7 @@ impl ImageReader {
             out,
             threads,
         };
-        request.read(|work| self.with(work))
+        request.read(|_, work| self.with(work))
     }
 
     fn close(&self) {
