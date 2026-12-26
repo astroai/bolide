@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use bolide::kernels::prefetch;
 use bolide_base::file::Look;
 use bolide_base::rows::Rows;
 use bolide_base::{Array, DType, Error, File, Result, Source, pool};
@@ -32,6 +33,8 @@ const LEAST_SEEN: usize = 256 << 10;
 /// A cell that is not in the cache is on its way there so many rows before it is needed. The processor sees by itself
 /// that it goes on in equal steps, but forgets it at the end of each page.
 const AHEAD_ROWS: usize = 128;
+/// The largest cells that are copied out of the rows of a list before they are made into values.
+const MOST_PICKED: usize = 4 << 10;
 /// Bytes that are asked for at once from storage that is slow.
 const AHEAD: u64 = 8 << 20;
 /// If a read takes longer than this, the bytes were not in memory.
@@ -273,10 +276,22 @@ impl<'a> Near<'a> {
         };
         let mut runs = self.choice.runs(rows.clone());
         if let Some(look) = &self.look {
-            let done = runs.try_for_each(|run| {
-                let Range { start, end } = self.range(run.first, run.count);
-                gather(run, &look.bytes()[start as usize..end as usize])
-            });
+            let done = match self.choice {
+                Choice::List(list) if self.jobs.iter().all(|job| job.cell.len() <= MOST_PICKED) => {
+                    let (bytes, rows) = (look.bytes(), &list[rows.clone()]);
+                    let work = Pick {
+                        near: self,
+                        bytes,
+                        rows,
+                        out,
+                    };
+                    with_wide_vectors(work).map_err(|(index, why)| (Some(index), Error::File(why)))
+                }
+                _ => runs.try_for_each(|run| {
+                    let Range { start, end } = self.range(run.first, run.count);
+                    gather(run, &look.bytes()[start as usize..end as usize])
+                }),
+            };
             // Cells that are gone from the file were 0, and any other error can come from that.
             look.check().map_err(outside)?;
             return done;
@@ -352,6 +367,72 @@ impl Work for Gather<'_, '_> {
             job.how.run(cells, out).map_err(|why| (index, why))?;
         }
         Ok(())
+    }
+}
+
+/// Make the values of all jobs in rows from anywhere in a file that is in memory.
+struct Pick<'a, 'b> {
+    near: &'a Near<'a>,
+    /// The whole file.
+    bytes: &'a [u8],
+    rows: &'a [usize],
+    out: &'a mut [&'b mut [u8]],
+}
+
+impl Work for Pick<'_, '_> {
+    type Result = Result<(), (usize, String)>;
+
+    #[inline(always)]
+    fn run(self) -> Self::Result {
+        let Table { data, row, .. } = self.near.reader.table;
+        ROOM.with_borrow_mut(|room| {
+            for (index, (job, out)) in self.near.jobs.iter().zip(self.out).enumerate() {
+                let (size, first) = (job.cell.len(), data.start as usize + job.cell.start);
+                room.resize(ROOM_SIZE, 0);
+                let picked = &mut room[..self.rows.len() * size];
+                // The cells come side by side first, because values are made a lot faster from there.
+                let cells = &self.bytes[first..];
+                match size {
+                    0 => {}
+                    1 => pick::<1>(cells, *row, self.rows, picked),
+                    2 => pick::<2>(cells, *row, self.rows, picked),
+                    4 => pick::<4>(cells, *row, self.rows, picked),
+                    8 => pick::<8>(cells, *row, self.rows, picked),
+                    _ => {
+                        for (at, (&number, out)) in self.rows.iter().zip(picked.chunks_exact_mut(size)).enumerate() {
+                            fetch_row(cells, *row, self.rows, at);
+                            out.copy_from_slice(&cells[number * row..][..size]);
+                        }
+                    }
+                }
+                let cells = Cells {
+                    bytes: picked,
+                    stride: size,
+                    repeat: job.repeat,
+                    ahead: 0,
+                };
+                job.how.run(cells, out).map_err(|why| (index, why))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[inline(always)]
+fn pick<const N: usize>(cells: &[u8], stride: usize, rows: &[usize], out: &mut [u8]) {
+    for (at, (&row, out)) in rows.iter().zip(out.as_chunks_mut::<N>().0).enumerate() {
+        fetch_row(cells, stride, rows, at);
+        *out = *cells[row * stride..].first_chunk().expect("a row has the whole cell");
+    }
+}
+
+/// Let the cell come to the cache that is wanted some time after the one `at` this place of `rows`.
+#[inline(always)]
+fn fetch_row(cells: &[u8], stride: usize, rows: &[usize], at: usize) {
+    if let Some(first) = rows.get(at + AHEAD_ROWS).map(|row| row * stride)
+        && let Some(cell) = cells.get(first..=first)
+    {
+        prefetch(cell);
     }
 }
 

@@ -8,7 +8,7 @@ use bolide_fits::tables::arrow::{self, Encoding, Wishes};
 use bolide_fits::tables::{Choice, Literal, Op, Plan, Table, Terms, Test, Values};
 use bolide_fits::writing::packed::unpack;
 use common::{Random, Temporary};
-use made::{Described, all_kinds, ragged, table};
+use made::{Described, all_kinds, all_kinds_in, ragged, table};
 use pack::pack;
 
 mod common;
@@ -86,6 +86,76 @@ fn any_rows() {
         assert!(matches!(too_far, Err(Error::Argument(_))));
     }
     assert!(matches!(table.index("MISSING"), Err(Error::Argument(_))));
+}
+
+/// Rows of a large file come from where the system has it in memory.
+#[test]
+fn chosen_rows_of_a_large_table() {
+    const ROWS: usize = 20_000;
+    let temporary = Temporary::new("chosen-rows", &all_kinds_in(ROWS));
+    let on_disk = Fits::open(temporary.name()).unwrap();
+    let (in_memory, table) = open(all_kinds_in(ROWS));
+    let mut random = Random::default();
+    let mut any: Vec<_> = (0..9000).map(|_| random.below(ROWS)).collect();
+    let ends = vec![ROWS - 1, 0, ROWS - 1];
+    let stretches = (0..ROWS).filter(|row| row / 100 % 3 == 0).collect();
+    let mut choices = vec![any.clone(), ends, stretches];
+    any.sort_unstable();
+    choices.push(any);
+    let indexes: Vec<_> = (0..table.columns.len()).collect();
+    for rows in &choices {
+        for threads in [1, 3] {
+            let read = |fits: &Fits| fits.reader(&table, threads).read(Choice::List(rows), &indexes).unwrap();
+            assert!(read(&on_disk).iter().zip(&read(&in_memory)).all(|(a, b)| is_same(a, b)));
+            for &index in &indexes {
+                let read = |fits: &Fits| fits.reader(&table, threads).read(Choice::List(rows), &[index]).unwrap();
+                assert!(is_same(&read(&on_disk)[0], &read(&in_memory)[0]));
+            }
+        }
+    }
+}
+
+/// Large cells, and a cell that is wrong in a row that nobody wants.
+#[test]
+fn chosen_rows_with_large_and_wrong_cells() {
+    let row = |i: usize| [vec![i as u8; 6000], (i as i16).to_be_bytes().to_vec()].concat();
+    let rows: Vec<_> = (0..200).map(row).collect();
+    let columns: [Described<'_>; 2] = [("LARGE", "6000B", &[]), ("SMALL", "I", &[])];
+    let temporary = Temporary::new("large-cells", &made::table("BINTABLE", &rows, &[], &columns));
+    let fits = Fits::open(temporary.name()).unwrap();
+    let table = fits.table(1).unwrap();
+    let wanted: Vec<_> = (0..200).step_by(3).collect();
+    let found = fits.reader(&table, 1).read(Choice::List(&wanted), &[0, 1]).unwrap();
+    let [Values::Same(large), Values::Same(small)] = &found[..] else {
+        panic!("no column is ragged");
+    };
+    assert!(
+        small
+            .numbers::<i16>()
+            .iter()
+            .zip(&wanted)
+            .all(|(&value, &row)| value as usize == row)
+    );
+    assert!(
+        large
+            .bytes()
+            .chunks(6000)
+            .zip(&wanted)
+            .all(|(cell, &row)| cell.iter().all(|&c| c as usize == row))
+    );
+
+    let text = |i: usize| if i == 700 { "    12 x".into() } else { format!("{i:8}") };
+    let rows: Vec<_> = (0..40_000).map(|i| text(i).into_bytes()).collect();
+    let temporary = Temporary::new(
+        "wrong-cell",
+        &made::table("TABLE", &rows, &[], &[("COUNT", "I8", &[("TBCOL", "1")])]),
+    );
+    let fits = Fits::open(temporary.name()).unwrap();
+    let table = fits.table(1).unwrap();
+    let read = |rows: &[usize]| fits.reader(&table, 1).read(Choice::List(rows), &[0]);
+    let good: Vec<_> = (0..40_000).step_by(3).collect();
+    assert!(read(&good).is_ok());
+    assert!(read(&(0..40_000).step_by(7).collect::<Vec<_>>()).is_err());
 }
 
 #[test]

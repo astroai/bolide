@@ -35,9 +35,16 @@ pub fn table(kind: &str, rows: &[Vec<u8>], heap: &[u8], columns: &[Described<'_>
     [hdu(&empty, &[]), hdu(&cards, &[&rows.concat()[..], heap].concat())].concat()
 }
 
-/// Rows with a number in several forms, a text, bits and logical values.
+/// 500 rows with a number in several forms, a text, bits and logical values.
 pub fn all_kinds() -> Vec<u8> {
+    all_kinds_in(500)
+}
+
+/// The same for any number of rows. Every 500 rows, they begin again.
+pub fn all_kinds_in(rows: usize) -> Vec<u8> {
     let rows: Vec<_> = (0..500i16)
+        .cycle()
+        .take(rows)
         .map(|i| {
             let mut row = Vec::new();
             row.extend(i.to_be_bytes());

@@ -392,6 +392,11 @@ impl Fits {
         self.file.as_ref().and_then(|file| file.version())
     }
 
+    /// Whether the file on disk is packed as a whole, so that nobody can change it in its place.
+    pub fn is_packed(&self) -> bool {
+        self.known.facts.lock().unpacked.is_some()
+    }
+
     /// The HDU that the name of the file asked for, counted from 0.
     pub fn first(&self) -> usize {
         self.first

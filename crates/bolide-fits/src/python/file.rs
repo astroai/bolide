@@ -64,6 +64,11 @@ impl PyFile {
         self.with(py, |fits| Ok(version_tuple(fits.version())))
     }
 
+    /// Whether the file is compressed as a whole, with gzip or something else.
+    fn is_packed(&self, py: Python<'_>) -> PyResult<bool> {
+        self.with(py, |fits| Ok(fits.is_packed()))
+    }
+
     /// The number of the first HDU with this name.
     fn find(&self, py: Python<'_>, name: &str) -> PyResult<i64> {
         self.with(py, |fits| fits.find(name))
@@ -146,8 +151,13 @@ impl PyFile {
         Ok(Table::of(fits, &self.name, hdu))
     }
 
-    fn header(&self, py: Python<'_>, hdu: i64) -> PyResult<Vec<(String, String, String)>> {
-        Ok(card_texts(&*self.at(py, hdu)?))
+    /// The values of the keywords as text. A keyword with several cards has the value of the last one.
+    fn header_values<'py>(&self, py: Python<'py>, hdu: i64) -> PyResult<Bound<'py, PyDict>> {
+        let values = PyDict::new(py);
+        for (name, value, _comment) in card_texts(&*self.at(py, hdu)?) {
+            values.set_item(name, value)?;
+        }
+        Ok(values)
     }
 
     fn header_text(&self, py: Python<'_>, hdu: i64) -> PyResult<String> {
