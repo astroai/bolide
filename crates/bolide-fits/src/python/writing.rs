@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -39,6 +40,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_box, module)?)?;
     module.add_function(wrap_pyfunction!(read_places, module)?)?;
     module.add_function(wrap_pyfunction!(assemble_file, module)?)?;
+    module.add_function(wrap_pyfunction!(pack_gzip, module)?)?;
     module.add_function(wrap_pyfunction!(pack_table, module)?)?;
     module.add_function(wrap_pyfunction!(unpack_table, module)?)?;
     module.add_function(wrap_pyfunction!(append_rows, module)?)?;
@@ -786,6 +788,17 @@ fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyRes
 
 /// The number of tiles, the rows of each, the bytes of the heap, those of the longest block of every column, and the codecs.
 type OfPacked = (usize, usize, u64, Vec<usize>, Vec<&'static str>);
+
+/// Pack a whole file with gzip into a new one.
+#[pyfunction]
+fn pack_gzip(py: Python<'_>, path: PathBuf, target: PathBuf) -> PyResult<()> {
+    py.detach(|| {
+        let bytes = std::fs::read(&path).map_err(|error| (&path, error))?;
+        let file = std::fs::File::create_new(&target).map_err(|error| (&target, error))?;
+        bolide_compat::packed::pack(&bytes, &file).map_err(|error| (&target, error))
+    })
+    .map_err(|(path, error)| os_error(path, error))
+}
 
 /// Compress a table, and write the data of the new one from the byte `at` of the file `out`, which exists.
 /// Returns what its header has to say.
