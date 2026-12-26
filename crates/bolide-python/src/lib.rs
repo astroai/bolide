@@ -26,11 +26,11 @@ fn forget_all_files() {
     guess::forget();
 }
 
-/// Give the memory back that waits for the next array, and what was unpacked last.
+/// Give the memory back that waits for the next array, but for the last few megabytes, and what was unpacked last.
 #[pyfunction]
 fn give_memory_back() {
     recent::clear();
-    memory::clear();
+    memory::trim();
 }
 
 /// Keep no more files open than this, and with them so many bytes of what is known about them, or as many as before.

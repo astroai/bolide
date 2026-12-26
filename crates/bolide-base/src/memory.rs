@@ -38,6 +38,8 @@ static KEPT: AtomicUsize = AtomicUsize::new(MOST);
 const LONGEST: Duration = Duration::from_secs(10);
 /// All small blocks together take no more than one of so many parts of that.
 const PART_FOR_SMALL: usize = 4;
+/// See [`trim`].
+const LITTLE: usize = 64 << 20;
 /// The same for a [`Buffer`]. Nobody gets one that is so many times larger than what they need, unless it is small.
 const LARGEST_BUFFER: usize = 8 << 20;
 const MOST_IN_BUFFERS: usize = 64 << 20;
@@ -90,16 +92,24 @@ impl<T> Spare<T> {
     /// The others are for the caller to free, once the lock is open again.
     pub fn put(&mut self, one: T, size: impl Fn(&T) -> usize, most: usize) -> Vec<(T, Instant)> {
         let (now, mut room) = (Instant::now(), most.saturating_sub(size(&one)));
-        let stay = self.ours().iter().rev().take_while(|(other, since)| {
-            let fits = size(other) <= room;
-            room = room.saturating_sub(size(other));
-            fits && now.duration_since(*since) < LONGEST
-        });
-        let old = self.waiting.len() - stay.count();
-        let old = self.waiting.drain(..old).collect();
+        let old = self.limit(size, &mut room, now);
         self.waiting.push((one, now));
         self.process = process();
         old
+    }
+
+    /// Take out all but the last ones that have not waited for long and have this room together. It becomes less.
+    fn limit(&mut self, size: impl Fn(&T) -> usize, room: &mut usize, now: Instant) -> Vec<(T, Instant)> {
+        let stay = self.ours().iter().rev().take_while(|(other, since)| {
+            let left = room.checked_sub(size(other));
+            let stays = left.is_some() && now.duration_since(*since) < LONGEST;
+            if let (true, Some(left)) = (stays, left) {
+                *room = left;
+            }
+            stays
+        });
+        let old = self.waiting.len() - stay.count();
+        self.waiting.drain(..old).collect()
     }
 }
 
@@ -220,17 +230,35 @@ pub fn keep(most: usize) {
 
 /// Give all memory back that nobody needs.
 pub fn clear() {
-    let blocks = std::mem::take(&mut BLOCKS.lock().waiting);
+    limit(0);
+}
+
+/// The same, but what was freed last can wait on, if it takes no more than the allocator of a system would keep at most. To
+/// get even that little anew can take a third of the time in which somebody reads an image from a disk.
+pub fn trim() {
+    limit(LITTLE);
+}
+
+fn limit(most: usize) {
+    let (mut room, now) = (most, Instant::now());
+    let blocks = BLOCKS.lock().limit(|block| block.layout.size(), &mut room, now);
     free(blocks.into_iter().map(|(block, _)| block));
-    let small = std::mem::take(&mut *SMALL.lock());
+    let buffers = BUFFERS.lock().limit(Vec::len, &mut room, now);
+    drop(buffers);
+    let small = {
+        let mut small = SMALL.lock();
+        if small.bytes > room {
+            std::mem::take(&mut *small)
+        } else {
+            Small::new()
+        }
+    };
     if small.process == process() {
         free(small.waiting.into_iter().flatten());
     } else {
         std::mem::forget(small);
     }
     largest::clear();
-    let buffers = std::mem::take(&mut BUFFERS.lock().waiting);
-    drop(buffers);
 }
 
 /// The memory that this process can use, if the system tells: what the machine has left, or less in a container.
@@ -558,6 +586,25 @@ mod tests {
         assert_eq!(waiting(), 1 << 20);
         keep(MOST);
         clear();
+    }
+
+    #[test]
+    fn a_little_waits_on() {
+        let _alone = ALONE.lock();
+        clear();
+        // The last ones stay, as many as have room.
+        for megabytes in [100, 20, 40, 10] {
+            drop(Block::new(megabytes << 20).unwrap());
+        }
+        drop(Block::new(SMALL_PAGE).unwrap());
+        trim();
+        assert_eq!((waiting(), small()), (50 << 20, SMALL_PAGE));
+        // This one is too large, so nothing stays.
+        drop(Block::new(100 << 20).unwrap());
+        trim();
+        assert_eq!(waiting(), 0);
+        clear();
+        assert_eq!((waiting(), small()), (0, 0));
     }
 
     #[test]
