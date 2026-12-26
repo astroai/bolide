@@ -263,9 +263,7 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
         };
         drop(state);
         let hinted = hints.contains(&place) || hints.start > place;
-        for load in &self.loads[hints] {
-            load.ranges.iter().for_each(|range| self.disk.hint(range));
-        }
+        self.disk.hint(self.loads[hints].iter().flat_map(|load| &load.ranges));
 
         let read = self.disk.fetch(ranges, self.window.as_ref());
         let mut state = self.state.lock().unwrap();

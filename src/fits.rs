@@ -17,8 +17,10 @@ const MOST: u64 = 999;
 const MOST_CARDS: usize = 1 << 20;
 
 pub struct Header {
-    /// The cards before END, as they are in the file. Few of them are ever looked at.
+    /// The cards before END, as they are in the file, and the first bytes of each, where its name is. Few of them are
+    /// ever looked at, and that is quicker when their names lie side by side.
     cards: Vec<[u8; CARD]>,
+    names: Vec<u64>,
     /// Bytes in the file.
     pub size: u64,
 }
@@ -27,6 +29,7 @@ impl Header {
     pub fn read(disk: &Disk, start: u64) -> Result<Header> {
         let mut header = Header {
             cards: Vec::new(),
+            names: Vec::new(),
             size: 0,
         };
         let first: &[u8] = if start == 0 { b"SIMPLE  =" } else { b"XTENSION" };
@@ -42,7 +45,9 @@ impl Header {
             header.size += BLOCK;
             let (cards, _) = block.as_chunks();
             let end = cards.iter().position(|card| card.starts_with(b"END     "));
-            header.cards.extend(&cards[..end.unwrap_or(cards.len())]);
+            let cards = &cards[..end.unwrap_or(cards.len())];
+            header.cards.extend(cards);
+            header.names.extend(cards.iter().map(|card| first_bytes(card)));
             if end.is_some() {
                 header.check()?;
                 return Ok(header);
@@ -94,7 +99,10 @@ impl Header {
     /// What is on the cards with this keyword, in the order of the file: numbers and words without the comment, and
     /// text with its quotes.
     fn values(&self, name: &str) -> impl DoubleEndedIterator<Item = &str> {
-        self.cards.iter().filter_map(move |card| value(card, name))
+        let (wanted, others) = (first_bytes(name.as_bytes()), 64 - 8 * name.len().min(8) as u32);
+        let cards = self.names.iter().zip(&self.cards);
+        let cards = cards.filter(move |(first, _)| (**first ^ wanted).checked_shr(others).unwrap_or(0) == 0);
+        cards.filter_map(move |(_, card)| value(card, name))
     }
 
     /// Whether the first card with this name says so. CFITSIO looks only at the first letter.
@@ -220,6 +228,14 @@ impl Header {
         }
         Ok(columns)
     }
+}
+
+/// The first 8 bytes as a number, of which the first one is the highest. There can be fewer.
+fn first_bytes(bytes: &[u8]) -> u64 {
+    let mut first = [0; 8];
+    let n = bytes.len().min(8);
+    first[..n].copy_from_slice(&bytes[..n]);
+    u64::from_be_bytes(first)
 }
 
 /// What a card with this name says: a number or a word without the comment, or text with its quotes. None when the card

@@ -120,9 +120,8 @@ impl Scratch {
 
     /// Give back what is only good for more parts of the same request.
     fn forget_large_ones() {
-        let is_small = |spare: &mut Scratch| {
-            spare.chunk.pixels.capacity() * size_of::<i32>() + spare.room.size() <= LARGEST_SPARE
-        };
+        let is_small =
+            |spare: &mut Scratch| spare.chunk.pixels.capacity() * size_of::<i32>() + spare.room.size() <= LARGEST_SPARE;
         let large: Vec<_> = SPARE.lock().extract_if(.., |spare| !is_small(spare)).collect();
         drop(large);
     }

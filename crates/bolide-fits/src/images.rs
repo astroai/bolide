@@ -164,6 +164,22 @@ pub fn read_if_there(name: &str, hdu: Option<Which>, is_raw: bool) -> Option<Arr
     read_whole(&image, is_raw, pool::available()).ok()
 }
 
+/// Cutouts of an image if there is one that has them all, or else nothing.
+pub fn cut_if_there(
+    name: &str,
+    hdu: &Which,
+    corners: &[i64],
+    width: i64,
+    height: i64,
+    threads: usize,
+) -> Option<Array> {
+    if !names::is_plain(name) || corners.is_empty() {
+        return None;
+    }
+    let image = Fits::open_image_of(name, hdu).ok()?;
+    Cutouts::new(image, corners, width, height).ok()?.read(threads).ok()
+}
+
 /// The images in the same HDU of many files.
 pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
     let threads = pool::available();

@@ -171,9 +171,7 @@ impl Buffer {
         let fitting = fitting.filter(|(_, (bytes, _))| (size..=most).contains(&bytes.len()));
         // Of those that are equally large, the last one is the most likely to be in the processor's cache.
         let best = fitting.rev().min_by_key(|(_, (bytes, _))| bytes.len());
-        let known = best
-            .map(|(place, _)| place)
-            .map(|place| spare.waiting.remove(place).0);
+        let known = best.map(|(place, _)| place).map(|place| spare.waiting.remove(place).0);
         drop(spare);
         let bytes = known.map_or_else(|| zeros(size), Ok)?;
         Ok(Buffer { bytes, size })

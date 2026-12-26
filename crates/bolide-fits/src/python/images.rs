@@ -6,7 +6,7 @@ use bolide_base::python::{Library, View};
 use bolide_base::{Array, Error, pool};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
-use pyo3::wrap_pyfunction;
+use pyo3::{intern, wrap_pyfunction};
 
 use super::away;
 use super::headers::Headers;
@@ -20,6 +20,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_if_image, module)?)?;
     module.add_function(wrap_pyfunction!(read_window, module)?)?;
     module.add_function(wrap_pyfunction!(read_cutouts, module)?)?;
+    module.add_function(wrap_pyfunction!(cut_if_there, module)?)?;
     module.add_function(wrap_pyfunction!(read_images, module)?)?;
     module.add_function(wrap_pyfunction!(read_hdus, module)?)?;
     module.add_function(wrap_pyfunction!(read_images_and_headers, module)?)
@@ -71,18 +72,34 @@ fn read_if_image<'py>(
     let name = name?;
     let which = if hdu.is_none() {
         None
-    } else if hdu.is_exact_instance_of::<PyInt>() || hdu.is_exact_instance_of::<PyString>() {
-        match hdu.extract() {
-            Ok(Which::Name(name)) if name.trim().eq_ignore_ascii_case("auto") => None,
-            Ok(which) => Some(which),
-            Err(_) => return Ok(None),
-        }
     } else {
-        return Ok(None);
+        match which(hdu) {
+            Some(Which::Name(name)) if name.trim().eq_ignore_ascii_case("auto") => None,
+            None => return Ok(None),
+            which => which,
+        }
     };
     let py = filename.py();
     let array = py.detach(|| images::read_if_there(name, which, raw));
     array.map(|array| give(py, array)).transpose()
+}
+
+/// The HDU that an object names, if it is nothing but a number or a string.
+fn which(hdu: &Bound<'_, PyAny>) -> Option<Which> {
+    let is_usual = hdu.is_exact_instance_of::<PyInt>() || hdu.is_exact_instance_of::<PyString>();
+    is_usual.then(|| hdu.extract().ok()).flatten()
+}
+
+/// An integer that is nothing else.
+fn integer(object: &Bound<'_, PyAny>) -> Option<i64> {
+    object.cast_exact::<PyInt>().ok()?.extract().ok()
+}
+
+/// Two integers in a tuple.
+fn pair(object: &Bound<'_, PyAny>) -> Option<[i64; 2]> {
+    let pair = object.cast_exact::<PyTuple>().ok().filter(|pair| pair.len() == 2)?;
+    let number = |place: usize| integer(&*pair.get_borrowed_item(place).ok()?);
+    Some([number(0)?, number(1)?])
 }
 
 /// The pixels from (x1, y1) to (x2, y2), without the last row and column, or as many of them as the image has.
@@ -109,21 +126,19 @@ enum Corners {
 }
 
 impl Corners {
-    /// They are a tensor (n, 2), or a list of tuples of two integers. To make a tensor of a short list takes longer than
-    /// to read a small cutout.
+    /// They are a tensor (n, 2) or a list.
     fn of(object: &Bound<'_, PyAny>) -> PyResult<Corners> {
-        let list = object.cast_exact::<PyList>().ok().and_then(|list| {
-            let corner = |corner: Bound<'_, PyAny>| {
-                let corner = corner.cast_exact::<PyTuple>().ok()?;
-                let number = |place: usize| {
-                    let number = corner.get_borrowed_item(place).ok()?;
-                    number.cast_exact::<PyInt>().ok()?.extract::<i64>().ok()
-                };
-                (corner.len() == 2).then(|| Some([number(0)?, number(1)?])).flatten()
-            };
-            list.iter().map(corner).collect::<Option<Vec<_>>>()
-        });
-        list.map_or_else(|| View::of(object).map(Corners::Tensor), |list| Ok(Corners::List(list)))
+        match Corners::of_list(object) {
+            Some(list) => Ok(Corners::List(list)),
+            None => View::of(object).map(Corners::Tensor),
+        }
+    }
+
+    /// A list with nothing but tuples of two integers. To make a tensor of a short one takes longer than to read a small
+    /// cutout.
+    fn of_list(object: &Bound<'_, PyAny>) -> Option<Vec<[i64; 2]>> {
+        let list = object.cast_exact::<PyList>().ok()?;
+        list.iter().map(|corner| pair(&corner)).collect()
     }
 
     /// Column and row, one corner after the other.
@@ -214,6 +229,41 @@ fn read_cutouts<'py>(
         threads,
     };
     request.read(|| images::open_with_two_axes(filename, &hdu))
+}
+
+/// Cutouts from an image in a file on disk, or None if there are none or anything is not as usual, whatever the reason.
+/// `corners` is a list of tuples (x, y), and `size` is one number or a tuple (height, width).
+#[pyfunction]
+#[pyo3(signature = (filename, hdu, corners, size, threads=None))]
+fn cut_if_there<'py>(
+    filename: &Bound<'py, PyAny>,
+    hdu: &Bound<'py, PyAny>,
+    corners: &Bound<'py, PyAny>,
+    size: &Bound<'py, PyAny>,
+    threads: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = filename.py();
+    let asked = || {
+        let path = if filename.is_exact_instance_of::<PyString>() {
+            filename.clone()
+        } else {
+            filename.call_method0(intern!(py, "__fspath__")).ok()?
+        };
+        let name = path.cast_into_exact::<PyString>().ok()?;
+        let [height, width] = integer(size).map_or_else(|| pair(size), |side| Some([side; 2]))?;
+        let threads = match threads {
+            None => 0,
+            Some(threads) => usize::try_from(integer(threads)?).ok()?,
+        };
+        let threads = if threads > 0 { threads } else { pool::available() };
+        Some((name, which(hdu)?, Corners::of_list(corners)?, width, height, threads))
+    };
+    let Some((name, hdu, corners, width, height, threads)) = asked() else {
+        return Ok(None);
+    };
+    let name = name.to_str()?;
+    let array = py.detach(|| images::cut_if_there(name, &hdu, corners.as_flattened(), width, height, threads));
+    array.map(|array| give(py, array)).transpose()
 }
 
 /// The images in the same HDU of many files.

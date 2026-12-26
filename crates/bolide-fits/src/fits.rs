@@ -32,6 +32,8 @@ const CARD: u64 = 80;
 /// Read so many blocks of a header at once at the beginning, and at most so many.
 const FIRST_BLOCKS: u64 = 2;
 const MOST_BLOCKS: u64 = 64;
+/// Most headers are not longer than this.
+const MOST_HEADERS: u64 = 1 << 14;
 /// What a name can lack, in the order in which CFITSIO tries it.
 const ENDINGS: [&str; 7] = [".gz", ".bz2", ".Z", ".z", ".zip", "-z", "-gz"];
 /// A file that others can change is looked at before each use, in `files::open` and in [`Held`](crate::Held).
@@ -270,7 +272,13 @@ impl Fits {
         }
         let disk = self.disk().ok()?;
         if !was_seen {
-            let start = disk.read(0..2).ok()?;
+            // An image in the first HDU is not compressed, and no table follows its header.
+            let start = if index == 0 {
+                disk.read_at_least(MOST_HEADERS, 0..2)
+            } else {
+                disk.read(0..2)
+            };
+            let start = start.ok()?;
             if packed::is_packed([start[0], start[1]]) {
                 return None;
             }

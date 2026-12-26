@@ -60,8 +60,11 @@ struct Source {
     byte_ns: u64,
     /// Reads at the same time.
     readers: usize,
-    /// One more read costs as much as so many bytes. Ranges that are closer than this are read as one.
+    /// One more read costs this thread as much as so many bytes. Ranges that are closer than this are read as one.
     gap: u64,
+    /// The same for a disk, which gets the hints. What lies between two ranges comes to the page cache then, but nobody
+    /// copies it.
+    gap_on_disk: u64,
 }
 
 /// The nearest one first.
@@ -71,21 +74,24 @@ const SOURCES: [Source; 4] = [
         wait_us: 25,
         byte_ns: 1,
         readers: 1,
-        gap: 1 << 12,
+        gap: 1 << 11,
+        gap_on_disk: 0,
     },
     // A disk without moving parts, in this machine. It works on many reads at once.
     Source {
         wait_us: 250,
         byte_ns: 2,
         readers: 8,
-        gap: 1 << 13,
+        gap: 1 << 11,
+        gap_on_disk: 1 << 13,
     },
     // Any other disk. Those in a cloud often do no more than some thousand reads in a second, however small they are.
     Source {
         wait_us: 1000,
         byte_ns: 10,
         readers: 8,
-        gap: 1 << 15,
+        gap: 1 << 11,
+        gap_on_disk: 1 << 15,
     },
     // Storage at the other end of a network, which answers slowly, but many reads at once.
     Source {
@@ -93,6 +99,7 @@ const SOURCES: [Source; 4] = [
         byte_ns: 0,
         readers: 64,
         gap: 1 << 18,
+        gap_on_disk: 0,
     },
 ];
 /// The places of the first and of the last one there.
@@ -347,12 +354,17 @@ impl Disk {
     /// Read a range of a header, a table or an index. What follows it is read as well, so that the next call may not
     /// have to: on shared storage, every read is a round trip. To read several ranges in one go, read all of them first.
     pub fn read(&self, range: Range<u64>) -> Result<Piece> {
+        let least = SHORTEST_READ.max(SOURCES[self.source.load(Relaxed)].gap);
+        self.read_at_least(least, range)
+    }
+
+    /// The same for somebody who knows how much of what follows is worth a read: at least so many bytes.
+    pub fn read_at_least(&self, least: u64, range: Range<u64>) -> Result<Piece> {
         self.check(&range)?;
         let mut window = self.window.lock().unwrap();
         if let Some(piece) = window.as_ref().and_then(|window| window.part(&range)) {
             return Ok(piece);
         }
-        let least = SHORTEST_READ.max(SOURCES[self.source.load(Relaxed)].gap);
         let end = range.end.max(range.start.saturating_add(least).min(self.size));
         let mut data = room((end - range.start) as usize)?;
         let effort = self.read_exact(&mut [(range.start, &mut data)])?;
@@ -550,11 +562,20 @@ impl Disk {
         Ok((range.end - range.start) as usize)
     }
 
-    /// Tell the system that this range is needed soon.
-    fn hint(&self, range: &Range<u64>) {
-        if let Origin::File(file) = &self.origin {
-            will_need(file, range.clone());
+    /// Tell the system that these ranges are needed soon.
+    fn hint<'r>(&self, ranges: impl IntoIterator<Item = &'r Range<u64>>) {
+        let Origin::File(file) = &self.origin else {
+            return;
+        };
+        let (gap, mut whole) = (SOURCES[self.source.load(Relaxed)].gap_on_disk, 0..0_u64);
+        for range in ranges {
+            if (whole.start..=whole.end.saturating_add(gap)).contains(&range.start) && !whole.is_empty() {
+                whole.end = whole.end.max(range.end);
+            } else {
+                will_need(file, std::mem::replace(&mut whole, range.clone()));
+            }
         }
+        will_need(file, whole);
     }
 
     /// Fill `bytes`, and remember where they came from.
@@ -629,9 +650,7 @@ impl Hints<'_> {
         });
         let end = end.min(self.places.len()) + later.count();
         let first = self.next.fetch_max(end, Relaxed);
-        self.places[first.min(end)..end]
-            .iter()
-            .for_each(|place| self.disk.hint(place));
+        self.disk.hint(&self.places[first.min(end)..end]);
     }
 }
 
@@ -967,10 +986,7 @@ mod tests {
             [source(1, 5, 0), source(1, 80, 0), source(1, 700, 0), source(1, 0, 30)],
             [0, 1, 2, 3]
         );
-        assert_eq!(
-            [source(1000, 1, 4), source(1000, 80, 0), source(10, 1, 30)],
-            [0, 1, 3]
-        );
+        assert_eq!([source(1000, 1, 4), source(1000, 80, 0), source(10, 1, 30)], [0, 1, 3]);
     }
 
     #[test]
