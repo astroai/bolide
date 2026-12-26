@@ -37,6 +37,10 @@ fn fold(mut sum: u64) -> u32 {
     sum as u32
 }
 
+pub fn add(a: u32, b: u32) -> u32 {
+    fold(u64::from(a) + u64::from(b))
+}
+
 /// The new sum when bytes with the sum `before` have made room for others with the sum `after`. There are two zeros, and
 /// this cannot tell which one is right, so the result is `None` for them.
 pub fn difference(sum: u32, before: u32, after: u32) -> Option<u32> {

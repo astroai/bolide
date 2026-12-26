@@ -29,6 +29,7 @@ use crate::writing::images::{self, Compression};
 use crate::writing::packed;
 use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::splice::{self, Piece};
+use crate::writing::sums::{Sums, What};
 use crate::writing::tables::{self, Format, New, Null, Schema};
 use crate::{Which, names, writing};
 
@@ -903,18 +904,18 @@ fn update_rows(
 /// Delete up to `count` rows from the one with the number `first` on, counted from 0.
 #[pyfunction]
 fn delete_rows(py: Python<'_>, path: &str, hdu: usize, first: usize, count: usize) -> PyResult<()> {
-    change(py, path, || rows::delete(path, hdu, first, count))
+    change(py, path, || rows::delete(path, hdu, first, count, pool::available()))
 }
 
 /// Give columns other names, from a mapping of the old ones to the new ones.
 #[pyfunction]
 fn rename_columns(py: Python<'_>, path: &str, hdu: usize, names: HashMap<String, String>) -> PyResult<()> {
-    change(py, path, || rows::rename(path, hdu, &names))
+    change(py, path, || rows::rename(path, hdu, &names, pool::available()))
 }
 
 #[pyfunction]
 fn drop_columns(py: Python<'_>, path: &str, hdu: usize, names: Vec<String>) -> PyResult<()> {
-    change(py, path, || rows::drop(path, hdu, &names))
+    change(py, path, || rows::drop(path, hdu, &names, pool::available()))
 }
 
 /// Write keywords into the header of an HDU, from cards with a key, a value and a comment. What follows from the data
@@ -945,12 +946,16 @@ fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str) -> PyResult<()>
     })
 }
 
-/// Write DATASUM and CHECKSUM of an HDU, or bring them up to date.
+/// Write DATASUM and CHECKSUM of an HDU, or bring them up to date. After a change of nothing but its header, a DATASUM
+/// that is there is believed, and no data are read.
 #[pyfunction]
-fn write_checksums(py: Python<'_>, path: &str, hdu: usize) -> PyResult<()> {
+#[pyo3(signature = (path, hdu, *, only_header=false))]
+fn write_checksums(py: Python<'_>, path: &str, hdu: usize, only_header: bool) -> PyResult<()> {
     change(py, path, || {
         let mut file = writing::change(path, hdu, "to write its checksums")?;
-        writing::sum_up(&mut file, pool::available())?;
+        let what = if only_header { What::Header } else { What::Anything };
+        let sums = Sums::before(&mut file, what, pool::available())?;
+        sums.unwrap_or(Sums::Unknown).after(&mut file, pool::available())?;
         writing::finish(file, "writing FITS checksums")
     })
 }

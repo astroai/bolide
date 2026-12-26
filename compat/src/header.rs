@@ -28,6 +28,24 @@ pub fn name(card: &Card) -> &[u8] {
 
 /// A number for the name of a card. Equal names have the same one, no matter how they are written, so that finding a
 /// card compares few names.
+fn key_of(card: &Card) -> u64 {
+    const EACH: u64 = u64::from_le_bytes([1; 8]);
+    let (word, rest) = card.split_first_chunk().expect("a card has 80 characters");
+    let word = u64::from_le_bytes(*word);
+    // The highest bit of every byte that is `c`. A byte behind the first one can have it, too, if it is not.
+    let is = |c: u8| {
+        let same = word ^ (EACH * u64::from(c));
+        same.wrapping_sub(EACH) & !same & (EACH << 7)
+    };
+    match is(b' ') | is(b'=') | is(0) {
+        // An ordinary name, without what comes behind it.
+        ends if ends != 0 => key(&(word & ((ends & ends.wrapping_neg()) >> 7).wrapping_sub(1)).to_le_bytes()),
+        _ if matches!(rest[0], b' ' | b'=' | 0) && word.to_le_bytes() != *b"HIERARCH" => key(&word.to_le_bytes()),
+        _ => key(name(card)),
+    }
+}
+
+/// A number for a name of any length, in which the case of letters makes no difference.
 fn key(name: &[u8]) -> u64 {
     name.chunks(8).fold(0, |key: u64, chunk| {
         let mut part = [0; 8];
@@ -85,7 +103,7 @@ impl Wanted {
 
 impl Header {
     pub fn new(cards: Vec<Card>) -> Header {
-        let keys = cards.iter().map(|card| key(name(card))).collect();
+        let keys = cards.iter().map(|card| key_of(card)).collect();
         Header { cards, keys, next: 0 }
     }
 
@@ -193,7 +211,7 @@ impl File {
         let moved = [&[*card], &self.cards()[at..]].concat();
         self.put(start as u64, moved.as_flattened())?;
         self.header.cards.insert(at, *card);
-        self.header.keys.insert(at, key(name(card)));
+        self.header.keys.insert(at, key_of(card));
         self.layout.headend += CARD;
         Ok(())
     }
@@ -205,7 +223,7 @@ impl File {
         }
         self.put((self.start() + at as i64 * CARD) as u64, card)?;
         self.header.cards[at] = *card;
-        self.header.keys[at] = key(name(card));
+        self.header.keys[at] = key_of(card);
         Ok(())
     }
 
@@ -242,7 +260,7 @@ impl File {
             let mut card = [0; CARD as usize];
             self.read_at(start + index as u64 * CARD as u64, &mut card)?;
             self.header.cards[index] = card;
-            self.header.keys[index] = key(name(&card));
+            self.header.keys[index] = key_of(&card);
         }
         Ok(())
     }
@@ -325,6 +343,7 @@ mod tests {
             let mut card = [b' '; 80];
             card[..text.len()].copy_from_slice(&text);
             assert_eq!(name(&card), cards::name(cards::text(&card)));
+            assert_eq!(key_of(&card), key(name(&card)));
         }
     }
 }

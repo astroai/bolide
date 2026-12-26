@@ -552,15 +552,15 @@ impl Fits {
     /// Read a header, of which the first bytes may be `known`.
     fn read(&self, index: usize, start: u64, known: &[u8]) -> Done<Hdu> {
         let size = self.source.size();
-        let mut blocks = FIRST_BLOCKS;
         let mut more = |cards: &mut Vec<Card>| {
             let at = start + cards.len() as u64 * CARD;
+            // As many as there are already.
+            let blocks = (cards.len() as u64 * CARD / BLOCK).clamp(FIRST_BLOCKS, MOST_BLOCKS);
             // The last block can be cut. That is an error only for somebody who needs what it lacks.
             let count = (size.saturating_sub(at) / CARD).min(blocks * BLOCK / CARD) as usize;
             if count == 0 {
                 return Err(Fail(status::END_OF_FILE));
             }
-            blocks = (blocks * 2).min(MOST_BLOCKS);
             let known = cards.len();
             cards.resize(known + count, [b' '; CARD as usize]);
             let done = self.source.read_at(cards[known..].as_flattened_mut(), at);

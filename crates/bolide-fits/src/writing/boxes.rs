@@ -10,6 +10,7 @@ use bolide_compat::numbers::Number;
 use bolide_compat::structure::NULL_UNDEFINED;
 
 use super::columns::{Change, Exact, ForType, for_type};
+use super::sums::stated;
 use super::{change, set_datasum};
 use crate::checksums::{Sum, difference};
 use crate::fits::Which;
@@ -114,10 +115,7 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
         return Ok(None);
     };
     drop(out);
-    let known = hdu.string(b"DATASUM").and_then(|text| {
-        let number: f64 = str::from_utf8(&text).ok()?.trim().parse().ok()?;
-        Some(number as u32)
-    });
+    let known = hdu.string(b"DATASUM").and_then(|text| stated(&text));
     // There are two zeros, and only all of the data can tell which one is right.
     let Some(sum) = known.and_then(|known| difference(known, before.get(), after.get())) else {
         return Ok(Some(hdu.index));

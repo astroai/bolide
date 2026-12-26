@@ -64,9 +64,7 @@ fn a_box_of_pixels() {
             &["BSCALE  =                  0.5", "BZERO   =                  10."],
         ),
     );
-    let mut sums = writing::change(file.name(), 0, "a test").unwrap();
-    writing::sum_up(&mut sums, 1).unwrap();
-    writing::finish(sums, "a test").unwrap();
+    write_sums(file.name(), 0);
 
     let before = fs::read(&file.0).unwrap();
     let values = bytes_of(&[1.5f32, 2.0, 10.0, 11.0, 12.0, -7.2], |v| v.to_ne_bytes());
@@ -149,22 +147,74 @@ fn rows_of_a_table() {
     rows::update(name, 1, 7, batch(&new), WAY).unwrap();
     wanted[7..10].copy_from_slice(&[-1, -2, -3]);
     assert_eq!(shorts(name), wanted);
-    rows::delete(name, 1, 2, 420).unwrap();
+    rows::delete(name, 1, 2, 420, 2).unwrap();
     wanted.drain(2..422);
     assert_eq!(shorts(name), wanted);
     assert_eq!(fs::metadata(&file.0).unwrap().len() % BLOCK as u64, 0);
 
-    rows::delete(name, 1, 80, 1000).unwrap();
+    rows::delete(name, 1, 80, 1000, 2).unwrap();
     wanted.truncate(80);
     assert_eq!(shorts(name), wanted);
-    assert!(rows::delete(name, 1, 80, 1).is_err());
-    rows::drop(name, 1, &["PAIR".into()]).unwrap();
-    rows::rename(name, 1, &HashMap::from([("SHORT".into(), "LONG".into())])).unwrap();
+    assert!(rows::delete(name, 1, 80, 1, 2).is_err());
+    rows::drop(name, 1, &["PAIR".into()], 2).unwrap();
+    rows::rename(name, 1, &HashMap::from([("SHORT".into(), "LONG".into())]), 2).unwrap();
     let fits = Fits::open_path(name).unwrap();
     let table = fits.table(1).unwrap();
     assert!(table.index("PAIR").is_err());
     assert_eq!(numbers(&fits, &table, "LONG").numbers::<i16>(), wanted);
 }
+
+fn write_sums(name: &str, hdu: usize) {
+    let mut file = writing::change(name, hdu, "a test").unwrap();
+    writing::sum_up(&mut file, 1).unwrap();
+    writing::finish(file, "a test").unwrap();
+}
+
+#[test]
+fn checksums_follow_from_what_changes() {
+    let file = Temporary::new("sums", &[&all_kinds()[..], &ragged()[BLOCK..]].concat());
+    let name = file.name();
+    write_sums(name, 1);
+    write_sums(name, 2);
+    let mut random = Random::default();
+    let bytes: Vec<u8> = (0..400).map(|i| i as u8).collect();
+    for round in 0..200 {
+        let rows = shorts(name).len();
+        let count = 1 + random.below(if round % 9 == 0 { 200 } else { 5 });
+        let shape = [count];
+        let new = plain(&bytes[..2 * count], DType::Int16, &shape);
+        match random.below(5) {
+            0 => assert!(rows::append(name, 1, batch(&new), WAY).unwrap()),
+            1 => assert!(rows::insert(name, 1, random.below(rows + 1), batch(&new), WAY).unwrap()),
+            2 => assert!(rows::update(name, 1, random.below(rows - count + 1), batch(&new), WAY).unwrap()),
+            3 if rows > 300 => rows::delete(name, 1, random.below(rows), count, 1).unwrap(),
+            _ => {
+                let new = if round % 2 == 0 { "name" } else { "other" };
+                let old = Fits::open_path(name).unwrap().table(1).unwrap().columns[4].name.clone();
+                rows::rename(name, 1, &HashMap::from([(old, new.into())]), 1).unwrap();
+            }
+        }
+        assert!(sums_are_right(name, 1) && sums_are_right(name, 2), "round {round}");
+    }
+    rows::drop(name, 1, &["PAIR".into()], 2).unwrap();
+    rows::delete(name, 2, 3, 5, 2).unwrap();
+    assert!(sums_are_right(name, 1) && sums_are_right(name, 2));
+    assert_eq!(fs::read(&file.0).unwrap().len() % BLOCK, 0);
+
+    // Damage from before a change does not go away with it.
+    let mut bytes = fs::read(&file.0).unwrap();
+    let start = Fits::open_path(name).unwrap().hdu(1, "a test").unwrap().data.start as usize;
+    bytes[start] ^= 1;
+    fs::write(&file.0, &bytes).unwrap();
+    assert!(!sums_are_right(name, 1));
+    rows::delete(name, 1, 5, 5, 2).unwrap();
+    assert!(!sums_are_right(name, 1));
+    write_sums(name, 1);
+    assert!(sums_are_right(name, 1));
+}
+
+/// Changes the file with this name, and says whether it could.
+type Change<'a> = &'a dyn Fn(&str) -> bool;
 
 /// Whatever is wrong with a file, a change of it is made or refused, and the file does not grow without limit.
 #[test]
@@ -173,7 +223,7 @@ fn damaged_files_are_errors() {
     let mut random = Random::default();
     let bytes = bytes_of(&[1i16, 2, 3], |v| v.to_ne_bytes());
     let new = plain(&bytes, DType::Int16, &[3]);
-    let ways: [(&str, &dyn Fn(&str) -> bool); 9] = [
+    let ways: [(&str, Change<'_>); 9] = [
         ("box", &|name| {
             boxes::write(
                 name,
@@ -187,10 +237,10 @@ fn damaged_files_are_errors() {
         ("append", &|name| rows::append(name, 1, batch(&new), WAY).is_ok()),
         ("insert", &|name| rows::insert(name, 1, 1, batch(&new), WAY).is_ok()),
         ("update", &|name| rows::update(name, 1, 1, batch(&new), WAY).is_ok()),
-        ("delete", &|name| rows::delete(name, 1, 1, 2).is_ok()),
+        ("delete", &|name| rows::delete(name, 1, 1, 2, 2).is_ok()),
         ("drop", &|name| {
-            rows::drop(name, 1, &["NAME".into()])
-                .or_else(|_| rows::drop(name, 1, &["ARRAYS".into()]))
+            rows::drop(name, 1, &["NAME".into()], 2)
+                .or_else(|_| rows::drop(name, 1, &["ARRAYS".into()], 2))
                 .is_ok()
         }),
         ("card", &|name| {
@@ -213,10 +263,12 @@ fn damaged_files_are_errors() {
             Fits::open_path(name).and_then(|fits| splice::places(&fits)).is_ok()
         }),
     ];
+    let with_sums = Temporary::new("with-sums", &all_kinds());
+    write_sums(with_sums.name(), 1);
     let good = [
         [image(16, &sums), all_kinds()[BLOCK..].to_vec()].concat(),
         [image(-32, &["BSCALE  = 2."]), ragged()[BLOCK..].to_vec()].concat(),
-        all_kinds(),
+        fs::read(&with_sums.0).unwrap(),
         ragged(),
     ];
     for (what, change) in ways {

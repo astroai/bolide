@@ -12,6 +12,7 @@ pub mod images;
 pub mod packed;
 pub mod rows;
 pub mod splice;
+pub mod sums;
 pub mod tables;
 
 use std::fs::OpenOptions;
@@ -136,11 +137,7 @@ pub fn set_checksums(file: &mut File, sum: Option<u32>) -> Result<()> {
 
 /// The same for data that are in the file already, which several threads read.
 pub fn sum_up(file: &mut File, threads: usize) -> Result<()> {
-    let mut done = || -> Done {
-        file.finish()?;
-        file.flush()
-    };
-    done().map_err(|fail| failed("Failed to write FITS checksums", fail))?;
+    sums::settle(file)?;
     let (range, path) = (
         file.layout.datastart as u64..file.next_start() as u64,
         Path::new("this file"),
