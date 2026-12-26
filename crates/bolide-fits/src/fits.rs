@@ -179,7 +179,12 @@ fn find_file(path: &str, name: &str) -> Result<Arc<File>> {
         file = packed.map_or(file, Ok);
     }
     file.map_err(|error| {
-        let text = format!("Could not open FITS file: {name} ({})", error.text());
+        let why = error.text();
+        let why = why
+            .strip_prefix(path)
+            .and_then(|why| why.strip_prefix(": "))
+            .unwrap_or(why);
+        let text = format!("Could not open FITS file: {name} ({why})");
         match error {
             Error::Missing(_) => Error::Missing(text),
             Error::Forbidden(_) => Error::Forbidden(text),
