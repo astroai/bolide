@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3::{ffi, intern};
 
-use super::dlpack::{self, Managed, Versioned};
+use super::dlpack::{self, Exchange, Managed, Tensor, Versioned};
 use crate::{DType, Element, Error, Numbers, Result};
 
 /// The memory of a tensor of PyTorch, JAX or NumPy, or of any other object that has the buffer protocol or DLPack. It
@@ -58,9 +58,29 @@ impl Drop for Owner {
     }
 }
 
+/// PyTorch can keep the sign of all numbers of a tensor, or that of all imaginary parts, in a flag that nobody sees who
+/// looks at the memory. This is such a tensor without the flag, or None if it has none.
+fn resolved<'py>(object: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = object.py();
+    let mut resolved: Option<Bound<'py, PyAny>> = None;
+    for (has_flag, resolve) in [
+        (intern!(py, "is_neg"), intern!(py, "resolve_neg")),
+        (intern!(py, "is_conj"), intern!(py, "resolve_conj")),
+    ] {
+        let tensor = resolved.as_ref().unwrap_or(object);
+        let Some(has_flag) = tensor.getattr_opt(has_flag)? else {
+            break;
+        };
+        if has_flag.call0()?.is_truthy()? {
+            resolved = Some(tensor.call_method0(resolve)?);
+        }
+    }
+    Ok(resolved)
+}
+
 impl View {
     /// The memory of an object. It is a `TypeError` if it has none that we know how to read, and a `BufferError` if it
-    /// is on another device.
+    /// is on another device. If the numbers of a tensor are not as they are in memory, this is a copy to read from.
     pub fn of(object: &Bound<'_, PyAny>) -> PyResult<View> {
         // SAFETY: this only asks for the type of an object.
         if unsafe { ffi::PyObject_CheckBuffer(object.as_ptr()) } == 1 {
@@ -70,7 +90,15 @@ impl View {
                 answer => return answer,
             }
         }
-        View::of_dlpack(object)
+        let resolved = resolved(object)?;
+        let tensor = resolved.as_ref().unwrap_or(object);
+        let mut view = match View::of_exchange(tensor)? {
+            Some(view) => view,
+            None => View::of_dlpack(tensor)?,
+        };
+        // Nobody would ever see what is written into a copy.
+        view.is_read_only |= resolved.is_some();
+        Ok(view)
     }
 
     fn of_buffer(object: &Bound<'_, PyAny>) -> PyResult<View> {
@@ -104,6 +132,34 @@ impl View {
             is_swapped,
             _owner: owner,
         })
+    }
+
+    /// None if the library of the object has no functions for this in C, or if they do not want to give it away.
+    /// `__dlpack__` says why.
+    fn of_exchange(object: &Bound<'_, PyAny>) -> PyResult<Option<View>> {
+        let py = object.py();
+        let Some(exchange) = Exchange::of(&object.get_type())? else {
+            return Ok(None);
+        };
+        let has_history = object.getattr_opt(intern!(py, "requires_grad"))?;
+        if has_history.is_some_and(|answer| answer.is_truthy().unwrap_or(true)) {
+            return Ok(None);
+        }
+        let mut managed = std::ptr::null_mut();
+        // SAFETY: these are the functions for exactly this type.
+        if unsafe { (exchange.share)(object.as_ptr(), &mut managed) } != 0 {
+            drop(PyErr::take(py));
+            return Ok(None);
+        }
+        let owner = Owner::New(managed);
+        // SAFETY: it is a tensor, because there was no error. What comes before the flags is the same in all versions.
+        let (version, flags) = unsafe { ((*managed).version, (*managed).flags) };
+        if version[0] != 1 {
+            return Ok(None);
+        }
+        // SAFETY: the version says which struct it is, and the owner keeps it.
+        let tensor = unsafe { &(*managed).tensor };
+        View::of_tensor(owner, tensor, flags & dlpack::READ_ONLY != 0).map(Some)
     }
 
     fn of_dlpack(object: &Bound<'_, PyAny>) -> PyResult<View> {
@@ -144,6 +200,11 @@ impl View {
                 return Err(PyTypeError::new_err("__dlpack__ gave no tensor"));
             }
         };
+        View::of_tensor(owner, tensor, is_read_only)
+    }
+
+    /// `owner` keeps what `tensor` points to.
+    fn of_tensor(owner: Owner, tensor: &Tensor, is_read_only: bool) -> PyResult<View> {
         if tensor.device[0] != dlpack::CPU {
             return Err(PyBufferError::new_err("these numbers are not in the memory of the CPU"));
         }
@@ -155,6 +216,12 @@ impl View {
         // SAFETY: both have an entry for every axis, and strides may be missing.
         let (shape, strides) = unsafe { (list(tensor.shape, ndim), list(tensor.strides, ndim)) };
         let shape: Vec<_> = shape.iter().map(|&n| n as usize).collect();
+        // PyTorch has tensors that only know their shape.
+        if tensor.data.is_null() && !shape.contains(&0) {
+            return Err(PyBufferError::new_err(
+                "the numbers of this tensor are nowhere in memory",
+            ));
+        }
         let strides = if tensor.strides.is_null() {
             steps(&shape, dtype.size())
         } else {

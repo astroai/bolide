@@ -1,13 +1,31 @@
 //! Numbers from lists of Python.
 
-use bolide_base::python::Library;
+use bolide_base::python::{self, Library};
 use bolide_base::{Array, DType};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList};
 use pyo3::wrap_pyfunction;
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(join_tensors, module)?)?;
     module.add_function(wrap_pyfunction!(numbers_of_list, module)?)
+}
+
+/// The numbers of all tensors in a list as one tensor of PyTorch, and where each of them begins and the last one ends,
+/// for `library`. It is None if they cannot become one without a look at each: see `bolide_base::python::join`.
+#[pyfunction]
+fn join_tensors<'py>(
+    tensors: &Bound<'py, PyList>,
+    library: Library,
+) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+    let py = tensors.py();
+    let Some((values, starts)) = python::join(tensors)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        values.into_python(py, Library::PyTorch)?,
+        starts.into_python(py, library)?,
+    )))
 }
 
 /// The numbers of a list, for `library`: floats, integers that have room in 64 bits, or truth values. It is None if the

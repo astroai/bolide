@@ -194,6 +194,69 @@ def test_tensors_with_gaps(base, library, module):
         assert numbers == part.reshape(-1).tolist()
 
 
+def test_signs_that_pytorch_keeps_in_a_flag(base):
+    torch = pytest.importorskip("torch")
+    numbers = torch.tensor([1 + 2j, 3 - 4j])
+    for tensor in (
+        numbers.conj(),
+        numbers.conj().imag,
+        torch._neg_view(torch.ones(3)),
+        torch._neg_view(numbers.conj()),
+        numbers.imag,
+    ):
+        assert base.seen(tensor)[3] == tensor.resolve_conj().resolve_neg().contiguous().numpy().tobytes()
+    lost = torch._neg_view(torch.ones(3))
+    with pytest.raises(ValueError, match="read-only"):
+        base.count_into(lost)
+    assert lost.tolist() == [-1, -1, -1]
+
+
+def test_tensors_that_pytorch_keeps(base):
+    torch = pytest.importorskip("torch")
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        fake = torch.ones(3)
+    tensors = (torch.ones(3, requires_grad=True), torch.eye(3).to_sparse(), torch.ones(3, device="meta"), fake)
+    for tensor in tensors:
+        with pytest.raises((BufferError, TypeError, RuntimeError)):
+            base.seen(tensor)
+    kept = torch.nn.Parameter(torch.arange(3.0), requires_grad=False)
+    assert base.seen(kept)[3] == kept.numpy().tobytes()
+
+
+def test_many_tensors_become_one(base):
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch.Tensor, "__dlpack_c_exchange_api__"):
+        assert base.joined([torch.ones(3)], "torch") is None
+        return
+    numbers = torch.arange(24)
+    for dtype in torch.bool, torch.uint8, torch.int16, torch.bfloat16, torch.float64:
+        of_type = numbers.to(dtype)
+        rows = [of_type[:3], of_type[:0], of_type[4:5], of_type[20:2], of_type[3::4], of_type.reshape(4, 6)[:, 1]]
+        rows += [torch.ones(2, requires_grad=True).to(dtype)]
+        values, starts = base.joined(rows, "torch")
+        assert values.dtype == dtype and values.equal(torch.cat(rows))
+        assert starts.tolist() == [0, *torch.tensor([len(row) for row in rows]).cumsum(0).tolist()]
+    values, starts = base.joined([numbers[:0]], "torch")
+    assert (values.tolist(), values.dtype, starts.tolist()) == ([], torch.int64, [0, 0])
+    one = torch.ones(2)
+    for other in (
+        [],
+        [1.5],
+        [one, [1.5]],
+        [one, numbers],
+        [one, one[None]],
+        [one, torch.tensor(1.0)],
+        [one, one.to_sparse()],
+        [one, one.to("meta")],
+        [one, torch._neg_view(one)],
+        [torch.nn.Parameter(one)],
+        [torch.tensor([1j]).conj()],
+    ):
+        assert base.joined(other, "torch") is None
+
+
 def test_arrays_of_numpy_that_others_do_not_have(base):
     numpy = pytest.importorskip("numpy")
     big = numpy.arange(5, dtype=">i4")
