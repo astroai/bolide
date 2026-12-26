@@ -1,33 +1,50 @@
 //! Numbers from lists of Python.
 
 use bolide_base::python::{self, Library, View};
-use bolide_base::{Array, DType, Error, pool};
+use bolide_base::{Array, DType, Error, pool, stores};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList};
 use pyo3::wrap_pyfunction;
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(copy_tensor, module)?)?;
+    module.add_function(wrap_pyfunction!(copy_tensors, module)?)?;
     module.add_function(wrap_pyfunction!(join_tensors, module)?)?;
     module.add_function(wrap_pyfunction!(numbers_of_list, module)?)
 }
 
-/// A copy of a tensor without gaps, for PyTorch. It lies in memory that is used again, because the first use of new
+/// Copies of tensors without gaps, for PyTorch. They lie in memory that is used again, because the first use of new
 /// memory takes longer than the copy.
 #[pyfunction]
-fn copy_tensor<'py>(tensor: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    const PART: usize = 1 << 20;
-    let (py, view) = (tensor.py(), View::of(tensor)?);
-    let copy = py.detach(|| {
-        let mut copy = Array::new(view.dtype(), view.shape())?;
-        let parts = copy.bytes_mut().chunks_mut(PART).zip(view.bytes()?.chunks(PART));
-        pool::run_each(parts.collect(), usize::MAX, |(out, from)| {
-            out.copy_from_slice(from);
+fn copy_tensors<'py>(py: Python<'py>, tensors: Vec<Bound<'py, PyAny>>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    const PART: usize = 256 << 10;
+    let views = tensors.iter().map(View::of).collect::<PyResult<Vec<_>>>()?;
+    let copies = py.detach(|| {
+        let copies = views.iter().map(|view| Array::new(view.dtype(), view.shape()));
+        let mut copies = copies.collect::<Result<Vec<_>, _>>()?;
+        let mut parts = Vec::new();
+        for (copy, view) in copies.iter_mut().zip(&views) {
+            let (out, from) = (copy.bytes_mut(), view.bytes()?);
+            let is_long = stores::pays(out);
+            parts.extend(out.chunks_mut(PART).zip(from.chunks(PART)).map(|part| (is_long, part)));
+        }
+        pool::run_each(parts, usize::MAX, |(is_long, (out, mut from))| {
+            if is_long {
+                stores::fill(out, |block| {
+                    let (now, later) = from.split_at(block.len());
+                    block.copy_from_slice(now);
+                    from = later;
+                });
+            } else {
+                out.copy_from_slice(from);
+            }
             Ok::<_, Error>(())
         })?;
-        Ok::<_, Error>(copy)
+        Ok::<_, Error>(copies)
     })?;
-    copy.into_python(py, Library::PyTorch)
+    copies
+        .into_iter()
+        .map(|copy| copy.into_python(py, Library::PyTorch))
+        .collect()
 }
 
 /// The numbers of all tensors in a list as one tensor of PyTorch, and where each of them begins and the last one ends,

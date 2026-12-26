@@ -29,6 +29,9 @@ const GROWTH: usize = 16;
 const PIECE: usize = 1 << 19;
 /// Another thread helps when there are so many bytes to write.
 const BYTES_PER_THREAD: usize = 1 << 22;
+/// Only one thread at a time can write to a file that others read. More threads than these get into each other's way when
+/// they move bytes in it, and do nothing else.
+const MOST_MOVERS: usize = 4;
 
 /// How much to read at once from storage that needs up to so many microseconds for any read, and up to so many
 /// nanoseconds for each byte: from the page cache, from a disk without moving parts, and through a network, where a
@@ -402,7 +405,10 @@ impl Storage {
     /// to. If threads are of no use for that, nothing happens, and the result is false.
     pub fn shift(&mut self, at: u64, length: u64, by: i64) -> io::Result<bool> {
         let gap = by.unsigned_abs();
-        let threads = self.threads.min((length / BYTES_PER_THREAD as u64) as usize);
+        let threads = self
+            .threads
+            .min(MOST_MOVERS)
+            .min((length / BYTES_PER_THREAD as u64) as usize);
         let end = at.saturating_add(length);
         let ends = (at.checked_add_signed(by), end.checked_add_signed(by));
         let (Some(to), Some(new_end)) = ends else {
