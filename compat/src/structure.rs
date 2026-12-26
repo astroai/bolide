@@ -569,7 +569,14 @@ fn table(cards: &mut Cards, kind: c_int, hdu: &mut Hdu) -> Done {
 
     let (mut blanks, mut at) = (0, 7);
     let end = loop {
-        let (mut entry, done) = cards.entry(at);
+        let (mut entry, done) = match cards.card(at) {
+            Ok(card) if is_no_matter(card) => {
+                (blanks, at) = (0, at + 1);
+                continue;
+            }
+            Ok(_) => cards.entry(at),
+            Err(error) => (Entry::default(), Err(error)),
+        };
         match done {
             Ok(()) | Err(Fail(status::BAD_KEYCHAR)) => {}
             Err(Fail(status::NO_QUOTE)) => entry.value.push(b'\''),
@@ -644,6 +651,19 @@ fn table(cards: &mut Cards, kind: c_int, hdu: &mut Hdu) -> Done {
         done?;
     }
     Ok(())
+}
+
+/// Whether a card of a table says nothing about its columns or its size. Most cards of long headers do not.
+fn is_no_matter(card: &Card) -> bool {
+    let matters = match card[0] {
+        b'T' => match &card[..5] {
+            b"TTYPE" | b"TFORM" | b"TBCOL" | b"TSCAL" | b"TZERO" | b"TNULL" | b"THEAP" => true,
+            name => name.starts_with(b"TDIM"),
+        },
+        b'E' | b'Z' => true,
+        _ => false,
+    };
+    !matters && cards::is_usual(card)
 }
 
 struct Sizes {

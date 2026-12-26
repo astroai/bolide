@@ -18,7 +18,7 @@ use crate::checksums::Sum;
 pub const MOST_SHORT: u64 = 0x7FFF_FFFF;
 
 /// So many bytes of rows get all of their columns before the next ones do, because they stay in the nearest cache.
-const NEAR: usize = 16 << 10;
+const NEAR: usize = 8 << 10;
 
 /// Values for some columns of some rows.
 pub struct Batch<'a> {

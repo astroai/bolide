@@ -9,7 +9,8 @@ use bolide_compat::cards::Card;
 use crate::fits::BLOCK;
 
 const CARD: usize = 80;
-/// Read so much of a header at first, and so much where the last HDUs were small, because more of them will follow.
+/// Read so much of a header at first, and so much where the last HDUs were small images, because more of them will
+/// follow.
 const HEADER: u64 = 4 * BLOCK;
 const MANY: u64 = 64 << 10;
 
@@ -18,15 +19,15 @@ const MANY: u64 = 64 << 10;
 pub struct Skim {
     start: u64,
     bytes: Vec<u8>,
-    last: u64,
+    /// Where the last HDU began, if it was an image that is a usual one.
+    last: Option<u64>,
 }
 
 impl Skim {
     /// Where the HDU behind the one at `start` begins. `None` says that this header is not a usual one, and somebody
     /// has to read all of it.
     pub fn next(&mut self, source: &dyn Source, start: u64) -> Result<Option<u64>> {
-        let near = start.saturating_sub(self.last) < MANY;
-        self.last = start;
+        let near = self.last.is_some_and(|last| start.saturating_sub(last) < MANY);
         let known = self.known(start);
         let mut size = image(known);
         if size.is_none() {
@@ -37,13 +38,17 @@ impl Skim {
             }
             self.bytes.resize(count, 0);
             self.start = start;
-            source.read_at(&mut self.bytes, start)?;
+            source
+                .read_at(&mut self.bytes, start)
+                .inspect_err(|_| self.bytes.clear())?;
             size = image(&self.bytes);
         }
+        self.last = size.map(|_| start);
         Ok(size.and_then(|size| start.checked_add(size)))
     }
 
-    fn known(&self, start: u64) -> &[u8] {
+    /// What there is of the file from this place on.
+    pub fn known(&self, start: u64) -> &[u8] {
         let at = start.checked_sub(self.start).and_then(|at| usize::try_from(at).ok());
         at.and_then(|at| self.bytes.get(at..)).unwrap_or_default()
     }

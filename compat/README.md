@@ -58,8 +58,10 @@ function goes away.
 - Columns with the codes S, U and V (signed bytes, and unsigned numbers of 16 and 32 bits) can be written. CFITSIO knows
   the codes, but not what to do with them.
 - Numbers of a wrong type are refused before the table grows for them, and there is no limit of 28,799 bytes for a text.
-- The bytes of tiles that are compressed with GZIP differ, because they come from another deflate. They unpack to the
-  same numbers.
+- The bytes of tiles that are compressed with GZIP or BZIP2 differ, because they come from other encoders. They unpack to
+  the same numbers.
+- The stack of messages says why the system did not write something. It says nothing about ZSCALE and ZZERO when a
+  compressed image does not need them.
 
 ## The parts
 

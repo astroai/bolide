@@ -373,7 +373,7 @@ impl Fits {
         let Some(start) = self.start(index)? else {
             return Ok(None);
         };
-        let hdu = Arc::new(self.read(index, start)?);
+        let hdu = Arc::new(self.read(index, start, &[])?);
         let mut facts = self.known.facts.lock();
         facts.put(index, start, hdu.data.end, Some(hdu.clone()));
         Ok(Some(hdu))
@@ -533,7 +533,7 @@ impl Fits {
         let (next, hdu) = match next {
             Some(next) => (next, None),
             None => {
-                let hdu = self.read(index, start)?;
+                let hdu = self.read(index, start, skim.known(start))?;
                 (hdu.data.end, Some(Arc::new(hdu)))
             }
         };
@@ -541,7 +541,8 @@ impl Fits {
         Ok(())
     }
 
-    fn read(&self, index: usize, start: u64) -> Done<Hdu> {
+    /// Read a header, of which the first bytes may be `known`.
+    fn read(&self, index: usize, start: u64, known: &[u8]) -> Done<Hdu> {
         let size = self.source.size();
         let mut blocks = FIRST_BLOCKS;
         let mut more = |cards: &mut Vec<Card>| {
@@ -561,7 +562,7 @@ impl Fits {
             })
         };
         let cards = structure::Cards {
-            found: Vec::new(),
+            found: known.as_chunks().0.to_vec(),
             more: &mut more,
         };
         understand(cards, index, start)
