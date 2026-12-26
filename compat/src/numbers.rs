@@ -1,9 +1,9 @@
 //! Conversions between the numbers in a file and those of the caller, with scaling, missing values and overflow.
 //!
-//! [`write`] is for images and binary tables, whose numbers are big-endian, [`read_text`] and [`write_text`] for the
-//! fields of ASCII tables. torchfits reads all others on its own. Elements can stand next to each other or `stride`
-//! bytes apart, as in the rows of a table. Both sides hold the same number of elements. If one is longer, the rest of
-//! it stays as it is.
+//! [`write`](fn@write) is for images and binary tables, whose numbers are big-endian, [`read_text`] and [`write_text`]
+//! for the fields of ASCII tables. torchfits reads all others on its own. Elements can stand next to each other or
+//! `stride` bytes apart, as in the rows of a table. Both sides hold the same number of elements. If one is longer, the
+//! rest of it stays as it is.
 //!
 //! Something always comes out, as in CFITSIO: a number that does not fit becomes the closest one that does, and the
 //! answer tells about it.

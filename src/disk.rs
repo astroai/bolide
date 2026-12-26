@@ -3,7 +3,7 @@
 //! the caller has in memory is used where it is. How many reads there are at the same time, and how large they are,
 //! depends on how fast the storage answers.
 //!
-//! [`ahead`] is for requests with many parts: it reads the next ones while others are decoded.
+//! `ahead` is for requests with many parts: it reads the next ones while others are decoded.
 
 mod ahead;
 

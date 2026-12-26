@@ -373,7 +373,7 @@ impl File {
     }
 
     /// So many bytes from the start on were in memory when this was opened, or on their way there, because somebody
-    /// wanted them [first](files::open_for).
+    /// wanted them [first](files::open_with).
     pub fn begun(&self) -> u64 {
         self.begun
     }

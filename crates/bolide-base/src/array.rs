@@ -193,8 +193,8 @@ impl Array {
         Array::for_bytes_at(0, dtype, shape)
     }
 
-    /// The same for numbers that come from this place of a file. If there are many, and nothing speaks against it, a disk
-    /// can write them straight to where they belong (see [`direct`](crate::direct)).
+    /// The same for numbers that come from this place of a file. If there are many, and nothing speaks against it, a
+    /// disk can write them straight to where they belong (see [`crate::direct`]).
     pub fn for_bytes_at(at: u64, dtype: DType, shape: &[usize]) -> Result<Array> {
         let size = bytes_for(dtype, shape)?;
         let is_long = size as u64 >= direct::LEAST && at.is_multiple_of(ALIGNED as u64);

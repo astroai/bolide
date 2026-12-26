@@ -14,7 +14,7 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Write a code of `n` bits, from 0 to [`MOST_BITS`]. The higher bits of `code` are zero.
+    /// Write a code of `n` bits, from 0 to `MOST_BITS`. The higher bits of `code` are zero.
     #[inline(always)]
     pub fn put(&mut self, code: u64, n: u32) {
         // This stores 8 bytes every time, without asking how many of them are complete.
