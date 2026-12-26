@@ -236,6 +236,7 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
                 // The system reads what it knows about. Another thread that copies it would take the processor from those who
                 // work, if there is no other one.
                 source if source != FAR_AWAY && pool::cores() <= self.threads => 0,
+                FAR_AWAY if self.disk.known(FAR_AWAY).is_some() => 0,
                 source => SOURCES[source].readers,
             })
     }
@@ -362,7 +363,8 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
             state.hinted
         };
         state.hinted = first.max(state.next);
-        while state.known < KNOWN
+        let most = self.disk.known(self.source()).unwrap_or(KNOWN);
+        while state.known < most
             && let Some((_, range)) = self.ranges.get(state.hinted)
         {
             state.known += weight(range);

@@ -27,8 +27,6 @@ const MOST_IN_TURN: u64 = 64;
 const GAP: u64 = 256 << 10;
 /// In pieces from this size on, Linux reads ahead by itself.
 const LONG: u64 = 512 << 10;
-/// Linux reads no more than this for one question about most disks, and drops the rest of the question.
-const QUESTION: u64 = 128 << 10;
 /// So many threads wait at the same time, however few processors there are.
 const MOST_WAITING: usize = 24;
 /// So many reads count as slow after one that was, and all for so many milliseconds after they were very slow.
@@ -183,9 +181,7 @@ impl<S: Source> Source for Timed<S> {
     }
 
     fn prepare(&self, range: Range<u64>) {
-        for start in range.clone().step_by(QUESTION as usize) {
-            self.0.prepare(start..range.end.min(start + QUESTION));
-        }
+        self.0.prepare(range);
     }
 
     fn version(&self) -> Option<Version> {
@@ -539,9 +535,9 @@ mod tests {
             assert!(last >= place(piece).end && last <= place(piece).end + 2 * WINDOW);
         }
         let asked = source.0.0.into_inner().unwrap();
-        let expected = (0..COUNT).flat_map(|piece| place(piece).step_by(QUESTION as usize));
+        let expected = (0..COUNT).map(|piece| place(piece).start);
         assert!(asked.iter().map(|range| range.start).eq(expected));
-        assert!(asked.iter().all(|range| range.end == range.start + QUESTION));
+        assert!(asked.iter().all(|range| range.end == range.start + PIECE));
 
         // Each for itself, by several threads.
         let asked: Vec<_> = (0..COUNT).map(|_| AtomicUsize::new(0)).collect();

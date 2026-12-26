@@ -9,14 +9,16 @@ use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use std::{io, slice, thread};
 
 use super::{Direct, PAGE, Way};
+use crate::clock::busy;
 use crate::lock::{Lock, process};
 use crate::memory::Spare;
-use crate::{Error, Result, pool};
+use crate::{Error, Result, file, pool};
 
 /// Bytes of one read, and what is on its way at the same time.
 #[derive(Clone, Copy)]
@@ -40,6 +42,10 @@ const FAR: Depth = Depth {
 };
 /// Ranges for several jobs come with one read if that has no more bytes than this.
 const SHARED: u64 = 256 << 10;
+/// So many bytes through the page cache tell how quick a disk is.
+const FIRST: u64 = 4 << 20;
+/// Fewer bytes past it do not tell whether threads have to wait for the disk.
+const ENOUGH_TO_TELL: u64 = 4 << 20;
 /// When so many jobs for each thread have their bytes, no new reads begin.
 const ENOUGH: usize = 8;
 /// A queue has room for so many reads.
@@ -273,6 +279,9 @@ unsafe trait Block: Send {
 
     /// The number of the first job that needs it.
     fn job(&self) -> usize;
+
+    /// Where the bytes are in the file.
+    fn range(&self) -> Range<u64>;
 }
 
 /// A part of the memory of the caller.
@@ -299,6 +308,10 @@ unsafe impl Block for Part<'_> {
 
     fn job(&self) -> usize {
         self.number
+    }
+
+    fn range(&self) -> Range<u64> {
+        self.at..self.at + self.size as u64
     }
 
     fn begin(&mut self, deep: Depth) -> Result<Vec<Read>> {
@@ -410,7 +423,7 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
     };
     match Unshared::new(out) {
         Some(_unshared) => run(way, parts, none, threads, deep, finish),
-        None => run_as_usual(way.file, parts, none, threads, deep, finish),
+        None => run_as_usual(way, parts, none, threads, deep, finish),
     }
 }
 
@@ -459,6 +472,10 @@ unsafe impl<T: Send> Block for Shared<'_, T> {
 
     fn job(&self) -> usize {
         self.users.iter().map(|(number, ..)| *number).min().unwrap_or(0)
+    }
+
+    fn range(&self) -> Range<u64> {
+        self.range.clone()
     }
 }
 
@@ -678,6 +695,8 @@ struct Reads<'a, B: Block, E> {
     state: Mutex<State<B, E>>,
     /// Some jobs are ready, or there will be no more of them.
     come: Condvar,
+    /// For how many nanoseconds threads have waited, all of them together.
+    waited: AtomicU64,
 }
 
 /// The number of a read has that of its block, and this many bits for its place among those of the block.
@@ -686,6 +705,14 @@ const PLACES: u32 = 32;
 impl<B: Block, E: From<Error>> Reads<'_, B, E> {
     fn state(&self) -> MutexGuard<'_, State<B, E>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count for how long somebody waits.
+    fn watch<T>(&self, wait: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = wait();
+        self.waited.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        result
     }
 
     /// The next block, as long as there is room for it. It is also time for one when nobody has anything to do.
@@ -789,7 +816,7 @@ impl<B: Block, E: From<Error>> Reads<'_, B, E> {
             }
             state.waiting += 1;
         }
-        let (number, result) = self.queue.wait();
+        let (number, result) = self.watch(|| self.queue.wait());
         let (i, place) = ((number >> PLACES) as usize, number as usize % (1 << PLACES));
         let (read, is_over) = {
             let mut state = self.state();
@@ -841,7 +868,7 @@ impl<B: Block, E: From<Error>> Reads<'_, B, E> {
                 continue;
             }
             // Each read has somebody who waits for it. It can bring something to do for several threads.
-            drop(self.come.wait(state).unwrap_or_else(PoisonError::into_inner));
+            drop(self.watch(|| self.come.wait(state).unwrap_or_else(PoisonError::into_inner)));
         }
     }
 }
@@ -873,15 +900,35 @@ impl<B: Block, E> Drop for Reads<'_, B, E> {
 /// Do all reads for these blocks, and finish each job once its bytes are there. Some are `ready` from the start.
 fn run<B: Block, E: From<Error> + Send>(
     way: &Way,
-    blocks: Vec<B>,
-    ready: VecDeque<(usize, B::Job)>,
+    mut blocks: Vec<B>,
+    mut ready: VecDeque<(usize, B::Job)>,
     threads: usize,
     deep: Depth,
     finish: impl Fn(B::Job) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
-    let Some(queue) = Queue::take() else {
-        return run_as_usual(way.file, blocks, ready, threads, deep, finish);
+    if !way.is_huge && way.disk.is_quick().is_none() {
+        let mut bytes = 0;
+        let is_first = |block: &B| {
+            let range = block.range();
+            let is_first = bytes < FIRST;
+            bytes += range.end - range.start;
+            is_first
+        };
+        let rest = blocks.split_off(blocks.iter().map(is_first).take_while(|is_first| *is_first).count());
+        read_first(way, blocks, &mut ready, deep)?;
+        blocks = rest;
+    }
+    let is_best = way.is_huge || way.disk.feeds(threads, way.has_decoders);
+    let Some(queue) = Some(())
+        .filter(|()| is_best && !blocks.is_empty())
+        .and_then(|()| Queue::take())
+    else {
+        return run_as_usual(way, blocks, ready, threads, deep, finish);
     };
+    let bytes = blocks
+        .iter()
+        .map(|block| block.range().end - block.range().start)
+        .sum::<u64>();
     let reads = Reads {
         way,
         queue: ManuallyDrop::new(queue),
@@ -899,18 +946,48 @@ fn run<B: Block, E: From<Error> + Send>(
             is_broken: false,
         }),
         come: Condvar::new(),
+        waited: AtomicU64::new(0),
     };
     pool::run(threads, threads, |_| {
         let _watch = Watch(&reads);
         reads.work(&finish);
     });
+    if bytes >= ENOUGH_TO_TELL {
+        let waited = Duration::from_nanos(reads.waited.load(Relaxed));
+        way.disk.note(threads, way.has_decoders, bytes, waited);
+    }
     let error = reads.state().error.take();
     error.map_or(Ok(()), |(_, error)| Err(error))
 }
 
-/// The same through the page cache, for a system that does not let us have a queue.
+/// Read the first blocks through the page cache, to see how quick the disk is. Their jobs are `ready` then.
+fn read_first<B: Block>(
+    way: &Way,
+    mut blocks: Vec<B>,
+    ready: &mut VecDeque<(usize, B::Job)>,
+    deep: Depth,
+) -> Result<()> {
+    let reads = blocks.iter_mut().map(|block| block.begin(deep));
+    let reads = reads.collect::<Result<Vec<_>>>()?;
+    let (start, before) = (Instant::now(), busy());
+    blocks.iter().for_each(|block| hint(way, block.range()));
+    reads.iter().flatten().try_for_each(|read| read.as_usual(way.file))?;
+    way.disk.note_first(start.elapsed(), busy().saturating_sub(before));
+    blocks.into_iter().for_each(|block| block.end(ready));
+    Ok(())
+}
+
+fn hint(way: &Way, range: Range<u64>) {
+    if way.is_far {
+        file::will_need_from_afar(way.file, range);
+    } else {
+        file::will_need(way.file, range);
+    }
+}
+
+/// The same through the page cache.
 fn run_as_usual<B: Block, E: From<Error> + Send>(
-    file: &File,
+    way: &Way,
     blocks: Vec<B>,
     ready: VecDeque<(usize, B::Job)>,
     threads: usize,
@@ -918,11 +995,34 @@ fn run_as_usual<B: Block, E: From<Error> + Send>(
     finish: impl Fn(B::Job) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
     let finish_all = |ready: VecDeque<(usize, B::Job)>| ready.into_iter().try_for_each(|(_, job)| finish(job));
-    finish_all(ready)?;
-    pool::run_each(blocks, threads, |mut block| {
-        block.begin(deep)?.iter().try_for_each(|read| read.as_usual(file))?;
-        let mut ready = VecDeque::new();
-        block.end(&mut ready);
-        finish_all(ready)
+    // While somebody works on one block, the system reads the next ones.
+    let (places, hinted) = (blocks.iter().map(Block::range).collect::<Vec<_>>(), Lock::new(0));
+    let give_hints = |i: usize| {
+        let mine = {
+            let (mut hinted, mut bytes) = (hinted.lock(), 0);
+            let is_soon = |range: &&Range<u64>| {
+                let is_soon = bytes < deep.bytes as u64;
+                bytes += range.end - range.start;
+                is_soon
+            };
+            let end = i + places[i..].iter().take_while(is_soon).count();
+            let start = (*hinted).clamp(i, end);
+            *hinted = end.max(*hinted);
+            start..end
+        };
+        places[mine].iter().for_each(|range| hint(way, range.clone()));
+    };
+    let jobs = ready.into_iter().map(|job| (0, Err(job)));
+    let jobs = jobs.chain(blocks.into_iter().enumerate().map(|(i, block)| (i, Ok(block))));
+    pool::run_each(jobs.collect(), threads, |(i, job)| match job {
+        Ok(mut block) => {
+            give_hints(i);
+            let reads = block.begin(deep)?;
+            reads.iter().try_for_each(|read| read.as_usual(way.file))?;
+            let mut ready = VecDeque::new();
+            block.end(&mut ready);
+            finish_all(ready)
+        }
+        Err((_, job)) => finish(job),
     })
 }

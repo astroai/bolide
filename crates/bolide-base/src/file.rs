@@ -5,6 +5,7 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use bolide_map::Map;
@@ -12,12 +13,14 @@ use bolide_map::Map;
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
 use crate::lock::Lock;
-use crate::{Error, Result};
+use crate::{Error, Result, direct};
 
 /// Bytes that are copied at once.
 const COPIED: usize = 256 << 10;
 /// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
 const AT_ONCE: usize = 512 << 10;
+/// The same for storage at the other end of a network, where each of them is a request.
+const AT_ONCE_FAR: usize = 1 << 20;
 /// How often to look again at a symbolic link that leads nowhere because somebody replaces it at this moment.
 const TRIES: usize = 10;
 
@@ -130,6 +133,8 @@ pub struct File {
     pub(crate) known: Known,
     /// All of it, or None if the system has no place for that.
     map: OnceLock<Option<Map>>,
+    /// How many wanted to look at it.
+    looks: AtomicU32,
 }
 
 /// A look at a file where the system has it.
@@ -192,6 +197,7 @@ impl File {
             version: Version::of(about),
             known: Known::default(),
             map: OnceLock::new(),
+            looks: AtomicU32::new(0),
         }
     }
 
@@ -229,8 +235,12 @@ impl File {
     /// Show the whole file without a copy, for one request. That pays for many small parts, or for a few bytes of each row.
     /// The first look at a page takes about a quarter of a microsecond, and the next ones take nothing, because the file
     /// stays in this place as long as it is open. That needs addresses and no memory, but some systems have none left. Then
-    /// the result is None.
+    /// the result is None. It is also None at first for a file from far away, because there the system shows only one page
+    /// at a time, and that takes three times as long as to copy it.
     pub fn look(&self) -> Option<Look<'_>> {
+        if self.is_far() && self.looks.fetch_add(1, Relaxed) < FIRST_COPIES {
+            return None;
+        }
         // SAFETY: the comment at `Look::bytes` says what the caller has to know.
         let map = || unsafe { Map::new(self.file.clone(), 0..self.version.size) }.ok();
         let map = self.map.get_or_init(map).as_ref()?;
@@ -271,10 +281,12 @@ impl Source for File {
 
     fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
         if let Some(ahead) = &self.ahead {
-            let next = ahead
-                .lock()
-                .next(at..at.saturating_add(out.len() as u64), self.version.size);
-            self.prepare(next);
+            let wanted = at..at.saturating_add(out.len() as u64);
+            let next = ahead.lock().next(wanted, self.version.size);
+            let is_here = |last| direct::is_cached(&self.file, last) == Some(true);
+            if !next.is_empty() && !is_here(next.end - 1) {
+                self.prepare(next);
+            }
         }
         // It tries again after a signal and after a short read. The standard library reads no more at once than macOS
         // allows.
@@ -294,7 +306,12 @@ impl Source for File {
     }
 
     fn prepare(&self, range: Range<u64>) {
-        will_need(&self.file, range.start..range.end.min(self.version.size));
+        let range = range.start..range.end.min(self.version.size);
+        if self.is_far() {
+            will_need_from_afar(&self.file, range);
+        } else {
+            will_need(&self.file, range);
+        }
     }
 
     fn version(&self) -> Option<Version> {
@@ -353,6 +370,8 @@ impl<T: Source + ?Sized> Source for Arc<T> {
     }
 }
 
+/// So many times, a file from far away is copied, before anybody looks at it in place.
+const FIRST_COPIES: u32 = 3;
 /// Storage that keeps files in blocks of this size is at the other end of a network.
 const LARGE_BLOCKS: u64 = 1 << 20;
 /// A read from there also takes what is around it, so many bytes together, because that takes hardly longer.
@@ -410,10 +429,19 @@ impl Ahead {
 /// Tell the system that somebody needs these bytes soon. A disk reads them into the page cache while this thread does
 /// something else, and whoever comes for them later waits less or not at all. It is only a hint.
 pub fn will_need(file: &std::fs::File, range: Range<u64>) {
+    hint(file, range, AT_ONCE);
+}
+
+/// The same for a file that [is far away](is_far).
+pub fn will_need_from_afar(file: &std::fs::File, range: Range<u64>) {
+    hint(file, range, AT_ONCE_FAR);
+}
+
+fn hint(file: &std::fs::File, range: Range<u64>, at_once: usize) {
     use std::os::fd::AsRawFd;
     // Linux reads no more for each call than the device takes at once, and forgets the rest.
-    for at in range.clone().step_by(AT_ONCE) {
-        let length = (range.end - at).min(AT_ONCE as u64);
+    for at in range.clone().step_by(at_once) {
+        let length = (range.end - at).min(at_once as u64);
         // SAFETY: this only gives advice about a file that is open.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         unsafe {

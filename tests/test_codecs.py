@@ -16,6 +16,7 @@ import pytest
 from astropy.io import fits
 
 import bolide
+from bolide import _native
 from bolide.batches import same_bits
 from bolide.probes import _cfitsio_image as cfitsio
 
@@ -336,12 +337,12 @@ def test_what_was_unpacked_twice_stays(codec, quantized, tmp_path):
         with pytest.raises(OSError, match="reading byte|has changed|is gone"):
             image.cutouts(more, 30, 40)
     # Without room for them, they go.
-    bolide._native.keep_unpacked(0)
+    _native.keep_unpacked(0)
     try:
         with pytest.raises(OSError, match="reading byte|has changed|is gone"):
             keeps.cutouts(corners, 30, 40)
     finally:
-        bolide._native.keep_unpacked(256 << 20)
+        _native.keep_unpacked(256 << 20)
 
 
 def test_only_the_wanted_bytes_of_plain_images_are_read(tmp_path):

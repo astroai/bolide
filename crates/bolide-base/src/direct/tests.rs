@@ -28,11 +28,15 @@ impl Sample {
         Sample { path, bytes, file }
     }
 
-    fn way<'a>(&'a self, direct: &'a File) -> Way<'a> {
+    /// Where it is known whether the disk is quick, or not yet.
+    fn way<'a>(&'a self, direct: &'a File, is_quick: Option<bool>) -> Way<'a> {
         Way {
             file: &self.file,
             direct,
+            disk: Disk::known(is_quick),
+            has_decoders: false,
             is_far: false,
+            is_huge: false,
         }
     }
 
@@ -48,15 +52,16 @@ impl Drop for Sample {
     }
 }
 
+const ALL: [Option<bool>; 3] = [None, Some(false), Some(true)];
+
 #[test]
 fn bytes_are_those_of_the_file() {
     let sample = Sample::new("bytes", (9 << 20) + 1234);
     let Some(direct) = system::open(&sample.file) else {
         return;
     };
-    let way = &sample.way(&direct);
     let all = sample.bytes.len() as u64;
-    for threads in [1, 3] {
+    for (threads, is_quick) in [1, 3].into_iter().flat_map(|n| ALL.map(|is_quick| (n, is_quick))) {
         for (start, end) in [
             (0, all),
             (2880, all),
@@ -79,6 +84,7 @@ fn bytes_are_those_of_the_file() {
                 seen.fetch_add(part.len(), Ordering::Relaxed);
                 part.iter_mut().for_each(|byte| *byte ^= 1);
             };
+            let way = sample.way(&direct, is_quick);
             way.read_into(start, out, threads, work).unwrap();
             assert_eq!(seen.into_inner(), size);
             let expected = &sample.bytes[start as usize..end as usize];
@@ -107,6 +113,7 @@ fn bytes_are_those_of_the_file() {
             done.fetch_add(1, Ordering::Relaxed);
             Ok::<_, Error>(())
         };
+        let way = sample.way(&direct, is_quick);
         way.read_each(jobs, threads, work).unwrap();
         assert_eq!(done.into_inner(), 117);
     }
@@ -118,9 +125,9 @@ fn errors_and_panics_leave_nothing_behind() {
     let Some(direct) = system::open(&sample.file) else {
         return;
     };
-    let way = &sample.way(&direct);
     let jobs = |end: u64| (0..end).map(|i| (i, vec![i << 16..(i + 1) << 16])).collect::<Vec<_>>();
-    for threads in [1, 4] {
+    for (threads, is_quick) in [1, 4].into_iter().flat_map(|n| ALL.map(|is_quick| (n, is_quick))) {
+        let way = sample.way(&direct, is_quick);
         let failed: Result<()> = way.read_each(jobs(96), threads, |i, _| match i {
             5.. => Err(Error::Argument(format!("{i}"))),
             _ => Ok(()),
@@ -164,7 +171,8 @@ fn a_job_can_have_more_reads_than_the_queue() {
             }
             Ok::<_, Error>(())
         };
-        sample.way(&direct).read_each(jobs, threads, work).unwrap();
+        let way = sample.way(&direct, Some(true));
+        way.read_each(jobs, threads, work).unwrap();
         assert_eq!(done.into_inner(), 1500);
     }
 }
@@ -177,47 +185,40 @@ fn can_forget(sample: &Sample) -> bool {
 }
 
 #[test]
-fn what_is_read_twice_comes_from_the_page_cache() {
+fn only_cold_ranges_of_quick_disks_have_a_way() {
     let sample = Sample::new("cached", 8 << 20);
-    let all = 2880..(8 << 20);
-    let has_way = |direct: &Direct| direct.way(&sample.file, std::slice::from_ref(&all)).is_some();
+    let direct = Direct::new(0..8 << 20);
+    let has_way = |ranges: &[Range<u64>]| direct.way(&sample.file, ranges).is_some();
+    let (all, ms) = ([0..8 << 20], std::time::Duration::from_millis);
     // It was just written.
-    assert_ne!(seems_cached(&sample.file, std::slice::from_ref(&all)), Some(false));
-    assert!(!has_way(&Direct::new(all.clone())));
+    assert_ne!(seems_cached(&sample.file, &all), Some(false));
+    assert!(!has_way(&all));
     if !can_forget(&sample) {
         return;
     }
-    let direct = Direct::new(all.clone());
-    assert!(has_way(&direct));
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    assert_eq!(seems_cached(&sample.file, std::slice::from_ref(&all)), Some(false));
-    // Neither for the one who has read it, nor for others.
-    assert!(!has_way(&direct) && !has_way(&Direct::new(all.clone())));
+    // Nobody knows the disk yet.
+    assert!(has_way(&all));
+    let disk = Disk::of(&sample.file.metadata().unwrap());
+    disk.note_first(ms(2), ms(1));
+    assert!(!has_way(&all));
+    disk.note_first(ms(2), ms(2));
+    assert!(has_way(&all) && has_way(&[LEAST..2 * LEAST]));
+    // A read of this file leaves nothing in the page cache, so the next one goes the same way.
+    let mut out = Array::for_bytes_at(0, DType::UInt8, &[8 << 20]).unwrap();
+    let way = direct.way(&sample.file, &all).unwrap();
+    way.read_into(0, out.bytes_mut(), 1, |_| ()).unwrap();
+    assert!(out.bytes() == sample.bytes);
+    assert_eq!(seems_cached(&sample.file, &all), Some(false));
+    disk.note_first(ms(2), ms(2));
+    assert!(has_way(&all));
+    // Not for little, or if only a little is wanted of what the disk would read.
+    assert!(!has_way(&[0..LEAST - 1]));
+    let rows = |size: u64| (0..100).map(|i| i * 40_000..i * 40_000 + size).collect::<Vec<_>>();
+    assert!(!has_way(&rows(100)) && has_way(&rows(30_000)));
     let mut bytes = vec![0; 8 << 20];
     sample.file.read_exact_at(&mut bytes, 0).unwrap();
-    assert_eq!(seems_cached(&sample.file, std::slice::from_ref(&all)), Some(true));
-}
-
-#[test]
-fn parts_go_past_the_page_cache_until_they_were_as_much_as_all() {
-    let sample = Sample::new("parts", 8 << 20);
-    if !can_forget(&sample) {
-        return;
-    }
-    let direct = Direct::new(0..8 << 20);
-    let has_way = |direct: &Direct, part: Range<u64>| direct.way(&sample.file, &[part]).is_some();
-    assert!(!has_way(&direct, 0..LEAST - 1));
-    for i in 0..4 {
-        assert!(has_way(&direct, i << 21..(i + 1) << 21));
-    }
-    assert!(!has_way(&direct, 0..2 << 20));
-    // Not if only a little is wanted of what the disk would read.
-    let rows = |size: u64| (0..100).map(|i| i * 40_000..i * 40_000 + size).collect::<Vec<_>>();
-    let direct = Direct::new(1 << 20..8 << 20);
-    assert!(direct.way(&sample.file, &rows(100)).is_none());
-    // Somebody else sees that there was one.
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    assert!(!has_way(&Direct::new(0..8 << 20), 0..2 << 20));
+    assert_eq!(seems_cached(&sample.file, &all), Some(true));
+    assert!(!has_way(&all));
 }
 
 #[test]

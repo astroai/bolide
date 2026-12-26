@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bolide_base::direct::{self, Direct, Loaded, Way};
-use bolide_base::file::{self, Source as _, look_up, will_need};
+use bolide_base::file::{self, Source as _, look_up, will_need, will_need_from_afar};
 use bolide_base::memory::Buffer;
 use bolide_base::pool;
 use bolide_map::Map;
@@ -32,8 +32,10 @@ const LONGEST_READ: usize = 1 << 20;
 const LONGEST_TURN: usize = 1 << 19;
 /// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter, and so are most tables.
 const SHORTEST_READ: u64 = 1 << 16;
-/// It takes this many times less to use the page cache's own copy of some bytes than to make another one.
+/// It takes this many times less to use the page cache's own copy of some bytes than to make another one. For files from
+/// far away it is the other way around, because the system cannot show many of their pages at once.
 const MAPPING: u64 = 8;
+const MAPPING_FROM_AFAR: u64 = 3;
 /// A read through a network counts as much as so many from memory, and all of them count no more than this together.
 const FAR: u32 = 2;
 const MOST_FAR: u32 = 4 * FAR;
@@ -41,6 +43,8 @@ const MOST_FAR: u32 = 4 * FAR;
 /// many, because a disk does not work on more than some hundred at once.
 const KNOWN: u64 = 4 << 20;
 const LEAST_KNOWN: u64 = KNOWN / 128;
+/// The same for a network, where every read takes long, and nearly as many as anybody asks for can be on their way.
+const KNOWN_FROM_AFAR: u64 = 128 << 20;
 /// So many short reads are one piece of work, unless each of them is a round trip.
 const READS_AT_ONCE: usize = 64;
 /// The system reads so many bytes in one go, and needs no hint for that.
@@ -100,7 +104,7 @@ const SOURCES: [Source; 4] = [
         byte_ns: 0,
         readers: 64,
         gap: 1 << 18,
-        gap_on_disk: 0,
+        gap_on_disk: 1 << 18,
     },
 ];
 /// The places of the first and of the last one there.
@@ -329,7 +333,9 @@ impl Disk {
     }
 
     fn remember(&self, effort: &Effort) {
-        self.source.store(effort.source(), Relaxed);
+        let source = effort.source();
+        let is_from_afar = source > NEAR && self.is_remote;
+        self.source.store(if is_from_afar { FAR_AWAY } else { source }, Relaxed);
         // The system can hold up a single read for as long as a network does.
         // If two threads count at once, one of them does not matter.
         let far = self.far.load(Relaxed);
@@ -395,6 +401,17 @@ impl Disk {
     /// Whether a read is a round trip through a network.
     pub fn is_far(&self) -> bool {
         self.source.load(Relaxed) == FAR_AWAY
+    }
+
+    /// How much the system may know about what comes next, if this source takes hints. Those for a file system that is a
+    /// program (FUSE) get lost, and threads have to wait there instead. All that are known to be at the other end of a
+    /// network take them.
+    fn known(&self, source: usize) -> Option<u64> {
+        match source {
+            NEAR => None,
+            FAR_AWAY => self.is_remote.then_some(KNOWN_FROM_AFAR),
+            _ => Some(KNOWN),
+        }
     }
 
     /// Read a range of a header, a table or an index. What follows it is read as well, so that the next call may not
@@ -538,13 +555,12 @@ impl Disk {
         }
         let (source, effort) = (self.source.load(Relaxed), Mutex::<Effort>::default());
         let place = |(at, bytes): &Read| *at..*at + bytes.len() as u64;
-        let places = match source {
-            NEAR | FAR_AWAY => Vec::new(),
-            _ => jobs.iter().map(place).collect(),
-        };
-        let hints = Hints::new(self, &places);
+        let known = self.known(source);
+        let places = known.map_or(Vec::new(), |_| jobs.iter().map(place).collect());
+        let hints = Hints::new(self, &places, known.unwrap_or(0));
         let readers = self.reading.readers.unwrap_or_else(|| match source {
             NEAR => 1,
+            FAR_AWAY if known.is_some() => threads,
             FAR_AWAY => SOURCES[source].readers,
             // The hints do more than other threads, which would only take the processor from this one.
             _ if places.iter().map(|place| place.end - place.start).sum::<u64>() > KNOWN => {
@@ -556,7 +572,7 @@ impl Disk {
         let mut jobs = jobs.into_iter();
         while end < all {
             let count = match source {
-                FAR_AWAY => 1,
+                FAR_AWAY if known.is_none() => 1,
                 // The first one of each thread shows where the bytes come from.
                 NEAR if groups.len() < threads => 1,
                 _ => group(jobs.as_slice().iter().map(|(_, bytes)| bytes.len() as u64)),
@@ -637,6 +653,7 @@ impl Disk {
             return;
         };
         let (gap, mut whole) = (SOURCES[self.source.load(Relaxed)].gap_on_disk, 0..0_u64);
+        let will_need = if self.is_remote { will_need_from_afar } else { will_need };
         for range in ranges {
             if (whole.start..=whole.end.saturating_add(gap)).contains(&range.start) && !whole.is_empty() {
                 whole.end = whole.end.max(range.end);
@@ -690,12 +707,14 @@ fn group(sizes: impl Iterator<Item = u64>) -> usize {
 struct Hints<'a> {
     disk: &'a Disk,
     places: &'a [Range<u64>],
+    /// So many bytes of the next ones it may know about.
+    known: u64,
     /// The system knows about the reads before this one.
     next: AtomicUsize,
 }
 
 impl Hints<'_> {
-    fn new<'a>(disk: &'a Disk, places: &'a [Range<u64>]) -> Hints<'a> {
+    fn new<'a>(disk: &'a Disk, places: &'a [Range<u64>], known: u64) -> Hints<'a> {
         let next = match places {
             // It learns about a single read soon enough.
             [only] if only.end - only.start <= AT_ONCE => 1,
@@ -704,6 +723,7 @@ impl Hints<'_> {
         Hints {
             disk,
             places,
+            known,
             next: next.into(),
         }
     }
@@ -713,7 +733,7 @@ impl Hints<'_> {
         let later = self.places.get(end..).unwrap_or_default().iter();
         let mut known = 0;
         let later = later.take_while(|place| {
-            let is_near = known < KNOWN;
+            let is_near = known < self.known;
             known += weight(place);
             is_near
         });
@@ -870,8 +890,12 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn new(mut disk: Disk, tiles: Range<u64>, keep: Keep) -> Store {
-        disk.direct = Direct::new(tiles.clone());
+    pub fn new(mut disk: Disk, tiles: Range<u64>, keep: Keep, is_compressed: bool) -> Store {
+        disk.direct = if is_compressed {
+            Direct::for_decoders(tiles.clone())
+        } else {
+            Direct::new(tiles.clone())
+        };
         let (spent, mut all, buying) = Default::default();
         if matches!(disk.origin, Origin::Memory(_)) && disk.can_map(&tiles) {
             all = disk.map(&tiles).map_or_else(|_| OnceLock::new(), OnceLock::from);
@@ -926,7 +950,11 @@ impl Store {
         let first = if before == 0 { first } else { First::Buys };
         let (spent, price) = (before.saturating_add(costs), length(&self.tiles).saturating_add(gap));
         // Only the pages that a request touches have a price, and one more read stands for the mapping itself.
-        let of_pages = (length(span) / MAPPING).saturating_add(gap).min(price / MAPPING);
+        let of_pages = if self.disk.is_remote {
+            length(span) * MAPPING_FROM_AFAR
+        } else {
+            (length(span) / MAPPING).saturating_add(gap).min(price / MAPPING)
+        };
         let can_be_mapped = first != First::Rents && spent >= of_pages && self.disk.can_map(&self.tiles);
         let is_mapped = can_be_mapped && self.disk.is_near(ranges)?;
         let rents = first == First::Rents || first == First::RentsAll && bytes >= length(&self.tiles);
@@ -1043,7 +1071,7 @@ mod tests {
             gap: Some(gap),
             ..Reading::default()
         };
-        let store = Store::new(Disk::open(&path, reading).unwrap(), 100..900, keep);
+        let store = Store::new(Disk::open(&path, reading).unwrap(), 100..900, keep, true);
         // As if it came through a network.
         store.disk.far.store(MOST_FAR, Relaxed);
         std::fs::remove_file(&path).unwrap();

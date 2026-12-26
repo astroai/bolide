@@ -167,7 +167,7 @@ impl Image {
             Keep::Mapped if layout.is_compressed => Keep::Nothing,
             keep => keep,
         };
-        let store = Store::new(disk, tiles.unwrap_or(0..0), keep);
+        let store = Store::new(disk, tiles.unwrap_or(0..0), keep, layout.is_compressed);
         Ok(Image {
             layout,
             index,

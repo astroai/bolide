@@ -5,20 +5,24 @@
 //! machines several times as long. Here a disk writes straight to where the bytes are wanted. Many such reads are on their
 //! way at the same time, and the threads of the caller work with those that have arrived.
 //!
-//! That is the best way for whoever reads something once, and the worst one for whoever comes back again and again,
-//! because nothing stays in memory. [`Direct::way`] decides. It rents first, and buys when it has paid as much as that
-//! costs: once somebody has read as many bytes as an image or a table has, or finds that others have read from it before,
-//! all reads go through the page cache. So nobody pays more than twice, and most pay less than half. To tell the others,
-//! the first one leaves a mark in the page cache: the page in the middle.
+//! But then nothing stays in memory, and whoever reads the same again waits for the disk again. So this is the best way
+//! only for a disk that is quicker than the page cache can take its bytes, because it also delivers them again as fast as
+//! they would come from memory. A process does not know that before it has seen it. So the first bytes of its first large
+//! request go through the page cache, and tell whether the thread or the disk was the slower one. If it was the disk,
+//! nothing more goes past the page cache for a while. The same is true as soon as threads have to wait for such reads,
+//! because they are too many for the disk, or because other processes use it. What is so large that it would not stay in
+//! memory always takes this way.
 
 use std::fs::File;
 use std::ops::Range;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::memory::ALIGNED;
 use crate::{Error, Result, file};
 
+#[path = "direct/pace.rs"]
+mod pace;
 #[cfg(target_os = "linux")]
 #[path = "direct/linux.rs"]
 mod system;
@@ -28,6 +32,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
+use pace::{Disk, is_huge};
 pub use system::{Loaded, is_cached};
 
 /// Disks read whole blocks, into memory that begins where a page does. No disk has larger blocks than this.
@@ -52,18 +57,20 @@ const SAMPLES: u64 = 4;
 pub struct Direct {
     /// Everything that belongs to it.
     whole: Range<u64>,
+    has_decoders: bool,
     /// The file, opened once more, if the system has a way past the page cache for it.
     file: OnceLock<Option<File>>,
-    /// So many bytes went that way, and the mark is ours.
-    taken: AtomicU64,
-    has_marked: AtomicBool,
 }
 
-/// The way past the page cache for a request.
+/// The way past the page cache for a request. It takes the bytes through the page cache even so when that turns out to be
+/// better.
 pub struct Way<'a> {
     file: &'a File,
     direct: &'a File,
+    disk: &'static Disk,
+    has_decoders: bool,
     is_far: bool,
+    is_huge: bool,
 }
 
 /// Whether the page cache has all of these ranges, as far as a few pages of them tell. The result is None where the
@@ -99,7 +106,7 @@ pub fn is_far(file: &File) -> bool {
 }
 
 impl Direct {
-    /// For whoever reads from these bytes of a file.
+    /// For whoever reads from these bytes of a file, and does something simple with them, such as to swap them.
     pub fn new(whole: Range<u64>) -> Direct {
         Direct {
             whole,
@@ -107,14 +114,27 @@ impl Direct {
         }
     }
 
-    /// The way past the page cache, if it is the best one for these ranges, which are in the order of the file and do not
-    /// overlap. The caller has to read them all then.
+    /// The same for bytes that a decoder reads, which takes much longer than to copy them.
+    pub fn for_decoders(whole: Range<u64>) -> Direct {
+        Direct {
+            has_decoders: true,
+            ..Direct::new(whole)
+        }
+    }
+
+    /// The way past the page cache, if it can be the best one for these ranges, which are in the order of the file and do
+    /// not overlap. The caller has to read them all then.
     pub fn way<'a>(&'a self, file: &'a File, ranges: &[Range<u64>]) -> Option<Way<'a>> {
         let (first, last) = (ranges.first()?, ranges.last()?);
         if last.end - first.start < LEAST {
             return None;
         }
-        let is_far = is_far(file);
+        let about = file.metadata().ok()?;
+        let (is_far, is_huge) = (file::is_far(&about), is_huge(self.whole.end - self.whole.start));
+        let disk = Disk::of(&about);
+        if !is_huge && (is_far || disk.is_quick() == Some(false)) {
+            return None;
+        }
         let (gap, most_more) = if is_far {
             (FAR_GAP, FAR_MOST_MORE)
         } else {
@@ -132,21 +152,18 @@ impl Direct {
             }
             end = Some(range.end);
         }
-        let is_paid = self.taken.load(Relaxed) + bytes > self.whole.end - self.whole.start;
         let is_worth_it = bytes >= LEAST && bytes <= pages * most_more && (is_far || bytes / reads >= SHORT);
-        if is_paid || !is_worth_it {
+        if !is_worth_it || seems_cached(file, ranges)? {
             return None;
         }
-        let mark = self.whole.start.midpoint(self.whole.end);
-        if !self.has_marked.load(Relaxed) && is_cached(file, mark)? || seems_cached(file, ranges)? {
-            return None;
-        }
-        let direct = self.file.get_or_init(|| system::open(file)).as_ref()?;
-        if !self.has_marked.swap(true, Relaxed) {
-            file::will_need(file, mark..mark + 1);
-        }
-        self.taken.fetch_add(bytes, Relaxed);
-        Some(Way { file, direct, is_far })
+        Some(Way {
+            file,
+            direct: self.file.get_or_init(|| system::open(file)).as_ref()?,
+            disk,
+            has_decoders: self.has_decoders,
+            is_far,
+            is_huge,
+        })
     }
 
     /// Whether bytes from this place of a file can go straight to this place in memory.
