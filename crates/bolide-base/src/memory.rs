@@ -16,8 +16,10 @@ use crate::{Error, Result, direct};
 
 /// Memory starts at a multiple of this many bytes. With less, JAX makes a copy.
 pub const ALIGNED: usize = 64;
-/// The allocator gives smaller blocks again without a new page.
+/// Smaller blocks wait in [`SMALL`], because there can be many of them.
 const SMALLEST: usize = 256 << 10;
+/// Those that take less than a page do not wait at all. The allocator has them ready.
+const SMALL_PAGE: usize = 4 << 10;
 /// Blocks from 1 MB on begin where a page does, so that a disk can write to them.
 const LONG: usize = direct::LEAST as usize;
 /// Those from 4 MB on are made of large pages, if the system has them. Those have 2 MB.
@@ -27,6 +29,11 @@ const PAGE: usize = 2 << 20;
 const MOST: usize = 256 << 20;
 static KEPT: AtomicUsize = AtomicUsize::new(MOST);
 const LONGEST: Duration = Duration::from_secs(10);
+/// All small blocks together take no more than one of so many parts of that. There are this many sizes of them.
+const PART_FOR_SMALL: usize = 4;
+const SMALL_SIZES: usize = 8 * (SMALLEST / SMALL_PAGE).ilog2() as usize;
+/// After so many small blocks, look which of them nobody needs.
+const LOOK: u32 = 256;
 /// The same for a [`Buffer`]. Nobody gets one that is so many times larger than what they need, unless it is small.
 const LARGEST_BUFFER: usize = 8 << 20;
 const MOST_IN_BUFFERS: usize = 64 << 20;
@@ -50,7 +57,24 @@ pub(crate) struct Spare<T> {
     process: u32,
 }
 
+/// Small blocks that were freed. Whoever frees a batch of cutouts gives back hundreds at once, and an allocator hands their
+/// pages back to the system. The next batch would wait for new ones, for longer than it takes to read it.
+struct Small {
+    /// Those of each size, with that at the end which was freed last.
+    waiting: [Vec<Block>; SMALL_SIZES],
+    /// So many of each size have waited all the time since then.
+    idle: [usize; SMALL_SIZES],
+    since: Option<Instant>,
+    /// What all of them take.
+    bytes: usize,
+    /// How many have come since the last look.
+    count: u32,
+    /// As in [`Spare`].
+    process: u32,
+}
+
 static BLOCKS: Lock<Spare<Block>> = Lock::new(Spare::new());
+static SMALL: Lock<Small> = Lock::new(Small::new());
 static BUFFERS: Lock<Spare<Vec<u8>>> = Lock::new(Spare::new());
 
 impl<T> Default for Spare<T> {
@@ -89,11 +113,93 @@ impl<T> Spare<T> {
     }
 }
 
+impl Default for Small {
+    fn default() -> Small {
+        Small::new()
+    }
+}
+
+impl Small {
+    const fn new() -> Small {
+        Small {
+            waiting: [const { Vec::new() }; SMALL_SIZES],
+            idle: [0; SMALL_SIZES],
+            since: None,
+            bytes: 0,
+            count: 0,
+            process: 0,
+        }
+    }
+
+    /// The place of a size among those that [`layout`] makes, which are eight for each power of two.
+    fn place(size: usize) -> usize {
+        let power = size.ilog2();
+        8 * (power - SMALL_PAGE.ilog2()) as usize + (size >> (power - 3)) - 8
+    }
+
+    fn take(&mut self, size: usize) -> Option<Block> {
+        if self.process != process() {
+            return None;
+        }
+        let place = Small::place(size);
+        let block = self.waiting[place].pop()?;
+        self.bytes -= size;
+        self.idle[place] = self.idle[place].min(self.waiting[place].len());
+        Some(block)
+    }
+
+    /// Let one more wait if there is room for it among `most` bytes. What comes back is for the caller to free, once the
+    /// lock is open again.
+    fn put(&mut self, block: Block, most: usize) -> Vec<Block> {
+        if self.process != process() {
+            // They belong to the parent. To free them would copy their pages.
+            std::mem::forget(std::mem::take(self));
+            self.process = process();
+        }
+        let size = block.layout.size();
+        if self.bytes + size > most {
+            return vec![block];
+        }
+        self.bytes += size;
+        self.waiting[Small::place(size)].push(block);
+        self.count += 1;
+        if self.count.is_multiple_of(LOOK) {
+            self.idle()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Those that nobody has needed for a while.
+    fn idle(&mut self) -> Vec<Block> {
+        if self.process != process() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < LONGEST {
+            return Vec::new();
+        }
+        let mut idle = Vec::new();
+        for (waiting, count) in self.waiting.iter_mut().zip(&mut self.idle) {
+            idle.extend(waiting.drain(..*count));
+            *count = waiting.len();
+        }
+        self.bytes -= idle.iter().map(|block| block.layout.size()).sum::<usize>();
+        self.since = Some(now);
+        idle
+    }
+}
+
 impl Block {
     pub fn new(size: usize) -> Result<Block> {
         let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
         let layout = layout(size).ok_or_else(no_room)?;
-        if layout.size() >= SMALLEST {
+        if (SMALL_PAGE..SMALLEST).contains(&layout.size()) {
+            if let Some(block) = SMALL.lock().take(layout.size()) {
+                return Ok(block);
+            }
+        } else if layout.size() >= SMALLEST {
             let mut spare = BLOCKS.lock();
             if let Some(place) = spare.ours().iter().rposition(|(block, _)| block.layout == layout) {
                 return Ok(spare.waiting.remove(place).0);
@@ -117,10 +223,17 @@ impl Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let size = self.layout.size();
-        let most = KEPT.load(Relaxed);
-        if !(SMALLEST..=most).contains(&size) {
+        let (size, most) = (self.layout.size(), KEPT.load(Relaxed));
+        if !(SMALL_PAGE..=most).contains(&size) {
             return self.free();
+        }
+        let us = Block {
+            start: self.start,
+            layout: self.layout,
+        };
+        if size < SMALLEST {
+            let old = SMALL.lock().put(us, most / PART_FOR_SMALL);
+            return free(old);
         }
         #[cfg(target_os = "linux")]
         if size >= LARGE && has_large_pages() {
@@ -128,17 +241,15 @@ impl Drop for Block {
             // SAFETY: these pages are ours, and nobody needs any more what is there.
             unsafe { libc::madvise(self.start.as_ptr().cast(), size, libc::MADV_FREE) };
         }
-        let us = Block {
-            start: self.start,
-            layout: self.layout,
-        };
         let old = BLOCKS.lock().put(us, |block| block.layout.size(), most);
-        free(old);
+        free(old.into_iter().map(|(block, _)| block));
+        let idle = SMALL.lock().idle();
+        free(idle);
     }
 }
 
-fn free(blocks: Vec<(Block, Instant)>) {
-    for (block, _) in blocks {
+fn free(blocks: impl IntoIterator<Item = Block>) {
+    for block in blocks {
         ManuallyDrop::new(block).free();
     }
 }
@@ -152,7 +263,13 @@ pub fn keep(most: usize) {
 /// Give all memory back that nobody needs.
 pub fn clear() {
     let blocks = std::mem::take(&mut BLOCKS.lock().waiting);
-    free(blocks);
+    free(blocks.into_iter().map(|(block, _)| block));
+    let small = std::mem::take(&mut *SMALL.lock());
+    if small.process == process() {
+        free(small.waiting.into_iter().flatten());
+    } else {
+        std::mem::forget(small);
+    }
     let buffers = std::mem::take(&mut BUFFERS.lock().waiting);
     drop(buffers);
 }
@@ -264,7 +381,7 @@ fn layout(size: usize) -> Option<Layout> {
         _ => ALIGNED,
     };
     let step = match size.max(1) {
-        size if size < SMALLEST => 1,
+        size if size < SMALL_PAGE => 1,
         size => 1 << (size.ilog2() - 3),
     };
     Layout::from_size_align(size.max(1).checked_next_multiple_of(step)?, align).ok()
@@ -289,6 +406,76 @@ mod tests {
     fn waiting() -> usize {
         let blocks = BLOCKS.lock();
         blocks.waiting.iter().map(|(block, _)| block.layout.size()).sum()
+    }
+
+    fn small() -> usize {
+        let small = SMALL.lock();
+        let all = small.waiting.iter().flatten().map(|block| block.layout.size());
+        assert_eq!(all.sum::<usize>(), small.bytes);
+        small.bytes
+    }
+
+    fn starts(blocks: &[Block]) -> Vec<usize> {
+        let mut starts: Vec<usize> = blocks.iter().map(|block| block.start.as_ptr() as usize).collect();
+        starts.sort_unstable();
+        starts
+    }
+
+    #[test]
+    fn a_batch_of_small_blocks_comes_back() {
+        let _alone = ALONE.lock();
+        clear();
+        let batch = |size: usize| (0..200).map(|_| Block::new(size).unwrap()).collect::<Vec<_>>();
+        for size in [SMALL_PAGE, 5000, 16 << 10, 100_000, (SMALLEST / 16) * 15] {
+            clear();
+            let first = batch(size);
+            let (all, takes) = (starts(&first), first[0].layout.size());
+            assert!((size..=size + size / 8).contains(&takes));
+            drop(first);
+            assert_eq!(small(), 200 * takes);
+            // Another size has blocks of its own.
+            assert!(!all.contains(&(Block::new(size * 5 / 4).unwrap().start.as_ptr() as usize)));
+            assert_eq!(starts(&batch(size)), all);
+        }
+        // There is a limit.
+        let many: Vec<_> = (0..700).map(|_| Block::new(200 << 10).unwrap()).collect();
+        drop(many);
+        let most = MOST / PART_FOR_SMALL;
+        assert!((most - (200 << 10)..=most).contains(&small()));
+        clear();
+        assert_eq!(small(), 0);
+        // What takes less than a page does not wait.
+        drop(Block::new(SMALL_PAGE - 1).unwrap());
+        assert_eq!(small(), 0);
+    }
+
+    #[test]
+    fn small_blocks_that_nobody_needs_go() {
+        let _alone = ALONE.lock();
+        clear();
+        let blocks = |count: usize| (0..count).map(|_| Block::new(SMALL_PAGE).unwrap()).collect::<Vec<_>>();
+        let long_ago = || SMALL.lock().since = Instant::now().checked_sub(LONGEST);
+        let look = || {
+            let idle = SMALL.lock().idle();
+            free(idle);
+        };
+        drop(blocks(100));
+        look();
+        assert_eq!(small(), 100 * SMALL_PAGE);
+        // All of them came since the last look.
+        long_ago();
+        look();
+        assert_eq!(small(), 100 * SMALL_PAGE);
+        // Only 30 of them were needed.
+        drop(blocks(30));
+        long_ago();
+        look();
+        assert_eq!(small(), 30 * SMALL_PAGE);
+        // Nobody has asked for any. A large block is enough to notice it.
+        long_ago();
+        drop(Block::new(SMALLEST).unwrap());
+        assert_eq!(small(), 0);
+        clear();
     }
 
     #[test]
@@ -331,6 +518,7 @@ mod tests {
             unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
             usage.ru_minflt
         };
+        let _alone = ALONE.lock();
         let size = 8 << 20;
         let block = Block::new(size).unwrap();
         // SAFETY: the block has these bytes, and nobody else uses them. They are written before anybody reads them.
@@ -367,7 +555,8 @@ mod tests {
 
     #[test]
     fn small_and_impossible_sizes() {
-        for size in [0, 1, 63, 64, 1000, SMALLEST - 1] {
+        let _alone = ALONE.lock();
+        for size in [0, 1, 63, 64, 1000, SMALL_PAGE - 1] {
             let block = Block::new(size).unwrap();
             assert_eq!(block.start.as_ptr() as usize % ALIGNED, 0);
             assert_eq!(block.layout.size(), size.max(1));
@@ -415,15 +604,17 @@ mod tests {
     fn a_child_takes_none_of_its_parent() {
         let _alone = ALONE.lock();
         clear();
-        drop(Block::new(LARGE).unwrap());
+        drop((Block::new(LARGE).unwrap(), Block::new(SMALL_PAGE).unwrap()));
+        drop((Block::new(SMALL_PAGE).unwrap(), Block::new(SMALL_PAGE).unwrap()));
         // SAFETY: the child only asks for memory and ends.
         unsafe {
             let child = libc::fork();
             if child == 0 {
-                let block = Block::new(LARGE);
-                let is_new = block.is_ok() && BLOCKS.lock().waiting.len() == 1;
-                drop(block);
-                libc::_exit(i32::from(!is_new || BLOCKS.lock().waiting.len() != 1));
+                let (block, few) = (Block::new(LARGE), Block::new(SMALL_PAGE));
+                let count = || SMALL.lock().waiting[0].len();
+                let is_new = block.is_ok() && BLOCKS.lock().waiting.len() == 1 && count() == 2;
+                drop((block, few));
+                libc::_exit(i32::from(!is_new || BLOCKS.lock().waiting.len() != 1 || count() != 1));
             }
             let mut status = -1;
             libc::waitpid(child, &mut status, 0);

@@ -357,7 +357,7 @@ impl Disk {
         let Origin::File(file, opened) = &self.origin else {
             return true;
         };
-        let now = file.metadata().map(|about| Version::of(&about));
+        let now = Version::now(file);
         if now.as_ref().ok() != Some(opened) {
             self.has_changed.store(true, Relaxed);
         }

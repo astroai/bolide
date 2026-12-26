@@ -48,6 +48,33 @@ impl Version {
         }
     }
 
+    /// The version of an open file now. This is the quickest question to the system that tells it, and small requests ask it
+    /// each time.
+    pub fn now(file: &std::fs::File) -> io::Result<Version> {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            use std::os::fd::AsRawFd;
+            let mut about = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: the file is open, and the system fills this struct, which has the same layout there on these machines.
+            let failed = unsafe { libc::syscall(libc::SYS_fstat, file.as_raw_fd(), about.as_mut_ptr()) } != 0;
+            if failed {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: it did.
+            let about = unsafe { about.assume_init() };
+            let ns = |seconds: i64, rest: i64| seconds.wrapping_mul(1_000_000_000).wrapping_add(rest);
+            Ok(Version {
+                device: about.st_dev,
+                inode: about.st_ino,
+                size: about.st_size as u64,
+                modified_ns: ns(about.st_mtime, about.st_mtime_nsec),
+                changed_ns: ns(about.st_ctime, about.st_ctime_nsec),
+            })
+        }
+        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        file.metadata().map(|about| Version::of(&about))
+    }
+
     /// The version that a path leads to now.
     pub fn at(path: &Path) -> Result<Version> {
         find(path).map(|about| Version::of(&about))
@@ -246,9 +273,7 @@ impl File {
 
     /// Whether nobody has written to the file since it was opened, whatever its path leads to now.
     pub fn is_unchanged(&self) -> bool {
-        self.file
-            .metadata()
-            .is_ok_and(|about| Version::of(&about) == self.version)
+        Version::now(&self.file).is_ok_and(|now| now == self.version)
     }
 
     /// Show the whole file without a copy, for one request. That pays for many small parts, or for a few bytes of each row.
@@ -559,6 +584,20 @@ mod tests {
         }
         std::fs::write(&path, &bytes[..9_999]).unwrap();
         assert!(matches!(file.read_range(0..10_000), Err(Error::File(_))));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn all_ways_to_a_version_agree() {
+        let path = temporary("ways", b"some");
+        let file = std::fs::File::options().append(true).open(&path).unwrap();
+        let version = Version::now(&file).unwrap();
+        assert_eq!(version, Version::of(&file.metadata().unwrap()));
+        assert_eq!(version, Version::at(&path).unwrap());
+        std::io::Write::write_all(&mut &file, b" more").unwrap();
+        let later = Version::now(&file).unwrap();
+        assert_eq!((later.size, later.inode), (9, version.inode));
+        assert_eq!(later, Version::at(&path).unwrap());
         std::fs::remove_file(path).unwrap();
     }
 
