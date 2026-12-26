@@ -322,7 +322,14 @@ impl Disk {
         let no_memory = |_| file_error!("there is no memory for {size} bytes of the file");
         data.try_reserve_exact(size).map_err(no_memory)?;
         data.resize(size, 0);
-        self.read_one(range.start, &mut data)?;
+        let effort = Mutex::default();
+        self.read_exact(range.start, &mut data, &effort)?;
+        let effort = effort.into_inner().unwrap();
+        // The system reads ahead. So when it has what follows the last read, that says nothing about the rest.
+        let follows = |last: &Piece| (last.start..=last.start + last.data.len() as u64).contains(&range.start);
+        if effort.source() > 0 || !window.as_ref().is_some_and(follows) {
+            self.remember(&effort);
+        }
         let all = window.insert(Piece {
             part: 0..data.len(),
             data: Arc::new(data),

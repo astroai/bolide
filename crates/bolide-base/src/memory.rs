@@ -128,6 +128,33 @@ pub fn clear() {
     free(blocks);
 }
 
+/// Have the system find the pages for these bytes now, which stay as they are. That is for a thread that has time, so
+/// that nobody waits who writes them soon. Slices that follow each other in memory count as one.
+pub fn populate<'a>(slices: impl IntoIterator<Item = &'a mut [u8]>) {
+    let mut whole = 0..0;
+    for slice in slices {
+        let at = slice.as_ptr() as usize;
+        if at != whole.end {
+            populate_pages(&whole);
+            whole.start = at;
+        }
+        whole.end = at + slice.len();
+    }
+    populate_pages(&whole);
+}
+
+/// The slices that this range is made of belong to the caller.
+fn populate_pages(range: &std::ops::Range<usize>) {
+    // No system has larger pages, apart from those that are made of many.
+    const PAGES: usize = 1 << 16;
+    let (start, end) = (range.start.next_multiple_of(PAGES), range.end / PAGES * PAGES);
+    #[cfg(target_os = "linux")]
+    if start < end {
+        // SAFETY: the caller may write to these pages, and this does not change them. Older systems do nothing.
+        unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_POPULATE_WRITE) };
+    }
+}
+
 /// A few sizes only, so that blocks of nearly the same size are the same. Nobody touches the pages at the end that are
 /// not needed.
 fn layout(size: usize) -> Option<Layout> {
@@ -175,6 +202,38 @@ mod tests {
         assert!(waiting() > 0);
         clear();
         assert_eq!(waiting(), 0);
+    }
+
+    #[test]
+    fn populated_bytes_stay_as_they_are() {
+        let mut bytes: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+        let copy = bytes.clone();
+        populate([&mut bytes[..]]);
+        populate(bytes.chunks_mut(777));
+        populate(bytes.chunks_mut(1000).step_by(3));
+        populate([&mut bytes[5..5], &mut [][..]]);
+        populate([]);
+        assert_eq!(bytes, copy);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nobody_waits_for_populated_pages() {
+        let faults = || {
+            // SAFETY: only numbers, and 0 is one.
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: it fills the structure that it gets.
+            unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+            usage.ru_minflt
+        };
+        let size = 8 << 20;
+        let block = Block::new(size).unwrap();
+        // SAFETY: the block has these bytes, and nobody else uses them. They are written before anybody reads them.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(block.start.as_ptr(), size) };
+        populate(bytes.chunks_mut(5000));
+        let before = faults();
+        bytes.fill(1);
+        assert!(faults() - before < 100, "{} faults", faults() - before);
     }
 
     #[test]

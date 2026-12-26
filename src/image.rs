@@ -5,6 +5,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
 
+use bolide_base::memory::populate;
+
 use crate::disk::{Bytes, Disk, First, Keep, Reading, Store, in_parallel, merge};
 use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
@@ -202,7 +204,7 @@ impl Image {
         let groups = (bytes / LARGEST_GROUP) as usize + 1;
         let parts = tiles.chunks(tiles.len().div_ceil(groups));
         let parts = parts.map(|tiles| (tiles, merge(ranges(tiles), self.store.disk().gap())));
-        self.in_parts(threads, held, parts.collect(), |tiles, bytes, chunk, _| {
+        self.in_parts(threads, held, parts.collect(), nothing, |tiles, bytes, chunk, _| {
             tiles.chunks(self.visits_at_once()).try_for_each(|tiles| {
                 let visit = |&tile: &usize| {
                     let range = self.layout.tiles[tile].range();
@@ -236,7 +238,7 @@ impl Image {
         let held = self.store.pay(&range, std::slice::from_ref(&range), First::Buys)?;
         let mut stream = Vec::new();
         let part = (&mut stream, vec![range.clone()]);
-        self.in_parts(1, held, vec![part], |stream, bytes, _, _| {
+        self.in_parts(1, held, vec![part], nothing, |stream, bytes, _, _| {
             stream.extend_from_slice(bytes.get(range.clone()));
             Ok(())
         })?;
@@ -293,8 +295,9 @@ impl Image {
         let of_place = places[0].rows * row_size;
         let mut jobs: Vec<Job> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
         jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
-        let tile = |place: &Place| layout.tiles[layout.grid.tile_at(place.y, place.x)];
-        let (first, last) = (tile(&jobs[0].0), tile(&jobs[jobs.len() - 1].0));
+        let (first, last) = (&jobs[0].0, &jobs[jobs.len() - 1].0);
+        let first = layout.tiles[layout.grid.tile_at(first.y, first.x)];
+        let last = layout.tiles[layout.grid.tile_at(last.y + last.rows - 1, last.x + width - 1)];
         let span = first.start.min(last.start)..first.range().end.max(last.range().end);
         let mut held = self.store.all(&span)?;
         let pixels = match first.coding {
@@ -330,24 +333,31 @@ impl Image {
             held = self.store.pay(&span, &ranges.concat(), First::RentsAll)?;
         }
         let parts = parts.into_iter().zip(ranges).collect();
-        self.in_parts(threads, held, parts, |(places, outputs), bytes, chunk, room| {
-            let mut worker = Worker {
-                image: self,
-                request,
-                bytes,
-                outputs,
-                chunk,
-                room,
-                has_many_tiles: self.has_many_tiles(&places, width),
-                visits: Vec::new(),
-                wanted: Vec::new(),
-            };
-            walk(&layout.grid, &places, width, |tile, pixels, segments| {
-                worker.add(tile, pixels, segments)
-            })?;
-            worker.visit()?;
-            worker.decode()
-        })
+        let prepare = |(_, outputs): &mut (_, Vec<&mut [u8]>)| populate(outputs.iter_mut().map(|out| &mut **out));
+        self.in_parts(
+            threads,
+            held,
+            parts,
+            prepare,
+            |(places, outputs), bytes, chunk, room| {
+                let mut worker = Worker {
+                    image: self,
+                    request,
+                    bytes,
+                    outputs,
+                    chunk,
+                    room,
+                    has_many_tiles: self.has_many_tiles(&places, width),
+                    visits: Vec::new(),
+                    wanted: Vec::new(),
+                };
+                walk(&layout.grid, &places, width, |tile, pixels, segments| {
+                    worker.add(tile, pixels, segments)
+                })?;
+                worker.visit()?;
+                worker.decode()
+            },
+        )
     }
 
     /// The size of the parts of a request for `bytes` bytes, which come from this range of the file.
@@ -411,7 +421,8 @@ impl Image {
             let ranges = if held.is_none() { ranges(rows) } else { Vec::new() };
             (rows, ranges)
         });
-        self.in_parts(threads, held, parts.collect(), |rows, bytes, _, _| {
+        let prepare = |rows: &mut &mut [Piece]| populate(rows.iter_mut().map(|(_, out)| &mut **out));
+        self.in_parts(threads, held, parts.collect(), prepare, |rows, bytes, _, _| {
             boxes.copy(&writer, bytes, rows);
             Ok(())
         })
@@ -534,12 +545,14 @@ impl Image {
     }
 
     /// Do the parts of a request: some work with ranges of the file, which are ignored when all tiles are `held` in
-    /// memory. It gets a chunk that is empty, and room for other tiles.
+    /// memory. It gets a chunk that is empty, and room for other tiles. If the bytes come from a disk, another thread
+    /// does what it can to `prepare` a part.
     fn in_parts<T: Send>(
         &self,
         threads: usize,
         held: Option<&Bytes>,
         parts: Vec<(T, Vec<Range<u64>>)>,
+        prepare: impl Fn(&mut T) + Sync,
         work: impl Fn(T, &Bytes, &mut Chunk, &mut Room) -> Result<()> + Sync,
     ) -> Result<()> {
         let with_buffers = |part: T, held: Option<&Bytes>, ranges: Vec<Range<u64>>| {
@@ -562,7 +575,7 @@ impl Image {
         };
         let done = if held.is_none() && parts.len() > 1 && !self.store.disk().seems_near() {
             let disk = self.store.disk();
-            disk.read_ahead(threads, parts, |part, bytes| {
+            disk.read_ahead(threads, parts, prepare, |part, bytes| {
                 with_buffers(part, Some(bytes), Vec::new())
             })
         } else {
@@ -574,6 +587,9 @@ impl Image {
         done
     }
 }
+
+/// There is nothing to prepare.
+fn nothing<T>(_: &mut T) {}
 
 /// Carries out one part of a request.
 struct Worker<'a> {
