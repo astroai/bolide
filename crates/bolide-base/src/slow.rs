@@ -147,6 +147,12 @@ pub fn is_very_slow() -> bool {
     PACE.is_very_slow()
 }
 
+/// Whether at least one of the last reads took that long. It may have been an accident, so this is for work that costs
+/// little: to ask for a few hundred small files before the first one of them is read, for example.
+pub fn may_be_very_slow() -> bool {
+    PACE.may_be_very_slow()
+}
+
 /// Go on for two seconds as if reads were very slow. Tests need this on a quick disk, to come to code for others.
 pub fn expect_very_slow() {
     PACE.expect_very_slow();
@@ -481,7 +487,7 @@ mod tests {
             match i {
                 0 => thread::sleep(MOST_WAITING as u32 * QUICK),
                 10_000.. => drop(most.fetch_max(count, Ordering::Relaxed)),
-                _ => thread::sleep(Duration::from_micros(1)),
+                _ => {}
             }
             now.fetch_sub(1, Ordering::Relaxed);
             Ok(())
