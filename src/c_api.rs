@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::{ptr, slice};
 
+use bolide_base::recent;
 use bolide_pack::deflate::{Packer, Wrapper};
 
 use crate::blocks;
@@ -270,6 +271,11 @@ pub extern "C" fn bl_descriptor(image: &Image) -> RawFd {
 #[unsafe(no_mangle)]
 pub extern "C" fn bl_memory(image: &Image) -> i64 {
     image.memory() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bl_keep_unpacked(bytes: i64) {
+    recent::limit(bytes.max(0) as usize);
 }
 
 #[unsafe(no_mangle)]

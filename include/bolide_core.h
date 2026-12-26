@@ -36,8 +36,8 @@ const char *bl_error(void);
  *           with 2 nothing but that happens, so that an image that stays open takes little memory (1)
  * readers   the number of reads at the same time, or 0 to let the last reads decide: one for every thread when the page
  *           cache has the file, up to 8 on a disk, and 64 on shared storage (0)
- * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 2 KB, and for 256 KB from shared storage
- *           (-1)
+ * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 2 KB, and for 256 KB from
+ *           shared storage (-1)
  * checked   1 if the caller asks the system before each request whether the file has changed. Otherwise bl_read asks for
  *           the size of a mapped file itself (0)
  */
@@ -69,6 +69,10 @@ void bl_close(bl_image *image);
 int bl_descriptor(const bl_image *image);
 /* About how many bytes of memory the image takes: its index, buffers, and a copy of the compressed image. */
 int64_t bl_memory(const bl_image *image);
+/* Keep no more bytes than this of unpacked GZIP tiles, for whoever wants another part of the same ones. All images of a
+ * process share them, and what was not used for the longest time goes first. It is 256 MB until somebody says otherwise.
+ */
+void bl_keep_unpacked(int64_t bytes);
 
 /* Complete the index at once, on so many threads. bl_save_index does this too, before it writes. If the caller did not
  * choose cell_px, the file gets larger cells where that is needed to stay below a tenth of the image.

@@ -281,4 +281,5 @@ def library():
         text.argtypes, text.restype = [], C.c_char_p
     lib.bl_describe.argtypes, lib.bl_describe.restype = [image, C.POINTER(About)], None
     lib.bl_close.argtypes, lib.bl_close.restype = [image], None
+    lib.bl_keep_unpacked.argtypes, lib.bl_keep_unpacked.restype = [long], None
     return lib
