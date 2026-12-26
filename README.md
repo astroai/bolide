@@ -159,3 +159,4 @@ it against the best one so far. To add a faster engine, start with [AGENTS.md](A
 ## Licence
 
 [MIT](LICENSE). Much of bolide follows the source of CFITSIO, whose licence is in [LICENSE-CFITSIO](LICENSE-CFITSIO).
+The packages of other people in the wheel have theirs in [LICENSE-CRATES](LICENSE-CRATES).

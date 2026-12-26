@@ -25,6 +25,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p bolide-base --all-targets --features python -- -D warnings
+      - run: python crates/licences.py --check
       - run: cargo test --workspace --release
       - run: pip install -e '.[gate]' pytest ruff
 
@@ -40,7 +41,7 @@ jobs:
 
       # The gate and its tools only work on Linux.
       - if: runner.os == 'macOS'
-        run: pytest tests/test_core.py tests/test_codecs.py tests/test_tensors.py tests/test_base.py
+        run: pytest tests/test_core.py tests/test_codecs.py tests/test_tensors.py tests/test_base.py tests/test_native_types.py
 
       - run: pip wheel --no-deps --wheel-dir dist .
       - uses: actions/upload-artifact@v4
