@@ -109,7 +109,9 @@ pub struct Stream<'a> {
     pub bits: Bits<'a>,
     place: Place,
     /// Whether no other block comes after this one.
-    is_last: bool,
+    pub is_last: bool,
+    /// No block begins at this bit or behind it.
+    pub stop: usize,
     /// At which bit the symbols of this block began, and how many bits those of the one before had.
     began: usize,
     before: usize,
@@ -134,6 +136,7 @@ impl<'a> Stream<'a> {
             bits: Bits::new(bytes),
             place: Place::Between,
             is_last: false,
+            stop: usize::MAX,
             began: 0,
             before: usize::MAX,
             open: (0, 0),
@@ -142,19 +145,46 @@ impl<'a> Stream<'a> {
     }
 }
 
+/// What a byte becomes: the same byte, or a larger number, because others stand for something else.
+pub trait Unit: Copy + From<u8> {
+    /// Write all of these bytes.
+    ///
+    /// # Safety
+    /// There is room for them.
+    unsafe fn write_all(out: *mut Self, bytes: &[u8]);
+}
+
+impl Unit for u8 {
+    #[inline(always)]
+    unsafe fn write_all(out: *mut u8, bytes: &[u8]) {
+        // SAFETY: as above.
+        unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    }
+}
+
+impl Unit for u16 {
+    #[inline(always)]
+    unsafe fn write_all(out: *mut u16, bytes: &[u8]) {
+        for (i, &byte) in bytes.iter().enumerate() {
+            // SAFETY: as above.
+            unsafe { out.add(i).write(byte.into()) };
+        }
+    }
+}
+
 /// Goes on with a stream.
-pub struct Unpack<'r, 'a, T> {
+pub struct Unpack<'r, 'a, T, U = u8> {
     pub stream: &'r mut Stream<'a>,
     pub block: &'r mut Block<T>,
-    pub out: *mut u8,
+    pub out: *mut U,
     pub room: usize,
 }
 
-impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
+impl<'r, 'a, T: Tables, U: Unit> Unpack<'r, 'a, T, U> {
     /// # Safety
-    /// `out` points to `room` bytes, which nobody else uses as long as this lives. The first ones are those that came
-    /// out of this stream. `block` is the one that this stream was with before.
-    pub unsafe fn new(stream: &'r mut Stream<'a>, block: &'r mut Block<T>, out: *mut u8, room: usize) -> Self {
+    /// `out` points to room for `room` bytes or numbers, which nobody else uses as long as this lives. The first ones are
+    /// those that came out of this stream. `block` is the one that this stream was with before.
+    pub unsafe fn new(stream: &'r mut Stream<'a>, block: &'r mut Block<T>, out: *mut U, room: usize) -> Self {
         assert!(stream.written <= room);
         Unpack {
             stream,
@@ -169,7 +199,7 @@ impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
     pub fn begin_symbols(&mut self) -> Result<bool, Stop> {
         loop {
             match self.stream.place {
-                Place::Between if self.stream.is_last => return Ok(false),
+                Place::Between if self.stream.is_last || self.stream.bits.at() >= self.stream.stop => return Ok(false),
                 Place::Between => self.begin_block()?,
                 Place::Stored(left) => self.stored(left)?,
                 Place::Symbols => return Ok(true),
@@ -233,8 +263,8 @@ impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
         } = &mut *self.stream;
         let rest = &bits.stream[bits.next..];
         let n = left.min(rest.len()).min(self.room - *written);
-        // SAFETY: `rest` has `n` bytes, and there is room for as many behind those that are written.
-        unsafe { rest.as_ptr().copy_to_nonoverlapping(self.out.add(*written), n) };
+        // SAFETY: there is room for `n` more behind those that are written.
+        unsafe { U::write_all(self.out.add(*written), &rest[..n]) };
         *written += n;
         bits.next += n;
         *place = Place::Stored(left - n);
@@ -262,7 +292,7 @@ impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
                 }
                 bits.drop(code)?;
                 // SAFETY: there is room for one more byte.
-                unsafe { self.out.add(*written).write(symbol.value as u8) };
+                unsafe { self.out.add(*written).write((symbol.value as u8).into()) };
                 *written += 1;
                 return Ok(false);
             }

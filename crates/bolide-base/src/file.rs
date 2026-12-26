@@ -13,7 +13,8 @@ use bolide_map::Map;
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
 use crate::lock::Lock;
-use crate::{Error, Result, clock, direct, mounts};
+use crate::memory::Buffer;
+use crate::{Error, Result, clock, direct, mounts, pool};
 
 /// Bytes that are copied at once.
 const COPIED: usize = 256 << 10;
@@ -146,6 +147,17 @@ pub trait Source: Send + Sync {
         bytes.try_reserve_exact(size).map_err(no_room)?;
         bytes.resize(size, 0);
         self.read_at(&mut bytes, range.start)?;
+        Ok(bytes)
+    }
+
+    /// All bytes, which the threads of the pool read.
+    fn read_all(&self) -> Result<Buffer> {
+        /// So much at once.
+        const PIECE: usize = 1 << 20;
+        let size = self.size();
+        let mut bytes = Buffer::new(check(&(0..size), size)?)?;
+        let pieces = (0..).step_by(PIECE).zip(bytes.chunks_mut(PIECE)).collect();
+        pool::run_each(pieces, pool::available(), |(at, piece)| self.read_at(piece, at))?;
         Ok(bytes)
     }
 }

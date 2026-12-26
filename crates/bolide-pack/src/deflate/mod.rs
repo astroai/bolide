@@ -10,6 +10,7 @@ mod copy;
 mod flat;
 mod lanes;
 mod pack;
+mod parts;
 mod turns;
 mod unpack;
 mod whole;
@@ -21,13 +22,16 @@ use crate::wide::{Work, with_wide_vectors};
 use flat::Flat;
 use lanes::Lanes;
 use pack::{Pack, Writer};
-use unpack::{Block, Stop, Stream, Unpack};
+use unpack::{Block, Stop, Stream, Unit, Unpack};
 use whole::Whole;
 
 pub use lanes::{Job, Jobs};
 pub use pack::Packer;
+pub use parts::Parts;
 pub use turns::{AT_ONCE, SPARE};
 
+/// More room behind what comes out than anything needs, so that the end is no special case.
+pub const ROOM_BEHIND: usize = 512;
 /// The longest code of DEFLATE.
 const MOST_BITS: usize = 15;
 /// Each length of a match has the largest of these numbers that is not above it, and the difference in so many extra
@@ -108,7 +112,7 @@ pub fn unpack_with_tables(
 }
 
 /// Unpack a stream, and add at most `most` bytes to `out`. Returns how many bytes the stream has. When it is cut, all
-/// that came out before the end is there.
+/// that came out before the end is there. This is fastest if `out` has room for everything from the start.
 pub fn unpack_more(packed: &[u8], wrapper: Wrapper, most: usize, out: &mut Vec<u8>) -> Result<usize, Trouble> {
     let mut block = Block::EMPTY;
     unpack_more_with(&mut block, packed, wrapper, most, out)
@@ -185,15 +189,16 @@ fn unpack_more_with(
     most: usize,
     out: &mut Vec<u8>,
 ) -> Result<usize, Trouble> {
-    /// More room than anything needs, so that the end of the output is no special case.
-    const SPARE: usize = 512;
     let start = header(packed, wrapper)?;
     let mut stream = Stream::new(&packed[start..]);
     let before = out.len();
-    // Most streams need no more than this.
-    let mut room = packed.len().saturating_mul(4);
+    let mut room = match (out.capacity() - before).saturating_sub(ROOM_BEHIND) {
+        spare if spare >= packed.len() => spare,
+        // Most streams need no more than this.
+        _ => packed.len().saturating_mul(4),
+    };
     loop {
-        room = room.min(most).saturating_add(SPARE);
+        room = room.min(most).saturating_add(ROOM_BEHIND);
         if out.try_reserve(room - (out.len() - before)).is_err() {
             return Err(Trouble::TooLong);
         }
@@ -217,10 +222,23 @@ fn unpack_more_with(
     Ok(end + trailer(&packed[end..], wrapper, &out[before..])?)
 }
 
-/// Go on with a stream until its end.
-struct Finish<'r, 'a>(Unpack<'r, 'a, Whole>);
+/// How many bytes come out of a gzip file with a single stream, if its last word is right. Nobody knows that before all
+/// of them are there. None if it cannot be right.
+pub fn size_of_all(packed: &[u8]) -> Option<usize> {
+    /// No stream becomes so many times as large.
+    const LARGEST: usize = 1032;
+    // The word has only the lowest bits. No byte needs more than nine bits, if whoever packed them tried at all.
+    let low = u64::from(u32::from_le_bytes(*packed.last_chunk()?));
+    let least = packed.len() as u64 / 8 * 7;
+    let more = least.saturating_sub(low).next_multiple_of(1 << 32);
+    let size = usize::try_from(low + more).ok()?;
+    (size / LARGEST <= packed.len()).then_some(size)
+}
 
-impl Work for Finish<'_, '_> {
+/// Go on with a stream until its end.
+struct Finish<'r, 'a, U = u8>(Unpack<'r, 'a, Whole, U>);
+
+impl<U: Unit> Work for Finish<'_, '_, U> {
     type Result = Result<(), Stop>;
 
     #[inline(always)]

@@ -38,7 +38,7 @@ thread_local! {
 }
 
 /// Calls `work` with every number below `n`, on up to `threads` threads, of which the caller is one. In a thread of the
-/// pool it all happens there.
+/// pool it all happens there. The numbers are given out in rising order, so a call can wait for one with a smaller number.
 ///
 /// If a call of `work` panics, this panics too, once no thread works on it any more.
 pub fn run(n: usize, threads: usize, work: impl Fn(usize) + Sync) {

@@ -3,8 +3,10 @@
 //! `BOLIDE_FUZZ=1000000 cargo test --release --test deflate` tries more cases than usual.
 
 use std::env;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::thread;
 
-use bolide_pack::deflate::{self, AT_ONCE, Job, Jobs, Packer, SPARE, Trouble, Unpacker, Wrapper};
+use bolide_pack::deflate::{self, AT_ONCE, Job, Jobs, Packer, Parts, SPARE, Trouble, Unpacker, Wrapper};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 struct Random(u64);
@@ -611,6 +613,66 @@ fn unpacks_many_together() {
         right += compare_together(&mut unpacker, &streams, wrapper, &format!("case {case}, {wrapper:?}"));
     }
     assert!(right > all / 2 && right < all * 9 / 10, "{right} of {all} are right");
+}
+
+/// Unpack one stream of gzip on several threads, if that works.
+fn unpack_parts(parts: Option<Parts>, threads: usize) -> Option<(Vec<u8>, usize)> {
+    let (parts, next) = (parts?, AtomicUsize::new(0));
+    let work = || {
+        while let part = next.fetch_add(1, Relaxed)
+            && part < parts.count()
+        {
+            parts.unpack(part);
+        }
+    };
+    thread::scope(|scope| (0..threads).for_each(|_| _ = scope.spawn(work)));
+    parts.finish()
+}
+
+#[test]
+fn unpacks_one_stream_on_several_threads() {
+    for seed in 0..cases(30) {
+        let mut random = Random(seed);
+        let mut bytes = Vec::new();
+        let size = 100_000 + random.below(1_500_000);
+        while bytes.len() < size {
+            let n = 1 + random.below(size);
+            bytes.extend(match random.below(4) {
+                0 => random_bytes(&mut random, n),
+                1 => random.bytes(n / 8),
+                _ => random_numbers(&mut random, n),
+            });
+        }
+        let level = random.pick(&[None, Some(0), Some(1), Some(1), Some(4), Some(6), Some(9)]);
+        let mut stream = Vec::new();
+        match level {
+            Some(level) => stream = packed(&bytes, level, Wrapper::Gzip),
+            None => Packer::default().pack_into(&bytes, Wrapper::Gzip, &mut stream).unwrap(),
+        }
+        let (size, threads) = (stream.len() / (1 + random.below(20)), 1 + random.below(4));
+        let about = format!("seed {seed}, level {level:?}, parts of {size} bytes, {threads} threads");
+        let all = unpack_parts(Parts::of(&stream, size - 20), threads);
+        // The second part can only begin when the first one has as many bytes as a match can go back, and bytes that are
+        // not packed can look like a block.
+        assert!(all.is_some() || size < 34_000 || level == Some(0), "{about}");
+        assert!(all.is_none_or(|all| all == (bytes, stream.len())), "{about}");
+
+        // Whatever is wrong with a stream, this gives the right bytes or none.
+        for _ in 0..3 {
+            let place = random.below(stream.len());
+            match random.below(4) {
+                0 => stream.truncate(place.max(20)),
+                1 => stream[place] = random.next() as u8,
+                2 => stream[place] ^= 1 << random.below(8),
+                _ => stream.extend_from_within(place..),
+            }
+            let mut bytes = Vec::new();
+            let read = deflate::unpack_more(&stream, Wrapper::Gzip, usize::MAX, &mut bytes);
+            let all = unpack_parts(Parts::of(&stream, size), threads);
+            let is_right = all.is_none_or(|all| Ok(all.1) == read && all.0 == bytes);
+            assert!(is_right, "{about}, damaged");
+        }
+    }
 }
 
 #[test]

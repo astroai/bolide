@@ -5,9 +5,10 @@
 //! free by then. So what was freed last stays here for a while.
 
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
-use std::mem::ManuallyDrop;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
+use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -334,16 +335,23 @@ fn zeros(size: usize) -> Result<Vec<u8>> {
     let layout = rounded.ok_or_else(no_room)?;
     // SAFETY: the size is not 0.
     let start = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or_else(no_room)?;
+    // SAFETY: this is all of the allocation, and nobody else uses it yet.
+    prefer_large_pages(unsafe { slice::from_raw_parts_mut(start.cast().as_ptr(), layout.size()) });
     // SAFETY: the allocation has this size and the alignment of bytes, and all of them are 0.
-    let bytes = unsafe { Vec::from_raw_parts(start.as_ptr(), layout.size(), layout.size()) };
+    Ok(unsafe { Vec::from_raw_parts(start.as_ptr(), layout.size(), layout.size()) })
+}
+
+/// Have the system use large pages for new memory, if it has any and if it is worth it. It finds them in much less time.
+pub fn prefer_large_pages(room: &mut [MaybeUninit<u8>]) {
     #[cfg(target_os = "linux")]
-    if bytes.len() >= LARGE {
-        let start = bytes.as_ptr() as usize;
-        let (first, end) = (start.next_multiple_of(PAGE), (start + bytes.len()) / PAGE * PAGE);
+    if room.len() >= LARGE {
+        let start = room.as_ptr() as usize;
+        let (first, end) = (start.next_multiple_of(PAGE), (start + room.len()) / PAGE * PAGE);
         // SAFETY: these pages are ours, and this only says what kind of pages would be best.
         unsafe { libc::madvise(first as *mut libc::c_void, end - first, libc::MADV_HUGEPAGE) };
     }
-    Ok(bytes)
+    #[cfg(not(target_os = "linux"))]
+    let _ = room;
 }
 
 /// Have the system find the pages for these bytes now, which stay as they are. That is for a thread that has time, so

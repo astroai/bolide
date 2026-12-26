@@ -333,7 +333,7 @@ impl Fits {
         if !was_seen {
             let (mut start, mut source) = ([0; 2], None);
             if file.size() >= 2 && file.read_at(&mut start, 0).is_ok() && packed::is_packed(start) {
-                let unpacked = packed::unpack(&file.read_range(0..file.size())?);
+                let unpacked = packed::unpack(&file.read_all()?);
                 let bytes = unpacked.map_err(|_| {
                     let why = "failed to uncompress file into memory (compress_open)";
                     Error::File(format!("Could not open FITS file: {name} ({why})"))

@@ -2,12 +2,14 @@
 //! and packed with gzip when they are closed.
 //!
 //! A packed file that ends too early is like any other file that does: what is there can be read. Memory grows with
-//! what comes out, and never because of a size that somebody wrote into the file.
+//! what comes out. The size that somebody wrote into the file only says for how much there should be room, and room takes
+//! no memory before something is written there.
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 
-use bolide_pack::deflate::{self, Packer, Trouble, Wrapper};
+use bolide_base::{memory, pool};
+use bolide_pack::deflate::{self, Packer, Parts, Trouble, Wrapper};
 use bzip2::bufread::BzDecoder;
 
 const GZIP: &[u8] = &[0x1f, 0x8b];
@@ -26,6 +28,18 @@ pub fn unpack(packed: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     match packed.get(..2) {
         Some(GZIP) => unpack_members(packed, GZIP, &mut out, |packed, out| {
+            // Most files have a single one. Of several, those behind the first come one after the other.
+            if out.is_empty() {
+                if let Some((bytes, read)) = unpack_together(packed) {
+                    *out = bytes;
+                    return Ok(&packed[read..]);
+                }
+                if let Some(size) = deflate::size_of_all(packed)
+                    && out.try_reserve_exact(size + deflate::ROOM_BEHIND).is_ok()
+                {
+                    memory::prefer_large_pages(out.spare_capacity_mut());
+                }
+            }
             match deflate::unpack_more(packed, Wrapper::Gzip, usize::MAX, out) {
                 Ok(read) => Ok(&packed[read..]),
                 Err(Trouble::Cut) => Err(ErrorKind::UnexpectedEof.into()),
@@ -44,6 +58,15 @@ pub fn unpack(packed: &[u8]) -> io::Result<Vec<u8>> {
         return Err(ErrorKind::UnexpectedEof.into());
     }
     Ok(out)
+}
+
+/// Unpack a long stream of gzip on several threads, if that works. Returns how many bytes it has as well.
+fn unpack_together(packed: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let threads = pool::available();
+    let mut parts = Parts::new(packed, threads)?;
+    memory::prefer_large_pages(parts.room());
+    pool::run(parts.count(), threads, |part| parts.unpack(part));
+    parts.finish()
 }
 
 /// Tools that use several threads write several members, one after the other. Something else behind them does not
@@ -128,4 +151,42 @@ fn unpack_codes(packed: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
 /// Pack everything into a new file, as fast as it goes.
 pub fn pack(bytes: &[u8], file: &File) -> io::Result<()> {
     Packer::default().pack_into(bytes, Wrapper::Gzip, file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpacks_long_files() {
+        // Numbers with some noise. They take a few megabytes, so several threads unpack them.
+        let mut number = 1_u32;
+        let mut noise = || {
+            number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (number >> 25) as u16
+        };
+        let numbers = (0..2_000_000).map(|i| 1000 + (i / 5000) as u16 + noise());
+        let bytes: Vec<u8> = numbers.flat_map(u16::to_be_bytes).collect();
+        let packed = |bytes: &[u8]| {
+            let mut out = Vec::new();
+            Packer::default().pack_into(bytes, Wrapper::Gzip, &mut out).unwrap();
+            out
+        };
+        let (mut long, short) = (packed(&bytes), packed(b"short"));
+        assert!(unpack(&long).unwrap() == bytes);
+        for (behind, more) in [
+            (&short[..], &b"short"[..]),
+            (b"something else", b""),
+            (b"\x1f\x8b", b""),
+        ] {
+            assert!(unpack(&[&long, behind].concat()).unwrap() == [&bytes, more].concat());
+        }
+        assert!(unpack(&[&short[..], &long].concat()).unwrap() == [b"short", &bytes[..]].concat());
+
+        let part = unpack(&long[..long.len() / 2]).unwrap();
+        assert!(part.len() > bytes.len() / 3 && bytes.starts_with(&part));
+        let middle = long.len() / 2;
+        long[middle] ^= 1;
+        assert!(unpack(&long).is_err());
+    }
 }

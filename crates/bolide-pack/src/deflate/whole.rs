@@ -14,7 +14,7 @@ use std::ptr;
 
 use super::codes::{self, BlockCodes, Codes, SYMBOLS, double, turned};
 use super::copy::{PIECE, copy_match};
-use super::unpack::{Found, Stop, Tables, Unpack};
+use super::unpack::{Found, Stop, Tables, Unit, Unpack};
 use super::{DISTANCES, LENGTHS, MOST_BITS};
 
 /// The fewest bits of the stream that are the index into the first table, and the most.
@@ -413,7 +413,7 @@ impl Whole {
     }
 }
 
-impl Unpack<'_, '_, Whole> {
+impl<U: Unit> Unpack<'_, '_, Whole, U> {
     /// Go on until the stream is done.
     #[inline(always)]
     pub fn finish(&mut self) -> Result<(), Stop> {
@@ -487,28 +487,28 @@ impl Unpack<'_, '_, Whole> {
 
 /// Where the loop is.
 #[derive(Clone, Copy)]
-struct At {
+struct At<U> {
     /// As in [`Bits`](codes::Bits), but only the lowest 6 bits of `n` count.
     next: *const u8,
     ahead: u64,
     n: u32,
-    out: *mut u8,
+    out: *mut U,
     /// Where the next look-up is.
     then: Then,
 }
 
 /// How far it can go.
-struct Ends {
+struct Ends<U> {
     /// The last place from which on `INPUT_AHEAD` bytes can be read.
     last: *const u8,
     /// The first byte that came out.
-    start: *mut u8,
+    start: *mut U,
     /// The last place from which on a step can write.
-    last_out: *mut u8,
-    end: *mut u8,
+    last_out: *mut U,
+    end: *mut U,
 }
 
-impl At {
+impl<U> At<U> {
     /// As `Bits::refill`.
     ///
     /// # Safety
@@ -540,7 +540,7 @@ impl At {
 /// # Safety
 /// `at` is in a stream for whose symbols the tables are, and not behind its `ends`.
 #[inline(always)]
-unsafe fn steps(tables: &Whole, ends: &Ends, state: &mut At) {
+unsafe fn steps<U: Unit>(tables: &Whole, ends: &Ends<U>, state: &mut At<U>) {
     let all = (&raw const *tables).cast::<u8>();
     // The compiler can keep a copy in registers.
     let mut at = *state;
@@ -560,7 +560,7 @@ unsafe fn steps(tables: &Whole, ends: &Ends, state: &mut At) {
                 }
                 let later = at.ahead >> (bits & 63);
                 let (later, _) = before_all_else(later, 0);
-                at.out.cast::<[u8; 2]>().write((*entry).literals);
+                at.out.cast::<[U; 2]>().write((*entry).literals.map(U::from));
                 let to = at.out.add((*entry).count.into());
                 let distance = distance_of(at.ahead, bits, (*entry).code, (*entry).base);
                 let length = usize::from((*entry).length) + at.then.open();
@@ -578,8 +578,8 @@ unsafe fn steps(tables: &Whole, ends: &Ends, state: &mut At) {
                     at.out = end;
                 } else {
                     // Some of it can lie behind the bytes that are written, and nobody looks at what becomes of that.
-                    to.cast::<[MaybeUninit<u8>; SHORT]>()
-                        .write(from.cast::<[MaybeUninit<u8>; SHORT]>().read());
+                    to.cast::<[MaybeUninit<U>; SHORT]>()
+                        .write(from.cast::<[MaybeUninit<U>; SHORT]>().read());
                     at.out = to.add(length);
                 }
                 at.ahead = later;
@@ -609,7 +609,7 @@ unsafe fn steps(tables: &Whole, ends: &Ends, state: &mut At) {
 /// # Safety
 /// As for [`steps`], and `at` is not within a match or a code.
 #[inline(always)]
-unsafe fn literal_steps(tables: &Whole, ends: &Ends, state: &mut At) {
+unsafe fn literal_steps<U: Unit>(tables: &Whole, ends: &Ends<U>, state: &mut At<U>) {
     let all = (&raw const *tables.steps.as_ptr()).cast::<Step>();
     // SAFETY: the tables are that large.
     let symbols = unsafe { all.add(SYMBOLS_AT) };
@@ -632,7 +632,9 @@ unsafe fn literal_steps(tables: &Whole, ends: &Ends, state: &mut At) {
                         if count.wrapping_sub(1) >= 2 {
                             break 'other entry;
                         }
-                        at.out.cast::<[u8; 2]>().write((*entry).literals);
+                        at.out
+                            .cast::<[U; 2]>()
+                            .write((*entry).literals.map(U::from));
                         at.out = at.out.add(count.into());
                         at.drop(bits as u8);
                     };
@@ -654,7 +656,7 @@ unsafe fn literal_steps(tables: &Whole, ends: &Ends, state: &mut At) {
             let (bits, code, base) = ((*entry).bits, (*entry).code, (*entry).base);
             if code != OPEN {
                 let distance = distance_of(at.ahead, bits.into(), code, base);
-                at.out.cast::<[u8; 2]>().write((*entry).literals);
+                at.out.cast::<[U; 2]>().write((*entry).literals.map(U::from));
                 let to = at.out.add((*entry).count.into());
                 at.out = copy(ends, to, distance, length_of((*entry).length.into()));
                 at.drop(bits);
@@ -716,7 +718,7 @@ fn distance_of(ahead: u64, bits: u64, code: u8, base: u16) -> usize {
 /// # Safety
 /// `to` is in the room.
 #[inline(always)]
-unsafe fn copy(ends: &Ends, to: *mut u8, distance: usize, length: usize) -> *mut u8 {
+unsafe fn copy<U>(ends: &Ends<U>, to: *mut U, distance: usize, length: usize) -> *mut U {
     // SAFETY: both are in the same room.
     let (written, room) = unsafe { (to.offset_from_unsigned(ends.start), ends.end.offset_from_unsigned(to)) };
     if distance == 0 || distance > written || length + PIECE > room {
@@ -724,7 +726,8 @@ unsafe fn copy(ends: &Ends, to: *mut u8, distance: usize, length: usize) -> *mut
     }
     // SAFETY: the match begins in what is written, and there is room for it and one more piece.
     unsafe {
-        copy_match(to, distance, length, written);
+        let [distance, bytes, written] = [distance, length, written].map(|n| n * size_of::<U>());
+        copy_match(to.cast(), distance, bytes, written);
         to.add(length)
     }
 }
@@ -732,7 +735,7 @@ unsafe fn copy(ends: &Ends, to: *mut u8, distance: usize, length: usize) -> *mut
 /// The same for a match in `steps` that is long, or that needs its own bytes. `length` is as in an entry.
 #[cold]
 #[inline(never)]
-unsafe fn longer(ends: &Ends, to: *mut u8, distance: usize, length: usize) -> *mut u8 {
+unsafe fn longer<U>(ends: &Ends<U>, to: *mut U, distance: usize, length: usize) -> *mut U {
     // SAFETY: as above.
     unsafe { copy(ends, to, distance, length_of(length)) }
 }
@@ -743,7 +746,7 @@ unsafe fn longer(ends: &Ends, to: *mut u8, distance: usize, length: usize) -> *m
 /// # Safety
 /// `at` is in a stream for whose symbols the tables are, with room for a step.
 #[inline(always)]
-unsafe fn apart(tables: &Whole, ends: &Ends, at: &mut At) -> bool {
+unsafe fn apart<U: Unit>(tables: &Whole, ends: &Ends<U>, at: &mut At<U>) -> bool {
     let first = tables.first();
     let mut length = length_of(at.then.open());
     let mut entry;
@@ -773,7 +776,7 @@ unsafe fn apart(tables: &Whole, ends: &Ends, at: &mut At) -> bool {
                 length = usize::from(value) + at.low(entry.count.into());
                 at.drop(entry.count);
             } else {
-                at.out.cast::<[u8; 2]>().write(entry.literals);
+                at.out.cast::<[U; 2]>().write(entry.literals.map(U::from));
                 at.out = at.out.add(entry.count.into());
                 length = length_of(then.open());
                 if length == 0 {
@@ -814,7 +817,7 @@ unsafe fn apart(tables: &Whole, ends: &Ends, at: &mut At) -> bool {
 /// As above.
 #[cold]
 #[inline(never)]
-unsafe fn rare(tables: &Whole, ends: &Ends, state: &mut At) -> bool {
+unsafe fn rare<U: Unit>(tables: &Whole, ends: &Ends<U>, state: &mut At<U>) -> bool {
     let mut at = *state;
     // SAFETY: as above.
     let went_on = unsafe { apart(tables, ends, &mut at) };
