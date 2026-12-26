@@ -6,6 +6,9 @@ use bolide_base::DType;
 use super::layout::{Column, Element, Form, Meaning, Null};
 use super::text::Field;
 
+/// The bytes that a processor takes from memory at once. Some take twice as many.
+const LINE: usize = 64;
+
 /// Cells of one column, in rows that follow each other.
 #[derive(Clone, Copy)]
 pub struct Cells<'a> {
@@ -20,13 +23,19 @@ pub struct Cells<'a> {
 }
 
 impl Cells<'_> {
-    /// `at` is where a cell begins.
+    /// Fetch what comes later than these rows, which begin at `at`.
     #[inline(always)]
-    fn fetch_after(&self, at: usize) {
-        if self.ahead > 0
-            && let Some(first) = self.bytes.get(at + self.ahead..=at + self.ahead)
-        {
-            prefetch(first);
+    fn fetch_after(&self, at: usize, rows: usize) {
+        if self.ahead == 0 {
+            return;
+        }
+        // More than one cell can be in a line of the cache.
+        let begin = at + self.ahead;
+        for at in (begin..begin + rows * self.stride).step_by(self.stride.max(LINE)) {
+            // With an array of one byte, the compiler knows that there is nothing to count.
+            if let Some(first) = self.bytes.get(at..).and_then(<[u8]>::first_chunk::<1>) {
+                prefetch(first);
+            }
         }
     }
 }
@@ -146,7 +155,10 @@ impl How {
             How::Swap8(flip) => each(cells, out, 1, |b| (u64::from_be_bytes(b) ^ flip).to_ne_bytes()),
             How::SwapPairs4 => each(cells, out, 2, |b| u32::from_be_bytes(b).to_ne_bytes()),
             How::SwapPairs8 => each(cells, out, 2, |b| u64::from_be_bytes(b).to_ne_bytes()),
-            How::Logical => each(cells, out, 1, |[byte]| [u8::from(matches!(byte, b'T' | b'1' | 1))]),
+            // Without a branch, which nobody can guess for values that look like chance.
+            How::Logical => each(cells, out, 1, |[byte]| {
+                [u8::from(byte == b'T') | u8::from(byte == b'1') | u8::from(byte == 1)]
+            }),
             How::Places { is_long: true } => {
                 each(cells, out, 2, |b| i64::from_be_bytes(b).to_ne_bytes());
             }
@@ -159,6 +171,11 @@ impl How {
         }
         Ok(())
     }
+}
+
+/// Copy cells whose values are bytes.
+pub fn copy(cells: Cells<'_>, out: &mut [u8]) {
+    each(cells, out, 1, |byte: [u8; 1]| byte);
 }
 
 /// Make each value of `M` bytes from `N` bytes. A cell has `parts` of these for each of its `repeat` values.
@@ -184,25 +201,14 @@ fn each<const N: usize, const M: usize>(
         return;
     }
     assert!(cells.stride > size, "cells lie over each other");
-    if count == 1 {
-        // The last row can end with this column.
-        let n = out.len() / room;
-        let (most, last) = cells.bytes.split_at((n - 1) * cells.stride);
-        let (rows, end) = out.split_at_mut((n - 1) * room);
-        let one = |from: &[u8], to: &mut [u8; M]| {
-            *to = make(*from.first_chunk().expect("a row has the whole cell"));
-        };
-        for (row, (from, to)) in most.chunks_exact(cells.stride).zip(rows.as_chunks_mut().0).enumerate() {
-            cells.fetch_after(row * cells.stride);
-            one(from, to);
-        }
-        one(last, end.first_chunk_mut().expect("there is room for a cell"));
-        return;
-    }
-    // Text of a few letters and vectors of a few numbers are the rule.
-    let done = match M {
-        1 if count <= 64 => short::<N, M, 16>(cells, out, count, &make),
-        2.. if count <= 32 => short::<N, M, 8>(cells, out, count, &make),
+    // Numbers, vectors of a few numbers and texts of a few letters are the rule.
+    let done = match (M, count) {
+        (_, 1) => return apart::<N, M, 1>(cells, out, make),
+        (2.., 2) => return apart::<N, M, 2>(cells, out, make),
+        (2.., 3) => return apart::<N, M, 3>(cells, out, make),
+        (2.., 4) => return apart::<N, M, 4>(cells, out, make),
+        (1, ..=64) => short::<N, M, 16>(cells, out, count, &make),
+        (2.., ..=32) => short::<N, M, 8>(cells, out, count, &make),
         _ => 0,
     };
     let rest = cells.bytes.get(done * cells.stride..).unwrap_or_default();
@@ -211,6 +217,35 @@ fn each<const N: usize, const M: usize>(
         for (from, to) in from[..size].as_chunks().0.iter().zip(to.as_chunks_mut().0) {
             *to = make(*from);
         }
+    }
+}
+
+/// Make cells of `K` values. A processor works on several rows at the same time if it sees them all in one step.
+#[inline(always)]
+fn apart<const N: usize, const M: usize, const K: usize>(
+    cells: Cells<'_>,
+    out: &mut [u8],
+    make: impl Fn([u8; N]) -> [u8; M] + Copy,
+) {
+    const ROWS: usize = 4;
+    let stride = cells.stride;
+    let cell = |bytes: &[u8]| -> [[u8; N]; K] {
+        let values = bytes.as_chunks().0.first_chunk();
+        *values.expect("a row has the whole cell")
+    };
+    let (steps, rest) = out.as_chunks_mut().0.as_chunks_mut().0.as_chunks_mut::<ROWS>();
+    let mut at = 0;
+    for step in steps {
+        cells.fetch_after(at, ROWS);
+        // The last row can end with its cell.
+        let rows = &cells.bytes[at..at + (ROWS - 1) * stride + K * N];
+        let values: [_; ROWS] = std::array::from_fn(|row| cell(&rows[row * stride..]));
+        *step = values.map(|cell| cell.map(make));
+        at += ROWS * stride;
+    }
+    for out in rest {
+        *out = cell(&cells.bytes[at..]).map(make);
+        at += stride;
     }
 }
 
@@ -232,7 +267,7 @@ fn short<const N: usize, const M: usize, const K: usize>(
     };
     let n = (from / cells.stride + 1).min(to / room + 1);
     for row in 0..n {
-        cells.fetch_after(row * cells.stride);
+        cells.fetch_after(row * cells.stride, 1);
         let from = cells.bytes[row * cells.stride..][..read]
             .as_chunks::<N>()
             .0
@@ -314,5 +349,68 @@ fn scaled(dtype: DType, Scale { scale, zero, null }: Scale, cells: Cells<'_>, ou
         DType::Complex64 => reals!(f32, 2),
         DType::Complex128 => reals!(f64, 2),
         DType::Bool | DType::Float16 | DType::BFloat16 => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_between_others_become_the_same_values_as_cells_side_by_side() {
+        let scale = Scale {
+            scale: 0.5,
+            zero: 3.0,
+            null: Some(0x0202),
+        };
+        // How the values are made, and the bytes of a value there and here.
+        let ways = [
+            (How::Copy, 1, 1),
+            (How::Flip1(1 << 7), 1, 1),
+            (How::Swap2(1 << 15), 2, 2),
+            (How::Swap4(0), 4, 4),
+            (How::Swap8(1 << 63), 8, 8),
+            (How::SwapPairs4, 8, 8),
+            (How::SwapPairs8, 16, 16),
+            (How::Logical, 1, 1),
+            (How::Places { is_long: true }, 16, 16),
+            (How::Places { is_long: false }, 8, 16),
+            (How::Scale(DType::Int16, scale), 2, 8),
+        ];
+        for (how, size, room) in ways {
+            for repeat in [1, 2, 3, 4, 5, 9, 33, 70] {
+                for (gap, rows) in [0, 1, 30, 200]
+                    .into_iter()
+                    .flat_map(|gap| (1..=9).map(move |rows| (gap, rows)))
+                {
+                    let (cell, stride) = (repeat * size, repeat * size + gap);
+                    // The last row ends with its cell.
+                    let bytes: Vec<u8> = (0..(rows - 1) * stride + cell)
+                        .map(|i| b"T1\x01F\x02\x02\0\xFE"[i * i % 8])
+                        .collect();
+                    let make = |bytes, stride, ahead, out: &mut [u8]| {
+                        let cells = Cells {
+                            bytes,
+                            stride,
+                            repeat,
+                            ahead,
+                        };
+                        how.run(cells, out).unwrap();
+                    };
+                    let mut one_by_one = vec![0; rows * repeat * room];
+                    for (row, out) in one_by_one.chunks_exact_mut(repeat * room).enumerate() {
+                        make(&bytes[row * stride..][..cell], cell, 0, out);
+                    }
+                    for ahead in [0, 3 * stride] {
+                        let mut out = vec![0; one_by_one.len()];
+                        make(&bytes, stride, ahead, &mut out);
+                        assert!(
+                            out == one_by_one,
+                            "{how:?}, {rows} rows of {repeat} values, {gap} bytes apart"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
