@@ -303,7 +303,9 @@ class Both:
         """Take all messages off the stack of one library. Which library it is does not show in the names of files."""
         if self.compares_messages is None:
             return []
-        return [text.replace(b"/R/", b"/C/") for text in libraries()[i].messages()]
+        # CFITSIO looks for these two columns, and tells everybody when an image does not need them.
+        missing = [b"ffgcnn could not find column: " + name for name in (b"ZZERO", b"ZSCALE")]
+        return [text.replace(b"/R/", b"/C/") for text in libraries()[i].messages() if text not in missing]
 
     def members(self):
         """Compare the members of the open files that fitsio.h shows."""

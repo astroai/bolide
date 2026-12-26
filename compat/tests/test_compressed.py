@@ -1,5 +1,6 @@
 """Creating compressed images, and writing their tiles."""
 
+import bz2
 import ctypes
 import gzip
 import itertools
@@ -77,7 +78,7 @@ def write(both, pixels, first=1, threads=1, progress=None, level=4.0):
 
 
 def unpacked(path):
-    """All HDUs of a file as cards and rows, in which every array is a string of bytes without DEFLATE around it."""
+    """All HDUs of a file as cards and rows. In these, every array is a string of bytes, and nothing is packed."""
     data, at, hdus = path.read_bytes(), 0, []
     while at < len(data):
         start = at
@@ -110,7 +111,10 @@ def unpacked(path):
                         end += length
                         cell = heap[place : place + length]
                         assert len(cell) == length
-                        cell = gzip.decompress(cell) if cell.startswith(b"\x1f\x8b\x08") else cell
+                        if cell.startswith(b"\x1f\x8b\x08"):
+                            cell = gzip.decompress(cell)
+                        elif cell.startswith(b"BZh9"):
+                            cell = bz2.decompress(cell)
                 cells.append(cell)
             rows.append(cells)
         assert end == size
@@ -122,9 +126,9 @@ def unpacked(path):
     return hdus
 
 
-def compare(both, has_deflate):
-    """Close both files and compare them, but without what DEFLATE made."""
-    if not has_deflate:
+def compare(both, is_packed):
+    """Close both files and compare them. What DEFLATE and BZIP2 make can differ, but not what comes out."""
+    if not is_packed:
         both.close()
         return
     both.ffclos()
@@ -165,7 +169,7 @@ def test_images(tmp_path, codec, kind, level, method, shape, tile):
     chance = np.random.default_rng(len(shape) + CODECS.index(codec))
     if codec == HCOMPRESS and tile is None:
         tile = (0, 16)
-    has_deflate = codec in (GZIP, GZIP_2) or kind[0] == "f"
+    is_packed = codec in (GZIP, GZIP_2, BZIP2) or kind[0] == "f"
     both = Both(tmp_path)
     both.create()
     both.compares_messages = False  # because bolide has its own for HCOMPRESS_1
@@ -180,11 +184,11 @@ def test_images(tmp_path, codec, kind, level, method, shape, tile):
         error = both.status or write(both, image, threads=number + 1, level=level)
         if error:
             break
-        if not has_deflate:
+        if not is_packed:
             both.members()
     both.fits_set_compression_type(0)
     both.ffcrim(8, 0, None)
-    compare(both, has_deflate)
+    compare(both, is_packed)
     is_exact = kind[0] != "f" or level == 0
     if not error and is_exact and codec != BZIP2 and (codec, kind) != (PLIO, "u2"):
         check(both.paths[1], image, 3)
@@ -211,7 +215,7 @@ def test_bands(tmp_path, codec, kind, shape, tile, rows):
         assert not write(both, image[first : first + count], 1 + first * math.prod(shape[1:]), threads=2)
         both.ffflus()
         first += count
-    compare(both, codec in (GZIP, GZIP_2) or kind != "i2")
+    compare(both, codec in (GZIP, GZIP_2, BZIP2) or kind != "i2")
 
 
 @pytest.mark.parametrize("kind, codec", [("i4", BZIP2), ("f4", RICE), ("f4", GZIP_2)])
@@ -226,7 +230,7 @@ def test_large_images(tmp_path, kind, codec, threads):
     ask(both, codec)
     create(both, image)
     assert not write(both, image, threads=threads)
-    compare(both, kind == "f4")
+    compare(both, codec == BZIP2 or kind == "f4")
 
 
 def test_progress(tmp_path):

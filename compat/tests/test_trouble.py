@@ -58,6 +58,10 @@ class Ours:
 CARDS = [card(name, value).encode() for name, value in [("SIMPLE", "T"), ("BITPIX", 8), ("NAXIS", 1)]]
 
 
+# The system says so about a file that must not get longer.
+TOO_LONG = b"File too large (os error 27)"
+
+
 def new_file(path, size):
     """A new file with so many bytes of data, and what will be in it."""
     file = Ours(path, None)
@@ -75,7 +79,7 @@ def test_what_did_not_get_to_the_disk_is_written_later(tmp_path):
         assert file.ffmbyt(2880, 1) == 0
         assert file.ffpbyt(len(data), data) == 0
         assert file.ffflsh(0) == 106
-        assert b"".join(file.messages) == b"Error writing data buffer to file:" + str(path).encode()
+        assert b"".join(file.messages) == b"Error writing data buffer to file:" + str(path).encode() + TOO_LONG
         assert file.ffflsh(0) == 106
     assert file.ffflsh(0) == 0
     assert path.read_bytes() == content
@@ -91,7 +95,8 @@ def test_a_close_tells_that_something_is_missing(tmp_path, size, name):
         done = file.ffpbyt(len(data), data)
         assert (done == 106) if size > 32768 and name == "file.fits" else (done == 0)
         assert file.ffclos() == (106 if name == "file.fits" else 110)
-        assert b"".join(file.messages).endswith(str(tmp_path / name).encode())  # in pieces of 80 characters
+        messages = b"".join(file.messages)  # in pieces of 80 characters
+        assert messages.removesuffix(TOO_LONG).endswith(str(tmp_path / name).encode())
     # The same without trouble.
     file, data, content = new_file(tmp_path / f"good-{name}", size)
     file.ffmbyt(2880, 1)
