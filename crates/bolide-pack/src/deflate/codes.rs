@@ -2,7 +2,8 @@
 //! shorter codes come before longer ones, and codes of the same length are in the order of their symbols.
 
 use super::Trouble::{self, Cut, Invalid};
-use super::{CODE_ORDER, FIXED_CODES, MOST_BITS};
+use super::unpack::{Found, What};
+use super::{CODE_ORDER, FIXED_CODES, LENGTHS, MOST_BITS};
 
 /// Literals and lengths, with two that no block uses.
 pub const SYMBOLS: usize = 288;
@@ -150,7 +151,7 @@ impl BlockCodes {
         }
         let mut table = [0_u16; 1 << ROOT];
         let entry = |symbol: usize, bits: usize| (symbol << 8 | bits) as u16;
-        code.fill(&mut table, ROOT, 0, 1, entry, |_, _| 0);
+        code.fill(&mut table, ROOT, 0, 1, entry, |_, _, _| 0);
 
         self.symbols.clear();
         self.distances.clear();
@@ -194,6 +195,46 @@ impl BlockCodes {
             && (distances_are_complete || distances.has_one_bit() || distances.is_empty());
         if are_right { Ok(()) } else { Err(Invalid) }
     }
+
+    /// How many of 2^15 symbols are matches, going by the lengths of their codes.
+    #[inline(always)]
+    pub fn matches(&self) -> u32 {
+        let count = |bits| {
+            // They come last among the codes of one length.
+            let lengths = self.symbols.of(bits).iter().rev().take_while(|&&symbol| symbol > 256);
+            (lengths.count() as u32) << (MOST_BITS - bits)
+        };
+        (1..=MOST_BITS).map(count).sum()
+    }
+
+    /// What comes next when a symbol does. This looks at one bit after the other, but needs no table.
+    #[inline(always)]
+    pub fn symbol(&self, ahead: u64) -> Found {
+        let Some((symbol, code)) = self.symbols.next(ahead) else {
+            return Found::NOTHING;
+        };
+        let (what, (base, extra)) = match symbol {
+            0..256 => (What::Literal, (symbol as u16, 0)),
+            256 => (What::End, (0, 0)),
+            _ => match LENGTHS.get(symbol - 257) {
+                Some(&length) => (What::Number, length),
+                None => (What::Nothing, (0, 0)),
+            },
+        };
+        Found::new(what, ahead, code, base, extra)
+    }
+
+    /// The same behind a length.
+    #[inline(always)]
+    pub fn distance(&self, ahead: u64) -> Found {
+        match self.distances.next(ahead) {
+            Some((distance, code)) if let Some(&(base, extra)) = super::DISTANCES.get(distance) => {
+                Found::new(What::Number, ahead, code, base, extra)
+            }
+            Some((_, code)) => Found::new(What::Nothing, ahead, code, 0, 0),
+            None => Found::NOTHING,
+        }
+    }
 }
 
 /// A code: for each length the symbols whose codes have it, in rising order.
@@ -227,6 +268,21 @@ impl<const N: usize> Codes<N> {
         &self.symbols[bits][..self.count[bits].into()]
     }
 
+    /// The symbol that comes next, and how many bits its code has.
+    #[inline(always)]
+    fn next(&self, ahead: u64) -> Option<(usize, usize)> {
+        let (mut code, mut first) = (0, 0);
+        for bits in 1..=MOST_BITS {
+            code |= (ahead >> (bits - 1)) as usize & 1;
+            let count = usize::from(self.count[bits]);
+            if code - first < count {
+                return Some((self.symbols[bits][code - first].into(), bits));
+            }
+            (first, code) = (2 * (first + count), 2 * code);
+        }
+        None
+    }
+
     /// Whether every row of bits means something. It is an error when some mean two things.
     fn is_complete(&self) -> Result<bool, Trouble> {
         let used = (1..=MOST_BITS).fold(0, |used, bits| {
@@ -258,7 +314,7 @@ impl<const N: usize> Codes<N> {
         gap: usize,
         none: E,
         entry: impl Fn(usize, usize) -> E,
-        second: impl Fn(usize, usize) -> E,
+        second: impl FnMut(usize, usize, usize) -> E,
     ) {
         if self.fill_incomplete(table, root, none, &entry) {
             return;
@@ -303,7 +359,7 @@ impl<const N: usize> Codes<N> {
         gap: usize,
         mut code: usize,
         entry: impl Fn(usize, usize) -> E,
-        second: impl Fn(usize, usize) -> E,
+        mut second: impl FnMut(usize, usize, usize) -> E,
     ) {
         let (mut first, mut start, mut end) = (usize::MAX, 0, (1 << root) + gap);
         for bits in root + 1..=MOST_BITS {
@@ -321,7 +377,7 @@ impl<const N: usize> Codes<N> {
                         codes = 2 * codes + usize::from(self.count[root + width]);
                     }
                     (start, end) = (end, end + (1 << width));
-                    table[first] = second(start, width);
+                    table[first] = second(first, start, width);
                 }
                 let entry = entry(symbol.into(), bits - root);
                 for i in (start + (turned >> root)..end).step_by(1 << (bits - root)) {

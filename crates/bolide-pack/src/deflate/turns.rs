@@ -14,7 +14,7 @@ use std::ptr;
 use super::MOST_BITS;
 use super::copy::{PIECE, copy_match};
 use super::flat::{DISTANCE_ROOT, DISTANCES_AT, Distance, Flat, READ, ROOT, SHORT, STOPS_AT, Symbol};
-use super::unpack::{Block, Tables, What};
+use super::unpack::{Block, What};
 use crate::wide::Work;
 
 /// So many streams take turns.
@@ -302,7 +302,7 @@ unsafe fn rare(tables: &Flat, mut lane: Lane) -> (u64, *mut u8, bool) {
             return (lane.at, lane.out, false);
         };
         // The bits of the longest length and the longest distance are fewer than those of a read.
-        let distance = tables.distance(word >> length.bits);
+        let distance = tables.distance_of(word >> length.bits);
         let written = lane.out.addr() - lane.start.addr();
         let is_there = matches!(distance.what, What::Number) && distance.value <= written;
         if !is_there || length.value + PIECE > lane.end.addr() - lane.out.addr() {

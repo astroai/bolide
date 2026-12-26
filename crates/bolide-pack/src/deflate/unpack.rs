@@ -2,14 +2,10 @@
 //! with a look at both ends before every step.
 //!
 //! All input is there from the start, so nothing has to be kept between calls. The loops that take many symbols at once
-//! have tables of their own: [`super::pairs`] is for a stream that is alone, and [`super::turns`] for several at once.
+//! have tables of their own: [`super::whole`] is for a stream that is alone, and [`super::turns`] for several at once.
 
 use super::Trouble::{self, Cut, Invalid};
 use super::codes::{Bits, BlockCodes};
-
-/// Tables with two literals per entry pay for themselves in blocks that are longer than this, and nobody knows before
-/// how long a block is. So this is the length of the rest of the stream.
-const WORTH_TWO: usize = 512;
 
 /// Why the decoder stops before the end of the stream.
 #[derive(Clone, Copy, Debug)]
@@ -38,12 +34,12 @@ impl From<Stop> for Trouble {
 pub trait Tables {
     const EMPTY: Self;
 
-    /// Make them for the codes of a block, with two literals per entry if that pays.
-    fn fill(&mut self, codes: &BlockCodes, with_pairs: bool);
+    /// Make them for the codes of a block that has about so many bits. A long one is worth more work.
+    fn fill(&mut self, codes: &BlockCodes, bits: usize);
     /// What comes next when a symbol does.
-    fn symbol(&self, ahead: u64) -> Found;
+    fn symbol(&self, codes: &BlockCodes, ahead: u64) -> Found;
     /// The same behind a length.
-    fn distance(&self, ahead: u64) -> Found;
+    fn distance(&self, codes: &BlockCodes, ahead: u64) -> Found;
 }
 
 /// What the next bits of a stream stand for.
@@ -65,6 +61,25 @@ pub enum What {
 }
 
 impl Found {
+    /// No code begins like this, and that is so from the first bit on.
+    pub const NOTHING: Found = Found {
+        what: What::Nothing,
+        code: 1,
+        bits: 1,
+        value: 0,
+    };
+
+    /// A code of so many bits, for a number with this base and so many extra bits behind the code.
+    #[inline(always)]
+    pub fn new(what: What, ahead: u64, code: usize, base: u16, extra: u8) -> Found {
+        Found {
+            what,
+            code: code as u32,
+            bits: code as u32 + u32::from(extra),
+            value: usize::from(base) + ((ahead >> code) as usize & ((1 << extra) - 1)),
+        }
+    }
+
     #[inline(always)]
     pub fn literal(value: u8) -> Found {
         Found {
@@ -95,7 +110,10 @@ pub struct Stream<'a> {
     place: Place,
     /// Whether no other block comes after this one.
     is_last: bool,
-    /// A match that is not written yet: its distance and how many bytes are left.
+    /// At which bit the symbols of this block began, and how many bits those of the one before had.
+    began: usize,
+    before: usize,
+    /// A match that is not written yet: its distance and how many bytes are left. The distance is 0 if it comes next.
     pub open: (usize, usize),
     /// How many bytes came out.
     pub written: usize,
@@ -116,6 +134,8 @@ impl<'a> Stream<'a> {
             bits: Bits::new(bytes),
             place: Place::Between,
             is_last: false,
+            began: 0,
+            before: usize::MAX,
             open: (0, 0),
             written: 0,
         }
@@ -159,13 +179,19 @@ impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
 
     pub fn end_block(&mut self) {
         self.stream.place = Place::Between;
+        self.stream.before = self.stream.bits.at() - self.stream.began;
     }
 
     #[inline(always)]
     fn begin_block(&mut self) -> Result<(), Trouble> {
         let (
             Stream {
-                bits, place, is_last, ..
+                bits,
+                place,
+                is_last,
+                began,
+                before,
+                ..
             },
             Block { codes, tables },
         ) = (&mut *self.stream, &mut *self.block);
@@ -190,8 +216,10 @@ impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
             }
             _ => return Err(Invalid),
         };
+        *began = bits.at();
         if has_others {
-            tables.fill(codes, bits.stream.len() - bits.next > WORTH_TWO);
+            // Nobody knows how long the block is, but most of them are as long as the one before.
+            tables.fill(codes, (8 * bits.stream.len() - *began).min(*before));
         }
         *place = Place::Symbols;
         Ok(())
@@ -226,7 +254,7 @@ impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
         } = &mut *self.stream;
         if open.1 == 0 {
             bits.refill();
-            let symbol = self.block.tables.symbol(bits.ahead);
+            let symbol = self.block.tables.symbol(&self.block.codes, bits.ahead);
             if let What::Literal = symbol.what {
                 let code = self.block.codes.length_of[symbol.value].into();
                 if code <= bits.n && *written == self.room {
@@ -250,8 +278,11 @@ impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
                 _ => bits.drop(symbol.bits)?,
             }
 
+            *open = (0, symbol.value);
+        }
+        if open.0 == 0 {
             bits.refill();
-            let distance = self.block.tables.distance(bits.ahead);
+            let distance = self.block.tables.distance(&self.block.codes, bits.ahead);
             if distance.code > bits.n {
                 return Err(Cut.into());
             }
@@ -262,7 +293,7 @@ impl<'r, 'a, T: Tables> Unpack<'r, 'a, T> {
             if distance.value > *written {
                 return Err(Invalid.into());
             }
-            *open = (distance.value, symbol.value);
+            open.0 = distance.value;
         }
         let (distance, n) = (open.0, open.1.min(self.room - *written));
         let mut done = 0;

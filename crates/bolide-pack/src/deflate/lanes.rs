@@ -1,9 +1,9 @@
 //! Many streams, of which some are always under way at the same time, on one core.
 
 use super::flat::Flat;
-use super::pairs::Pairs;
 use super::turns::{AT_ONCE, Lane, Turns};
 use super::unpack::{Block, Stop, Stream, Unpack};
+use super::whole::Whole;
 use super::{Trouble, Wrapper, header, trailer, unpack_with};
 use crate::wide::{Work, with_wide_vectors};
 
@@ -64,7 +64,7 @@ impl<'a, J: Jobs<'a>> Jobs<'a> for Ahead<'_, 'a, J> {
 
 /// Streams that take turns with the tables of `blocks`, and now and then one that is `alone`.
 pub struct Lanes<'r> {
-    pub alone: &'r mut Block<Pairs>,
+    pub alone: &'r mut Block<Whole>,
     pub blocks: &'r mut [Block<Flat>; AT_ONCE],
     pub wrapper: Wrapper,
 }

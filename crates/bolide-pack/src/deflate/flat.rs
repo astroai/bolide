@@ -79,6 +79,8 @@ pub struct Flat {
     pub distances: [Distance; DISTANCES_AT + codes::table_size(codes::DISTANCES, DISTANCE_ROOT, 1)],
 }
 
+/// Two literals per entry pay for themselves in blocks that have more bits than this.
+const WORTH_TWO: usize = 4096;
 /// When more than so many of 2^15 symbols are matches, two of them come together often enough to read for both.
 const MOSTLY_MATCHES: u32 = (1 << MOST_BITS) * 6 / 10;
 
@@ -245,30 +247,27 @@ impl Tables for Flat {
     };
 
     #[inline(always)]
-    fn fill(&mut self, codes: &BlockCodes, with_pairs: bool) {
-        self.matches = 0;
-        for bits in 1..=MOST_BITS {
-            // They come last among the codes of one length.
-            let lengths = codes.symbols.of(bits).iter().rev().take_while(|&&symbol| symbol > 256);
-            self.matches += (lengths.count() as u32) << (MOST_BITS - bits);
-        }
+    fn fill(&mut self, codes: &BlockCodes, bits: usize) {
+        self.matches = codes.matches();
         self.fits_twice = self.matches > MOSTLY_MATCHES;
         fill_symbols(
             &codes.symbols,
             &mut self.symbols,
-            with_pairs,
+            bits > WORTH_TWO,
             most_bits(&codes.distances, self.fits_twice),
         );
         self.distances[0] = Distance::ELSEWHERE;
         let (none, table) = (Distance::none(1), &mut self.distances[DISTANCES_AT..]);
         codes
             .distances
-            .fill(table, DISTANCE_ROOT, 1, none, Distance::new, Distance::second);
+            .fill(table, DISTANCE_ROOT, 1, none, Distance::new, |_, place, width| {
+                Distance::second(place, width)
+            });
         self.distances[STOPS_AT] = Distance::none(0);
     }
 
     #[inline(always)]
-    fn symbol(&self, ahead: u64) -> Found {
+    fn symbol(&self, _: &BlockCodes, ahead: u64) -> Found {
         let (entry, start) = self.entry(ahead);
         if entry.count > 0 {
             // Of two symbols only the first one.
@@ -278,7 +277,15 @@ impl Tables for Flat {
     }
 
     #[inline(always)]
-    fn distance(&self, mut ahead: u64) -> Found {
+    fn distance(&self, _: &BlockCodes, ahead: u64) -> Found {
+        self.distance_of(ahead)
+    }
+}
+
+impl Flat {
+    /// What comes next behind a length.
+    #[inline(always)]
+    pub fn distance_of(&self, mut ahead: u64) -> Found {
         let distances = &self.distances[DISTANCES_AT..];
         let mut entry = distances[ahead as usize % (1 << DISTANCE_ROOT)];
         let mut start = 0;
@@ -389,5 +396,7 @@ fn fill_symbols(codes: &Codes<SYMBOLS>, table: &mut [Symbol], with_pairs: bool, 
             }
         }
     }
-    codes.fill_second(table, ROOT, 0, code, Symbol::new, Symbol::second);
+    codes.fill_second(table, ROOT, 0, code, Symbol::new, |_, place, width| {
+        Symbol::second(place, width)
+    });
 }

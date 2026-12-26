@@ -10,9 +10,9 @@ mod copy;
 mod flat;
 mod lanes;
 mod pack;
-mod pairs;
 mod turns;
 mod unpack;
+mod whole;
 
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
@@ -21,8 +21,8 @@ use crate::wide::{Work, with_wide_vectors};
 use flat::Flat;
 use lanes::Lanes;
 use pack::{Pack, Writer};
-use pairs::Pairs;
 use unpack::{Block, Stop, Stream, Unpack};
+use whole::Whole;
 
 pub use lanes::{Job, Jobs};
 pub use pack::Packer;
@@ -102,7 +102,7 @@ pub fn unpack_more(packed: &[u8], wrapper: Wrapper, most: usize, out: &mut Vec<u
 /// Unpacks any number of streams. It keeps its memory, which saves about a microsecond for each of them.
 #[derive(Default)]
 pub struct Unpacker {
-    block: Option<Box<Block<Pairs>>>,
+    block: Option<Box<Block<Whole>>>,
     blocks: Option<Box<[Block<Flat>; AT_ONCE]>>,
 }
 
@@ -142,13 +142,13 @@ impl Unpacker {
         block + self.blocks.as_ref().map_or(0, |blocks| size_of_val(&**blocks))
     }
 
-    fn block(&mut self) -> &mut Block<Pairs> {
+    fn block(&mut self) -> &mut Block<Whole> {
         self.block.get_or_insert_with(|| Box::new(Block::EMPTY))
     }
 }
 
 fn unpack_with(
-    block: &mut Block<Pairs>,
+    block: &mut Block<Whole>,
     packed: &[u8],
     wrapper: Wrapper,
     out: &mut [u8],
@@ -164,7 +164,7 @@ fn unpack_with(
 }
 
 fn unpack_more_with(
-    block: &mut Block<Pairs>,
+    block: &mut Block<Whole>,
     packed: &[u8],
     wrapper: Wrapper,
     most: usize,
@@ -203,7 +203,7 @@ fn unpack_more_with(
 }
 
 /// Go on with a stream until its end.
-struct Finish<'r, 'a>(Unpack<'r, 'a, Pairs>);
+struct Finish<'r, 'a>(Unpack<'r, 'a, Whole>);
 
 impl Work for Finish<'_, '_> {
     type Result = Result<(), Stop>;
