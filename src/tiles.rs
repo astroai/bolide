@@ -160,7 +160,15 @@ pub fn read(
             room.bzip2
                 .unpack(bytes.get(place.range()), pixels * size_of::<f64>(), data)
                 .ok_or_else(|| damaged(tile))?;
-            write(request, tile, data, segments, outputs, &mut room.sorted)?;
+            write(
+                request,
+                tile,
+                data,
+                segments,
+                outputs,
+                &mut room.sorted,
+                &mut Same::of(1),
+            )?;
         }
         Coding::Plio { shift } => {
             let mut stored = plio::decode(bytes.get(place.range()), pixels).ok_or_else(|| damaged(tile))?;
@@ -288,13 +296,35 @@ impl<'a, 'r> Jobs<'a> for Gzipped<'a, 'r, '_> {
             Err(trouble) => Err(trouble),
         };
         let written = data.map_err(|_| damaged(tile)).and_then(|data| {
+            let mut same = Same::of(job.label.len());
             job.label.iter().try_for_each(|(tile, wanted)| {
                 let segments = &self.wanted[wanted.clone()];
-                write(self.request, *tile, data, segments, self.outputs, self.sorted)
+                write(
+                    self.request,
+                    *tile,
+                    data,
+                    segments,
+                    self.outputs,
+                    self.sorted,
+                    &mut same,
+                )
             })
         });
         self.result = std::mem::replace(&mut self.result, Ok(())).and(written);
         self.rooms.push(job.out);
+    }
+}
+
+/// So many tiles with the same numbers. If they are kept, they share them. So whoever reads one after the other finds those
+/// of the second one in the cache.
+struct Same {
+    count: usize,
+    unpacked: Option<Arc<Unpacked>>,
+}
+
+impl Same {
+    fn of(count: usize) -> Same {
+        Same { count, unpacked: None }
     }
 }
 
@@ -306,6 +336,7 @@ fn write(
     segments: &[Segment],
     outputs: &mut [&mut [u8]],
     sorted: &mut Vec<u8>,
+    same: &mut Same,
 ) -> Result<()> {
     let (coding, pixels) = (request.layout.tiles[tile].coding, request.layout.grid.pixels(tile));
     // Old files have 32-bit integers for BITPIX = 16.
@@ -332,14 +363,16 @@ fn write(
         false => kept.times(tile) > 0,
     };
     if let Some(kept) = request.kept.filter(|kept| pays(kept)) {
-        let mut numbers = Vec::new();
-        if is_shuffled {
-            unshuffle(data, kind.size(), 0, pixels, &mut numbers);
-        } else {
-            numbers.extend_from_slice(data);
-        }
-        let unpacked = Arc::new(Unpacked { kind, numbers });
-        kept.keep(tile, unpacked.clone(), data.len(), !is_whole);
+        let unpacked = same.unpacked.get_or_insert_with(|| {
+            let mut numbers = Vec::new();
+            if is_shuffled {
+                unshuffle(data, kind.size(), 0, pixels, &mut numbers);
+            } else {
+                numbers.extend_from_slice(data);
+            }
+            Arc::new(Unpacked { kind, numbers })
+        });
+        kept.keep(tile, unpacked.clone(), data.len().div_ceil(same.count), !is_whole);
         return unpacked.write(request, tile, segments, outputs);
     }
     let (writer, size) = (request.writer(tile), request.to.size());
