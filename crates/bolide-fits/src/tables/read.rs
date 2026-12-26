@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bolide::kernels::prefetch;
+use bolide_base::direct::{self, Loaded, Way};
 use bolide_base::file::Look;
 use bolide_base::rows::Rows;
 use bolide_base::slow::{self, Soon};
@@ -168,6 +169,10 @@ pub(super) struct Near<'a> {
     look: Option<Look<'a>>,
     /// Whether most of each row is wanted, so that all of it comes to the cache first.
     is_dense: bool,
+    /// Whether the processor has not seen the bytes yet, because it was not a read that brought them.
+    are_new: bool,
+    /// Whether the rows seem to be in memory although the storage was very slow a moment ago.
+    is_here: bool,
     was_slow: AtomicBool,
 }
 
@@ -194,7 +199,9 @@ impl<'a> Near<'a> {
             at_once: (READ_PIECE / row).clamp(1, MOST_ROWS),
             part: part.unwrap_or(0..0),
             look: None,
-            is_dense: false,
+            is_dense: jobs.iter().map(|job| job.cell.len()).sum::<usize>() * MOST_SEEN_PART > row,
+            are_new: false,
+            is_here: false,
             was_slow: AtomicBool::new(false),
         };
         if let (Some(file), Some((first, last))) = (reader.file, choice.extent()) {
@@ -205,9 +212,8 @@ impl<'a> Near<'a> {
                 && span >= LEAST_SEEN
                 && let Some(look) = file.look()
             {
-                near.look = Some(look);
+                (near.look, near.are_new) = (Some(look), true);
                 let most = (STRETCH as usize / row).clamp(1, MOST_ROWS);
-                near.is_dense = wanted * MOST_SEEN_PART > row;
                 near.at_once = if near.is_dense {
                     (SMALLEST_CACHE / row).max(LEAST_ROWS.min(READ_PIECE / row))
                 } else {
@@ -219,7 +225,40 @@ impl<'a> Near<'a> {
         if near.look.is_none() && matches!(choice, Choice::List(_)) {
             near.at_once = near.at_once.min(APART);
         }
+        near.is_here = slow::is_very_slow() && near.seems_here();
         Ok(near)
+    }
+
+    /// Whether the page cache has the rows, as far as a few of them tell.
+    fn seems_here(&self) -> bool {
+        const SAMPLES: usize = 4;
+        let count = self.choice.len();
+        let (Some(file), true) = (self.reader.file, count > 0) else {
+            return false;
+        };
+        let ranges = match self.choice {
+            Choice::Span(first, _) => vec![self.range(first, count)],
+            Choice::List(rows) => (0..SAMPLES).map(|i| self.range(rows[i * count / SAMPLES], 1)).collect(),
+        };
+        direct::seems_cached(file.file(), &ranges) == Some(true)
+    }
+
+    /// The way past the page cache, if that is the best one. It is only for those who take nearly everything that the rows
+    /// have. Everybody else may come back for other columns, and wants to find the rows in memory then.
+    fn way(&mut self) -> Option<Way<'a>> {
+        let wanted: usize = self.jobs.iter().map(|job| job.cell.len()).sum();
+        if wanted < self.reader.table.row / 4 * 3 {
+            return None;
+        }
+        let Choice::Span(first, end) = self.choice else {
+            return None;
+        };
+        let (file, table) = (self.reader.file?, self.reader.table);
+        let range = self.range(first, end.checked_sub(first).filter(|&count| count > 0)?);
+        let way = table.direct.way(file.file(), &[range])?;
+        (self.look, self.are_new) = (None, true);
+        self.at_once = (READ_PIECE / table.row.max(1)).clamp(1, MOST_ROWS);
+        Some(way)
     }
 
     /// Where the wanted part of these rows is in the file.
@@ -262,10 +301,28 @@ impl<'a> Near<'a> {
             self.was_slow.store(true, Ordering::Relaxed);
         }
         // Once it was far away it stays so, because what somebody has asked for in time looks near.
-        if self.was_slow.load(Ordering::Relaxed) || slow::is_very_slow() {
+        if self.was_slow.load(Ordering::Relaxed) || slow::is_very_slow() && !self.is_here {
             soon.ask(rows.start / self.at_once);
         }
         Ok(())
+    }
+
+    /// The same as `Gather` with the widest vectors.
+    fn gather_from(
+        &self,
+        bytes: &[u8],
+        all: usize,
+        rows: Range<usize>,
+        out: &mut [&mut [u8]],
+    ) -> Result<(), (Option<usize>, Error)> {
+        let work = Gather {
+            near: self,
+            bytes,
+            out,
+            all,
+            rows,
+        };
+        with_wide_vectors(work).map_err(|(index, why)| (Some(index), Error::File(why)))
     }
 
     /// Fill `out`, which has a part for each job, with the values in a piece of the rows, which has `at_once` of them. An
@@ -280,14 +337,7 @@ impl<'a> Near<'a> {
         self.prepare(&rows, soon).map_err(outside)?;
         let mut gather = |run: Run, bytes: &[u8]| {
             let at = run.at - rows.start;
-            let work = Gather {
-                near: self,
-                bytes,
-                out: &mut *out,
-                all: rows.len(),
-                rows: at..at + run.count,
-            };
-            with_wide_vectors(work).map_err(|(index, why)| (Some(index), Error::File(why)))
+            self.gather_from(bytes, rows.len(), at..at + run.count, out)
         };
         let mut runs = self.choice.runs(rows.clone());
         if let Some(look) = &self.look {
@@ -315,6 +365,15 @@ impl<'a> Near<'a> {
             let range = self.range(run.first, run.count);
             with_bytes(self.reader.source, range, |bytes| Ok(gather(run, bytes))).map_err(outside)?
         })
+    }
+}
+
+/// Why nobody can have the values, and which of the jobs failed.
+struct Failed(Option<usize>, Error);
+
+impl From<Error> for Failed {
+    fn from(error: Error) -> Failed {
+        Failed(None, error)
     }
 }
 
@@ -393,13 +452,13 @@ impl Work for Gather<'_, '_> {
     fn run(self) -> Self::Result {
         let stride = self.near.reader.table.row;
         // What a read has just copied is in the cache already.
-        let ahead = match self.near.look {
-            Some(_) if self.near.is_dense => {
+        let ahead = match self.near.are_new {
+            true if self.near.is_dense => {
                 prefetch(self.bytes);
                 0
             }
-            Some(_) => AHEAD_ROWS * stride,
-            None => 0,
+            true => AHEAD_ROWS * stride,
+            false => 0,
         };
         for (index, (job, out)) in self.near.jobs.iter().zip(self.out).enumerate() {
             let size = out.len() / self.all;
@@ -528,8 +587,24 @@ impl Reader<'_> {
 
     /// Fill an array for each job.
     fn fill(&self, choice: Choice<'_>, jobs: &[Job], arrays: &mut [Array]) -> Result<(), (Option<usize>, Error)> {
-        let near = Near::new(*self, choice, jobs).map_err(|error| (None, error))?;
+        let mut near = Near::new(*self, choice, jobs).map_err(|error| (None, error))?;
+        let way = near.way();
         let rows = Rows::new(arrays.iter_mut().map(Array::bytes_mut), choice.len(), near.at_once);
+        if let Some(way) = way {
+            let range = |piece| {
+                let mut range = 0..0;
+                near.ranges(piece, &mut |of| range = of);
+                (piece, vec![range])
+            };
+            let work = |piece, loaded: Vec<Loaded>| match (rows.take(piece), loaded.first()) {
+                (Some((rows, mut out)), Some(loaded)) => near
+                    .gather_from(loaded.bytes(), rows.len(), 0..rows.len(), &mut out)
+                    .map_err(|(index, error)| Failed(index, error)),
+                _ => Ok(()),
+            };
+            let done = way.read_each((0..rows.pieces()).map(range).collect(), self.threads, work);
+            return done.map_err(|Failed(index, error)| (index, error));
+        }
         near.with_soon(|soon| {
             pool::try_run(rows.pieces(), self.threads, |i| match rows.take(i) {
                 Some((rows, mut out)) => near.gather(rows, &mut out, soon),

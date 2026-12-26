@@ -11,10 +11,10 @@ use bolide_compat::formats::{
 };
 use bolide_compat::numbers::{self, Meaning};
 use bolide_compat::structure::{ASCII_TBL, Column};
-use bolide_compat::{errors, status};
+use bolide_compat::{errors, heap, status};
 use bolide_pack::wide::{Work, with_wide_vectors};
 
-use super::cards::check_text;
+use super::texts::Texts;
 
 /// What goes into a column.
 pub enum Payload<'a> {
@@ -24,7 +24,7 @@ pub enum Payload<'a> {
     Logicals(&'a dyn Numbers, &'a dyn Numbers),
     Texts(Texts<'a>),
     /// Arrays of different lengths.
-    Arrays(Vec<Row<'a>>),
+    Arrays(Lists<'a>),
     /// The value that stands for a missing one, in every row.
     Missing,
 }
@@ -48,54 +48,6 @@ impl Payload<'_> {
     }
 }
 
-/// One text for each row.
-#[derive(Clone)]
-pub enum Texts<'a> {
-    /// Texts of so many bytes, which end where zeros begin.
-    Fixed { bytes: Cow<'a, [u8]>, size: usize },
-    /// Texts one after the other, and where each of them ends.
-    List { bytes: Vec<u8>, ends: Vec<usize> },
-}
-
-impl Texts<'_> {
-    pub fn count(&self) -> usize {
-        match self {
-            Texts::Fixed { size: 0, .. } => 0,
-            Texts::Fixed { bytes, size } => bytes.len() / size,
-            Texts::List { ends, .. } => ends.len(),
-        }
-    }
-
-    /// The text of a row, with the zeros that fill it up.
-    fn get(&self, row: usize) -> &[u8] {
-        match self {
-            Texts::Fixed { bytes, size } => &bytes[row * size..][..*size],
-            Texts::List { bytes, ends } => &bytes[row.checked_sub(1).map_or(0, |before| ends[before])..ends[row]],
-        }
-    }
-
-    /// The length of the longest one.
-    pub fn longest(&self) -> usize {
-        let length = |text: &[u8]| text.iter().rposition(|&c| c != 0).map_or(0, |last| last + 1);
-        (0..self.count()).map(|row| length(self.get(row))).max().unwrap_or(0)
-    }
-
-    /// Make sure that all of them are printable ASCII.
-    pub fn check(&self) -> Result<()> {
-        for row in 0..self.count() {
-            let text = self.get(row);
-            let text = match self {
-                Texts::Fixed { .. } => &text[..text.iter().rposition(|&c| c != 0).map_or(0, |last| last + 1)],
-                Texts::List { .. } => text,
-            };
-            if !text.iter().all(|c| (b' '..=b'~').contains(c)) {
-                check_text(&String::from_utf8_lossy(text), "table string value")?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// An array of variable length. Its numbers lie side by side, in the order of bytes of this machine.
 #[derive(Clone)]
 pub struct Row<'a> {
@@ -106,6 +58,61 @@ pub struct Row<'a> {
 impl Row<'_> {
     pub fn count(&self) -> usize {
         self.bytes.len() / self.dtype.size()
+    }
+}
+
+/// An array of variable length for each row.
+pub enum Lists<'a> {
+    Each(Vec<Row<'a>>),
+    /// The numbers of all rows one after the other, where those of each row begin, and where the last ones end.
+    Joined(Row<'a>, &'a [usize]),
+}
+
+impl<'a> Lists<'a> {
+    pub fn rows(&self) -> usize {
+        match self {
+            Lists::Each(rows) => rows.len(),
+            Lists::Joined(_, starts) => starts.len().saturating_sub(1),
+        }
+    }
+
+    /// How many numbers a row has.
+    pub fn count(&self, row: usize) -> usize {
+        match self {
+            Lists::Each(rows) => rows[row].count(),
+            Lists::Joined(_, starts) => starts[row + 1] - starts[row],
+        }
+    }
+
+    pub fn counts(&self) -> impl Iterator<Item = usize> {
+        (0..self.rows()).map(|row| self.count(row))
+    }
+
+    /// Every array, or a single one with the numbers of all rows.
+    pub fn whole(&self) -> &[Row<'a>] {
+        match self {
+            Lists::Each(rows) => rows,
+            Lists::Joined(all, starts) if starts.len() > 1 => std::slice::from_ref(all),
+            Lists::Joined(..) => &[],
+        }
+    }
+
+    /// The array of each row for itself.
+    fn apart(self) -> Vec<Row<'a>> {
+        let (all, starts) = match self {
+            Lists::Each(rows) => return rows,
+            Lists::Joined(all, starts) => (all, starts),
+        };
+        let (dtype, size) = (all.dtype, all.dtype.size());
+        let row = |ends: &[usize]| {
+            let place = ends[0] * size..ends[1] * size;
+            let bytes = match &all.bytes {
+                Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[place]),
+                Cow::Owned(bytes) => Cow::Owned(bytes[place].to_vec()),
+            };
+            Row { dtype, bytes }
+        };
+        starts.windows(2).map(row).collect()
     }
 }
 
@@ -368,7 +375,12 @@ impl Change {
 
 /// Write one cell into each row, whose cells begin `stride` bytes apart. The last row can end with its cell.
 #[inline(always)]
-fn one_in_each_row<const N: usize>(from: &[u8], out: &mut [u8], stride: usize, change: impl Fn(&[u8; N]) -> [u8; N]) {
+pub(super) fn one_in_each_row<const N: usize>(
+    from: &[u8],
+    out: &mut [u8],
+    stride: usize,
+    change: impl Fn(&[u8; N]) -> [u8; N],
+) {
     let Some((last, from)) = from.as_chunks::<N>().0.split_last() else {
         return;
     };
@@ -657,19 +669,7 @@ impl Put<'_> {
                     }
                 }
             }
-            How::Texts { texts, part } => {
-                for (index, out) in (first..).zip(out.chunks_mut(row)) {
-                    let mut text = texts.get(index);
-                    for out in out[..self.size].chunks_mut(*part) {
-                        let (here, rest) = text.split_at(text.len().min(out.len()));
-                        // A zero byte ends each part.
-                        let end = here.iter().position(|&c| c == 0).unwrap_or(here.len());
-                        out[..end].copy_from_slice(&here[..end]);
-                        out[end..].fill(b' ');
-                        text = rest;
-                    }
-                }
-            }
+            How::Texts { texts, part } => texts.write(first, self.size, *part, out, row),
             How::Same(cell) => {
                 for out in out.chunks_mut(row) {
                     out[..self.size].copy_from_slice(cell);
@@ -677,6 +677,8 @@ impl Put<'_> {
             }
             How::Places { places, is_long } => {
                 for (&(length, at), out) in places[first..].iter().zip(out.chunks_mut(row)) {
+                    // An array without numbers is nowhere.
+                    let at = if length > 0 { at } else { 0 };
                     if *is_long {
                         out[..8].copy_from_slice(&length.to_be_bytes());
                         out[8..16].copy_from_slice(&at.to_be_bytes());
@@ -800,18 +802,22 @@ impl Target<'_> {
             let Payload::Arrays(arrays) = payload else {
                 return Err(self.wrong("VLA column expects list/tuple"));
             };
-            count(arrays.len())?;
-            let changes = arrays
-                .iter()
-                .map(|row| self.change_array(row, &column))
-                .collect::<Result<_>>()?;
+            count(arrays.rows())?;
+            let change = |row| self.change_array(row, &column);
+            let mut changes: Vec<_> = arrays.whole().iter().map(change).collect::<Result<_>>()?;
+            let mut lists = arrays;
+            if let (Lists::Joined(..), Some(&Change::Bits)) = (&lists, changes.first()) {
+                // Each row begins with a new byte.
+                changes = vec![Change::Bits; rows];
+                lists = Lists::Each(lists.apart());
+            }
             let is_long = column.format().contains(&b'Q');
             let arrays = Arrays {
                 name: self.name.to_owned(),
                 start,
                 is_long,
                 code,
-                rows: arrays,
+                lists,
                 changes,
             };
             arrays.check()?;
@@ -1044,15 +1050,15 @@ pub(super) struct Arrays<'a> {
     pub is_long: bool,
     /// The type of the column, which is negative.
     pub code: i32,
-    pub rows: Vec<Row<'a>>,
+    pub lists: Lists<'a>,
+    /// One for each array, or for the numbers of all rows.
     changes: Vec<Change>,
 }
 
 impl Arrays<'_> {
-    /// How many numbers a row has, and how many bytes they take in the file.
-    pub fn size(&self, row: usize) -> (u64, u64) {
-        let count = self.rows[row].count();
-        (count as u64, self.changes[row].bytes(count) as u64)
+    /// How many bytes so many numbers take in the file.
+    pub fn bytes(&self, count: u64) -> u64 {
+        heap::bytes(self.code, count as i64).unwrap_or(i64::MAX) as u64
     }
 
     /// A piece of the heap has whole numbers when it is a multiple of so many bytes.
@@ -1060,29 +1066,40 @@ impl Arrays<'_> {
         stored_type(-self.code).map_or(1, DType::size)
     }
 
-    /// Write bytes `from..from + out.len()` of what a row has in the file. It tells whether a number did not fit.
-    pub fn write(&self, row: usize, from: usize, out: &mut [u8]) -> bool {
-        let (bytes, change) = (&self.rows[row].bytes, self.changes[row]);
-        let size = self.rows[row].dtype.size();
+    /// Write what a row has in the file, from the byte `from` on, and what the next rows have if there is more room. It
+    /// tells how many bytes it wrote.
+    pub fn write(&self, row: usize, from: usize, out: &mut [u8]) -> usize {
+        let (bytes, dtype, change) = match &self.lists {
+            Lists::Each(rows) => (&rows[row].bytes[..], rows[row].dtype, self.changes[row]),
+            Lists::Joined(all, starts) => (&all.bytes[starts[row] * all.dtype.size()..], all.dtype, self.changes[0]),
+        };
+        let count = bytes.len() / dtype.size();
         let (first, count) = match change {
-            Change::Bits => (from * 8, (out.len() * 8).min(bytes.len() - from * 8)),
+            Change::Bits => (from * 8, (out.len() * 8).min(count - from * 8)),
             _ => {
                 let one = change.bytes(1);
-                (from / one, out.len() / one)
+                (from / one, (out.len() / one).min(count - from / one))
             }
         };
-        let stride = out.len().max(1);
-        change.run(&bytes[first * size..][..count * size], count.max(1), out, stride)
+        let length = change.bytes(count);
+        let numbers = &bytes[first * dtype.size()..][..count * dtype.size()];
+        change.run(numbers, count.max(1), &mut out[..length], length.max(1));
+        length
     }
 
     /// Make sure that all numbers fit into the column.
     fn check(&self) -> Result<()> {
+        const AT_ONCE: usize = 4096;
         let mut cell = Vec::new();
-        for (row, change) in self.changes.iter().enumerate() {
-            if matches!(change, Change::Convert { .. }) {
-                cell.resize(self.size(row).1 as usize, 0);
-                if self.write(row, 0, &mut cell) {
-                    return Err(does_not_fit(&self.name));
+        for (row, change) in self.lists.whole().iter().zip(&self.changes) {
+            if let Change::Convert { .. } = change {
+                for numbers in row.bytes.chunks(AT_ONCE * row.dtype.size()) {
+                    let count = numbers.len() / row.dtype.size();
+                    cell.resize(change.bytes(count), 0);
+                    let stride = cell.len();
+                    if change.run(numbers, count, &mut cell, stride) {
+                        return Err(does_not_fit(&self.name));
+                    }
                 }
             }
         }

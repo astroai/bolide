@@ -15,6 +15,18 @@ mod common;
 mod made;
 mod pack;
 
+/// See that a file is not in memory any more, if the system can do that.
+fn forget(temporary: &Temporary) {
+    let file = std::fs::File::open(temporary.name()).unwrap();
+    file.sync_all().unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: this only gives advice about a file that is open.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+}
+
 fn open(bytes: Vec<u8>) -> (Fits, Arc<Table>) {
     let fits = Fits::in_memory(bytes);
     let table = fits.table(1).unwrap();
@@ -134,8 +146,34 @@ fn tables_that_are_far_away() {
             Choice::Span(3, 3),
         ] {
             let read = |fits: &Fits| fits.reader(&table, 3).read(choice, &indexes).unwrap();
+            forget(&temporary);
             slow::expect_very_slow();
             assert!(read(&on_disk).iter().zip(&read(&in_memory)).all(|(a, b)| is_same(a, b)));
+        }
+    }
+}
+
+/// What is not in memory goes past the page cache if somebody wants whole rows, and through it the next time.
+#[test]
+fn tables_that_nobody_has_read_yet() {
+    let bytes = all_kinds_in(40_000);
+    assert!(bytes.len() > 5 << 18, "it is too small for that way");
+    let temporary = Temporary::new("cold", &bytes);
+    let (in_memory, table) = open(bytes);
+    let indexes: Vec<_> = (0..table.columns.len()).collect();
+    for (choice, indexes, threads) in [
+        (Choice::Span(0, table.rows), &indexes[..], 1),
+        (Choice::Span(7, table.rows - 1), &indexes, 3),
+        (Choice::Span(7, table.rows - 1), &indexes[1..2], 3),
+    ] {
+        forget(&temporary);
+        let fits = Fits::open(temporary.name()).unwrap();
+        // This one has places that belong to it.
+        let on_disk = fits.table(1).unwrap();
+        let wanted = in_memory.reader(&table, 1).read(choice, indexes).unwrap();
+        for _ in 0..3 {
+            let found = fits.reader(&on_disk, threads).read(choice, indexes).unwrap();
+            assert!(found.iter().zip(&wanted).all(|(a, b)| is_same(a, b)));
         }
     }
 }

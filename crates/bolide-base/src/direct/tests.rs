@@ -1,3 +1,6 @@
+// A list with a single range is what it looks like here.
+#![allow(clippy::single_range_in_vec_init)]
+
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;

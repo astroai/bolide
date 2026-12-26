@@ -344,8 +344,8 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
     if !Direct::fits(at, out) {
         let parts = (at..).step_by(deep.read).zip(out.chunks_mut(deep.read));
         let jobs = parts.map(|(at, part)| {
-            let end = at + part.len() as u64;
-            (part, vec![at..end])
+            let range = at..at + part.len() as u64;
+            (part, vec![range])
         });
         return read_each(way, jobs.collect(), threads, |part, loaded| {
             part.copy_from_slice(loaded[0].bytes());
@@ -556,6 +556,14 @@ struct State<J, E> {
     error: Option<(usize, E)>,
 }
 
+impl<J, E> State<J, E> {
+    /// Whether an earlier job than this one went wrong, so that nobody needs it any more. The ones before that are still
+    /// done, so that the first error is always the same one, in whatever order the disk answers.
+    fn is_over(&self, i: usize) -> bool {
+        self.error.as_ref().is_some_and(|(first, _)| *first < i)
+    }
+}
+
 /// The reads for some jobs.
 struct Reads<'a, J: Job, E> {
     way: &'a Way<'a>,
@@ -667,7 +675,7 @@ impl<J: Job, E: From<Error>> Reads<'_, J, E> {
         }
         let (number, result) = self.queue.wait();
         let (i, place) = ((number >> PLACES) as usize, number as usize % (1 << PLACES));
-        let (read, has_failed) = {
+        let (read, is_over) = {
             let mut state = self.state();
             state.waiting -= 1;
             state.flying -= 1;
@@ -676,9 +684,9 @@ impl<J: Job, E: From<Error>> Reads<'_, J, E> {
             };
             let read = reads[place];
             state.bytes -= read.length as isize;
-            (read, state.error.is_some())
+            (read, state.is_over(i))
         };
-        let done = if has_failed || result >= read.needed as i64 {
+        let done = if is_over || result >= read.needed as i64 {
             Ok(())
         } else {
             // The usual way works, or it knows what is wrong.
@@ -688,8 +696,8 @@ impl<J: Job, E: From<Error>> Reads<'_, J, E> {
     }
 
     fn finish(&self, i: usize, job: J, finish: impl Fn(J) -> Result<(), E>) {
-        let has_failed = self.state().error.is_some();
-        if !has_failed && let Err(error) = finish(job) {
+        let is_over = self.state().is_over(i);
+        if !is_over && let Err(error) = finish(job) {
             self.fail(i, error);
         }
     }

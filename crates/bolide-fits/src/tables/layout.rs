@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use bolide_base::direct::Direct;
 use bolide_base::{DType, Error, Result};
 use bolide_compat::cards::{self, Card};
 use bolide_compat::formats::{
@@ -23,6 +24,8 @@ pub struct Table {
     /// Where the rows are in the file, and where the heap is, which holds the arrays of variable length.
     pub data: Range<u64>,
     pub heap: Range<u64>,
+    /// Reads of the rows that go past the page cache.
+    pub direct: Direct,
     /// Whether the rows are text.
     pub is_text: bool,
     pub columns: Vec<Column>,
@@ -253,6 +256,7 @@ impl Table {
                 row: 0,
                 data: nothing.clone(),
                 heap: nothing,
+                direct: Direct::default(),
                 is_text: false,
                 columns: Vec::new(),
                 packed: None,
@@ -290,6 +294,7 @@ impl Table {
             row,
             data: start..start + table,
             heap,
+            direct: Direct::new(start..start + table),
             is_text,
             columns,
             packed: None,
@@ -305,6 +310,7 @@ impl Table {
             row: usize::try_from(plain.row).map_err(|_| wrong(": NAXIS1"))?,
             data: nothing.clone(),
             heap: nothing,
+            direct: Direct::default(),
             is_text: false,
             columns: columns_of(&plain)?,
             packed: None,

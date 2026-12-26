@@ -116,7 +116,7 @@ impl New<'_> {
         match &self.payload {
             Payload::Numbers(from) | Payload::Logicals(from, _) => from.shape().first().copied().unwrap_or(1),
             Payload::Texts(texts) => texts.count(),
-            Payload::Arrays(rows) => rows.len(),
+            Payload::Arrays(arrays) => arrays.rows(),
             Payload::Missing => 0,
         }
     }
@@ -168,7 +168,8 @@ impl New<'_> {
                     None => format!("{}A", texts.longest().max(1)),
                 })
             }
-            Payload::Arrays(rows) => {
+            Payload::Arrays(arrays) => {
+                let rows = arrays.whole();
                 // An array without numbers says nothing about the others.
                 let mut found = rows.iter().filter(|row| row.count() > 0).map(|row| row.dtype);
                 let dtype = found.next();
@@ -191,16 +192,13 @@ impl New<'_> {
 
     /// Whether descriptors of 8 bytes are too short for one of the arrays, and how many bytes they have together.
     fn heap(&self, format: &str) -> (bool, u64) {
-        let Payload::Arrays(rows) = &self.payload else {
+        let Payload::Arrays(arrays) = &self.payload else {
             return (false, 0);
         };
         let code = formats::binary(format.as_bytes()).map_or(0, |format| -format.code.abs());
         let bytes = |count: usize| heap::bytes(code, count as i64).unwrap_or(i64::MAX) as u64;
-        let is_long = rows.iter().any(|row| row.count() as u64 > MOST_SHORT);
-        (
-            is_long,
-            rows.iter().map(|row| bytes(row.count())).fold(0, u64::saturating_add),
-        )
+        let is_long = arrays.counts().any(|count| count as u64 > MOST_SHORT);
+        (is_long, arrays.counts().map(bytes).fold(0, u64::saturating_add))
     }
 }
 

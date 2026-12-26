@@ -24,7 +24,7 @@ use crate::Fits;
 use crate::checksums::{self, Answer};
 use crate::writing::boxes;
 use crate::writing::cards::{self, Entry, Header, Value};
-use crate::writing::columns::{Payload, Row, Texts};
+use crate::writing::columns::{Lists, Payload, Row};
 use crate::writing::images::Stream;
 use crate::writing::images::{self, Compression};
 use crate::writing::packed;
@@ -32,6 +32,7 @@ use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::splice::{self, Piece};
 use crate::writing::sums::{Sums, What};
 use crate::writing::tables::{self, Format, New, Null, Schema};
+use crate::writing::texts::Texts;
 use crate::{Which, names, writing};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -322,15 +323,8 @@ impl Column {
                 };
                 Payload::Texts(std::mem::replace(texts, none))
             }
-            Column::Arrays(rows) => Payload::Arrays(rows.iter().map(row).collect()),
-            Column::Joined(values, starts) => {
-                let (dtype, bytes) = (values.dtype(), values.bytes()?);
-                let row = |ends: &[usize]| Row {
-                    dtype,
-                    bytes: Cow::Borrowed(&bytes[ends[0] * dtype.size()..ends[1] * dtype.size()]),
-                };
-                Payload::Arrays(starts.windows(2).map(row).collect())
-            }
+            Column::Arrays(rows) => Payload::Arrays(Lists::Each(rows.iter().map(row).collect())),
+            Column::Joined(values, starts) => Payload::Arrays(Lists::Joined(row(values), starts)),
             Column::Missing => Payload::Missing,
         })
     }
