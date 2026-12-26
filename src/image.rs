@@ -602,8 +602,13 @@ impl Image {
                     if let Some(held) = held {
                         return with_bytes(part, held);
                     }
-                    if is_near() {
+                    if only_one {
                         return with_bytes(part, &self.store.read(ranges)?);
+                    }
+                    if is_near()
+                        && let Some(bytes) = self.store.read_if_near(ranges.clone())?
+                    {
+                        return with_bytes(part, &bytes);
                     }
                     far.lock().unwrap().push((i, (part, ranges)));
                     Ok(())

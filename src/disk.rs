@@ -395,30 +395,44 @@ impl Disk {
 
     /// Read these ranges, and what is between those that are close.
     pub fn read_many(&self, mut ranges: Vec<Range<u64>>) -> Result<Bytes> {
-        let window = self.window.lock().unwrap().clone();
         loop {
             ranges = merge(ranges, self.gap());
-            let mut buffer = self.room_for(&ranges)?;
-            let (mut jobs, mut rest) = (Vec::with_capacity(ranges.len()), &mut buffer[..]);
-            for range in &ranges {
-                let (part, after) = rest.split_at_mut((range.end - range.start) as usize);
-                rest = after;
-                match window.as_ref().and_then(|window| window.part(range)) {
-                    Some(piece) => part.copy_from_slice(&piece),
-                    None => jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ))),
-                }
+            // From farther away, fewer and larger reads can be better.
+            let has_other_plan = || merge(ranges.clone(), self.gap()).len() < ranges.len();
+            if let Some(bytes) = self.read_as_planned(&ranges, has_other_plan)? {
+                return Ok(bytes);
             }
-            loop {
-                jobs = self.do_reads(1, jobs, |_| ())?;
-                if jobs.is_empty() {
-                    let mut bytes = Bytes::default();
-                    bytes.add(buffer, &ranges);
-                    return Ok(bytes);
-                }
-                // From farther away, fewer and larger reads can be better.
-                if merge(ranges.clone(), self.gap()).len() < ranges.len() {
-                    break;
-                }
+        }
+    }
+
+    /// The same as long as the bytes come from the page cache. If they do not, the result can be None. Then the caller
+    /// should ask for them together with everything else that it needs.
+    pub fn read_if_near(&self, ranges: Vec<Range<u64>>) -> Result<Option<Bytes>> {
+        self.read_as_planned(&merge(ranges, self.gap()), || true)
+    }
+
+    /// Read these ranges, or give up when that takes longer than it should, and there `has_other_plan`.
+    fn read_as_planned(&self, ranges: &[Range<u64>], has_other_plan: impl Fn() -> bool) -> Result<Option<Bytes>> {
+        let window = self.window.lock().unwrap().clone();
+        let mut buffer = self.room_for(ranges)?;
+        let (mut jobs, mut rest) = (Vec::with_capacity(ranges.len()), &mut buffer[..]);
+        for range in ranges {
+            let (part, after) = rest.split_at_mut((range.end - range.start) as usize);
+            rest = after;
+            match window.as_ref().and_then(|window| window.part(range)) {
+                Some(piece) => part.copy_from_slice(&piece),
+                None => jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ))),
+            }
+        }
+        loop {
+            jobs = self.do_reads(1, jobs, |_| ())?;
+            if jobs.is_empty() {
+                let mut bytes = Bytes::default();
+                bytes.add(buffer, ranges);
+                return Ok(Some(bytes));
+            }
+            if has_other_plan() {
+                return Ok(None);
             }
         }
     }
@@ -488,8 +502,8 @@ impl Disk {
         while end < all {
             let count = match source {
                 FAR_AWAY => 1,
-                // The first one shows where the bytes come from.
-                NEAR if end == 0 => 1,
+                // The first one of each thread shows where the bytes come from.
+                NEAR if groups.len() < threads => 1,
                 _ => group(jobs.as_slice().iter().map(|(_, bytes)| bytes.len() as u64)),
             };
             end += count;
@@ -875,6 +889,15 @@ impl Store {
         let bytes = self.disk.read_many(ranges)?;
         // Header and table are hardly ever needed again.
         self.disk.window.lock().unwrap().take();
+        Ok(bytes)
+    }
+
+    /// See [`Disk::read_if_near`].
+    pub fn read_if_near(&self, ranges: Vec<Range<u64>>) -> Result<Option<Bytes>> {
+        let bytes = self.disk.read_if_near(ranges)?;
+        if bytes.is_some() {
+            self.disk.window.lock().unwrap().take();
+        }
         Ok(bytes)
     }
 

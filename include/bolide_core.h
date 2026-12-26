@@ -36,7 +36,7 @@ const char *bl_error(void);
  *           with 2 nothing but that happens, so that an image that stays open takes little memory (1)
  * readers   the number of reads at the same time, or 0 to let the last reads decide: one for every thread when the page
  *           cache has the file, up to 8 on a disk, and 64 on shared storage (0)
- * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 4 KB, 32 KB or 256 KB
+ * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 2 KB, and for 256 KB from shared storage
  *           (-1)
  * checked   1 if the caller asks the system before each request whether the file has changed. Otherwise bl_read asks for
  *           the size of a mapped file itself (0)

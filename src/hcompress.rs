@@ -306,12 +306,13 @@ impl<N: Number> Work for RowOfBlocks<'_, N> {
             .iter()
             .all(|line| line.iter().all(|&number| number == zero))
         {
-            for (two, &h0) in self.upper.chunks_exact_mut(2).zip(self.sums) {
+            for (two, &h0) in self.upper.as_chunks_mut::<2>().0.iter_mut().zip(self.sums) {
                 two.fill(h0 >> shift);
             }
             return self.lower.copy_from_slice(self.upper);
         }
-        let rows = self.upper.chunks_exact_mut(2).zip(self.lower.chunks_exact_mut(2));
+        let (upper, lower) = (self.upper.as_chunks_mut::<2>().0, self.lower.as_chunks_mut::<2>().0);
+        let rows = upper.iter_mut().zip(lower);
         let differences = hx.iter().zip(hy).zip(hc);
         for (((upper, lower), &h0), ((&hx, &hy), &hc)) in rows.zip(self.sums).zip(differences) {
             [upper[0], upper[1], lower[0], lower[1]] = split(h0, hx, hy, hc, self.k).map(|pixel| pixel >> shift);
@@ -703,7 +704,8 @@ impl<N: Number> Work for RowOfBits<'_, N> {
 
     #[inline(always)]
     fn run(self) {
-        let rows = self.upper.chunks_exact_mut(2).zip(self.lower.chunks_exact_mut(2));
+        let (upper, lower) = (self.upper.as_chunks_mut::<2>().0, self.lower.as_chunks_mut::<2>().0);
+        let rows = upper.iter_mut().zip(lower);
         for ((upper, lower), &node) in rows.zip(self.nodes) {
             upper[0] |= bit(node, 3, self.plane);
             upper[1] |= bit(node, 2, self.plane);

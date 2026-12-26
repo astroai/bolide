@@ -272,7 +272,7 @@ def test_files_that_are_larger_than_the_memory(tmp_path):
         os.truncate(path, 5760)
         os.truncate(path, size + width * rows)
     done = subprocess.run([sys.executable, "-c", OPEN, *paths], capture_output=True, text=True)
-    errors = "has no END", "no memory for 100000", "no memory for a table of 40000000 tiles", "tile 0: it has no data"
+    errors = "has no END", "no room for 100000", "no memory for a table of 40000000 tiles", "tile 0: it has no data"
     lines = done.stdout.splitlines()
     assert len(lines) == len(errors), done.stderr
     assert all(error in line for error, line in zip(errors, lines, strict=True)), lines

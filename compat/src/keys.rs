@@ -431,7 +431,7 @@ fn encode(sum: u32) -> [u8; 16] {
     for (i, byte) in sum.to_be_bytes().into_iter().enumerate() {
         let mut parts = [byte / 4 + b'0'; 4];
         parts[0] += byte % 4;
-        for pair in parts.chunks_exact_mut(2) {
+        for pair in parts.as_chunks_mut::<2>().0 {
             while !pair.iter().all(u8::is_ascii_alphanumeric) {
                 pair[0] += 1;
                 pair[1] -= 1;

@@ -43,8 +43,8 @@ A virtual machine with 4 CPUs of an Intel Xeon with AVX-512 and an ext4 disk, sh
 | 64 KB | 46 µs, 1.2 GB/s | 367 µs, 2.5 GB/s | 2.7 ms, 2.9 GB/s |
 | 4 MB | 1.0 ms, 4.4 GB/s | 16 ms, 4.2 GB/s | 74 ms, 4.2 GB/s |
 
-So one request costs as much as reading 135 KB when it is alone, and 18 KB when 64 are in flight. These are the gaps
-below which the planner reads through.
+So one request costs as much as reading 135 KB when it is alone, and 18 KB when 64 are in flight. The planner asks for
+up to 128 ranges at the same time, and reads through gaps below 8 KB.
 
 **Checked against other programs.** fio and `machine.c` read the same file in turns, three times for one second. The
 middle results agree within 17% for the median latency and 13% for the rate. STREAM copies 12 to 13 GB/s on one core and

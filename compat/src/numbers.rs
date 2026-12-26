@@ -192,11 +192,10 @@ macro_rules! integers {
             fn to_f64(self) -> f64 {
                 self as f64
             }
-            #[expect(clippy::manual_range_contains, reason = "NaN is no overflow")]
             fn from_f64(number: f64, _: bool) -> (Self, bool) {
-                // C leaves open what NaN becomes. This is what it is on x86.
+                // C leaves open what NaN becomes. This is what it is on x86. It is no overflow.
                 let value = if number.is_nan() { $nan } else { number as $t };
-                (value, number < $lowest || number > $highest)
+                (value, !number.is_nan() && !($lowest..=$highest).contains(&number))
             }
         }
         from_integers!($t, u8 i8 i16 u16 i32 u32 i64 u64);

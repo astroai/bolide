@@ -24,16 +24,19 @@ const FOR_ALL_READERS: u64 = 8 << 20;
 
 /// Something that somebody does with bytes of the file.
 struct Job<T> {
-    /// The places of its loads among all of them, with those that are there already, and the number of those that are not.
-    loads: Range<usize>,
-    buffers: Vec<Buffer>,
+    /// The places of its ranges among all of them, and how many of them nobody has read.
+    ranges: Range<usize>,
     missing: usize,
+    /// What is there already, in any order: the place of the first range, and what was read for it and some that follow.
+    pieces: Vec<(usize, Vec<Range<u64>>, Buffer)>,
     what: Option<T>,
 }
 
-/// Ranges of the file that a thread reads one after the other.
+/// What a thread reads next, one range after the other. All of it is for one job.
 struct Load {
     job: usize,
+    /// It covers so many of the ranges that the job needs.
+    count: usize,
     ranges: Vec<Range<u64>>,
     /// All of their bytes.
     size: u64,
@@ -42,9 +45,9 @@ struct Load {
 /// What all threads know about a request.
 struct State<T> {
     jobs: Vec<Job<T>>,
-    /// The next load.
+    /// The first range that nobody has read or is about to read.
     next: usize,
-    /// When there are no readers, the system knows about the loads before this one, and those that nobody has read yet
+    /// When there are no readers, the system knows about the ranges before this one, and those that nobody has read yet
     /// have this weight together.
     hinted: usize,
     known: u64,
@@ -76,8 +79,8 @@ struct Ahead<'a, T, P, W> {
     /// What [`Disk::read`] has read last.
     window: Option<Piece>,
     effort: Mutex<Effort>,
-    /// What all jobs need, one after the other.
-    loads: Vec<Load>,
+    /// What all jobs need, one after the other, with the number of the job.
+    ranges: Vec<(usize, Range<u64>)>,
     threads: usize,
     prepare: P,
     work: W,
@@ -98,30 +101,18 @@ impl Disk {
         prepare: impl Fn(&mut T) + Sync,
         work: impl Fn(T, &Bytes) -> Result<()> + Sync,
     ) -> Result<()> {
-        let (threads, gap, is_far) = (threads.clamp(1, jobs.len().max(1)), self.gap(), self.is_far());
-        let (mut loads, mut all) = (Vec::new(), Vec::with_capacity(jobs.len()));
+        let (threads, gap) = (threads.clamp(1, jobs.len().max(1)), self.gap());
+        let (mut all_ranges, mut all) = (Vec::new(), Vec::with_capacity(jobs.len()));
         for (job, (what, ranges)) in jobs.into_iter().enumerate() {
-            let (first, ranges) = (loads.len(), merge(ranges, gap));
+            let (first, ranges) = (all_ranges.len(), merge(ranges, gap));
             ranges.iter().try_for_each(|range| self.check(range).map(drop))?;
-            let mut rest = &ranges[..];
-            while !rest.is_empty() {
-                let sizes = rest.iter().map(|range| range.end - range.start);
-                // Reads that are round trips happen at the same time.
-                let count = if is_far { 1 } else { group(sizes) };
-                let (ranges, later) = rest.split_at(count);
-                loads.push(Load {
-                    job,
-                    ranges: ranges.to_vec(),
-                    size: ranges.iter().map(|range| range.end - range.start).sum(),
-                });
-                rest = later;
-            }
             all.push(Job {
-                loads: first..loads.len(),
-                buffers: Vec::new(),
-                missing: loads.len() - first,
+                ranges: first..first + ranges.len(),
+                missing: ranges.len(),
+                pieces: Vec::new(),
                 what: Some(what),
             });
+            all_ranges.extend(ranges.into_iter().map(|range| (job, range)));
         }
         let jobs = all;
         let without = |&job: &usize| jobs[job].missing == 0;
@@ -130,7 +121,7 @@ impl Disk {
             disk: self,
             window: self.window.lock().unwrap().take(),
             effort: Mutex::default(),
-            loads,
+            ranges: all_ranges,
             threads,
             prepare,
             work,
@@ -150,8 +141,8 @@ impl Disk {
             room: Condvar::new(),
         };
         scope(|scope| {
-            let most = ahead.most().min(ahead.loads.len());
-            ahead.start(scope, if is_far { most } else { most.min(FEWEST_READERS) });
+            let most = ahead.most().min(ahead.ranges.len());
+            ahead.start(scope, if self.is_far() { most } else { most.min(FEWEST_READERS) });
             pool::run(threads, threads, |_| ahead.work(scope));
         });
         let effort = ahead.effort.into_inner().unwrap();
@@ -198,20 +189,27 @@ impl<T, P, W> Drop for Watch<'_, '_, T, P, W> {
 }
 
 impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead<'_, T, P, W> {
-    /// The most readers that this storage is good for, as far as anybody knows by now.
-    fn most(&self) -> usize {
+    /// Where the bytes come from, as far as anybody knows by now.
+    fn source(&self) -> usize {
         let so_far = *self.effort.lock().unwrap();
-        let source = if so_far.reads > 0 {
+        if so_far.reads > 0 {
             so_far.source()
         } else {
             self.disk.source.load(Relaxed)
-        };
-        self.disk.reading.readers.unwrap_or_else(|| match source.max(NEAR + 1) {
-            // The system reads what it knows about. Another thread that copies it would take the processor from those who
-            // work, if there is no other one.
-            source if source != FAR_AWAY && pool::cores() <= self.threads => 0,
-            source => SOURCES[source].readers,
-        })
+        }
+    }
+
+    /// The most readers that this storage is good for.
+    fn most(&self) -> usize {
+        self.disk
+            .reading
+            .readers
+            .unwrap_or_else(|| match self.source().max(NEAR + 1) {
+                // The system reads what it knows about. Another thread that copies it would take the processor from those who
+                // work, if there is no other one.
+                source if source != FAR_AWAY && pool::cores() <= self.threads => 0,
+                source => SOURCES[source].readers,
+            })
     }
 
     /// Start so many more readers. When the system has no more threads, there are fewer.
@@ -221,14 +219,44 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
         self.state.lock().unwrap().readers += started;
     }
 
-    /// The next load that nobody has read.
-    fn next(&self, state: &State<T>) -> Option<&Load> {
-        self.loads.get(state.next).filter(|_| state.error.is_none())
+    /// What to read next.
+    fn next(&self, state: &State<T>) -> Option<Load> {
+        let &(job, ref first) = self.ranges.get(state.next).filter(|_| state.error.is_none())?;
+        let rest = &self.ranges[state.next..state.jobs[job].ranges.end];
+        let source = self.source();
+        let (count, ranges) = match source {
+            // Reads that are round trips happen at the same time. What is close together comes with one of them.
+            FAR_AWAY => {
+                let (gap, mut whole) = (self.disk.gap_of(source), first.clone());
+                let is_close = |(_, next): &&(usize, Range<u64>)| {
+                    let is_close = next.start - whole.end <= gap && next.end - whole.start <= FOR_EACH_READER;
+                    if is_close {
+                        whole.end = next.end;
+                    }
+                    is_close
+                };
+                let close = rest[1..].iter().take_while(is_close).count();
+                (1 + close, vec![whole])
+            }
+            _ => {
+                let sizes = rest.iter().map(|(_, range)| range.end - range.start);
+                // The first ones show where the bytes come from.
+                let is_first = source == NEAR && state.next < self.threads + state.readers;
+                let count = if is_first { 1 } else { group(sizes) };
+                (count, rest[..count].iter().map(|(_, range)| range.clone()).collect())
+            }
+        };
+        Some(Load {
+            job,
+            count,
+            size: ranges.iter().map(|range| range.end - range.start).sum(),
+            ranges,
+        })
     }
 
     /// Whether the bytes of the next load may be on their way as well. A job that needs more than there is room for gets
     /// them all, once the others are done, because nobody can work on a part of it.
-    fn has_room(&self, state: &State<T>, next: &Load) -> bool {
+    fn has_room(state: &State<T>, next: &Load) -> bool {
         let most = (state.readers as u64 * FOR_EACH_READER).max(FOR_ALL_READERS);
         state.complete == 0 || state.taken + next.size <= most
     }
@@ -238,49 +266,55 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
         let _watch = Watch(self);
         let mut state = self.state.lock().unwrap();
         while let Some(load) = self.next(&state) {
-            state = if self.has_room(&state, load) {
-                self.read_next(state)
+            state = if Self::has_room(&state, &load) {
+                self.read_next(state, load)
             } else {
                 self.room.wait(state).unwrap()
             }
         }
     }
 
-    /// Read the next load.
-    fn read_next<'l>(&'l self, mut state: Locked<'l, T>) -> Locked<'l, T> {
-        let place = state.next;
-        let Load { job, ranges, size } = &self.loads[place];
-        state.next += 1;
+    /// Read this, which is the next.
+    fn read_next<'l>(&'l self, mut state: Locked<'l, T>, load: Load) -> Locked<'l, T> {
+        let (
+            first,
+            Load {
+                job,
+                count,
+                ranges,
+                size,
+            },
+        ) = (state.next, load);
+        state.next += count;
         state.taken += size;
-        state.complete += usize::from(state.jobs[*job].loads.end == state.next);
+        state.complete += usize::from(state.jobs[job].ranges.end == state.next);
         let hints = if state.readers == 0 {
-            self.learn(&mut state)
+            self.learn(&mut state, first)
         } else if ranges.len() > 1 {
             // The disk works on all of them at once.
-            place..state.next
+            first..state.next
         } else {
             0..0
         };
         drop(state);
-        let hinted = hints.contains(&place) || hints.start > place;
-        self.disk.hint(self.loads[hints].iter().flat_map(|load| &load.ranges));
+        let hinted = hints.contains(&first) || hints.start > first;
+        self.disk.hint(self.ranges[hints].iter().map(|(_, range)| range));
 
-        let read = self.disk.fetch(ranges, self.window.as_ref());
+        let read = self.disk.fetch(&ranges, self.window.as_ref());
         let mut state = self.state.lock().unwrap();
         match read {
             Ok((buffer, effort)) => {
                 let effort = if hinted { effort.of_waits() } else { effort };
                 self.effort.lock().unwrap().add(effort);
-                let job = &mut state.jobs[*job];
-                job.buffers.resize_with(job.loads.len(), Buffer::default);
-                job.buffers[place - job.loads.start] = buffer;
-                job.missing -= 1;
-                if job.missing == 0 {
-                    state = self.make_ready(state, self.loads[place].job);
+                let now = &mut state.jobs[job];
+                now.pieces.push((first, ranges, buffer));
+                now.missing -= count;
+                if now.missing == 0 {
+                    state = self.make_ready(state, job);
                 }
             }
             Err(error) => {
-                state.fail(*job, error);
+                state.fail(job, error);
                 self.come.notify_all();
                 self.room.notify_all();
             }
@@ -288,22 +322,22 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
         state
     }
 
-    /// While this thread waits for the bytes of the load before the next one, and works on them, the system reads those
-    /// that follow. These are the ones that it does not know about yet.
-    fn learn(&self, state: &mut State<T>) -> Range<usize> {
-        let weight = |load: &Load| load.ranges.iter().map(weight).sum::<u64>();
+    /// While this thread waits for the bytes of the ranges from `now` to the next one, and works on them, the system reads
+    /// those that follow. These are the ones that it does not know about yet.
+    fn learn(&self, state: &mut State<T>, now: usize) -> Range<usize> {
         let first = if state.hinted < state.next {
             state.known = 0;
-            state.next - 1
+            now
         } else {
-            state.known -= weight(&self.loads[state.next - 1]);
+            let read = self.ranges[now..state.next].iter();
+            state.known -= read.map(|(_, range)| weight(range)).sum::<u64>();
             state.hinted
         };
         state.hinted = first.max(state.next);
         while state.known < KNOWN
-            && let Some(load) = self.loads.get(state.hinted)
+            && let Some((_, range)) = self.ranges.get(state.hinted)
         {
-            state.known += weight(load);
+            state.known += weight(range);
             state.hinted += 1;
         }
         first..state.hinted
@@ -343,9 +377,9 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
                 continue;
             }
             has_waited = true;
-            state = match self.next(&state) {
-                Some(load) if self.has_room(&state, load) => self.read_next(state),
-                _ => self.come.wait(state).unwrap(),
+            state = match self.next(&state).filter(|load| Self::has_room(&state, load)) {
+                Some(load) => self.read_next(state, load),
+                None => self.come.wait(state).unwrap(),
             };
         }
     }
@@ -355,22 +389,22 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
         if state.left == 0 {
             self.come.notify_all();
         }
-        let Job {
-            loads, buffers, what, ..
-        } = &mut state.jobs[job];
+        let Job { pieces, what, .. } = &mut state.jobs[job];
         let what = what.take().expect("nobody has worked on it");
-        let (loads, buffers) = (&self.loads[loads.clone()], std::mem::take(buffers));
+        let mut pieces = std::mem::take(pieces);
         drop(state);
-        let mut bytes = Bytes::default();
-        for (load, buffer) in loads.iter().zip(buffers) {
-            bytes.add(buffer, &load.ranges);
+        pieces.sort_unstable_by_key(|&(first, ..)| first);
+        let (mut bytes, mut size, has_pieces) = (Bytes::default(), 0, !pieces.is_empty());
+        for (_, ranges, buffer) in pieces {
+            size += ranges.iter().map(|range| range.end - range.start).sum::<u64>();
+            bytes.add(buffer, &ranges);
         }
 
         let done = (self.work)(what, &bytes);
         drop(bytes);
         let mut state = self.state.lock().unwrap();
-        state.taken -= loads.iter().map(|load| load.size).sum::<u64>();
-        state.complete -= usize::from(!loads.is_empty());
+        state.taken -= size;
+        state.complete -= usize::from(has_pieces);
         if let Err(error) = done {
             state.fail(job, error);
             self.come.notify_all();

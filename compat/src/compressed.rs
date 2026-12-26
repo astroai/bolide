@@ -324,7 +324,8 @@ pub fn write(
         encoding.has_gzip = true;
         let mut old = vec![0; row * SCALED];
         file.read_at(file.layout.datastart as u64, &mut old)?;
-        let longer = old.chunks_exact(SCALED).flat_map(|row| [row, &[0; ARRAY]].concat());
+        let old = old.as_chunks::<SCALED>().0.iter();
+        let longer = old.flat_map(|row| [&row[..], &[0; ARRAY]].concat());
         cells = longer.chain(cells).collect();
         cells.resize(rows * width, 0);
         row = 0;

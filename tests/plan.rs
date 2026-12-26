@@ -97,7 +97,7 @@ fn every_wanted_pixel_comes_from_the_smallest_set_of_cells() {
                                 place,
                                 at,
                             } = run;
-                            for value in outputs[place][4 * at..4 * (at + n)].chunks_exact_mut(4) {
+                            for value in outputs[place][4 * at..4 * (at + n)].as_chunks_mut::<4>().0 {
                                 if skip == chunk.cells[cell].n_px {
                                     assert_eq!(skip, cell_px, "seed {seed}: a run goes on after a short cell");
                                     (cell, skip) = (cell + 1, 0);

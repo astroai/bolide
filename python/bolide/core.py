@@ -30,7 +30,7 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
         cache is mapped instead. When another program cuts it off meanwhile, the next request is an error.
     readers: how many reads there are at the same time. None lets the last reads decide: one for every thread when the
         page cache has the file, up to 8 on a disk, and 64 on shared storage.
-    gap: ranges of the file that are closer than this many bytes are read as one. None takes 4 KB, 32 KB or 256 KB.
+    gap: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from shared storage.
     header: the first byte of the header of this HDU, if that is known. Then no other header is read.
     framework: whose tensors the pixels become: "torch", "jax", "numpy", or the name of any other module that has
         `from_dlpack`. None returns `bolide.tensors.Numbers`, for which this function of any library makes a tensor.
