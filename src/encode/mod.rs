@@ -189,7 +189,7 @@ fn all_tiles<T: Pixel, G: FnMut(usize, Tile) -> Result<()> + Send>(
     threads: usize,
     give: G,
 ) -> Result<()> {
-    if pixels.len() != grid.shape.iter().product() {
+    if pixels.len() != grid.shape.iter().product::<usize>() {
         return Err(argument(format!("{} pixels do not fill the image", pixels.len())));
     }
     let threads = threads.min(1 + pixels.len() / PIXELS_PER_THREAD);

@@ -20,6 +20,7 @@ path = "tests/encode/encoders.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+bolide-base = { path = "crates/bolide-base" }
 bolide-map = { path = "crates/bolide-map" }
 bolide-pack = { path = "crates/bolide-pack" }
 

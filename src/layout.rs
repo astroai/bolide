@@ -619,7 +619,7 @@ impl Columns {
             "BZIP2_1" => Coding::Bzip2(if is_quantized { Kind::I32 } else { kind }),
             "PLIO_1" => Coding::Plio {
                 shift: match (kind, header.first_number("BZERO")) {
-                    (Kind::I16 | Kind::I32, Some(zero)) if zero == PLIO_SHIFT.into() => PLIO_SHIFT,
+                    (Kind::I16 | Kind::I32, Some(zero)) if zero == f64::from(PLIO_SHIFT) => PLIO_SHIFT,
                     _ => 0,
                 },
             },

@@ -5,6 +5,8 @@
 //! numbers, or as Rice codes. Such a code has the high bits of the number as so many zeros and a one, and then its low
 //! bits.
 
+use bolide_pack::wide::{Work, with_wide_vectors};
+
 /// How the tiles of an image were compressed: bytes per stored pixel, and pixels per block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rice {
@@ -85,15 +87,49 @@ fn field_bits(bytepix: i32) -> u32 {
 
 /// Decode as many pixels as `out` has. Bits past the end of the stream count as zero.
 pub fn decode(stream: &[u8], from: State, rice: Rice, out: &mut [i32]) -> State {
-    let decode = match rice.bytepix {
-        1 => decode_width::<1>,
-        2 => decode_width::<2>,
-        _ => decode_width::<4>,
-    };
-    decode(stream, from, rice.block as usize, out)
+    let mut end = [from];
+    decode_cells(stream, from, rice, out.len().max(1), out, &mut end);
+    end[0]
 }
 
-fn decode_width<const BYTEPIX: i32>(stream: &[u8], from: State, block: usize, out: &mut [i32]) -> State {
+/// Decode cells of `n_px` pixels that follow each other, and note the state after each of them. Only the last one can
+/// be shorter.
+pub fn decode_cells(stream: &[u8], from: State, rice: Rice, n_px: usize, out: &mut [i32], ends: &mut [State]) {
+    with_wide_vectors(Decode {
+        stream,
+        from,
+        rice,
+        n_px,
+        out,
+        ends,
+    });
+}
+
+struct Decode<'a> {
+    stream: &'a [u8],
+    from: State,
+    rice: Rice,
+    n_px: usize,
+    out: &'a mut [i32],
+    ends: &'a mut [State],
+}
+
+impl Work for Decode<'_> {
+    type Result = ();
+
+    #[inline(always)]
+    fn run(self) {
+        match self.rice.bytepix {
+            1 => decode_width::<1>(self),
+            2 => decode_width::<2>(self),
+            _ => decode_width::<4>(self),
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_width<const BYTEPIX: i32>(work: Decode) {
+    let Decode { stream, from, n_px, .. } = work;
     // The field is 0 for no differences at all, this number for differences as they are, and otherwise one more than
     // the number of low bits in a code.
     let as_they_are = match BYTEPIX {
@@ -109,26 +145,29 @@ fn decode_width<const BYTEPIX: i32>(stream: &[u8], from: State, block: usize, ou
         last: from.last as u32,
     };
     decoder.seek(from.bit.into());
-    for pixels in out.chunks_mut(block) {
-        decoder.fill();
-        match decoder.take(field_bits(BYTEPIX)) {
-            0 => pixels.fill(decoder.pixel()),
-            field if field == as_they_are => {
-                for pixel in pixels {
-                    decoder.fill();
-                    let number = decoder.take(8 * BYTEPIX as u32);
-                    *pixel = decoder.step(number);
+    for (cell, end) in work.out.chunks_mut(n_px).zip(work.ends) {
+        for pixels in cell.chunks_mut(work.rice.block as usize) {
+            decoder.fill();
+            match decoder.take(field_bits(BYTEPIX)) {
+                0 => pixels.fill(decoder.pixel()),
+                field if field == as_they_are => {
+                    for pixel in pixels {
+                        decoder.fill();
+                        let number = decoder.take(8 * BYTEPIX as u32);
+                        *pixel = decoder.step(number);
+                    }
                 }
+                // The buffer holds at least 56 bits. That is usually enough for four short codes, or for two longer
+                // ones.
+                field @ 1..=10 => decoder.codes::<4>(field - 1, pixels),
+                field @ 11..=17 => decoder.codes::<2>(field - 1, pixels),
+                field => decoder.codes::<1>(field - 1, pixels),
             }
-            // The buffer holds at least 56 bits. That is usually enough for four short codes, or for two longer ones.
-            field @ 1..=10 => decoder.codes::<4>(field - 1, pixels),
-            field @ 11..=17 => decoder.codes::<2>(field - 1, pixels),
-            field => decoder.codes::<1>(field - 1, pixels),
         }
-    }
-    State {
-        bit: decoder.bit() as u32,
-        last: decoder.pixel(),
+        *end = State {
+            bit: decoder.bit() as u32,
+            last: decoder.pixel(),
+        };
     }
 }
 

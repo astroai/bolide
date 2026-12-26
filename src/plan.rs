@@ -210,6 +210,18 @@ impl Chunk {
         segments
     }
 
+    /// Cut a segment into pieces that fit into a chunk, between two cells.
+    pub fn pieces(&self, segment: Segment) -> impl Iterator<Item = Segment> + use<> {
+        let long = (self.most_px / self.cell_px).max(1) * self.cell_px;
+        let mut rest = segment;
+        std::iter::from_fn(move || {
+            let n = rest.n.min(long - rest.pixel % long);
+            let piece = Segment { n, ..rest };
+            (rest.pixel, rest.at, rest.n) = (rest.pixel + n, rest.at + n, rest.n - n);
+            (n > 0).then_some(piece)
+        })
+    }
+
     fn cells_of(&self, segment: &Segment) -> Range<usize> {
         segment.pixel / self.cell_px..(segment.pixel + segment.n).div_ceil(self.cell_px)
     }

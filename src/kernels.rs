@@ -131,7 +131,7 @@ engines!(
 engines!(bl_rice_cells_neon, bl_to_float32_neon, bl_hcompress_boxes_portable);
 
 /// For fewer cells than this in one call, the scalar kernel is faster than those that decode many cells at once.
-const FEW_CELLS: usize = 3;
+pub const FEW_CELLS: usize = 3;
 
 /// The kernels in use.
 #[derive(Clone, Copy)]
@@ -139,7 +139,8 @@ pub struct Kernels {
     /// What the built-in ones are made for.
     pub name: &'static CStr,
     rice_cells: RiceCells,
-    few_cells: RiceCells,
+    /// Whether that one belongs to somebody else, who wants to see it at work.
+    is_guest: bool,
     to_float32: ToFloat32,
     hcompress_boxes: HcompressBoxes,
 }
@@ -150,7 +151,7 @@ impl Default for Kernels {
         let choose = |name, rice_cells, to_float32, hcompress_boxes| Kernels {
             name,
             rice_cells,
-            few_cells: bl_rice_cells_scalar,
+            is_guest: false,
             to_float32,
             hcompress_boxes,
         };
@@ -203,9 +204,8 @@ impl Kernels {
     /// # Safety
     /// The kernel keeps every rule of `docs/contract.md`.
     pub unsafe fn use_rice_cells(&mut self, kernel: Option<RiceCells>) {
-        let built_in = Kernels::default();
-        self.rice_cells = kernel.unwrap_or(built_in.rice_cells);
-        self.few_cells = kernel.unwrap_or(built_in.few_cells);
+        self.rice_cells = kernel.unwrap_or(Kernels::default().rice_cells);
+        self.is_guest = kernel.is_some();
     }
 
     /// Use another kernel, or the built-in one again.
@@ -229,8 +229,8 @@ impl Kernels {
         assert!(n_px > 0 && cells.len().checked_mul(n_px) == Some(out.len()) && cells.len() == to.len());
         assert!(out.as_ptr().align_offset(ALIGNMENT * size_of::<i32>()) == 0);
         let n_px = n_px.try_into().expect("a cell is shorter than 2^31 pixels");
-        let kernel = if cells.len() < FEW_CELLS {
-            self.few_cells
+        let kernel = if cells.len() < FEW_CELLS && !self.is_guest {
+            bl_rice_cells_scalar
         } else {
             self.rice_cells
         };
@@ -247,6 +247,32 @@ impl Kernels {
             )
         };
         status != 0
+    }
+
+    /// Decode cells of `n_px` pixels each that follow each other in one stream, of which only the first state is known.
+    /// `padded` is the stream followed by [`PADDING`] more bytes. Returns whether a kernel reported damage.
+    pub fn rice_run(
+        &self,
+        padded: &[u8],
+        from: State,
+        rice: Rice,
+        n_px: usize,
+        out: &mut [i32],
+        to: &mut [State],
+    ) -> bool {
+        assert!(n_px > 0 && out.len().div_ceil(n_px) == to.len());
+        if !self.is_guest {
+            let stream = &padded[..padded.len() - PADDING];
+            rice::decode_cells(stream, from, rice, n_px, out, to);
+            return false;
+        }
+        let (mut from, mut is_damaged) = (from, false);
+        for (pixels, to) in out.chunks_mut(n_px).zip(to) {
+            let (cell, to) = (Cell::new(padded, from), slice::from_mut(to));
+            is_damaged |= self.rice_cells(&[cell], rice, pixels.len(), pixels, to);
+            from = to[0];
+        }
+        is_damaged
     }
 
     /// Convert stored integers to float32, which `out` holds as bytes. With `dither` there is one random number per

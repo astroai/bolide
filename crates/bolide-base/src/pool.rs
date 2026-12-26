@@ -113,6 +113,21 @@ pub fn size() -> usize {
     }
 }
 
+/// How often this thread has waited for something, such as a disk, or None if the system does not tell. It does not
+/// count when another one took its processor.
+pub fn waits() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: the system fills all of it when it returns 0.
+        let usage =
+            unsafe { (libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) == 0).then(|| usage.assume_init()) };
+        usage.and_then(|usage| usage.ru_nvcsw.try_into().ok())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    None
+}
+
 /// Ask for another number of threads than there are processors, before the first call that needs them. Later it only
 /// has an effect if it is less.
 pub fn set_size(size: usize) {

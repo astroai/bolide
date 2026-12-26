@@ -80,7 +80,7 @@ fn every_wanted_pixel_comes_from_the_smallest_set_of_cells() {
                     while !rest.is_empty() {
                         rest = chunk.add(tile, pixels, rest);
                         listed.extend(chunk.cells.iter().map(|cell| (cell.tile, cell.cell)));
-                        assert_eq!(chunk.n_px, chunk.cells.iter().map(|cell| cell.n_px).sum());
+                        assert_eq!(chunk.n_px, chunk.cells.iter().map(|cell| cell.n_px).sum::<usize>());
                         if let Some(next) = rest.first() {
                             let mut cells = next.pixel / cell_px..(next.pixel + next.n).div_ceil(cell_px);
                             let is_new = |cell| !chunk.cells.iter().any(|old| (old.tile, old.cell) == (tile, cell));

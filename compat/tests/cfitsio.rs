@@ -577,6 +577,6 @@ fn wildcards() {
         let [matches, exact] = &mut expected;
         // SAFETY: the texts end with a 0.
         unsafe { compare(template.as_ptr(), name.as_ptr(), 1, matches, exact) };
-        assert_eq!(expected, [is_match.into(), is_exact.into()], "{shown}");
+        assert_eq!(expected, [i32::from(is_match), i32::from(is_exact)], "{shown}");
     }
 }

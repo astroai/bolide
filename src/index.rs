@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::disk::{Bytes, Disk, Reading};
-use crate::kernels::{Cell, Kernels, PADDING, aligned, prefetch};
+use crate::kernels::{Cell, FEW_CELLS, Kernels, PADDING, aligned, prefetch};
 use crate::layout::{Coding, Layout};
 use crate::rice::{State, unzigzag, wrap, zigzag};
 use crate::{Error, Result, file_error, hash};
@@ -33,6 +33,11 @@ const MOST_MEMORY: usize = 48 << 20;
 /// Unless the caller chooses the size of the cells, the image has at least this many times the bytes of the file.
 const IMAGE_PER_FILE: u64 = 10;
 
+/// A tile with more pixels than this gets its states even from somebody who wants all of it.
+const SMALL_TILE: usize = 1 << 16;
+/// So many pixels are decoded before somebody sees them, so that they are still in the cache.
+const AT_ONCE: usize = 1 << 15;
+
 /// On shared storage, so many bytes of a saved index are read at once.
 pub const WHOLE_INDEX: u64 = 1 << 22;
 /// Bytes that are fetched ahead in every tile, for the next cell or two.
@@ -45,6 +50,37 @@ pub struct Visit<'a> {
     pub stream: &'a [u8],
     /// Of its pixels, only so many from the start are wanted.
     pub n_px: usize,
+    /// Whether these are all pixels of the tile, and nobody needs its states.
+    pub is_whole: bool,
+}
+
+/// How far a visit has come.
+struct Progress {
+    state: State,
+    /// The states of all cells so far, if they are wanted.
+    noted: Option<Vec<State>>,
+}
+
+impl Progress {
+    /// Go on to these states, which a kernel has found after every `n_px` pixels.
+    fn go(&mut self, visit: &Visit, pixels: &[i32], n_px: usize, ends: &[State]) -> Result<()> {
+        let bits = 8 * (visit.stream.len() - PADDING) as u64;
+        for (end, pixels) in ends.iter().zip(pixels.chunks(n_px)) {
+            // There is no saved state to compare with. But every cell takes some bits, and a kernel that does not
+            // return its own last pixel is broken.
+            if u64::from(end.bit) > bits || end.bit <= self.state.bit || Some(&end.last) != pixels.last() {
+                return Err(file_error!("tile {}: the compressed data are damaged", visit.tile));
+            }
+            self.state = *end;
+        }
+        if let Some(states) = &mut self.noted {
+            states.extend(ends);
+        }
+        // So many streams at once are more than the processor recognizes and fetches by itself.
+        let next = &visit.stream[self.state.bit as usize / 8..];
+        prefetch(&next[..next.len().min(NEXT_BYTES)]);
+        Ok(())
+    }
 }
 
 pub struct Index {
@@ -125,11 +161,12 @@ impl Index {
         }
     }
 
-    /// Decode tiles from their starts, and give their pixels to `see`, cell by cell: the place of the tile in `visits`,
-    /// the number of the first pixel, and the pixels.
+    /// Decode tiles from their starts, and give their pixels to `see`, in pieces that follow each other in the tile: the
+    /// place of the tile in `visits`, the number of the first pixel, and the pixels.
     ///
     /// The first visit of a tile ends after the last pixel that is wanted, because there may never be another one. The
-    /// second visit goes on to the end of the tile and notes its states, and then there is no third.
+    /// second visit goes on to the end of the tile and notes its states, and then there is no third. Those who want all
+    /// of a small tile gain nothing from its states, and they may be the only ones who ever come.
     pub fn visit(
         &self,
         layout: &Layout,
@@ -138,62 +175,92 @@ impl Index {
         buffer: &mut Vec<i32>,
         mut see: impl FnMut(usize, usize, &[i32]) -> Result<()>,
     ) -> Result<()> {
-        let mut paths = Vec::with_capacity(visits.len()); // the end of each visit, and the states up to there
-        for &Visit { tile, stream, n_px } in visits {
-            let tile_px = layout.grid.pixels(tile);
-            let is_last = n_px == tile_px || self.visited[tile].swap(true, Relaxed);
+        let begin = |visit: &Visit| {
+            let tile_px = layout.grid.pixels(visit.tile);
+            let is_passing = visit.is_whole && tile_px <= SMALL_TILE;
+            let is_last = !is_passing && (visit.n_px == tile_px || self.visited[visit.tile].swap(true, Relaxed));
             let end = if is_last {
                 tile_px
             } else {
-                tile_px.min(n_px.next_multiple_of(self.cell_px))
+                tile_px.min(visit.n_px.next_multiple_of(self.cell_px))
             };
-            let mut states = Vec::with_capacity(self.states_for(end));
-            states.push(State::first(stream, layout.rice));
-            paths.push((end, states));
-        }
-        // All tiles go forward together, one cell at a time, so that the kernel gets many cells at once.
-        let mut under_way: Vec<usize> = (0..visits.len()).collect();
-        for cell in 0.. {
-            let first = cell * self.cell_px;
-            under_way.retain(|&i| first < paths[i].0);
-            if under_way.is_empty() {
+            let state = State::first(visit.stream, layout.rice);
+            let noted = (end == tile_px && !is_passing).then(|| {
+                let mut states = Vec::with_capacity(self.states_for(end));
+                states.push(state);
+                states
+            });
+            (end, Progress { state, noted })
+        };
+        // Where each visit ends, and how far it is.
+        let (goals, mut paths): (Vec<usize>, Vec<Progress>) = visits.iter().map(begin).unzip();
+        let is_noting = paths.iter().any(|path| path.noted.is_some());
+        let (mut first, mut under_way) = (0, (0..visits.len()).collect::<Vec<_>>());
+        let (mut cells, mut ends) = (Vec::new(), Vec::new());
+        // All tiles go forward together, so that the kernel gets many cells at once.
+        loop {
+            under_way.retain(|&i| first < goals[i]);
+            if under_way.len() < FEW_CELLS {
                 break;
             }
-            // The last cell of a tile can be shorter than the others.
-            let n_px = |i: usize| self.cell_px.min(paths[i].0 - first);
-            under_way.sort_by_key(|&i| n_px(i));
-            let groups: Vec<Vec<usize>> = under_way.chunk_by(|&i, &j| n_px(i) == n_px(j)).map(Vec::from).collect();
-            for group in groups {
-                let n_px = self.cell_px.min(paths[group[0]].0 - first);
-                let cells: Vec<Cell> = group
-                    .iter()
-                    .map(|&i| Cell::new(visits[i].stream, paths[i].1[cell]))
-                    .collect();
-                let mut ends = vec![State::default(); cells.len()];
-                let pixels = aligned(buffer, cells.len() * n_px);
+            let left = |i: usize| goals[i] - first;
+            let least = under_way.iter().map(|&i| left(i)).min().unwrap_or(0);
+            let most = if is_noting {
+                self.cell_px
+            } else {
+                AT_ONCE / under_way.len()
+            };
+            // The last cell of a tile can be shorter than the others. Then its tile goes on without them.
+            let is_shorter = least < self.cell_px && under_way.iter().any(|&i| left(i) > least);
+            let step = if least <= most && !is_shorter && under_way.iter().all(|&i| left(i) == least) {
+                least
+            } else {
+                (least.min(most) / self.cell_px).max(1) * self.cell_px
+            };
+            let n_px = |i: usize| step.min(left(i));
+            if is_shorter {
+                under_way.sort_by_key(|&i| n_px(i));
+            }
+            for group in under_way.chunk_by(|&i, &j| n_px(i) == n_px(j)) {
+                let n_px = n_px(group[0]);
+                cells.clear();
+                cells.extend(group.iter().map(|&i| Cell::new(visits[i].stream, paths[i].state)));
+                ends.clear();
+                ends.resize(group.len(), State::default());
+                let pixels = aligned(buffer, group.len() * n_px);
                 let is_damaged = kernels.rice_cells(&cells, layout.rice, n_px, pixels, &mut ends);
-                for ((&i, end), pixels) in group.iter().zip(ends).zip(pixels.chunks_exact(n_px)) {
-                    let (Visit { tile, stream, .. }, states) = (&visits[i], &mut paths[i].1);
-                    let is_inside = u64::from(end.bit) <= 8 * (stream.len() - PADDING) as u64;
-                    // There is no saved state to compare with. But every cell takes some bits, and a kernel that does
-                    // not return its own last pixel is broken.
-                    if !is_inside || end.bit <= states[cell].bit || end.last != pixels[n_px - 1] {
-                        return Err(file_error!("tile {tile}, cell {cell}: the compressed data are damaged"));
-                    }
-                    // So many streams at once are more than the processor recognizes and fetches by itself.
-                    let next = &stream[end.bit as usize / 8..];
-                    prefetch(&next[..next.len().min(NEXT_BYTES)]);
-                    states.push(end);
+                for ((&i, end), pixels) in group.iter().zip(&ends).zip(pixels.chunks_exact(n_px)) {
+                    paths[i].go(&visits[i], pixels, n_px, std::slice::from_ref(end))?;
                     see(i, first, pixels)?;
                 }
                 if is_damaged {
-                    let (from, to) = (visits[group[0]].tile, visits[group[group.len() - 1]].tile);
-                    return Err(damaged_group(from, to));
+                    return Err(damaged_group(
+                        visits[group[0]].tile,
+                        visits[group[group.len() - 1]].tile,
+                    ));
                 }
             }
+            first += step;
         }
-        for (Visit { tile, .. }, (end, states)) in visits.iter().zip(paths) {
-            if end == layout.grid.pixels(*tile) {
+        // The others go alone, which is quicker when it takes many cells at a time.
+        for i in under_way {
+            let mut first = first;
+            while first < goals[i] {
+                let n_px = AT_ONCE.max(self.cell_px).min(goals[i] - first);
+                ends.clear();
+                ends.resize(n_px.div_ceil(self.cell_px), State::default());
+                let (Visit { tile, stream, .. }, pixels) = (&visits[i], aligned(buffer, n_px));
+                let is_damaged = kernels.rice_run(stream, paths[i].state, layout.rice, self.cell_px, pixels, &mut ends);
+                paths[i].go(&visits[i], pixels, self.cell_px, &ends)?;
+                see(i, first, pixels)?;
+                if is_damaged {
+                    return Err(damaged_group(*tile, *tile));
+                }
+                first += n_px;
+            }
+        }
+        for (Visit { tile, .. }, path) in visits.iter().zip(paths) {
+            if let Some(states) = path.noted {
                 self.set(*tile, states);
             }
         }
