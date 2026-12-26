@@ -20,6 +20,9 @@ use crate::lock::{Lock, process};
 use crate::memory::Spare;
 use crate::{Error, Result, file, pool};
 
+mod writing;
+pub use writing::write_past;
+
 /// Bytes of one read, and what is on its way at the same time.
 #[derive(Clone, Copy)]
 struct Depth {
@@ -95,6 +98,11 @@ fn errno() -> i32 {
 }
 
 pub fn open(file: &File) -> Option<File> {
+    open_to(file, false)
+}
+
+/// The same file once more, for reads or for writes past the page cache.
+fn open_to(file: &File, write: bool) -> Option<File> {
     /// A program answers these (FUSE), or a server that takes one read after the other (9P and three versions of SMB).
     const ONE_BY_ONE: [u32; 5] = [0x6573_5546, 0x0102_1997, 0xFF53_4D42, 0xFE53_4D42, 0x517B];
     let mut about = MaybeUninit::<libc::statfs>::uninit();
@@ -104,7 +112,9 @@ pub fn open(file: &File) -> Option<File> {
         return None;
     }
     let same = format!("/proc/self/fd/{}", file.as_raw_fd());
-    File::options().read(true).custom_flags(libc::O_DIRECT).open(same).ok()
+    let mut options = File::options();
+    options.read(!write).write(write).custom_flags(libc::O_DIRECT);
+    options.open(same).ok()
 }
 
 fn depth(way: &Way) -> Depth {
@@ -172,6 +182,17 @@ impl Room {
     fn bytes(&self) -> &[u8] {
         // SAFETY: the bytes are ours. All are written, first by the system with zeros.
         unsafe { slice::from_raw_parts(self.start.as_ptr(), self.size) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and nobody else has them.
+        unsafe { slice::from_raw_parts_mut(self.start.as_ptr(), self.size) }
+    }
+
+    fn start_at(&self, place: usize) -> NonNull<u8> {
+        assert!(place <= self.size);
+        // SAFETY: that is in the room, or right behind it.
+        unsafe { self.start.add(place) }
     }
 }
 
@@ -539,6 +560,10 @@ struct Queue {
 
 static QUEUES: Lock<Vec<Queue>> = Lock::new(Vec::new());
 
+/// What a queue can do (`IOCB_CMD_PREAD` and `IOCB_CMD_PWRITE`).
+const READ: u16 = 0;
+const WRITE: u16 = 1;
+
 /// `struct iocb`. Two of its fields change places on machines with the other order of bytes, but both are 0.
 #[repr(C)]
 #[derive(Default)]
@@ -548,7 +573,7 @@ struct Request {
     operation: u16,
     priority: i16,
     file: u32,
-    to: u64,
+    memory: u64,
     length: u64,
     at: i64,
     reserved: u64,
@@ -581,33 +606,68 @@ impl Queue {
         (done == 0).then(|| Queue { id, process: process() })
     }
 
-    /// Ask for these reads, with numbers from `first` on. The result says how many of them are on their way, or why the
-    /// first one is not.
+    /// Ask for these reads, as [`Queue::send_all`] says.
     ///
     /// # Safety
-    /// The memory of a read has to stay until `wait` has returned its number, and nobody else may use it before.
+    /// As there.
     unsafe fn send(&self, file: &File, reads: &[Read], first: u64) -> Result<usize, i32> {
+        let parts = reads.iter().map(|read| (read.to, read.length, read.at));
+        // SAFETY: the caller sees to it.
+        unsafe { self.send_all(READ, file, parts, first) }
+    }
+
+    /// Ask for the same operation for each of these: some memory, its bytes, and their place in the file. They get numbers
+    /// from `first` on. The result says how many of them are on their way, or why the first one is not.
+    ///
+    /// # Safety
+    /// The memory has to stay until `wait` has returned the number. Nobody else may use it before, or write to it, if
+    /// the disk only reads it.
+    unsafe fn send_all(
+        &self,
+        operation: u16,
+        file: &File,
+        parts: impl Iterator<Item = (NonNull<u8>, usize, u64)>,
+        first: u64,
+    ) -> Result<usize, i32> {
         const { assert!(size_of::<Request>() == 64 && size_of::<Event>() == 32) };
-        let request = |(number, read): (u64, &Read)| Request {
+        let request = |(number, (memory, length, at)): (u64, (NonNull<u8>, usize, u64))| Request {
             number,
+            operation,
             file: file.as_raw_fd() as u32,
-            to: read.to.as_ptr().expose_provenance() as u64,
-            length: read.length as u64,
-            at: read.at as i64,
+            memory: memory.as_ptr().expose_provenance() as u64,
+            length: length as u64,
+            at: at as i64,
             ..Request::default()
         };
-        let requests: Vec<_> = (first..).zip(reads).take(QUEUE).map(request).collect();
+        let requests: Vec<_> = (first..).zip(parts).take(QUEUE).map(request).collect();
         let list: Vec<*const Request> = requests.iter().map(|request| &raw const *request).collect();
         // SAFETY: the system copies the requests before it returns, and the caller sees to the memory.
         let sent = unsafe { libc::syscall(libc::SYS_io_submit, self.id, list.len() as libc::c_long, list.as_ptr()) };
         usize::try_from(sent).map_err(|_| errno())
     }
 
-    /// Wait for any read. The result is its number, and how many bytes came or what went wrong as a negative number.
+    /// Wait for any read or write. The result is its number, and how many bytes came or went, or what went wrong as a
+    /// negative number.
     fn wait(&self) -> (u64, i64) {
-        let mut event = Event::default();
         loop {
-            // SAFETY: there is room for one event.
+            if let Some(done) = self.wait_for(None) {
+                return done;
+            }
+        }
+    }
+
+    /// The same, but no longer than `most`.
+    fn wait_for(&self, most: Option<Duration>) -> Option<(u64, i64)> {
+        let mut event = Event::default();
+        let end = most.map(|most| Instant::now() + most);
+        loop {
+            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+            let mut left = left.map(|left| libc::timespec {
+                tv_sec: left.as_secs() as libc::time_t,
+                tv_nsec: left.subsec_nanos().into(),
+            });
+            let left = left.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
+            // SAFETY: there is room for one event, and the time stays until the call returns.
             let done = unsafe {
                 libc::syscall(
                     libc::SYS_io_getevents,
@@ -615,11 +675,12 @@ impl Queue {
                     1 as libc::c_long,
                     1 as libc::c_long,
                     &raw mut event,
-                    std::ptr::null::<libc::timespec>(),
+                    left,
                 )
             };
             match done {
-                1 => return (event.number, event.result),
+                1 => return Some((event.number, event.result)),
+                0 if most.is_some() => return None,
                 0 => {}
                 _ if errno() == libc::EINTR => {}
                 // Nobody can say any more when the disk has written its last byte. This does not happen as long as the

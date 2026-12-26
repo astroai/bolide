@@ -5,6 +5,8 @@ use std::fs::File;
 use std::ops::Range;
 
 use super::Way;
+use super::pace::Disk;
+use super::pieces::Pieces;
 use crate::{Error, Result};
 
 /// Whether the page cache has the page with this byte, if the system tells.
@@ -48,4 +50,9 @@ pub fn read_each<T, E: From<Error>>(
     _work: impl Fn(T, Vec<Loaded>) -> Result<(), E>,
 ) -> Result<(), E> {
     unreachable!("nobody can open such a file")
+}
+
+/// Everything has to go through the page cache.
+pub fn write_past<F>(_disk: &Disk, _pieces: &Pieces<'_, F>, _threads: usize) -> std::io::Result<()> {
+    Ok(())
 }

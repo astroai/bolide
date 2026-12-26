@@ -6,6 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::pace::Writes;
 use super::*;
 use crate::{Array, DType, Error};
 
@@ -239,4 +240,71 @@ fn samples_are_in_the_ranges() {
         assert_eq!(seems_cached(&sample.file, &[0..4 << 20]), Some(false));
     }
     assert_eq!(seems_cached(&sample.file, &[]), None);
+}
+
+#[test]
+fn new_bytes_are_written_once_and_nothing_else() {
+    let bytes = |from: u64, count: usize| {
+        (from..)
+            .take(count)
+            .map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as u8)
+    };
+    let writes = |is_quick| Writes { is_quick, cost: 0.5 };
+    // The last disk is too slow for a page cache that takes no time.
+    let impatient = Writes {
+        is_quick: true,
+        cost: 0.0,
+    };
+    let known = [None, Some(writes(true)), Some(writes(false)), Some(impatient)];
+    for (i, writes) in known.into_iter().enumerate() {
+        for (threads, at, length, piece) in [
+            (1, 0, 9 << 20, 1 << 19),
+            (3, 2880, (9 << 20) + 77, 1237 * 420),
+            (2, 5760, 12 << 20, 100),
+            (4, 4096, 8 << 20, 9 << 20),
+            (2, 2880, 30_000, 4097),
+        ] {
+            if piece == 100 && i > 0 {
+                continue;
+            }
+            let sample = Sample::new(&format!("new-{i}-{threads}"), at as usize);
+            let file = File::options().read(true).write(true).open(&sample.path).unwrap();
+            let disk = Disk::known(None);
+            if let Some(writes) = writes {
+                disk.note_writes(writes);
+            }
+            let calls = AtomicUsize::new(0);
+            let make = |from: usize, out: &mut [u8]| {
+                assert!(from.is_multiple_of(piece) && out.len() == piece.min(length - from));
+                calls.fetch_add(1, Ordering::Relaxed);
+                let new = bytes(at + from as u64, out.len());
+                out.iter_mut().zip(new).for_each(|(to, byte)| *to = byte);
+            };
+            pieces::write_to(disk, &file, at, length, piece, threads, make).unwrap();
+            assert_eq!(calls.into_inner(), length.div_ceil(piece));
+            let written = std::fs::read(&sample.path).unwrap();
+            assert_eq!(written.len(), at as usize + length);
+            assert!(written[..at as usize] == sample.bytes && written.into_iter().eq(bytes(0, at as usize + length)));
+        }
+    }
+}
+
+#[test]
+fn writes_that_fail_say_so() {
+    let sample = Sample::new("read-only", 0);
+    for threads in [1, 4] {
+        let failed = write_new(&sample.file, 0, 9 << 20, 1 << 19, threads, |_, _| ());
+        assert!(failed.is_err());
+    }
+    let file = File::options().write(true).open(&sample.path).unwrap();
+    let disk = Disk::known(None);
+    disk.note_writes(Writes {
+        is_quick: true,
+        cost: 0.5,
+    });
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let make = |from, _: &mut [u8]| assert!(from < 4 << 20, "on purpose");
+        pieces::write_to(disk, &file, 0, 9 << 20, 1 << 19, 2, make)
+    }));
+    assert!(panic.is_err());
 }

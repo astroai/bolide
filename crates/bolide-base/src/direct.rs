@@ -1,4 +1,4 @@
-//! Long reads that go past the page cache.
+//! Long reads and writes that go past the page cache.
 //!
 //! What a file has that is not in memory normally comes in two steps: the system reads it into its page cache, and
 //! copies it from there. The first step alone takes a processor longer than a good disk needs for the same bytes, on some
@@ -12,6 +12,8 @@
 //! nothing more goes past the page cache for a while. The same is true as soon as threads have to wait for such reads,
 //! because they are too many for the disk, or because other processes use it. What is so large that it would not stay in
 //! memory always takes this way.
+//!
+//! [`write_new`] does the same for new parts of files.
 
 use std::fs::File;
 use std::ops::Range;
@@ -23,6 +25,8 @@ use crate::{Error, Result, file};
 
 #[path = "direct/pace.rs"]
 mod pace;
+#[path = "direct/pieces.rs"]
+mod pieces;
 #[cfg(target_os = "linux")]
 #[path = "direct/linux.rs"]
 mod system;
@@ -33,6 +37,7 @@ mod system;
 mod tests;
 
 use pace::{Disk, is_huge};
+pub use pieces::write_new;
 pub use system::{Loaded, is_cached};
 
 /// Disks read whole blocks, into memory that begins where a page does. No disk has larger blocks than this.

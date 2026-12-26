@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use bolide::disk::in_parallel;
+use bolide_base::direct::write_new;
 
 use crate::packed;
 
@@ -352,6 +353,13 @@ impl Storage {
                     make(i * piece, bytes);
                     Ok(())
                 });
+            }
+            Place::Disk(file) if !keeps && at >= self.stored => {
+                if let Err(error) = write_new(file, at, length, piece, threads, make) {
+                    let _ = file.set_len(self.stored);
+                    return Err(error);
+                }
+                self.stored = end;
             }
             Place::Disk(file) => {
                 // What was never written is zero, and the file may end before it.

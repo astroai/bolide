@@ -10,6 +10,9 @@ use crate::memory;
 
 /// What a disk has shown counts for so long. Then other processes may have left it, or come to it.
 const WHILE: Duration = Duration::from_secs(60);
+/// Any disk is slow at times. One that was too slow for writes gets its next chance after this, and then after twice as
+/// long each time.
+const NEXT_CHANCE: Duration = Duration::from_secs(1);
 /// A disk is quick if a thread that reads through the page cache waits for less than this part of the time.
 const QUICK: u32 = 4;
 /// So many nanoseconds takes a thread to copy a byte that the page cache has. Threads are too many for a disk if they wait
@@ -22,6 +25,23 @@ const LARGE: u64 = 512 << 20;
 pub struct Disk {
     device: u64,
     shown: Lock<Shown>,
+    writes: Lock<Option<SeenWrites>>,
+}
+
+/// What a disk has shown when somebody wrote to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Writes {
+    /// Whether it takes bytes quicker than the page cache does.
+    pub is_quick: bool,
+    /// Nanoseconds that a byte takes through the page cache.
+    pub cost: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SeenWrites {
+    writes: Writes,
+    until: Instant,
+    next_chance: Duration,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -45,6 +65,7 @@ impl Disk {
         let disk = Box::leak(Box::new(Disk {
             device,
             shown: Lock::default(),
+            writes: Lock::default(),
         }));
         all.push(disk);
         disk
@@ -62,6 +83,7 @@ impl Disk {
         Box::leak(Box::new(Disk {
             device: 0,
             shown: Lock::new(shown),
+            writes: Lock::default(),
         }))
     }
 
@@ -91,6 +113,26 @@ impl Disk {
             until: Some(Instant::now() + WHILE),
             ..Shown::default()
         };
+    }
+
+    /// What this process has seen lately when it wrote to the disk.
+    pub fn writes(&self) -> Option<Writes> {
+        let seen = self.writes.lock().filter(|seen| Instant::now() <= seen.until);
+        seen.map(|seen| seen.writes)
+    }
+
+    pub fn note_writes(&self, writes: Writes) {
+        let mut seen = self.writes.lock();
+        let next_chance = seen.as_ref().map_or(NEXT_CHANCE, |seen| seen.next_chance);
+        let (lasts, next_chance) = match writes.is_quick {
+            true => (WHILE, NEXT_CHANCE),
+            false => (next_chance, WHILE.min(next_chance * 2)),
+        };
+        *seen = Some(SeenWrites {
+            writes,
+            until: Instant::now() + lasts,
+            next_chance,
+        });
     }
 
     /// Threads have read so many bytes past the page cache, and all of them together waited for so long.
@@ -143,5 +185,18 @@ mod tests {
         std::thread::sleep(ms(1));
         assert_eq!(disk.is_quick(), None);
         assert!(!is_huge(1 << 20) && is_huge(u64::MAX));
+    }
+
+    #[test]
+    fn a_disk_that_was_slow_gets_another_chance() {
+        let disk = Disk::known(None);
+        let note = |is_quick| {
+            disk.note_writes(Writes { is_quick, cost: 0.5 });
+            let seen = disk.writes.lock().unwrap();
+            (seen.until - Instant::now()).as_secs_f64().ceil() as u64
+        };
+        assert_eq!([false, false, false, true, false].map(note), [1, 2, 4, 60, 1]);
+        assert_eq!((0..9).map(|_| note(false)).max(), Some(60));
+        assert!(!disk.writes().unwrap().is_quick);
     }
 }
