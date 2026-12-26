@@ -3,6 +3,7 @@
 //! Text is bytes, because some headers hold bytes that are not ASCII, and none of them may change. A [`Card`] is what a
 //! file holds. All functions here that read take its [`text`], which ends before the blanks that fill it up.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use crate::errors::{Done, Fail, fail, fail_line, push, push_line};
@@ -41,6 +42,11 @@ pub fn name(text: &[u8]) -> &[u8] {
 /// The value and the comment of a card, as `ffpsvc` finds them. The value is as it is written, so a string has its
 /// quotes, and it is empty when there is none.
 pub fn parse(text: &[u8]) -> Done<(Vec<u8>, &[u8])> {
+    split(text).map(|(value, comment)| (value.into_owned(), comment))
+}
+
+/// The same without a copy of the value, unless it is a string with quotes in it.
+pub(crate) fn split(text: &[u8]) -> Done<(Cow<'_, [u8]>, &[u8])> {
     if text.len() > size_of::<Card>() {
         push("The card string starting with the chars below is too long:");
         return fail(status::BAD_KEYCHAR, &text[..20]);
@@ -56,13 +62,13 @@ pub fn parse(text: &[u8]) -> Done<(Vec<u8>, &[u8])> {
         after_equals()
     };
     let Some(start) = start else {
-        return Ok((Vec::new(), without_blanks_at_end(text.get(8..).unwrap_or_default())));
+        return Ok((Cow::default(), without_blanks_at_end(text.get(8..).unwrap_or_default())));
     };
 
     let rest = without_blanks_at_start(&text[start..]);
     let (value, rest) = match rest.first() {
-        None => return Ok((Vec::new(), rest)),
-        Some(b'/') => (Vec::new(), &rest[1..]),
+        None => return Ok((Cow::default(), rest)),
+        Some(b'/') => (Cow::default(), &rest[1..]),
         Some(b'\'') => {
             let (value, rest, closed) = quoted(rest);
             if !closed {
@@ -72,7 +78,7 @@ pub fn parse(text: &[u8]) -> Done<(Vec<u8>, &[u8])> {
             (value, rest)
         }
         Some(b'(') => match position(rest, b")") {
-            Some(end) if end < LONGEST_VALUE => (rest[..=end].to_vec(), &rest[end + 1..]),
+            Some(end) if end < LONGEST_VALUE => (rest[..=end].into(), &rest[end + 1..]),
             _ => {
                 push("This complex keyword value has no closing ')' within range:");
                 return fail(status::NO_QUOTE, text);
@@ -80,7 +86,7 @@ pub fn parse(text: &[u8]) -> Done<(Vec<u8>, &[u8])> {
         },
         Some(_) => {
             let (value, rest) = rest.split_at(position(rest, b" /").unwrap_or(rest.len()).min(LONGEST_VALUE));
-            (value.to_vec(), rest)
+            (value.into(), rest)
         }
     };
 
@@ -92,9 +98,9 @@ pub fn parse(text: &[u8]) -> Done<(Vec<u8>, &[u8])> {
 }
 
 /// A string with its quotes, what follows it, and whether it had a closing quote. It gets one in any case.
-fn quoted(text: &[u8]) -> (Vec<u8>, &[u8], bool) {
+fn quoted(text: &[u8]) -> (Cow<'_, [u8]>, &[u8], bool) {
     if let Some(length) = simple_string(text) {
-        return (text[..length].to_vec(), &text[length..], true);
+        return (text[..length].into(), &text[length..], true);
     }
     let mut value = vec![b'\''];
     let mut at = 1;
@@ -102,7 +108,7 @@ fn quoted(text: &[u8]) -> (Vec<u8>, &[u8], bool) {
         value.push(text[at]);
         if text[at] == b'\'' {
             if text.get(at + 1) != Some(&b'\'') {
-                return (value, &text[at + 1..], true);
+                return (value.into(), &text[at + 1..], true);
             }
             value.push(b'\'');
             at += 1;
@@ -111,7 +117,7 @@ fn quoted(text: &[u8]) -> (Vec<u8>, &[u8], bool) {
     }
     value.truncate(LONGEST_VALUE - 1);
     value.push(b'\'');
-    (value, &text[at..], false)
+    (value.into(), &text[at..], false)
 }
 
 /// The length of a string with its quotes, if there is no quote in it.
@@ -254,19 +260,27 @@ fn explained<T>(value: &[u8], what: &str, convert: impl FnOnce(Kind) -> Done<T>)
 
 /// A string without its quotes and without the blanks at its end (`ffc2s`). A value without quotes stays as it is.
 pub fn string(value: &[u8]) -> Done<Vec<u8>> {
+    unquoted(value).map(Cow::into_owned)
+}
+
+/// The same without a copy, unless there are quotes in it.
+pub(crate) fn unquoted(value: &[u8]) -> Done<Cow<'_, [u8]>> {
     if value.is_empty() {
         return Err(Fail(status::VALUE_UNDEFINED));
     }
     let Some(mut rest) = value.strip_prefix(b"'") else {
-        return Ok(value.to_vec());
+        return Ok(value.into());
     };
+    if let Some(length) = simple_string(value) {
+        return Ok(without_blanks_at_end(&value[1..length - 1]).into());
+    }
     let mut text = Vec::with_capacity(rest.len());
     while let Some(quote) = position(rest, b"'") {
         text.extend(&rest[..quote]);
         rest = &rest[quote + 1..];
         if !rest.starts_with(b"'") {
             text.truncate(without_blanks_at_end(&text).len());
-            return Ok(text);
+            return Ok(text.into());
         }
         text.push(b'\'');
         rest = &rest[1..];

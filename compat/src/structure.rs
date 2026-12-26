@@ -3,6 +3,7 @@
 //! Numbers in a header can be anything. Those that say where something is are checked, or stop at the largest number
 //! that there is, and the next HDU always starts behind the header of this one.
 
+use std::borrow::Cow;
 use std::ffi::{c_int, c_long};
 
 use crate::cards::{self, Card};
@@ -193,26 +194,26 @@ impl Cards<'_> {
     }
 
     /// Name, value and comment of a card (`ffgkyn`). What is there of them is there after an error as well.
-    fn entry(&mut self, index: usize) -> (Entry, Done) {
+    fn entry(&mut self, index: usize) -> (Entry<'_>, Done) {
         let mut entry = Entry::default();
         let text = match self.text(index) {
             Ok(text) => text,
             Err(error) => return (entry, Err(error)),
         };
-        entry.name = cards::name(text).to_vec();
-        let done = cards::parse(text).and_then(|(value, comment)| {
+        entry.name = cards::name(text);
+        let done = cards::split(text).and_then(|(value, comment)| {
             entry.value = value;
             entry.has_comment = !comment.is_empty();
-            check_long_name(&entry.name, index)
+            check_long_name(entry.name, index)
         });
         (entry, done)
     }
 }
 
 #[derive(Default)]
-struct Entry {
-    name: Vec<u8>,
-    value: Vec<u8>,
+struct Entry<'a> {
+    name: &'a [u8],
+    value: Cow<'a, [u8]>,
     has_comment: bool,
 }
 
@@ -299,14 +300,14 @@ fn image(cards: &mut Cards, index: usize, hdu: &mut Hdu) -> Done {
     let (first, _) = cards.entry(0);
     if index == 0 {
         if first.name != b"SIMPLE" {
-            let message = [b"First keyword of the file is not SIMPLE: ", &first.name[..]].concat();
+            let message = [b"First keyword of the file is not SIMPLE: ", first.name].concat();
             return fail_line(status::NO_SIMPLE, message);
         }
         if !matches!(first.value.first(), Some(b'T' | b'F')) {
             return Err(Fail(status::BAD_SIMPLE));
         }
     } else if first.name != b"XTENSION" {
-        let message = [b"First keyword of the extension is not XTENSION: ", &first.name[..]].concat();
+        let message = [b"First keyword of the extension is not XTENSION: ", first.name].concat();
         return fail_line(status::NO_XTENSION, message);
     } else {
         let name = cards::string(&first.value)?;
@@ -318,7 +319,7 @@ fn image(cards: &mut Cards, index: usize, hdu: &mut Hdu) -> Done {
 
     let (second, done) = cards.entry(1);
     if second.name != b"BITPIX" {
-        let message = [b"Second keyword of the extension is not BITPIX: ", &second.name[..]].concat();
+        let message = [b"Second keyword of the extension is not BITPIX: ", second.name].concat();
         return fail_line(status::NO_BITPIX, message);
     }
     let Ok(bitpix) = done.and_then(|()| cards::whole_long(&second.value)) else {
@@ -534,7 +535,7 @@ fn unexpected(function: &str, index: usize, expected: &str, entry: &Entry) {
         index + 1
     ));
     push_line(format!(" Expected {expected}"));
-    push_line([b" found keyword ", &entry.name[..], b" with value ", &entry.value].concat());
+    push_line([b" found keyword ", entry.name, b" with value ", &entry.value].concat());
 }
 
 /// Read the header of a table (`ffainit` and `ffbinit`).
@@ -579,7 +580,7 @@ fn table(cards: &mut Cards, kind: c_int, hdu: &mut Hdu) -> Done {
         };
         match done {
             Ok(()) | Err(Fail(status::BAD_KEYCHAR)) => {}
-            Err(Fail(status::NO_QUOTE)) => entry.value.push(b'\''),
+            Err(Fail(status::NO_QUOTE)) => entry.value.to_mut().push(b'\''),
             Err(Fail(status::END_OF_FILE)) => {
                 let kind = if kind == ASCII_TBL { "ASCII" } else { "binary" };
                 let message = format!("END keyword not found in {kind} table header ({function}).");
@@ -712,7 +713,7 @@ fn sizes_of_table(cards: &mut Cards) -> Done<Sizes> {
 
 /// Take what a keyword that begins with T says about a column (`ffgtbp`).
 fn column_keyword(entry: &Entry, hdu: &mut Hdu) -> Done {
-    let (name, value) = (&entry.name[..], &entry.value[..]);
+    let (name, value) = (entry.name, &entry.value[..]);
     let is_ascii = hdu.layout.hdutype == ASCII_TBL;
     let wrong = |what: &str| {
         let start = [b"Error reading value of ", name, format!(" as {what}: ").as_bytes()].concat();
@@ -745,12 +746,12 @@ fn column_keyword(entry: &Entry, hdu: &mut Hdu) -> Done {
     };
     match root {
         b"TTYPE" => {
-            if let Ok(text) = cards::string(value) {
+            if let Ok(text) = cards::unquoted(value) {
                 store(&mut column.ttype, &text);
             }
         }
         b"TFORM" => {
-            let Ok(text) = cards::string(value) else {
+            let Ok(text) = cards::unquoted(value) else {
                 return Ok(());
             };
             column.tform = [0; 10];
@@ -781,7 +782,7 @@ fn column_keyword(entry: &Entry, hdu: &mut Hdu) -> Done {
             Err(_) => wrong("a double"),
         },
         b"TNULL" if is_ascii => {
-            if let Ok(text) = cards::string(value) {
+            if let Ok(text) = cards::unquoted(value) {
                 column.strnull = [0; 20];
                 store(&mut column.strnull, &text[..text.len().min(17)]);
             }

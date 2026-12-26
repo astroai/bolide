@@ -1,5 +1,7 @@
 //! TFORM, which says what a column of a table holds.
 
+use std::borrow::Cow;
+
 use crate::cards;
 use crate::errors::{Done, Fail, fail, push};
 use crate::status;
@@ -200,9 +202,12 @@ pub fn print(tform: &[u8]) -> Option<Print> {
 }
 
 /// TFORM in capitals and without the blanks before it.
-fn tidy(tform: &[u8], table: &str, blank: &str, long: &str) -> Done<Vec<u8>> {
+fn tidy<'a>(tform: &'a [u8], table: &str, blank: &str, long: &str) -> Done<Cow<'a, [u8]>> {
     let start = tform.iter().position(|&c| c != b' ').unwrap_or(tform.len());
-    let text = tform[start..].to_ascii_uppercase();
+    let mut text = Cow::from(&tform[start..]);
+    if text.iter().any(u8::is_ascii_lowercase) {
+        text.to_mut().make_ascii_uppercase();
+    }
     match text.len() {
         0 => fail(
             status::BAD_TFORM,
