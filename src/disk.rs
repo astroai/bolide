@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bolide_base::file::will_need;
+use bolide_base::file::{look_up, will_need};
 use bolide_base::memory::Buffer;
 use bolide_base::pool;
 use bolide_map::Map;
@@ -248,7 +248,7 @@ impl Disk {
     pub fn open(path: &Path, reading: Reading) -> Result<Disk> {
         let open = || {
             // Opening a pipe would wait for its other end.
-            if !std::fs::metadata(path)?.is_file() {
+            if !look_up(path)?.is_file() {
                 return Err(std::io::Error::other("not a file"));
             }
             File::open(path)

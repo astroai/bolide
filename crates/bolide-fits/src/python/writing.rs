@@ -140,6 +140,8 @@ enum Column {
     Fixed(View),
     Texts(Texts<'static>),
     Arrays(Vec<View>),
+    /// The arrays of all rows in one, and where each of them begins and the last one ends.
+    Joined(View, Vec<usize>),
     Missing,
 }
 
@@ -152,6 +154,10 @@ impl Column {
         }
         let is_text = format.is_some_and(|format| format.letter == b'A' && !format.is_array);
         let is_array = format.is_some_and(|format| format.is_array);
+        if let Some(joined) = object.getattr_opt(intern!(py, "_fits_ragged"))? {
+            let (values, starts) = joined.extract()?;
+            return Column::joined(name, &values, &starts);
+        }
         let mut object = object.clone();
         if let Some(bytes) = object.getattr_opt(intern!(py, "_fits_fixed_bytes"))? {
             if format.is_none() || is_text {
@@ -195,6 +201,27 @@ impl Column {
             return Err(PyRuntimeError::new_err(format!("column '{name}': {text}")));
         }
         Ok(Column::Fixed(view))
+    }
+
+    fn joined(name: &str, values: &Bound<'_, PyAny>, starts: &Bound<'_, PyAny>) -> PyResult<Column> {
+        let (values, starts) = (View::of(values)?, View::of(starts)?);
+        let wrong = |why| Err(PyValueError::new_err(format!("column '{name}': {why}")));
+        if values.shape().len() != 1 || !values.is_contiguous() || values.is_swapped() {
+            return wrong("the arrays of all rows have to be one array without gaps");
+        }
+        if starts.dtype() != DType::Int64 || starts.shape().len() != 1 || starts.is_swapped() {
+            return wrong("the places where arrays begin have to be int64");
+        }
+        let mut bytes = vec![0; starts.count() * 8];
+        starts.copy_to(&mut bytes);
+        let starts = bytes.as_chunks().0.iter().map(|&start| i64::from_ne_bytes(start));
+        let starts: Vec<_> = starts
+            .map(|start| usize::try_from(start).unwrap_or(usize::MAX))
+            .collect();
+        if !starts.is_sorted() || starts.last().is_none_or(|&end| end > values.count()) {
+            return wrong("the places where arrays begin do not fit the arrays");
+        }
+        Ok(Column::Joined(values, starts))
     }
 
     fn arrays(name: &str, list: &Bound<'_, PyAny>) -> PyResult<Column> {
@@ -243,6 +270,7 @@ impl Column {
             }
             Column::Texts(texts) => Some(texts.count()),
             Column::Arrays(rows) => Some(rows.len()),
+            Column::Joined(_, starts) => Some(starts.len() - 1),
             Column::Missing => None,
         }
     }
@@ -292,6 +320,14 @@ impl Column {
                 Payload::Texts(std::mem::replace(texts, none))
             }
             Column::Arrays(rows) => Payload::Arrays(rows.iter().map(row).collect()),
+            Column::Joined(values, starts) => {
+                let (dtype, bytes) = (values.dtype(), values.bytes()?);
+                let row = |ends: &[usize]| Row {
+                    dtype,
+                    bytes: Cow::Borrowed(&bytes[ends[0] * dtype.size()..ends[1] * dtype.size()]),
+                };
+                Payload::Arrays(starts.windows(2).map(row).collect())
+            }
             Column::Missing => Payload::Missing,
         })
     }

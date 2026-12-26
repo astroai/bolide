@@ -17,6 +17,8 @@ use crate::{Error, Result};
 const COPIED: usize = 256 << 10;
 /// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
 const AT_ONCE: usize = 512 << 10;
+/// How often to look again at a symbolic link that leads nowhere because somebody replaces it at this moment.
+const TRIES: usize = 10;
 
 /// One version of one file. Every change of a file, of its name or of its rights sets the last of these times, and no
 /// program can set it back. So two versions that are equal have the same bytes, as exactly as the file system tells the
@@ -44,9 +46,28 @@ impl Version {
 
     /// The version that a path leads to now.
     pub fn at(path: &Path) -> Result<Version> {
-        let about = std::fs::metadata(path).map_err(|error| Error::io(path, &error))?;
-        Ok(Version::of(&about))
+        find(path).map(|about| Version::of(&about))
     }
+}
+
+/// What a path leads to.
+pub fn look_up(path: &Path) -> io::Result<Metadata> {
+    let is_link = || path.symlink_metadata().is_ok_and(|about| about.is_symlink());
+    let mut about = std::fs::metadata(path)?;
+    // With some versions of Linux, such as 5.14, a link leads to its own folder while another program replaces it.
+    for _ in 0..TRIES {
+        if !about.is_dir() || !is_link() {
+            break;
+        }
+        std::thread::yield_now();
+        about = std::fs::metadata(path)?;
+    }
+    Ok(about)
+}
+
+/// The same, with an error that names the path.
+pub(crate) fn find(path: &Path) -> Result<Metadata> {
+    look_up(path).map_err(|error| Error::io(path, &error))
 }
 
 /// Where the bytes of a file come from: a disk, memory, or a server that sends parts of a file.
@@ -117,7 +138,7 @@ pub struct Look<'a> {
 impl File {
     pub fn open(path: impl Into<PathBuf>) -> Result<File> {
         let path = path.into();
-        let about = std::fs::metadata(&path).map_err(|error| Error::io(&path, &error))?;
+        let about = find(&path)?;
         File::open_found(path, &about)
     }
 
@@ -129,33 +150,41 @@ impl File {
                 return Err(io::Error::other("this is not a file"));
             }
             for tries in 0.. {
-                let file = std::fs::File::open(&path);
-                match file.as_ref().err().and_then(io::Error::raw_os_error) {
-                    // This process has as many open files as it may.
-                    Some(libc::EMFILE) if tries == 0 => files::clear(),
-                    // macOS says so when somebody replaces a symbolic link at this moment.
-                    Some(libc::EINVAL) if cfg!(target_os = "macos") && tries < 10 => std::thread::yield_now(),
-                    _ => return file,
+                let opened = std::fs::File::open(&path).and_then(|file| Ok((file.metadata()?, file)));
+                match &opened {
+                    // `find` says how a file can be a folder now.
+                    Ok((about, _)) if about.is_dir() && tries < TRIES => std::thread::yield_now(),
+                    Err(error) => match error.raw_os_error() {
+                        // This process has as many open files as it may.
+                        Some(libc::EMFILE) if tries == 0 => files::clear(),
+                        // macOS says so when somebody replaces a symbolic link at this moment.
+                        Some(libc::EINVAL) if cfg!(target_os = "macos") && tries < TRIES => std::thread::yield_now(),
+                        _ => return opened,
+                    },
+                    _ => return opened,
                 }
             }
             unreachable!()
         };
-        let file = open().map_err(|error| Error::io(&path, &error))?;
-        File::new(file, path)
+        let (about, file) = open().map_err(|error| Error::io(&path, &error))?;
+        Ok(File::with(file, &about, path))
     }
 
     /// Read from a file that is open already.
     pub fn new(file: std::fs::File, path: impl Into<PathBuf>) -> Result<File> {
         let path = path.into();
         let about = file.metadata().map_err(|error| Error::io(&path, &error))?;
-        let version = Version::of(&about);
-        Ok(File {
+        Ok(File::with(file, &about, path))
+    }
+
+    fn with(file: std::fs::File, about: &Metadata, path: PathBuf) -> File {
+        File {
             file: Arc::new(file),
             path,
-            version,
+            version: Version::of(about),
             known: Known::default(),
             map: OnceLock::new(),
-        })
+        }
     }
 
     pub fn path(&self) -> &Path {
