@@ -250,6 +250,23 @@ fn last_blank_has_value(hdu: &Hdu) -> bool {
     last.is_some_and(|card| raw::parse(raw::text(card)).is_ok_and(|(value, _)| !value.is_empty()))
 }
 
+/// The name that a card shows for this one.
+fn name_in(key: &str) -> &str {
+    let name = key.trim_matches(' ');
+    match name.split_at_checked(8) {
+        Some((start, rest)) if !rest.is_empty() && start.eq_ignore_ascii_case("HIERARCH") => {
+            rest.trim_start_matches(' ')
+        }
+        _ => name,
+    }
+}
+
+/// As much of the text of a header as [`keywords`] needs to find these. Most of a long header is something else.
+pub fn text_with(cards: &[Card], keys: &[&str]) -> String {
+    let names: Vec<&str> = keys.iter().map(|key| name_in(key)).collect();
+    cards::text_with(cards, &names)
+}
+
 /// The entries for some keywords, in the order of `keys`. Blanks around a name do not count, nor does `HIERARCH` before
 /// it, and small letters find capitals if nothing else has that name. A keyword that is not there is an error unless
 /// `missing_ok`.
@@ -266,12 +283,8 @@ pub fn keywords<'a, 'k>(text: &'a str, keys: &[&'k str], missing_ok: bool) -> Re
                 "read_keys: keyword names cannot contain '*', '?' or '#': {key}"
             )));
         }
-        let mut name = key.trim_matches(' ');
-        if name.len() > 8 && name.as_bytes()[..8].eq_ignore_ascii_case(b"HIERARCH") {
-            name = name[8..].trim_start_matches(' ');
-        }
         wanted.push(Wanted {
-            name,
+            name: name_in(key),
             exact: None,
             similar: None,
         });

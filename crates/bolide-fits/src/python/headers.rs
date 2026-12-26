@@ -405,8 +405,8 @@ pub(super) fn keywords<'py>(
     keys: &[String],
     missing_ok: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let text = cards::text(hdu.header.cards());
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let text = about::text_with(hdu.header.cards(), &keys);
     let out = PyDict::new(py);
     for (key, entry) in about::keywords(&text, &keys, missing_ok).map_err(raised)? {
         out.set_item(key, python_value(py, &entry.value)?)?;

@@ -26,22 +26,53 @@ pub fn name(card: &Card) -> &[u8] {
     }
 }
 
-/// A number for the name of a card. Equal names have the same one, no matter how they are written, so that finding a
-/// card compares few names.
-fn key_of(card: &Card) -> u64 {
-    const EACH: u64 = u64::from_le_bytes([1; 8]);
+/// A byte in each of eight, and the highest bit of each.
+const EACH: u64 = u64::from_le_bytes([1; 8]);
+const HIGHEST: u64 = EACH << 7;
+
+/// The name of a card as a number, see [`short`]. It is None if the name has more than 8 characters, or could have.
+#[inline]
+pub fn short_name(card: &Card) -> Option<u64> {
     let (word, rest) = card.split_first_chunk().expect("a card has 80 characters");
     let word = u64::from_le_bytes(*word);
     // The highest bit of every byte that is `c`. A byte behind the first one can have it, too, if it is not.
     let is = |c: u8| {
         let same = word ^ (EACH * u64::from(c));
-        same.wrapping_sub(EACH) & !same & (EACH << 7)
+        same.wrapping_sub(EACH) & !same & HIGHEST
     };
     match is(b' ') | is(b'=') | is(0) {
-        // An ordinary name, without what comes behind it.
-        ends if ends != 0 => key(&(word & ((ends & ends.wrapping_neg()) >> 7).wrapping_sub(1)).to_le_bytes()),
-        _ if matches!(rest[0], b' ' | b'=' | 0) && word.to_le_bytes() != *b"HIERARCH" => key(&word.to_le_bytes()),
-        _ => key(name(card)),
+        // Without what comes behind the name.
+        ends if ends != 0 => Some(word & ((ends & ends.wrapping_neg()) >> 7).wrapping_sub(1)),
+        _ => (matches!(rest[0], b' ' | b'=' | 0) && word != short(b"HIERARCH")).then_some(word),
+    }
+}
+
+/// A name of up to 8 characters as a number.
+pub const fn short(name: &[u8]) -> u64 {
+    let (mut word, mut at) = ([0; 8], 0);
+    while at < name.len() {
+        word[at] = name[at];
+        at += 1;
+    }
+    u64::from_le_bytes(word)
+}
+
+/// The same characters with capitals.
+#[inline]
+fn capitals(name: u64) -> u64 {
+    // The highest bit of every byte that is `c` or more, but for those that are not ASCII.
+    let is_from = |c: u8| (name & !HIGHEST) + EACH * u64::from((1 << 7) - c);
+    let is_small = is_from(b'a') & !is_from(b'z' + 1) & !name & HIGHEST;
+    name ^ (is_small >> 2)
+}
+
+/// A number for the name of a card. Equal names have the same one, no matter how they are written, so that finding a
+/// card compares few names.
+#[inline]
+fn key_of(card: &Card) -> u64 {
+    match short_name(card) {
+        Some(name) => u64::from_ne_bytes(capitals(name).to_le_bytes()),
+        None => key(name(card)),
     }
 }
 
@@ -342,8 +373,17 @@ mod tests {
             let text: Vec<u8> = (0..5).flat_map(|i| parts[number >> (3 * i) & 7]).copied().collect();
             let mut card = [b' '; 80];
             card[..text.len()].copy_from_slice(&text);
-            assert_eq!(name(&card), cards::name(cards::text(&card)));
-            assert_eq!(key_of(&card), key(name(&card)));
+            let name = name(&card);
+            assert_eq!(name, cards::name(cards::text(&card)));
+            assert!(short_name(&card).is_none_or(|found| name.len() <= 8 && found == short(name)));
+            assert!(short_name(&card).is_some() || name.len() > 8 || card.starts_with(b"HIERARCH"));
+            assert_eq!(key_of(&card), key(name));
+        }
+        for c in 0..=255_u8 {
+            for text in [[c; 8], [b'a', c, b'Z', b'z', c, 0xff, b'5', c]] {
+                let expected = text.map(|c| c.to_ascii_uppercase());
+                assert_eq!(capitals(u64::from_le_bytes(text)).to_le_bytes(), expected);
+            }
         }
     }
 }

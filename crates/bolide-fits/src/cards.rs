@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 
 use bolide_compat::cards::Card;
+use bolide_pack::wide::{Work, with_widest_vectors};
 
 /// Characters of a card.
 const CARD: usize = 80;
@@ -47,8 +48,7 @@ pub fn shows_last(key: &str) -> bool {
 pub fn text(cards: &[Card]) -> Cow<'_, str> {
     let bytes = cards.as_flattened();
     // Nearly every header can be used as it is.
-    if !bytes.contains(&0)
-        && bytes.is_ascii()
+    if with_widest_vectors(IsClean(bytes))
         && let Ok(text) = std::str::from_utf8(bytes)
     {
         return text.into();
@@ -60,6 +60,55 @@ pub fn text(cards: &[Card]) -> Cow<'_, str> {
         card.iter_mut().filter(|c| !c.is_ascii()).for_each(|c| *c = b' ');
     }
     String::from_utf8(text).expect("nothing but ASCII is left").into()
+}
+
+/// Whether all of this is ASCII without a 0.
+struct IsClean<'a>(&'a [u8]);
+
+impl Work for IsClean<'_> {
+    type Result = bool;
+
+    #[inline(always)]
+    fn run(self) -> bool {
+        // Looking at all of them is faster than to stop at the first one. Only 0 has the highest bit after this.
+        self.0.iter().fold(0, |all, &c| all | c | c.wrapping_sub(1)) < 1 << 7
+    }
+}
+
+/// The same for nothing but those cards that can have one of these names, whatever the case of their letters, and maybe
+/// some others. Cards that go on with the string of another one stay with it.
+pub fn text_with(cards: &[Card], names: &[&str]) -> String {
+    const EACH: u64 = u64::from_le_bytes([1; 8]);
+    const CASE: u64 = EACH << 5;
+    let first = |text: &[u8]| {
+        let mut word = [b' '; 8];
+        word[..text.len().min(8)].copy_from_slice(&text[..text.len().min(8)]);
+        u64::from_le_bytes(word)
+    };
+    let (long, segment) = (first(b"HIERARCH"), first(b"CONTINUE"));
+    // These can be the names of cards that show it nowhere.
+    if names
+        .iter()
+        .any(|name| name.is_empty() || name.eq_ignore_ascii_case("CONTINUE"))
+    {
+        return text(cards).into_owned();
+    }
+    // Longer names come after HIERARCH.
+    let short = names.iter().filter(|name| name.len() <= 8);
+    let wanted: Vec<u64> = short.map(|name| first(name.as_bytes()) | CASE).collect();
+    let mut is_with_it = false;
+    let some = cards.iter().filter(|card| {
+        let word = u64::from_le_bytes(*card.first_chunk().expect("a card has 80 characters"));
+        if word == segment && card[8] != b'=' {
+            return is_with_it;
+        }
+        // Characters below the blank, and those that are not ASCII. All of them can count as a blank.
+        let is_odd = (word | (word.wrapping_sub(EACH * u64::from(b' ')) & !word)) & (EACH << 7) != 0;
+        is_with_it = is_odd || word == long || wanted.contains(&(word | CASE));
+        is_with_it
+    });
+    let some: Vec<Card> = some.copied().collect();
+    text(&some).into_owned()
 }
 
 /// The text of a header with its last card, END.
@@ -493,6 +542,68 @@ mod tests {
         ];
         let expected = expected.map(|(key, value, comment)| (key.to_owned(), value, comment.to_owned()));
         assert_eq!(cards, expected);
+    }
+
+    /// Whoever looks for some names finds the same in the short text as in all of it, whatever the cards are.
+    #[test]
+    fn some_names_need_few_cards() {
+        const STARTS: [&[u8]; 20] = [
+            b"TELESCOP= ",
+            b"telescop= ",
+            b"EXPTIME = ",
+            b"EXPTIME   ",
+            b"EXPTIMES= ",
+            b"HIERARCH TELESCOP = ",
+            b"HIERARCH ",
+            b"CONTINUE  ",
+            b"CONTINUE  ",
+            b"CONTINUE= ",
+            b"COMMENT ",
+            b"COMMENT= ",
+            b" TELESCOP= ",
+            b"\tFILTER = ",
+            b"FILTER\x1f = ",
+            b"FILTER\0 = ",
+            b"FIL\xe9ER  = ",
+            b"OTHER   = ",
+            b"END\xff\xff\xff\xff\xff ",
+            b"",
+        ];
+        const REST: [&[u8]; 6] = [b"'a&'", b"'b&' / TELESCOP= ", b"'c'", b"5 / x", b"\xe9", b""];
+        const NAMES: [&str; 8] = [
+            "TELESCOP",
+            "exptime",
+            "FILTER",
+            "COMMENT",
+            "FIL ER",
+            "HIERARCH",
+            "CONTINUE",
+            "TELESCOPE",
+        ];
+        let mut random = 88_172_645_463_325_252_u64;
+        let mut below = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random as usize % n
+        };
+        for _ in 0..20_000 {
+            let mut cards = vec![[b' '; CARD]; 1 + below(8)];
+            for card in &mut cards {
+                let text = [STARTS[below(STARTS.len())], REST[below(REST.len())]].concat();
+                card[..text.len()].copy_from_slice(&text);
+            }
+            let names = [NAMES[below(NAMES.len())], NAMES[below(NAMES.len())]];
+            let is_wanted = |card: &Raw| names.iter().any(|name| card.key.eq_ignore_ascii_case(name));
+            let (all, some) = (text(&cards), text_with(&cards, &names));
+            let found = |text| {
+                read(text)
+                    .filter(is_wanted)
+                    .map(|card| (card.kind, format!("{:?}", card.entry())))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(found(&some), found(&all), "{names:?} in {all}");
+        }
     }
 
     #[test]

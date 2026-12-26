@@ -294,6 +294,21 @@ impl Hdu {
     }
 }
 
+/// Whether there is nothing on a card. As a C string, it ends at a 0.
+fn is_blank(card: &Card) -> bool {
+    card[0] == 0 || card[0] == b' ' && card == &[b' '; CARD as usize]
+}
+
+/// The names that [`image`] looks for.
+const MATTER_FOR_IMAGES: [u64; 6] = [
+    header::short(b"END"),
+    header::short(b"BSCALE"),
+    header::short(b"BZERO"),
+    header::short(b"BLANK"),
+    header::short(b"PCOUNT"),
+    header::short(b"GCOUNT"),
+];
+
 /// Read the header of an image (`ffpinit` and `ffgphd`).
 fn image(cards: &mut Cards, index: usize, hdu: &mut Hdu) -> Done {
     let start = hdu.layout.headend;
@@ -369,14 +384,18 @@ fn image(cards: &mut Cards, index: usize, hdu: &mut Hdu) -> Done {
     let (mut blanks, mut at) = (0, 3 + naxis);
     let end = loop {
         let card = cards.card(at).map_err(failed)?;
-        let name = header::name(card);
-        if name.is_empty() && cards::text(card).is_empty() {
-            blanks += 1;
-        } else if name == b"END" {
-            break at;
-        } else {
-            blanks = 0;
+        // Most cards of long headers say nothing about the pixels, and some have no name.
+        let name = header::short_name(card);
+        if name.is_some_and(|name| !MATTER_FOR_IMAGES.contains(&name)) {
+            blanks = if is_blank(card) { blanks + 1 } else { 0 };
+            at += 1;
+            continue;
         }
+        let name = header::name(card);
+        if name == b"END" {
+            break at;
+        }
+        blanks = 0;
         let named = check_long_name(name, at);
         let value = match name {
             b"BSCALE" | b"BZERO" | b"BLANK" | b"PCOUNT" | b"GCOUNT" => {
