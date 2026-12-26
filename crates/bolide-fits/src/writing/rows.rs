@@ -479,7 +479,43 @@ fn finish_table(mut file: File, sums: Option<Sums>, threads: usize, what: &str) 
 /// Add rows behind the last one. It is false, and nothing has changed, when the descriptors have to get longer first and
 /// that is not allowed.
 pub fn append(path: &str, hdu: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
-    let (mut file, first) = table(path, hdu)?;
+    let (file, first) = table(path, hdu)?;
+    append_to(file, first, batch, way)
+}
+
+/// Add rows if every column gets the very numbers that the table stores. It is false, and nothing has changed, when
+/// anything about them or about the table is left to decide.
+pub fn append_plain(path: &str, hdu: usize, batch: Batch<'_>, threads: usize) -> Result<bool> {
+    // `append` tells what is wrong with a table that cannot be changed.
+    let Ok((file, first)) = table(path, hdu) else {
+        return Ok(false);
+    };
+    let is_packed = file.find("ZTABLE", 0).is_some();
+    if is_packed || file.layout.hdutype != BINARY_TBL || batch.rows == 0 || !fits(&file, &batch) {
+        return Ok(false);
+    }
+    let way = Way {
+        threads,
+        most_heap: MOST_SHORT,
+        may_widen: false,
+    };
+    append_to(file, first, batch, way)
+}
+
+/// Whether each column of a table gets numbers of the type that it stores.
+fn fits(file: &File, batch: &Batch<'_>) -> bool {
+    let given = &batch.columns;
+    // They usually come in the order of the table.
+    let of = |(index, name): (usize, String)| {
+        let there = given.get(index).filter(|(other, _)| *other == name);
+        there.or_else(|| given.iter().find(|(other, _)| *other == name))
+    };
+    let mut columns = names(&file.columns).into_iter().enumerate().map(of).zip(&file.columns);
+    given.len() == file.columns.len()
+        && columns.all(|(given, column)| given.is_some_and(|(_, numbers)| numbers.is_as_stored(column, batch.rows)))
+}
+
+fn append_to(mut file: File, first: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
     let rows = Rows {
         first,
         count: batch.rows,

@@ -29,6 +29,25 @@ pub enum Payload<'a> {
     Missing,
 }
 
+impl Payload<'_> {
+    /// Whether these are the very numbers that a column of a binary table stores in so many rows, so that nothing is left
+    /// to decide about them.
+    pub fn is_as_stored(&self, column: &Column, rows: usize) -> bool {
+        let Payload::Numbers(from) = self else { return false };
+        let repeat = column.trepeat.max(0) as usize;
+        let fits = match *from.shape() {
+            [found] => found == rows && repeat == 1,
+            [found, each] => found == rows && repeat == each && each > 1,
+            _ => false,
+        };
+        let dtype = match column.tdatatype {
+            TLOGICAL => Some(DType::Bool),
+            code => stored_type(code),
+        };
+        fits && (column.tscale, column.tzero) == (1.0, 0.0) && dtype == Some(from.dtype())
+    }
+}
+
 /// One text for each row.
 #[derive(Clone)]
 pub enum Texts<'a> {
