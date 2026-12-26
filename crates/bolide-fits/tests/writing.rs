@@ -164,6 +164,71 @@ fn rows_of_a_table() {
     assert_eq!(numbers(&fits, &table, "LONG").numbers::<i16>(), wanted);
 }
 
+#[test]
+fn rows_that_are_as_the_table_stores_them() {
+    let cards = [
+        "XTENSION= 'BINTABLE'",
+        "BITPIX  =                    8",
+        "NAXIS   =                    2",
+        "NAXIS1  =                    8",
+        "NAXIS2  =                    1",
+        "PCOUNT  =                    0",
+        "GCOUNT  =                    1",
+        "TFIELDS =                    2",
+        "TFORM1  = '1I'",
+        "TTYPE1  = 'ONE'",
+        "TFORM2  = '3I'",
+        "TTYPE2  = 'THREE'",
+    ];
+    let row = [0, 1, 0, 2, 0, 3, 0, 4];
+    let bytes = bytes_of(&[1i16, 2, 3, 1, 2, 3], |v| v.to_ne_bytes());
+    let (ones, threes) = (
+        plain(&bytes[..4], DType::Int16, &[2]),
+        plain(&bytes, DType::Int16, &[2, 3]),
+    );
+    let (bits, longer) = (
+        plain(&bytes[..4], DType::UInt16, &[2]),
+        plain(&bytes[..6], DType::Int16, &[3]),
+    );
+    let scale = [&cards[..], &["TSCAL1  =                  2."]].concat();
+    let packed = [&cards[..], &["ZTABLE  =                    T"]].concat();
+    let both: &[(&str, &Plain)] = &[("THREE", &threes), ("ONE", &ones)];
+    for (cards, columns, fits) in [
+        (&cards[..], both, true),
+        (&cards, &[("ONE", &ones)], false),
+        (&cards, &[("ONE", &ones), ("TWO", &threes)], false),
+        (&cards, &[("ONE", &bits), ("THREE", &threes)], false),
+        (&cards, &[("ONE", &longer), ("THREE", &threes)], false),
+        (&cards, &[("ONE", &ones), ("THREE", &ones)], false),
+        (&scale, both, false),
+        (&packed, both, false),
+    ] {
+        let file = Temporary::new("plain", &[image(16, &[]), hdu(cards, &row)].concat());
+        let before = fs::read(&file.0).unwrap();
+        let columns = columns
+            .iter()
+            .map(|&(name, values)| (name.into(), Payload::Numbers(values)));
+        let batch = Batch {
+            columns: columns.collect(),
+            rows: 2,
+            stored: Stored::Those(Vec::new()),
+        };
+        assert_eq!(rows::append_plain(file.name(), 1, batch, 1).unwrap(), fits, "{cards:?}");
+        let after = fs::read(&file.0).unwrap();
+        if fits {
+            let start = after.len() - BLOCK;
+            assert_eq!(
+                after[start..][..24],
+                [&row[..], &[0, 1, 0, 1, 0, 2, 0, 3], &[0, 2, 0, 1, 0, 2, 0, 3]].concat()
+            );
+        } else {
+            assert_eq!(before, after);
+        }
+    }
+    let batch = batch(&ones);
+    assert!(!rows::append_plain("/nowhere/at/all.fits", 1, batch, 1).unwrap());
+}
+
 fn write_sums(name: &str, hdu: usize) {
     let mut file = writing::change(name, hdu, "a test").unwrap();
     writing::sum_up(&mut file, 1).unwrap();

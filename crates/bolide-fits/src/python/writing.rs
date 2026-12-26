@@ -42,6 +42,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(pack_table, module)?)?;
     module.add_function(wrap_pyfunction!(unpack_table, module)?)?;
     module.add_function(wrap_pyfunction!(append_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(append_plain, module)?)?;
     module.add_function(wrap_pyfunction!(insert_rows, module)?)?;
     module.add_function(wrap_pyfunction!(update_rows, module)?)?;
     module.add_function(wrap_pyfunction!(delete_rows, module)?)?;
@@ -879,7 +880,17 @@ fn append_rows(
     change(py, path, work)
 }
 
-/// The same for rows that come before the one with the number `first`, counted from 0.
+/// Add rows of numbers to a table which stores them as they are. Returns False, and changes nothing, if a column is
+/// missing or has another type, a scale or an offset, or if the table cannot be changed. `append_rows` is for all of
+/// that.
+#[pyfunction]
+fn append_plain(py: Python<'_>, path: &str, hdu: usize, columns: &Bound<'_, PyDict>) -> PyResult<bool> {
+    let mut new = NewRows::new(columns, None)?;
+    let work = || rows::append_plain(path, hdu, new.batch(Stored::Those(Vec::new()))?, pool::available());
+    change(py, path, work)
+}
+
+/// The same as `append_rows` for rows that come before the one with the number `first`, counted from 0.
 #[pyfunction]
 #[pyo3(signature = (path, hdu, first, columns, *, logical_nulls=None, stored=Vec::new(), may_widen=true,
                     most_heap=MOST_SHORT))]
