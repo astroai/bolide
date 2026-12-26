@@ -7,13 +7,13 @@
 //! ahead of time, for example what a small file says, or where the next one is.
 
 use std::ops::Range;
-use std::panic::resume_unwind;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::thread;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread::{self, Scope};
 use std::time::{Duration, Instant};
 
 use crate::array::Shared;
+use crate::clock::busy;
 use crate::lock::Lock;
 use crate::{Result, Source, Version};
 
@@ -46,8 +46,9 @@ const VERY_SLOW: Duration = Duration::from_millis(1);
 const LAST: u64 = 8;
 /// What takes less than this is no wait. Then the average stays 0, and no thread has to tell the others.
 const NO_WAIT: Duration = Duration::from_micros(100);
-/// A call that is quicker than this did not wait for anything.
+/// Who waits for less than this in a call does not wait. After a few such calls, a thread is not needed.
 const QUICK: Duration = Duration::from_micros(300);
+const FEW: usize = 4;
 
 fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -190,47 +191,80 @@ impl<S: Source> Source for Timed<S> {
     }
 }
 
-/// Calls `work` with every number below `n`, on many threads as soon as one call takes a while, because all that they do
+/// Calls `work` with every number below `n`, on more threads for as long as calls take a while, because all that they do
 /// is to wait for the source. The answers are in order, and an error is the one of the first call that failed.
 pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-    let mut found = Vec::new();
-    while found.len() < n {
-        let start = Instant::now();
-        found.push(work(found.len())?);
-        if start.elapsed() > QUICK {
-            break;
-        }
-    }
-    let (next, failed) = (AtomicUsize::new(found.len()), AtomicBool::new(false));
-    let some = || {
-        let mut answers = Vec::new();
-        while !failed.load(Ordering::Relaxed) {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= n {
+    let crew = Crew {
+        n,
+        work,
+        next: AtomicUsize::new(0),
+        count: AtomicUsize::new(1),
+        failed: AtomicBool::new(false),
+        answers: Mutex::default(),
+    };
+    thread::scope(|scope| crew.work(scope));
+    let mut answers = crew.answers.into_inner().unwrap_or_else(PoisonError::into_inner);
+    answers.sort_unstable_by_key(|answer| answer.0);
+    answers.into_iter().map(|(_, answer)| answer).collect()
+}
+
+/// Threads that share the calls of [`wait_for_all`].
+///
+/// A container often has a small share of a machine with many processors. There, threads that ask for what is known already
+/// get in each other's way, and use up this share within milliseconds. Then the system stops all of them for a while. So
+/// everybody who waited calls for help, the more the longer it took, and those who did not wait for a few times leave.
+struct Crew<T, F> {
+    n: usize,
+    work: F,
+    next: AtomicUsize,
+    /// How many threads there are.
+    count: AtomicUsize,
+    failed: AtomicBool,
+    answers: Mutex<Vec<(usize, Result<T>)>>,
+}
+
+impl<T: Send, F: Fn(usize) -> Result<T> + Sync> Crew<T, F> {
+    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
+        let (mut answers, mut quick) = (Vec::new(), 0);
+        while quick < FEW || !self.leave() {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.n || self.failed.load(Ordering::Relaxed) {
                 break;
             }
-            let answer = work(i);
-            failed.fetch_or(answer.is_err(), Ordering::Relaxed);
+            let (start, before) = (Instant::now(), busy());
+            let answer = (self.work)(i);
+            // Threads that get in each other's way are busy, and more of them would make it worse.
+            let wait = start.elapsed().saturating_sub(busy().saturating_sub(before));
+            self.failed.fetch_or(answer.is_err(), Ordering::Relaxed);
             answers.push((i, answer));
+            let waits = (wait.as_nanos() / QUICK.as_nanos()) as usize;
+            quick = if waits == 0 { quick + 1 } else { 0 };
+            for _ in 0..waits.min(self.n.saturating_sub(i + 1)) {
+                if self.count.fetch_add(1, Ordering::Relaxed) >= MOST_WAITING {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    break;
+                }
+                // Without more threads, there are fewer answers at the same time.
+                if thread::Builder::new().spawn_scoped(scope, || self.work(scope)).is_err() {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    break;
+                }
+            }
         }
-        answers
-    };
-    let mut answers = thread::scope(|scope| {
-        // Without more threads, there are fewer answers at the same time.
-        let threads: Vec<_> = (1..(n - found.len()).min(MOST_WAITING))
-            .map_while(|_| thread::Builder::new().spawn_scoped(scope, some).ok())
-            .collect();
-        let mut answers = some();
-        for thread in threads {
-            answers.extend(thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
-        }
-        answers
-    });
-    answers.sort_unstable_by_key(|answer| answer.0);
-    for (_, answer) in answers {
-        found.push(answer?);
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .append(&mut answers);
     }
-    Ok(found)
+
+    /// Whether this thread can go, because it is not the last one.
+    fn leave(&self) -> bool {
+        let is_last = self.count.fetch_sub(1, Ordering::Relaxed) == 1;
+        if is_last {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
+        !is_last
+    }
 }
 
 /// Calls `work` for ranges, which come in order. Those that are close together become one.
@@ -358,8 +392,6 @@ impl<'a> Soon<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
     use crate::{Error, pool};
 
@@ -420,11 +452,12 @@ mod tests {
     #[test]
     fn answers_are_in_order_and_the_first_error_counts() {
         assert_eq!(wait_for_all(1000, Ok).unwrap(), (0..1000).collect::<Vec<_>>());
-        // All but the first 7 calls wait for each other, which only many threads can do.
+        // All but the first 7 calls wait for each other, which only many threads can do. One of those took long enough
+        // to call for them.
         let many = std::sync::Barrier::new(MOST_WAITING);
         let wait = |i| {
             match i {
-                6 => thread::sleep(2 * QUICK),
+                6 => thread::sleep(MOST_WAITING as u32 * QUICK),
                 7.. => drop(many.wait()),
                 _ => {}
             }
@@ -438,6 +471,24 @@ mod tests {
             _ => Ok(i),
         });
         assert!(failed.unwrap_err().to_string().contains('7'));
+    }
+
+    #[test]
+    fn threads_that_do_not_wait_leave() {
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let done = wait_for_all(20_000, |i| {
+            let count = now.fetch_add(1, Ordering::Relaxed) + 1;
+            match i {
+                0 => thread::sleep(MOST_WAITING as u32 * QUICK),
+                10_000.. => drop(most.fetch_max(count, Ordering::Relaxed)),
+                _ => thread::sleep(Duration::from_micros(1)),
+            }
+            now.fetch_sub(1, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(done.unwrap().len(), 20_000);
+        let most = most.into_inner();
+        assert!(most < MOST_WAITING / 2, "{most} threads at the end");
     }
 
     #[test]

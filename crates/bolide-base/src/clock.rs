@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
 
 use crate::Version;
 use crate::lock::Lock;
@@ -16,17 +17,24 @@ const LOST_NS: i64 = 1_000_000_000;
 #[cfg(test)]
 pub(crate) static SKEW: AtomicI64 = AtomicI64::new(0);
 
+/// What a clock of the system says, in ns.
+fn read(clock: libc::clockid_t) -> Option<i64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the struct is there to be filled.
+    let failed = unsafe { libc::clock_gettime(clock, &mut time) } != 0;
+    (!failed).then_some(time.tv_sec * 1_000_000_000 + time.tv_nsec)
+}
+
+/// For how long processors have worked for this thread. Without such a clock, it always seems to wait.
+pub(crate) fn busy() -> Duration {
+    Duration::from_nanos(read(libc::CLOCK_THREAD_CPUTIME_ID).unwrap_or(0) as u64)
+}
+
 /// The time in ns since 1970, or None from the moment on when the clock of the system was seen to go back. Then a
 /// second change could have an earlier time than the first one.
 pub(crate) fn now() -> Option<i64> {
     static AHEAD: AtomicI64 = AtomicI64::new(i64::MIN);
     static WENT_BACK: AtomicBool = AtomicBool::new(false);
-    let read = |clock| {
-        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: the struct is there to be filled.
-        let failed = unsafe { libc::clock_gettime(clock, &mut time) } != 0;
-        (!failed).then_some(time.tv_sec * 1_000_000_000 + time.tv_nsec)
-    };
     // Nobody can set the second clock. On Linux, only this one goes on while a machine sleeps.
     #[cfg(target_os = "linux")]
     const STEADY: libc::clockid_t = libc::CLOCK_BOOTTIME;
