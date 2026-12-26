@@ -16,6 +16,8 @@ use crate::lock::{Lock, process};
 use crate::{Error, Result, direct, pool};
 
 mod largest;
+#[cfg(target_os = "linux")]
+mod pages;
 mod small;
 
 use small::Small;
@@ -130,13 +132,13 @@ impl Block {
                 return Ok(spare.waiting.remove(place).0);
             }
         }
-        // SAFETY: the size is not 0.
-        let start = NonNull::new(unsafe { alloc(layout) }).ok_or_else(no_room)?;
         #[cfg(target_os = "linux")]
         if layout.size() >= LARGE {
-            // SAFETY: these pages are ours, and this only says what kind of pages would be best.
-            unsafe { libc::madvise(start.as_ptr().cast(), layout.size(), libc::MADV_HUGEPAGE) };
+            let start = pages::new(layout.size()).ok_or_else(no_room)?;
+            return Ok(Block { start, layout, lent: 0 });
         }
+        // SAFETY: the size is not 0.
+        let start = NonNull::new(unsafe { alloc(layout) }).ok_or_else(no_room)?;
         Ok(Block { start, layout, lent: 0 })
     }
 
@@ -158,6 +160,11 @@ impl Block {
     }
 
     fn free(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.layout.size() >= LARGE {
+            // SAFETY: `new` got them there, and they are freed only once.
+            return unsafe { pages::free(self.start, self.layout.size()) };
+        }
         // SAFETY: `new` allocated it with this layout, and it is freed only once.
         unsafe { dealloc(self.start.as_ptr(), self.layout) };
     }
