@@ -345,6 +345,22 @@ def test_what_was_unpacked_twice_stays(codec, quantized, tmp_path):
         library().bl_keep_unpacked(256 << 20)
 
 
+def test_whole_images_stay_from_their_third_time_on(tmp_path):
+    """To keep all tiles takes about as long as to unpack them again."""
+    path, pixels = tmp_path / "image.fits", np.random.default_rng(4).normal(0, 100, (200, 300)).astype("f4")
+    for times in 2, 3:
+        fitsio.write(path, pixels, compress="GZIP_2", qlevel=0, clobber=True)
+        image = open_image(path, 1)
+        for _ in range(times):
+            assert same_bits(image.read(), pixels).all()
+        path.write_bytes(b"")
+        if times == 3:
+            assert same_bits(image.read(), pixels).all()
+        else:
+            with pytest.raises(OSError, match="reading byte|has changed|is gone"):
+                image.read()
+
+
 def test_only_the_wanted_bytes_of_plain_images_are_read(tmp_path):
     fits.PrimaryHDU(np.zeros((300, 500), "i2")).writeto(tmp_path / "image.fits")
     image = open_image(tmp_path / "image.fits", readers=1, gap=0)

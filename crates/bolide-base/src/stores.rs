@@ -124,13 +124,22 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn new_memory_is_written_as_usual() {
-        let mut new = vec![0_u8; 3 * LONG];
-        assert!(!pays(&mut new));
+        // It comes from the system, because an allocator can have some that was used before.
+        let (size, rights) = (3 * LONG, libc::PROT_READ | libc::PROT_WRITE);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        // SAFETY: this asks for new memory.
+        let place = unsafe { libc::mmap(std::ptr::null_mut(), size, rights, flags, -1, 0) };
+        assert_ne!(place, libc::MAP_FAILED);
+        // SAFETY: nobody else knows this memory, and it is there until the end of the test.
+        let new = unsafe { std::slice::from_raw_parts_mut(place.cast::<u8>(), size) };
+        assert!(!pays(new));
         assert!(!pays(&mut new[5..LONG + 77]));
         new.fill(1);
-        assert!(pays(&mut new));
+        assert!(pays(new));
         assert!(pays(&mut new[5..LONG + 77]));
         assert!(!pays(&mut new[..LONG - 1]) && !pays(&mut []));
+        // SAFETY: nobody uses it any more.
+        unsafe { libc::munmap(place, size) };
     }
 
     #[test]

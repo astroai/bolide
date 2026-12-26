@@ -4,7 +4,7 @@
 //! the next question about the same one at once. All [`Recent`]s of a process share one limit. When they have reached
 //! it, what nobody has used for the longest time makes room, whichever of them has it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
@@ -37,7 +37,8 @@ struct Shelf<K, V> {
 
 struct Values<K, V> {
     kept: HashMap<K, Kept<V>, Quick>,
-    seen: HashSet<K, Quick>,
+    /// How often somebody has asked for each key.
+    seen: HashMap<K, u32, Quick>,
     /// Whether [`ALL`] has this one.
     is_listed: bool,
 }
@@ -53,7 +54,7 @@ impl<K, V> Default for Values<K, V> {
     fn default() -> Values<K, V> {
         Values {
             kept: HashMap::default(),
-            seen: HashSet::default(),
+            seen: HashMap::default(),
             is_listed: false,
         }
     }
@@ -99,11 +100,19 @@ where
     /// Whether somebody has asked this about the same key before. Then it may pay off to keep its value: whoever keeps it
     /// at its second use never unpacks more than twice as much as necessary, and nothing is kept for those who come once.
     pub fn was_seen(&self, key: K) -> bool {
+        self.times(key) > 0
+    }
+
+    /// How often somebody has asked this or [`was_seen`](Recent::was_seen) about the same key before, for values that
+    /// take a while to keep.
+    pub fn times(&self, key: K) -> u32 {
         let mut values = self.0.values.lock();
         if values.seen.len() >= MOST_SEEN {
             values.seen.clear();
         }
-        !values.seen.insert(key)
+        let times = values.seen.entry(key).or_default();
+        *times = times.saturating_add(1);
+        *times - 1
     }
 
     /// Keep a value that takes so many bytes. When there is no room for it, older ones have to go, but only if it
@@ -268,8 +277,8 @@ mod tests {
         let (one, other) = (Recent::<usize, &str>::default(), Recent::<(u8, u8), String>::default());
         assert!(one.is_empty() && one.get(1).is_none());
         assert_eq!(
-            (one.was_seen(1), one.was_seen(1), one.was_seen(2)),
-            (false, true, false)
+            (one.was_seen(1), one.was_seen(1), one.was_seen(2), one.times(1)),
+            (false, true, false, 2)
         );
         for key in 0..4 {
             one.keep(key, "a", 200, true);

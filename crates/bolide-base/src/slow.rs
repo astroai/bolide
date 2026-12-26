@@ -455,12 +455,15 @@ mod tests {
     fn answers_are_in_order_and_the_first_error_counts() {
         assert_eq!(wait_for_all(1000, Ok).unwrap(), (0..1000).collect::<Vec<_>>());
         // All but the first 7 calls wait for each other, which only many threads can do. One of those took long enough
-        // to call for them.
+        // to call for them. Each takes long enough after that as well, so that nobody leaves.
         let many = std::sync::Barrier::new(MOST_WAITING);
         let wait = |i| {
             match i {
                 6 => thread::sleep(MOST_WAITING as u32 * QUICK),
-                7.. => drop(many.wait()),
+                7.. => {
+                    many.wait();
+                    thread::sleep(QUICK);
+                }
                 _ => {}
             }
             Ok(i)
