@@ -1,0 +1,325 @@
+//! What was unpacked last.
+//!
+//! Whoever wants a part of a compressed tile or chunk has to unpack all of it. A reader that keeps it for a while answers
+//! the next question about the same one at once. All [`Recent`]s of a process share one limit. When they have reached
+//! it, what nobody has used for the longest time makes room, whichever of them has it.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Weak};
+
+use crate::lock::Lock;
+
+/// All values together take no more bytes than this, unless somebody sets another limit.
+const MOST: usize = 256 << 20;
+/// So many keys of one [`Recent`] can be known as seen. Then it forgets them.
+const MOST_SEEN: usize = 64 << 10;
+/// To find what is oldest takes a while, so this part of the limit becomes free at once.
+const PART: usize = 8;
+
+static LIMIT: AtomicUsize = AtomicUsize::new(MOST);
+/// About how many bytes all values take now.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+/// Counts the uses of all values, so that they have an order.
+static USES: AtomicU64 = AtomicU64::new(1);
+/// Everybody who has kept something.
+static ALL: Lock<Vec<Weak<dyn Keeper>>> = Lock::new(Vec::new());
+
+/// The unpacked parts of one array, or of anything else that has parts with keys.
+pub struct Recent<K, V>(Arc<Shelf<K, V>>);
+
+struct Shelf<K, V> {
+    values: Lock<Values<K, V>>,
+    /// So many are there. Whoever finds none does not need the lock.
+    count: AtomicUsize,
+}
+
+struct Values<K, V> {
+    kept: HashMap<K, Kept<V>, Quick>,
+    seen: HashSet<K, Quick>,
+    /// Whether [`ALL`] has this one.
+    is_listed: bool,
+}
+
+struct Kept<V> {
+    value: V,
+    bytes: usize,
+    /// The number of its last use.
+    used: u64,
+}
+
+impl<K, V> Default for Values<K, V> {
+    fn default() -> Values<K, V> {
+        Values {
+            kept: HashMap::default(),
+            seen: HashSet::default(),
+            is_listed: false,
+        }
+    }
+}
+
+impl<K, V> Default for Recent<K, V> {
+    fn default() -> Recent<K, V> {
+        Recent(Arc::new(Shelf {
+            values: Lock::default(),
+            count: AtomicUsize::new(0),
+        }))
+    }
+}
+
+impl<K, V> Recent<K, V>
+where
+    K: Copy + Eq + Hash + Send + 'static,
+    V: Clone + Send + 'static,
+{
+    /// Whether nothing is there.
+    pub fn is_empty(&self) -> bool {
+        self.0.count.load(Relaxed) == 0
+    }
+
+    pub fn get(&self, key: K) -> Option<V> {
+        if self.is_empty() {
+            return None;
+        }
+        let used = USES.fetch_add(1, Relaxed);
+        self.0.values.lock().get(key, used)
+    }
+
+    /// The same for several of them. They count as used at the same time.
+    pub fn get_each(&self, keys: impl IntoIterator<Item = K>) -> Vec<Option<V>> {
+        if self.is_empty() {
+            return keys.into_iter().map(|_| None).collect();
+        }
+        let used = USES.fetch_add(1, Relaxed);
+        let mut values = self.0.values.lock();
+        keys.into_iter().map(|key| values.get(key, used)).collect()
+    }
+
+    /// Whether somebody has asked this about the same key before. Then it may pay off to keep its value: whoever keeps it
+    /// at its second use never unpacks more than twice as much as necessary, and nothing is kept for those who come once.
+    pub fn was_seen(&self, key: K) -> bool {
+        let mut values = self.0.values.lock();
+        if values.seen.len() >= MOST_SEEN {
+            values.seen.clear();
+        }
+        !values.seen.insert(key)
+    }
+
+    /// Keep a value that takes so many bytes. When there is no room for it, older ones have to go, but only if it
+    /// `drives_out` others. Somebody who reads everything from the begin to the end, again and again, would never find
+    /// anything that has made room for what came later.
+    pub fn keep(&self, key: K, value: V, bytes: usize, drives_out: bool) {
+        let limit = LIMIT.load(Relaxed);
+        if bytes > limit {
+            return;
+        }
+        if TAKEN.load(Relaxed).saturating_add(bytes) > limit {
+            if !drives_out {
+                return;
+            }
+            make_room(limit - bytes.max(limit / PART));
+        }
+        let used = USES.fetch_add(1, Relaxed);
+        let mut values = self.0.values.lock();
+        let is_listed = std::mem::replace(&mut values.is_listed, true);
+        let old = values.kept.insert(key, Kept { value, bytes, used });
+        self.0.count.store(values.kept.len(), Relaxed);
+        drop(values);
+        TAKEN.fetch_add(bytes, Relaxed);
+        if let Some(old) = &old {
+            give_back(old.bytes);
+        }
+        if !is_listed {
+            let us: Arc<dyn Keeper> = self.0.clone();
+            ALL.lock().push(Arc::downgrade(&us));
+        }
+    }
+
+    /// About how many bytes the values take that are here.
+    pub fn memory(&self) -> usize {
+        self.0.values.lock().kept.values().map(|kept| kept.bytes).sum()
+    }
+}
+
+impl<K: Eq + Hash, V: Clone> Values<K, V> {
+    fn get(&mut self, key: K, used: u64) -> Option<V> {
+        let kept = self.kept.get_mut(&key)?;
+        kept.used = used;
+        Some(kept.value.clone())
+    }
+}
+
+/// Let all values together take no more bytes than this from now on.
+pub fn limit(most: usize) {
+    LIMIT.store(most, Relaxed);
+    if TAKEN.load(Relaxed) > most {
+        make_room(most);
+    }
+}
+
+/// Let everything go.
+pub fn clear() {
+    make_room(0);
+}
+
+fn give_back(bytes: usize) {
+    let less = |taken: usize| Some(taken.saturating_sub(bytes));
+    TAKEN.fetch_update(Relaxed, Relaxed, less).ok();
+}
+
+/// Let what was not used for longest go, until all others take no more bytes than this.
+fn make_room(most: usize) {
+    let all: Vec<Arc<dyn Keeper>> = {
+        let mut all = ALL.lock();
+        all.retain(|keeper| keeper.strong_count() > 0);
+        all.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut uses = Vec::new();
+    all.iter().for_each(|keeper| keeper.uses(&mut uses));
+    uses.sort_unstable();
+    let mut taken = uses.iter().map(|(_, bytes)| bytes).sum::<usize>();
+    let mut last = None;
+    for (used, bytes) in uses {
+        // Those that were used at the same time go together.
+        if taken <= most && last != Some(used) {
+            break;
+        }
+        (last, taken) = (Some(used), taken - bytes);
+    }
+    if let Some(last) = last {
+        all.iter().for_each(|keeper| keeper.forget(last));
+    }
+    TAKEN.store(taken, Relaxed);
+}
+
+/// Any [`Recent`], for those that do not know its types.
+trait Keeper: Send + Sync {
+    /// Add the number of the last use and the bytes of every value.
+    fn uses(&self, uses: &mut Vec<(u64, usize)>);
+    /// Let everything go that nobody has used after this one.
+    fn forget(&self, last: u64);
+}
+
+impl<K: Copy + Eq + Hash + Send, V: Send> Keeper for Shelf<K, V> {
+    fn uses(&self, uses: &mut Vec<(u64, usize)>) {
+        uses.extend(self.values.lock().kept.values().map(|kept| (kept.used, kept.bytes)));
+    }
+
+    fn forget(&self, last: u64) {
+        let mut values = self.values.lock();
+        let old: Vec<_> = values.kept.extract_if(|_, kept| kept.used <= last).collect();
+        self.count.store(values.kept.len(), Relaxed);
+        drop(values);
+        drop(old);
+    }
+}
+
+impl<K, V> Drop for Shelf<K, V> {
+    fn drop(&mut self) {
+        let values = std::mem::take(&mut *self.values.lock());
+        give_back(values.kept.values().map(|kept| kept.bytes).sum());
+    }
+}
+
+/// Keys are small numbers that nobody can choose to do harm, so this does little.
+#[derive(Default)]
+struct Mixer(u64);
+
+type Quick = BuildHasherDefault<Mixer>;
+
+impl Hasher for Mixer {
+    fn write(&mut self, bytes: &[u8]) {
+        for bytes in bytes.chunks(8) {
+            let mut number = [0; 8];
+            number[..bytes.len()].copy_from_slice(bytes);
+            self.write_u64(u64::from_le_bytes(number));
+        }
+    }
+
+    fn write_u64(&mut self, number: u64) {
+        self.0 = (self.0.rotate_left(26) ^ number).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn write_u32(&mut self, number: u32) {
+        self.write_u64(number.into());
+    }
+
+    fn write_usize(&mut self, number: usize) {
+        self.write_u64(number as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        // The best bits are the highest ones, and the map takes some of both ends.
+        self.0 ^ self.0 >> 32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All in one, because there is only one limit.
+    #[test]
+    fn what_was_used_last_stays() {
+        limit(1000);
+        let (one, other) = (Recent::<usize, &str>::default(), Recent::<(u8, u8), String>::default());
+        assert!(one.is_empty() && one.get(1).is_none());
+        assert_eq!(
+            (one.was_seen(1), one.was_seen(1), one.was_seen(2)),
+            (false, true, false)
+        );
+        for key in 0..4 {
+            one.keep(key, "a", 200, true);
+        }
+        other.keep((0, 0), "b".into(), 200, true);
+        assert_eq!((one.memory(), other.memory(), TAKEN.load(Relaxed)), (800, 200, 1000));
+
+        // There is no room, and nobody has to go for this.
+        other.keep((1, 1), "c".into(), 100, false);
+        assert!(other.get((1, 1)).is_none());
+        // These were used last.
+        assert_eq!(one.get_each([0, 1, 7]), [Some("a"), Some("a"), None]);
+        assert_eq!(other.get((0, 0)).as_deref(), Some("b"));
+        other.keep((1, 1), "c".into(), 300, true);
+        assert_eq!(one.get_each(0..4), [Some("a"), Some("a"), None, None]);
+        assert_eq!((one.memory(), other.memory(), TAKEN.load(Relaxed)), (400, 500, 900));
+        // Those that were used together go together.
+        other.keep((2, 2), "d".into(), 700, true);
+        assert_eq!((one.memory(), one.is_empty(), other.memory()), (0, true, 700));
+
+        // The same key again, and one that is too large.
+        other.keep((2, 2), "e".into(), 10, true);
+        other.keep((3, 3), "f".into(), 1001, true);
+        assert_eq!((other.memory(), TAKEN.load(Relaxed)), (10, 10));
+        other.keep((4, 4), "g".into(), 295, true);
+        assert_eq!(other.get((2, 2)).as_deref(), Some("e"));
+        limit(300);
+        assert_eq!((other.memory(), TAKEN.load(Relaxed)), (10, 10));
+        drop(other);
+        assert_eq!(TAKEN.load(Relaxed), 0);
+
+        limit(100_000);
+        let many: Vec<Recent<usize, usize>> = (0..3).map(|_| Recent::default()).collect();
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let many = &many;
+                scope.spawn(move || {
+                    for i in 0..20_000 {
+                        let (recent, key) = (&many[i % 3], (i * (thread + 1)) % 500);
+                        assert!(recent.get(key).is_none_or(|value| value == key));
+                        if recent.was_seen(key) {
+                            recent.keep(key, key, 1000, thread < 2);
+                        }
+                    }
+                });
+            }
+        });
+        let all: usize = many.iter().map(Recent::memory).sum();
+        // Threads that keep something at the same moment can be a little over the limit.
+        assert!((20_000..=104_000).contains(&all), "{all}");
+        clear();
+        assert!(many.iter().all(|recent| recent.is_empty() && recent.memory() == 0));
+        limit(MOST);
+    }
+}

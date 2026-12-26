@@ -4,7 +4,9 @@
 
 use std::ops::Range;
 use std::slice;
+use std::sync::Arc;
 
+use bolide_base::recent::Recent;
 use bolide_pack::bzip2;
 use bolide_pack::deflate::{self, Job, Jobs, Trouble, Wrapper};
 use bolide_pack::wide::{Work, with_wide_vectors};
@@ -41,6 +43,40 @@ impl Room {
     }
 }
 
+/// A whole tile with its big-endian numbers one after the other.
+pub struct Unpacked {
+    kind: Kind,
+    numbers: Vec<u8>,
+}
+
+/// Tiles that somebody has unpacked more than once.
+pub type Kept = Recent<usize, Arc<Unpacked>>;
+
+/// Those of them that a request needs, in the order of their numbers.
+#[derive(Default)]
+pub struct Ready(Vec<(usize, Arc<Unpacked>)>);
+
+impl Ready {
+    /// Some of these tiles, which are in the order of their numbers.
+    pub fn of(kept: &Kept, tiles: &[usize]) -> Ready {
+        let found = kept.get_each(tiles.iter().copied());
+        let ready = tiles
+            .iter()
+            .zip(found)
+            .filter_map(|(&tile, found)| Some((tile, found?)));
+        Ready(ready.collect())
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn get(&self, tile: usize) -> Option<&Unpacked> {
+        let at = self.0.binary_search_by_key(&tile, |(tile, _)| *tile).ok()?;
+        Some(&self.0[at].1)
+    }
+}
+
 /// Add the ranges of the file that these segments of a tile need, and return the number of pixels in them.
 pub fn locate(layout: &Layout, tile: usize, segments: &[Segment], ranges: &mut Vec<Range<u64>>) -> usize {
     let place = &layout.tiles[tile];
@@ -59,16 +95,20 @@ fn plain_range(tile: &Tile, kind: Kind, segment: &Segment) -> Range<u64> {
 }
 
 /// Put the numbers of these segments of a tile into the outputs, now or together with those of others. `bytes` holds the
-/// ranges that `locate` returns.
+/// ranges that `locate` returns, unless the tile is `ready`.
 pub fn read(
     request: &Request,
     tile: usize,
+    ready: Option<&Unpacked>,
     bytes: &Bytes,
     segments: &[Segment],
     outputs: &mut [&mut [u8]],
     room: &mut Room,
 ) -> Result<()> {
     let (layout, size, writer) = (request.layout, request.to.size(), request.writer(tile));
+    if let Some(unpacked) = ready {
+        return unpacked.write(request, tile, segments, outputs);
+    }
     let place = &layout.tiles[tile];
     let pixels = layout.grid.pixels(tile);
     // Every segment as the number of its first pixel, their number, and its output.
@@ -247,6 +287,19 @@ fn write(
     };
     let kind = kind.ok_or_else(|| damaged(tile))?;
     let is_shuffled = matches!(coding, Coding::Gzip { shuffled: true, .. }) && kind.size() > 1;
+    if let Some(kept) = request.kept.filter(|kept| kept.was_seen(tile)) {
+        let mut numbers = Vec::new();
+        if is_shuffled {
+            unshuffle(data, kind.size(), 0, pixels, &mut numbers);
+        } else {
+            numbers.extend_from_slice(data);
+        }
+        let unpacked = Arc::new(Unpacked { kind, numbers });
+        // Whoever reads whole tiles often reads all of them.
+        let is_whole = segments.iter().map(|segment| segment.n).sum::<usize>() >= pixels;
+        kept.keep(tile, unpacked.clone(), data.len(), !is_whole);
+        return unpacked.write(request, tile, segments, outputs);
+    }
     let (writer, size) = (request.writer(tile), request.to.size());
     for &Segment { pixel, n, place, at } in segments {
         let stored = if is_shuffled {
@@ -258,6 +311,21 @@ fn write(
         writer.bytes(pixel, stored, kind, &mut outputs[place][at * size..(at + n) * size])?;
     }
     Ok(())
+}
+
+impl Unpacked {
+    fn write(&self, request: &Request, tile: usize, segments: &[Segment], outputs: &mut [&mut [u8]]) -> Result<()> {
+        let (writer, size, from) = (request.writer(tile), request.to.size(), self.kind.size());
+        segments.iter().try_for_each(|&Segment { pixel, n, place, at }| {
+            let stored = &self.numbers[pixel * from..(pixel + n) * from];
+            writer.bytes(
+                pixel,
+                stored,
+                self.kind,
+                &mut outputs[place][at * size..(at + n) * size],
+            )
+        })
+    }
 }
 
 /// Collect the bytes of `n` numbers of GZIP_2 from `first` on. All first bytes come first in `data`, then all second

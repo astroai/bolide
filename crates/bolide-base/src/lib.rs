@@ -5,7 +5,7 @@
 //! keeps those open that were used last, with what is known about them. [`slow`] asks for bytes ahead of time where a
 //! disk or a network takes a while to answer, and [`direct`] reads long parts of files without the copy that the system
 //! keeps. [`memory`] keeps what was freed for the next array, and [`stores`] writes large results past the processor's
-//! caches. [`rows`] shares the rows of arrays among threads. [`numbers`] are those of somebody else that go into a file,
+//! caches. [`recent`] has what was unpacked last. [`rows`] shares the rows of arrays among threads. [`numbers`] are those of somebody else that go into a file,
 //! and [`publish`] gives a new file its name once it is complete. [`lock`] is a lock that a child process can open.
 //! [`Error`] says what went wrong, and which exception that is in Python.
 //!
@@ -37,6 +37,7 @@ pub mod publish;
 #[cfg(feature = "python")]
 #[allow(unsafe_code)]
 pub mod python;
+pub mod recent;
 #[allow(unsafe_code)]
 pub mod rows;
 pub mod slow;

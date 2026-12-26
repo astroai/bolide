@@ -317,6 +317,33 @@ def test_cutouts_of_cubes_have_all_planes(codec, outer, tmp_path):
     check(path, expected, rng)
 
 
+@pytest.mark.parametrize("codec, quantized", [("GZIP_1", False), ("GZIP_2", False), ("GZIP_2", True)])
+def test_what_was_unpacked_twice_stays(codec, quantized, tmp_path):
+    """The file is gone meanwhile, so nothing can come from there."""
+    rng, path = np.random.default_rng(3), tmp_path / "image.fits"
+    pixels = rng.normal(0, 100, (500, 400)).astype("f4")
+    fitsio.write(path, pixels, compress=codec, tile_dims=(1, 400), qlevel=4 if quantized else 0)
+    expected, corners = fitsio.read(path), [[20, 30], [25, 300], [400, 7]]
+    wanted = np.stack([expected[y : y + 30, x : x + 40] for y, x in corners])
+    keeps, rents = open_image(path, 1), open_image(path, 1, keep=False)
+    for image in keeps, rents:
+        for _ in range(2):
+            assert same_bits(image.cutouts(corners, 30, 40), wanted).all()
+    path.write_bytes(b"")
+    assert same_bits(keeps.cutouts(corners, 30, 40), wanted).all()
+    assert same_bits(keeps.cutouts(corners[:1], 30, 200)[..., :40], wanted[:1]).all()
+    for image, more in (keeps, [[100, 0]]), (rents, corners):
+        with pytest.raises(OSError, match="reading byte|has changed|is gone"):
+            image.cutouts(more, 30, 40)
+    # Without room for them, they go.
+    bolide._native.keep_unpacked(0)
+    try:
+        with pytest.raises(OSError, match="reading byte|has changed|is gone"):
+            keeps.cutouts(corners, 30, 40)
+    finally:
+        bolide._native.keep_unpacked(256 << 20)
+
+
 def test_only_the_wanted_bytes_of_plain_images_are_read(tmp_path):
     fits.PrimaryHDU(np.zeros((300, 500), "i2")).writeto(tmp_path / "image.fits")
     image = open_image(tmp_path / "image.fits", readers=1, gap=0)

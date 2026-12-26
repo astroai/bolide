@@ -9,6 +9,7 @@ use crate::fits::Header;
 use crate::kernels::{Kernels, Scaling, ZERO_CODE, prefetch};
 use crate::layout::Layout;
 use crate::plain::{LONG_ROW, ROW_START, ROWS_AHEAD};
+use crate::tiles::Kept;
 use crate::{Result, dither, file_error};
 
 /// Shorter rows than this are written in the ordinary way, because the lines at their ends are not whole ones.
@@ -111,6 +112,8 @@ pub struct Request<'a> {
     /// Whether the whole result is so long that plain numbers should go past the processor's caches. Decoders have so much
     /// else to do that they gain nothing from that.
     pub is_long: bool,
+    /// Where whole tiles stay that somebody needs again, if they may.
+    pub kept: Option<&'a Kept>,
 }
 
 impl Request<'_> {

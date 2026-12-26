@@ -17,7 +17,7 @@ use crate::numbers::{Request, Type};
 use crate::plain::{Boxes, Piece};
 use crate::plan::{Chunk, Job, Place, Segment, TileCell, places, split, walk};
 use crate::rice::State;
-use crate::tiles::{self, Room};
+use crate::tiles::{self, Kept, Ready, Room};
 use crate::{Error, Result, file_error};
 
 /// So many pixels are decoded before they are converted, so that they are still in the cache.
@@ -87,6 +87,8 @@ pub struct Image {
     layout: Layout,
     index: Index,
     store: Store,
+    /// Whole tiles that somebody has read more than once, unless nothing may stay.
+    kept: Option<Kept>,
     kernels: Mutex<Kernels>,
 }
 
@@ -160,6 +162,7 @@ impl Image {
         let index = Index::new(&layout, options.cell_px, saved)?;
         let tiles = layout.tiles.iter().map(|tile| tile.range());
         let tiles = tiles.reduce(|all, tile| all.start.min(tile.start)..all.end.max(tile.end));
+        let kept = (layout.is_compressed && options.keep != Keep::Nothing).then(Kept::default);
         let keep = match options.keep {
             Keep::Mapped if layout.is_compressed => Keep::Nothing,
             keep => keep,
@@ -169,6 +172,7 @@ impl Image {
             layout,
             index,
             store,
+            kept,
             kernels: Mutex::default(),
         })
     }
@@ -197,12 +201,13 @@ impl Image {
             to,
             is_raw,
             is_long: false,
+            kept: None,
         };
         let is_plain = !layout.is_compressed && request.writer(0).keeps_bits(layout.kind);
         is_plain.then_some(first.start)
     }
 
-    /// About how many bytes of memory the image takes.
+    /// About how many bytes of memory the image takes, without the tiles in [`Kept`], which have a limit of their own.
     pub fn memory(&self) -> usize {
         self.layout.tiles.len() * size_of::<Tile>() + self.index.memory() + self.store.copied()
     }
@@ -328,6 +333,7 @@ impl Image {
             to,
             is_raw,
             is_long: out.len() >= stores::LONG,
+            kept: self.kept.as_ref(),
         };
         if !layout.is_compressed {
             return self.read_plain(&request, starts, shape, threads, out);
@@ -341,8 +347,22 @@ impl Image {
         let first = layout.tiles[layout.grid.tile_at(first.y, first.x)];
         let last = layout.tiles[layout.grid.tile_at(last.y + last.rows - 1, last.x + width - 1)];
         let span = first.start.min(last.start)..first.range().end.max(last.range().end);
-        let mut held = self.store.all(&span)?;
+        // Tiles that are unpacked already need nothing from the file.
+        let (mut ready, mut are_all_ready) = (Ready::default(), false);
+        if let Some(kept) = self.kept.as_ref().filter(|kept| !kept.is_empty()) {
+            let places: Vec<Place> = jobs.iter().map(|(place, _)| *place).collect();
+            let tiles = self.touched(&places, width)?;
+            ready = Ready::of(kept, &tiles);
+            are_all_ready = ready.count() == tiles.len();
+        }
+        let nothing = Bytes::default();
+        let mut held = if are_all_ready {
+            Some(&nothing)
+        } else {
+            self.store.all(&span)?
+        };
         let pixels = match first.coding {
+            _ if are_all_ready => bytes / size,
             Coding::Plain(_) | Coding::Rice | Coding::Hcompress { .. } => bytes / size,
             // Such a tile is decoded as a whole, however little of it is wanted.
             Coding::Gzip { .. } | Coding::Bzip2(_) | Coding::Plio { .. } => {
@@ -351,7 +371,12 @@ impl Image {
                 jobs.iter().map(touched).sum::<usize>().saturating_mul(grid.pixels(0))
             }
         };
-        let threads = threads.min(pixels / pixels_per_thread(first.coding) + 1);
+        let per_thread = if are_all_ready {
+            COPIED_PER_THREAD
+        } else {
+            pixels_per_thread(first.coding)
+        };
+        let threads = threads.min(pixels / per_thread + 1);
         let mut parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
         if held.is_none() {
             parts = parts.max(bytes.div_ceil(self.size_of_parts(&span, bytes)?));
@@ -370,7 +395,7 @@ impl Image {
         if held.is_none() {
             for (ranges, (places, _)) in ranges.iter_mut().zip(&parts) {
                 let has_many_tiles = self.has_many_tiles(places, width);
-                *ranges = self.ranges(places, width, has_many_tiles, self.store.disk().gap())?;
+                *ranges = self.ranges(places, width, has_many_tiles, &ready, self.store.disk().gap())?;
             }
             held = self.store.pay(&span, &ranges.concat(), First::RentsAll)?;
         }
@@ -385,6 +410,7 @@ impl Image {
                 let mut worker = Worker {
                     image: self,
                     request,
+                    ready: &ready,
                     bytes,
                     outputs,
                     chunk,
@@ -480,7 +506,7 @@ impl Image {
         let (mut places, width) = (places(&self.layout.grid, starts, shape), shape[shape.len() - 1]);
         places.sort_unstable_by_key(|place| place.y);
         self.complete(&self.touched(&places, width)?, 1)?;
-        let ranges = self.ranges(&places, width, false, self.store.disk().gap())?;
+        let ranges = self.ranges(&places, width, false, &Ready::default(), self.store.disk().gap())?;
         let mut cost = Cost {
             bytes: ranges.iter().map(|range| range.end - range.start).sum(),
             requests: ranges.len() as u64,
@@ -549,11 +575,21 @@ impl Image {
         self.index.states(tile).filter(|_| !(has_many_tiles && is_whole()))
     }
 
-    /// Where the bytes are that a request needs. Ranges that are closer than `gap` become one.
-    fn ranges(&self, places: &[Place], width: usize, has_many_tiles: bool, gap: u64) -> Result<Vec<Range<u64>>> {
+    /// Where the bytes are that a request needs, but for the tiles that are `ready`. Ranges that are closer than `gap`
+    /// become one.
+    fn ranges(
+        &self,
+        places: &[Place],
+        width: usize,
+        has_many_tiles: bool,
+        ready: &Ready,
+        gap: u64,
+    ) -> Result<Vec<Range<u64>>> {
         let mut ranges = Vec::new();
         walk(&self.layout.grid, places, width, |tile, _, segments| {
-            self.ranges_in_tile(tile, segments, has_many_tiles, &mut ranges);
+            if ready.get(tile).is_none() {
+                self.ranges_in_tile(tile, segments, has_many_tiles, &mut ranges);
+            }
             Ok(())
         })?;
         Ok(merge(ranges, gap))
@@ -665,6 +701,7 @@ fn nothing<T>(_: &mut T) {}
 struct Worker<'a> {
     image: &'a Image,
     request: Request<'a>,
+    ready: &'a Ready,
     bytes: &'a Bytes,
     outputs: Vec<&'a mut [u8]>,
     chunk: &'a mut Chunk,
@@ -681,7 +718,16 @@ impl Worker<'_> {
         let layout = &self.image.layout;
         let place = layout.tile(tile)?;
         if place.coding != Coding::Rice {
-            return tiles::read(&self.request, tile, self.bytes, segments, &mut self.outputs, self.room);
+            let ready = self.ready.get(tile);
+            return tiles::read(
+                &self.request,
+                tile,
+                ready,
+                self.bytes,
+                segments,
+                &mut self.outputs,
+                self.room,
+            );
         }
         let Some(states) = self.image.states_for(tile, segments, self.has_many_tiles) else {
             let is_whole = segments.iter().map(|segment| segment.n).sum::<usize>() >= tile_px;

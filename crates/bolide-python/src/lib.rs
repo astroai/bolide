@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use bolide_base::python::os_error;
-use bolide_base::{files, memory, pool, publish};
+use bolide_base::{files, memory, pool, publish, recent};
 use pyo3::prelude::*;
 
 /// Files that are open because somebody has used them not long ago.
@@ -24,9 +24,10 @@ fn forget_all_files() {
     files::clear();
 }
 
-/// Give the memory back that waits for the next array.
+/// Give the memory back that waits for the next array, and what was unpacked last.
 #[pyfunction]
 fn give_memory_back() {
+    recent::clear();
     memory::clear();
 }
 
@@ -41,6 +42,12 @@ fn keep_files(files: usize, bytes: Option<usize>) {
 #[pyfunction]
 fn keep_memory(bytes: usize) {
     memory::keep(bytes);
+}
+
+/// Keep no more bytes than this of unpacked tiles and blocks, for whoever wants another part of the same ones.
+#[pyfunction]
+fn keep_unpacked(bytes: usize) {
+    recent::limit(bytes);
 }
 
 /// Give a finished file the name `target` in one step, in place of the file that has it, or only if there is none. Both
@@ -87,6 +94,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(give_memory_back, module)?)?;
     module.add_function(wrap_pyfunction!(keep_files, module)?)?;
     module.add_function(wrap_pyfunction!(keep_memory, module)?)?;
+    module.add_function(wrap_pyfunction!(keep_unpacked, module)?)?;
     module.add_function(wrap_pyfunction!(publish_file, module)?)?;
     module.add_function(wrap_pyfunction!(threads, module)?)?;
     module.add_function(wrap_pyfunction!(processors, module)?)?;
