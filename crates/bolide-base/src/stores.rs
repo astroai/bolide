@@ -2,7 +2,9 @@
 //!
 //! An ordinary store reads the memory that it changes first, and what it has changed waits in the caches until there is no
 //! more room. For a result that is larger than the caches, both are in vain, and take most of the time. [`fill`] writes
-//! whole lines straight to memory instead. A small result should stay in the caches, because somebody needs it soon.
+//! whole lines straight to memory instead. A small result should stay in the caches, because somebody needs it soon. And
+//! memory that nobody has used yet is in the caches anyway: the system fills each page with zeros when somebody writes to
+//! it for the first time, and to throw those out for each line takes longer than all the rest. [`pays`] knows.
 
 /// Results with so many bytes are written like this. It is the size of a whole result, whatever part of it one thread
 /// writes. Other processors than those with this instruction see by themselves when a program writes one line after the
@@ -12,6 +14,28 @@ pub const LONG: usize = if cfg!(target_arch = "x86_64") {
 } else {
     usize::MAX
 };
+
+/// Whether [`fill`] is the quickest way to write a whole result here. Ask before anyone writes to it.
+pub fn pays(out: &mut [u8]) -> bool {
+    out.len() >= LONG && has_pages(out)
+}
+
+/// Whether the system has given pages to this memory already. The one in the middle speaks for all.
+#[cfg(target_os = "linux")]
+fn has_pages(out: &[u8]) -> bool {
+    // No system has larger pages, apart from those that are made of many.
+    const PAGES: usize = 1 << 16;
+    let middle = (out.as_ptr().addr() + out.len() / 2) / PAGES * PAGES;
+    let mut is_there = 0;
+    // SAFETY: it writes one byte for one page, and only looks at the address.
+    let done = unsafe { libc::mincore(middle as *mut libc::c_void, 1, &raw mut is_there) };
+    done == 0 && is_there & 1 == 1
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_pages(_: &[u8]) -> bool {
+    true
+}
 
 const LINE: usize = 64;
 /// So many bytes stay in the first cache until they are complete.
@@ -96,6 +120,18 @@ fn copy(from: &[[u8; LINE]], to: &mut [[u8; LINE]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn new_memory_is_written_as_usual() {
+        let mut new = vec![0_u8; 3 * LONG];
+        assert!(!pays(&mut new));
+        assert!(!pays(&mut new[5..LONG + 77]));
+        new.fill(1);
+        assert!(pays(&mut new));
+        assert!(pays(&mut new[5..LONG + 77]));
+        assert!(!pays(&mut new[..LONG - 1]) && !pays(&mut []));
+    }
 
     #[test]
     fn every_byte_is_written_once_and_in_order() {

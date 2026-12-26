@@ -334,7 +334,7 @@ impl Image {
             kernels: *self.kernels.lock().unwrap(),
             to,
             is_raw,
-            is_long: out.len() >= stores::LONG,
+            is_long: stores::pays(out),
             kept: self.kept.as_ref(),
         };
         if layout.is_compressed {
