@@ -221,9 +221,10 @@ impl Disk {
         let (Some(usual), Some(past)) = (self.usual(), self.past(counts)) else {
             return false;
         };
-        let there = match counts {
-            Counts::All => COPY / threads as f64,
-            Counts::Waits => 0.0,
+        let (there, usual) = match counts {
+            Counts::All => (COPY / threads as f64, usual),
+            // Each thread would do its part, as for the limit.
+            Counts::Waits => (0.0, usual / threads as f64),
         };
         (past - there) * f64::from(times) >= usual
     }
@@ -418,7 +419,7 @@ mod tests {
         assert_eq!([1, 2, 8].map(|threads| first(All, threads)), [5, 4, 3].map(Some));
         assert_eq!(first(Waits, 1), None);
         disk.note_past(Waits, 100_000_000, 0.05 * 1e8, 1.0);
-        assert_eq!([1, 2].map(|threads| first(Waits, threads)), [Some(8); 2]);
+        assert_eq!([1, 2].map(|threads| first(Waits, threads)), [8, 4].map(Some));
         // Nobody has waited.
         disk.past[Waits as usize].lock().known = None;
         disk.note_past(Waits, 100_000_000, 0.0, 1.0);
