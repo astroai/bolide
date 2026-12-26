@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::pace::Writes;
+use super::pace::{Writes, read_through_everything};
 use super::pieces::{Pieces, Ready};
 use super::*;
 use crate::{Array, DType, Error};
@@ -192,6 +192,7 @@ fn only_cold_ranges_of_quick_disks_have_a_way() {
     let has_way_again = |ranges: &[Range<u64>]| direct.way(&sample.file, ranges).is_some();
     let has_way = |ranges: &[Range<u64>]| {
         forget();
+        read_through_everything();
         has_way_again(ranges)
     };
     let (all, ms) = ([0..8 << 20], std::time::Duration::from_millis);
@@ -201,6 +202,9 @@ fn only_cold_ranges_of_quick_disks_have_a_way() {
     if !can_forget(&sample) {
         return;
     }
+    // The page cache would keep it.
+    forget();
+    assert!(!has_way_again(&all));
     // Nobody knows the disk yet.
     assert!(has_way(&all));
     let disk = Disk::on(sample.file.metadata().unwrap().dev());
@@ -208,16 +212,16 @@ fn only_cold_ranges_of_quick_disks_have_a_way() {
     assert!(!has_way(&all));
     disk.note_first(8 << 20, ms(2));
     assert!(has_way(&all) && has_way(&[LEAST..2 * LEAST]));
-    // A read of this file leaves nothing in the page cache. So the next one goes through it.
+    // Such a read leaves nothing in the page cache. So the next one goes through it.
     let mut out = Array::for_bytes_at(0, DType::UInt8, &[8 << 20]).unwrap();
     forget();
+    read_through_everything();
     let way = direct.way(&sample.file, &all).unwrap();
     way.read_into(0, out.bytes_mut(), 1, |_| ()).unwrap();
     assert!(out.bytes() == sample.bytes);
     assert_eq!(seems_cached(&sample.file, &all), Some(false));
     disk.note_first(8 << 20, ms(2));
-    assert!(!has_way_again(&all) && has_way_again(&all));
-    assert!(!has_way_again(&[LEAST..2 * LEAST]) && has_way_again(&[LEAST..2 * LEAST]));
+    assert!(!has_way_again(&all) && !has_way_again(&[LEAST..2 * LEAST]));
     // Not for little, or if only a little is wanted of what the disk would read.
     assert!(!has_way(&[0..LEAST - 1]));
     let rows = |size: u64| (0..100).map(|i| i * 40_000..i * 40_000 + size).collect::<Vec<_>>();

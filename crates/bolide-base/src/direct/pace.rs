@@ -16,8 +16,8 @@ const NEXT_CHANCE: Duration = Duration::from_secs(1);
 /// A disk is quick if it needs no more nanoseconds than this for a byte. A processor takes half as long to get one through
 /// the page cache, and does nothing else meanwhile.
 const QUICK: f64 = 0.5;
-/// So many requests that went past the page cache are known.
-const PAST: usize = 1 << 10;
+/// So many of the last requests are known.
+const KNOWN: usize = 1 << 10;
 /// A system that shows many pages at once needs half of this for a byte or less, and one that shows each alone twice as
 /// much, which is as long as a copy takes on a good machine.
 const SHOWN: f64 = 0.04;
@@ -31,8 +31,6 @@ pub struct Disk {
     reads: Lock<Option<Seen<bool>>>,
     writes: Lock<Option<Seen<Writes>>>,
     maps: Lock<Option<Seen<bool>>>,
-    /// What went past the page cache, with the number of its file, and the last at the end.
-    past: Lock<VecDeque<(u64, Range<u64>)>>,
 }
 
 /// What a disk has shown when somebody wrote to it.
@@ -95,7 +93,6 @@ impl Disk {
             reads: Lock::default(),
             writes: Lock::default(),
             maps: Lock::default(),
-            past: Lock::default(),
         }
     }
 
@@ -130,22 +127,6 @@ impl Disk {
         }
     }
 
-    /// Whether these bytes of a file went past the page cache before. If not, they are about to do that.
-    pub fn comes_again(&self, file: u64, bytes: &Range<u64>) -> bool {
-        let mut past = self.past.lock();
-        let has_them =
-            |(other, range): &(u64, Range<u64>)| *other == file && range.start <= bytes.start && bytes.end <= range.end;
-        if let Some(place) = past.iter().position(has_them) {
-            past.remove(place);
-            return true;
-        }
-        if past.len() == PAST {
-            past.pop_front();
-        }
-        past.push_back((file, bytes.clone()));
-        false
-    }
-
     /// What this process has seen lately when it wrote to the disk.
     pub fn writes(&self) -> Option<Writes> {
         Seen::last(&self.writes)
@@ -169,12 +150,70 @@ impl Disk {
     }
 }
 
-/// Forget what went past the page cache.
-pub fn forget() {
-    let disks = DISKS.lock().clone();
-    for disk in disks {
-        disk.past.lock().clear();
+/// The number of a disk, and the one of a file there.
+pub type Id = [u64; 2];
+
+/// What this process has read with large requests that the page cache could not answer.
+#[derive(Default)]
+struct Stream {
+    /// So many bytes, without those that came again soon enough.
+    bytes: u64,
+    /// The last requests, and how many bytes there were behind each of them. The last one is at the end.
+    last: VecDeque<(Id, Range<u64>, u64)>,
+}
+
+static STREAM: Lock<Stream> = Lock::new(Stream::EMPTY);
+
+impl Stream {
+    const EMPTY: Stream = Stream {
+        bytes: 0,
+        last: VecDeque::new(),
+    };
+
+    /// See [`will_stay`].
+    fn note(&mut self, file: Id, bytes: &Range<u64>, is_huge: impl Fn(u64) -> bool) -> bool {
+        let has_them = |(other, range, _): &(Id, Range<u64>, u64)| {
+            *other == file && range.start <= bytes.start && bytes.end <= range.end
+        };
+        let before = self.last.iter().rposition(has_them);
+        let (range, others) = match before.and_then(|place| self.last.remove(place)) {
+            Some((_, range, then)) => (range, self.bytes - then),
+            None => {
+                self.bytes = self.bytes.saturating_add(bytes.end - bytes.start);
+                (bytes.clone(), self.bytes)
+            }
+        };
+        let stays = !is_huge(others);
+        if !stays && before.is_some() {
+            // By now it is like something new.
+            self.bytes = self.bytes.saturating_add(bytes.end - bytes.start);
+        }
+        if self.last.len() == KNOWN {
+            self.last.pop_front();
+        }
+        self.last.push_back((file, range, self.bytes));
+        stays
     }
+}
+
+/// Whether the page cache would still have these bytes when somebody wants them again, as far as this process can tell.
+/// Now somebody is about to read them.
+///
+/// Whoever wants the same again after less than the memory can hold will do so once more. Nobody knows that when bytes
+/// come for the first time. But whoever has read through more than that is likely to go on like this.
+pub fn will_stay(file: Id, bytes: &Range<u64>) -> bool {
+    STREAM.lock().note(file, bytes, is_huge)
+}
+
+/// Forget what this process has read.
+pub fn forget() {
+    *STREAM.lock() = Stream::EMPTY;
+}
+
+/// Let this process have read through more than any memory can hold.
+#[cfg(test)]
+pub fn read_through_everything() {
+    STREAM.lock().bytes = u64::MAX;
 }
 
 /// Whether so many bytes would hardly stay in memory.
@@ -220,17 +259,21 @@ mod tests {
     }
 
     #[test]
-    fn what_comes_again_is_known() {
-        let disk = Disk::known(None);
-        assert!(!disk.comes_again(1, &(100..200)));
-        assert!(!disk.comes_again(2, &(100..200)) && !disk.comes_again(1, &(100..201)));
-        // It is known once, because the page cache should have it from then on.
-        assert!(disk.comes_again(1, &(150..200)) && disk.comes_again(1, &(150..200)));
-        assert!(!disk.comes_again(1, &(150..200)));
-        for file in 0..PAST as u64 {
-            disk.comes_again(10 + file, &(0..1));
+    fn what_comes_again_soon_enough_stays() {
+        let mut stream = Stream::EMPTY;
+        let mut stays = |file, bytes: Range<u64>| stream.note([0, file], &bytes, |bytes| bytes > 1000);
+        // Up to so many bytes, everything can come again.
+        assert!(stays(1, 0..400) && stays(2, 0..600) && !stays(3, 0..1));
+        // This did, and some others as well.
+        assert!(stays(1, 100..300) && stays(1, 0..400) && stays(3, 0..1));
+        assert!(!stays(1, 0..401));
+        // These have come between the two times when somebody wanted the same.
+        assert!(!stays(4, 0..599) && stays(3, 0..1));
+        assert!(!stays(5, 0..1001) && !stays(3, 0..1) && stays(3, 0..1));
+        for file in 0..KNOWN as u64 {
+            assert!(!stays(10 + file, 0..0));
         }
-        assert!(!disk.comes_again(2, &(100..200)) && disk.past.lock().len() == PAST);
+        assert!(!stays(3, 0..1) && stream.last.len() == KNOWN);
     }
 
     #[test]

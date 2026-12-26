@@ -5,12 +5,15 @@
 //! machines several times as long. Here a disk writes straight to where the bytes are wanted. Many such reads are on their
 //! way at the same time, and the threads of the caller work with those that have arrived.
 //!
-//! But then nothing stays in memory, and whoever reads the same again waits for the disk again. So this is the best way
-//! only for a quick disk, and only for the first time: what somebody wants again goes through the page cache, which keeps it
-//! from then on. A process does not know how quick a disk is before it has seen it. So the first bytes of its first large
-//! request go through the page cache, and tell that. If the disk is not quick, or not any more, because other processes use
-//! it, nothing more goes past the page cache for a while. What is so large that it would not stay in memory always takes
-//! this way.
+//! But then nothing stays in memory, and whoever reads the same again, also with another process, waits for the disk again.
+//! So this way is only for what would not stay there: for something very large, and for whoever reads through more than the
+//! memory can hold, such as a training with a large set of files. Until a process has read that much, all goes through the
+//! page cache, and so does later what somebody wants again soon.
+//!
+//! For very large things this is always the best way. For others it is only if the disk is quick. A process does not know
+//! that before it has seen it. So the first bytes of its first request of this kind go through the page cache, and tell. If
+//! the disk is not quick, or not any more, because other processes use it, nothing more goes past the page cache for a
+//! while.
 //!
 //! [`write_new`] does the same for new parts of files.
 
@@ -44,7 +47,7 @@ mod system;
 mod tests;
 
 pub use pace::forget;
-use pace::{Disk, is_huge};
+use pace::{Disk, is_huge, will_stay};
 pub use pieces::{write_new, write_new_bytes};
 pub use system::{Loaded, is_cached};
 
@@ -186,7 +189,7 @@ impl Direct {
             return None;
         }
         let direct = self.file.get_or_init(|| system::open(file)).as_ref()?;
-        if !is_huge && disk.comes_again(about.ino(), &(first.start..last.end)) {
+        if !is_huge && will_stay([about.dev(), about.ino()], &(first.start..last.end)) {
             return None;
         }
         Some(Way {
