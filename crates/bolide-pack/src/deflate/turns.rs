@@ -219,15 +219,15 @@ unsafe fn literals<const N: usize>(tables: *const Flat, lane: &mut Lane, word: &
     count > 0
 }
 
-/// One entry for literals, or a match. A literal is a match without any bytes, and a match has no literals. After it,
-/// `word` has the bits that are left of `next`, which was read at the start. If something rare comes, this returns
-/// `false`, and what it wrote does not count.
+/// One entry for literals, or a match, which can have a literal before it. A literal alone is a match without any bytes.
+/// After it, `word` has the bits that are left of `next`, which was read at the start. If something rare comes, this
+/// returns `false`, and what it wrote does not count.
 ///
 /// The processor can only look at so many instructions at once, so each one less makes this faster. That is why every
 /// field is read for itself, and why the two checks stay apart.
 #[inline(always)]
 unsafe fn any(tables: *const Flat, lane: &mut Lane, word: &mut u64, next: u64) -> bool {
-    // SAFETY: an entry of the first table is for no more than 2 literals or `SHORT` bytes of a match, and there is room
+    // SAFETY: an entry of the first table is for no more than 2 literals and `SHORT` bytes of a match, and there is room
     // for both. The bytes of the match are read only if they are behind the start.
     unsafe {
         let symbol = symbol(tables, *word);
@@ -294,7 +294,7 @@ unsafe fn rare(tables: &Flat, mut lane: Lane) -> (u64, *mut u8, bool) {
                 lane.out.cast::<[u8; 2]>().write(entry.value.to_le_bytes());
                 lane.out = lane.out.add(entry.count.into());
             }
-            lane.at += (start + usize::from(entry.bits)) as u64;
+            lane.at += (start + usize::from(entry.on)) as u64;
             continue;
         }
         let length = entry.found(word, start);

@@ -22,12 +22,12 @@ pub const SHORT: usize = 32;
 /// in the cache for a while, so nothing waits for them.
 pub const ELSEWHERE: usize = 64;
 
-/// What comes next in the stream: one or two literals, a length, or something rare.
+/// What comes next in the stream: one or two literals, a length, a literal and the length behind it, or something rare.
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub struct Symbol {
-    /// How many bits a step for literals goes on in the stream, and how many literals it finds. Both are 0 when
-    /// something else comes, so that it stays where it is.
+    /// How many bits the literals take, and how many there are. A step for literals goes on by as many, so it stays where
+    /// it is when something else comes.
     pub on: u8,
     pub count: u8,
     /// Two literals. For something rare the base of a length, and from bit `ABOVE` on the number of its extra bits, or
@@ -79,10 +79,19 @@ pub struct Flat {
     pub distances: [Distance; DISTANCES_AT + codes::table_size(codes::DISTANCES, DISTANCE_ROOT, 1)],
 }
 
-/// Two literals per entry pay for themselves in blocks that have more bits than this.
+/// Entries for two symbols pay for themselves in blocks that have more bits than this.
 const WORTH_TWO: usize = 4096;
-/// When more than so many of 2^15 symbols are matches, two of them come together often enough to read for both.
-const MOSTLY_MATCHES: u32 = (1 << MOST_BITS) * 6 / 10;
+/// When more than so many of 2^15 symbols are matches, it does not pay to look for literals before each of them.
+const MANY_MATCHES: u32 = (1 << MOST_BITS) * 4 / 10;
+
+/// What an entry can have behind a literal, if the bits of both are few enough.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Behind {
+    Nothing,
+    Literals,
+    /// Literals and lengths.
+    Both,
+}
 
 impl Symbol {
     const NONE: Symbol = Symbol {
@@ -113,6 +122,17 @@ impl Symbol {
             length: length as u8,
             mask: MATCH,
             ..Symbol::NONE
+        }
+    }
+
+    /// A length, whose bits are the last of these, behind a literal with so many.
+    #[inline(always)]
+    fn short_behind(literal: u16, on: usize, length: u16, bits: usize) -> Symbol {
+        Symbol {
+            on: on as u8,
+            count: 1,
+            value: literal,
+            ..Symbol::short(length, bits)
         }
     }
 
@@ -249,13 +269,15 @@ impl Tables for Flat {
     #[inline(always)]
     fn fill(&mut self, codes: &BlockCodes, bits: usize) {
         self.matches = codes.matches();
-        self.fits_twice = self.matches > MOSTLY_MATCHES;
-        fill_symbols(
-            &codes.symbols,
-            &mut self.symbols,
-            bits > WORTH_TWO,
-            most_bits(&codes.distances, self.fits_twice),
-        );
+        self.fits_twice = self.matches > MANY_MATCHES;
+        let behind = match self.fits_twice {
+            _ if bits <= WORTH_TWO => Behind::Nothing,
+            true => Behind::Both,
+            // The steps look for literals first, and then there is hardly ever another one before a length.
+            false => Behind::Literals,
+        };
+        let most = most_bits(&codes.distances, self.fits_twice);
+        fill_symbols(&codes.symbols, &mut self.symbols, behind, most);
         self.distances[0] = Distance::ELSEWHERE;
         let (none, table) = (Distance::none(1), &mut self.distances[DISTANCES_AT..]);
         codes
@@ -327,10 +349,10 @@ fn most_bits(distances: &Codes<{ codes::DISTANCES }>, fits_twice: bool) -> usize
     ROOT.min((READ - 1) / 2 - longest)
 }
 
-/// Fill the table for symbols. If it is `with_pairs`, an entry stands for two literals when the codes of both fit into
-/// `ROOT` bits. A length is there with each value of its extra bits, unless it is rare.
+/// Fill the table for symbols. An entry stands for a literal and what is `behind` it when all bits of both fit into `ROOT`
+/// ones. A length is there with each value of its extra bits, unless it is rare. It is if it takes more bits than `most`.
 #[inline(always)]
-fn fill_symbols(codes: &Codes<SYMBOLS>, table: &mut [Symbol], with_pairs: bool, most: usize) {
+fn fill_symbols(codes: &Codes<SYMBOLS>, table: &mut [Symbol], behind: Behind, most: usize) {
     /// All lengths from this symbol on are longer than `SHORT`.
     const LONG_LENGTHS: usize = {
         let mut i = 0;
@@ -351,11 +373,14 @@ fn fill_symbols(codes: &Codes<SYMBOLS>, table: &mut [Symbol], with_pairs: bool, 
     let mut literals_of = [(0, 0); MOST_BITS + 1];
     // The codes of lengths with extra bits, how many bits they have without and with these, and the shortest length.
     let (mut lengths, mut n_lengths) = ([(0_u16, 0_u8, 0_u8, 0_u16); LONG_LENGTHS - 257], 0);
+    // Short lengths with all their bits, and where those with as many are.
+    let (mut shorts, mut n_shorts) = ([(0_u16, 0_u16); SHORT], 0);
+    let mut shorts_of = [(0, 0); MOST_BITS + 1];
     let mut code = 0;
     for bits in 1..=ROOT {
         double(table, bits);
         code *= 2;
-        let before = n_literals;
+        let before = (n_literals, n_shorts);
         for &symbol in codes.of(bits) {
             let (turned, symbol) = (turned(code, bits), usize::from(symbol));
             code += 1;
@@ -369,7 +394,8 @@ fn fill_symbols(codes: &Codes<SYMBOLS>, table: &mut [Symbol], with_pairs: bool, 
                 if usize::from(all) > most {
                     // It stays rare.
                 } else if extra == 0 {
-                    table[turned] = Symbol::short(least, bits);
+                    shorts[n_shorts] = (turned as u16, least);
+                    n_shorts += 1;
                 } else {
                     lengths[n_lengths] = (turned as u16, bits as u8, all, least);
                     n_lengths += 1;
@@ -380,18 +406,32 @@ fn fill_symbols(codes: &Codes<SYMBOLS>, table: &mut [Symbol], with_pairs: bool, 
             if usize::from(all) == bits {
                 for more in 0..1 << (all - start) {
                     if usize::from(least + more) <= SHORT {
-                        table[usize::from(code | more << start)] = Symbol::short(least + more, bits);
+                        shorts[n_shorts] = (code | more << start, least + more);
+                        n_shorts += 1;
                     }
                 }
             }
         }
-        literals_of[bits] = (before, n_literals);
-        for first in 1..if with_pairs { bits } else { 1 } {
-            let of = |bits: usize| literals_of[bits].0..literals_of[bits].1;
-            for &(code, literal) in &literals[of(first)] {
-                for &(next_code, next) in &literals[of(bits - first)] {
+        for &(code, length) in &shorts[before.1..n_shorts] {
+            table[usize::from(code)] = Symbol::short(length, bits);
+        }
+        literals_of[bits] = (before.0, n_literals);
+        shorts_of[bits] = (before.1, n_shorts);
+        if behind == Behind::Nothing {
+            continue;
+        }
+        for first in 1..bits {
+            let of = |bounds: &[(usize, usize)], bits: usize| bounds[bits].0..bounds[bits].1;
+            for &(code, literal) in &literals[of(&literals_of, first)] {
+                for &(next_code, next) in &literals[of(&literals_of, bits - first)] {
                     let place = usize::from(code | next_code << first);
                     table[place] = Symbol::literals(literal | next << 8, 2, bits);
+                }
+                if behind == Behind::Both && bits <= most {
+                    for &(next_code, length) in &shorts[of(&shorts_of, bits - first)] {
+                        let place = usize::from(code | next_code << first);
+                        table[place] = Symbol::short_behind(literal, first, length, bits);
+                    }
                 }
             }
         }
