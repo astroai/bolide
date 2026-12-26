@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bolide_base::{Array, DType, Error};
+use bolide_base::{Array, DType, Error, slow};
 use bolide_fits::Fits;
 use bolide_fits::tables::arrow::{self, Encoding, Wishes};
 use bolide_fits::tables::{Choice, Literal, Op, Plan, Table, Terms, Test, Values};
@@ -111,6 +111,31 @@ fn chosen_rows_of_a_large_table() {
                 let read = |fits: &Fits| fits.reader(&table, threads).read(Choice::List(rows), &[index]).unwrap();
                 assert!(is_same(&read(&on_disk)[0], &read(&in_memory)[0]));
             }
+        }
+    }
+}
+
+/// From storage that takes long to answer, threads ask for the next pieces before they need them.
+#[test]
+fn tables_that_are_far_away() {
+    const ROWS: usize = 20_000;
+    let pairs = [("far-rows", all_kinds_in(ROWS)), ("far-arrays", ragged())];
+    for (name, bytes) in pairs {
+        let temporary = Temporary::new(name, &bytes);
+        let on_disk = Fits::open(temporary.name()).unwrap();
+        let (in_memory, table) = open(bytes);
+        let indexes: Vec<_> = (0..table.columns.len()).collect();
+        let some: Vec<_> = (0..table.rows).filter(|row| row / 100 % 3 == 0).collect();
+        for choice in [
+            Choice::Span(0, table.rows),
+            Choice::Span(7, table.rows - 1),
+            Choice::List(&some),
+            Choice::List(&some[3..4]),
+            Choice::Span(3, 3),
+        ] {
+            let read = |fits: &Fits| fits.reader(&table, 3).read(choice, &indexes).unwrap();
+            slow::expect_very_slow();
+            assert!(read(&on_disk).iter().zip(&read(&in_memory)).all(|(a, b)| is_same(a, b)));
         }
     }
 }

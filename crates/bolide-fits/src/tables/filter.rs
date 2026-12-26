@@ -451,13 +451,15 @@ impl Reader<'_> {
         let jobs = plan.indexes.iter().map(|&index| Job::new(&self.table.columns[index]));
         let jobs: Vec<_> = jobs.collect();
         let near = Near::new(*self, choice, &jobs)?;
-        let gather = |rows, out: &mut [&mut [u8]]| {
-            near.gather(rows, out).map_err(|(index, error)| match index {
-                Some(index) => error.at(format_args!("Failed to read column {}", plan.columns[index].name)),
-                None => error,
-            })
-        };
-        plan.select(choice, near.at_once, self.threads, gather)
+        near.with_soon(|soon| {
+            let gather = |rows, out: &mut [&mut [u8]]| {
+                near.gather(rows, out, soon).map_err(|(index, error)| match index {
+                    Some(index) => error.at(format_args!("Failed to read column {}", plan.columns[index].name)),
+                    None => error,
+                })
+            };
+            plan.select(choice, near.at_once, self.threads, gather)
+        })
     }
 }
 

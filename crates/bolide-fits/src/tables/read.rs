@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use bolide::kernels::prefetch;
 use bolide_base::file::Look;
 use bolide_base::rows::Rows;
+use bolide_base::slow::{self, Soon};
 use bolide_base::{Array, DType, Error, File, Result, Source, pool};
 use bolide_pack::wide::{Work, with_wide_vectors};
 
@@ -38,10 +39,10 @@ const LEAST_SEEN: usize = 256 << 10;
 const AHEAD_ROWS: usize = 128;
 /// The largest cells that are copied out of the rows of a list before they are made into values.
 const MOST_PICKED: usize = 4 << 10;
-/// Bytes that are asked for at once from storage that is slow.
-const AHEAD: u64 = 8 << 20;
+/// After so many bytes, somebody looks again how long the file takes to answer.
+const STRETCH: u64 = 8 << 20;
 /// If a read takes longer than this, the bytes were not in memory.
-const SLOW: Duration = Duration::from_micros(40);
+const SLOW: Duration = Duration::from_micros(50);
 /// Rows can have their arrays at the same place. Then a small file could fill all memory, so there is an end to what
 /// they may take beyond the size of the heap.
 const MOST_SHARED: usize = 256 << 20;
@@ -205,7 +206,7 @@ impl<'a> Near<'a> {
                 && let Some(look) = file.look()
             {
                 near.look = Some(look);
-                let most = (AHEAD as usize / row).clamp(1, MOST_ROWS);
+                let most = (STRETCH as usize / row).clamp(1, MOST_ROWS);
                 near.is_dense = wanted * MOST_SEEN_PART > row;
                 near.at_once = if near.is_dense {
                     (SMALLEST_CACHE / row).max(LEAST_ROWS.min(READ_PIECE / row))
@@ -228,49 +229,55 @@ impl<'a> Near<'a> {
         start + self.part.start as u64..start + ((count - 1) * row + self.part.end) as u64
     }
 
-    fn is_slow(&self, at: u64) -> Result<bool> {
-        let is_slow = is_slow(self.reader.source, at)?;
-        self.was_slow.store(is_slow, Ordering::Relaxed);
-        Ok(is_slow)
+    /// Calls `each` with the parts of the file that a piece of rows needs.
+    fn ranges(&self, piece: usize, each: &mut dyn FnMut(Range<u64>)) {
+        let start = piece * self.at_once;
+        let rows = start..self.choice.len().min(start + self.at_once);
+        let runs = self.choice.runs(rows);
+        runs.for_each(|run| each(self.range(run.first, run.count)));
+    }
+
+    /// Let `work` have what [`Near::gather`] needs to ask for rows ahead of time.
+    pub fn with_soon<T>(&self, work: impl FnOnce(&Soon<'_>) -> T) -> T {
+        let ranges = |piece: usize, each: &mut dyn FnMut(Range<u64>)| self.ranges(piece, each);
+        let bytes = (self.part.len() * self.choice.len()) as u64;
+        let pieces = self.choice.len().div_ceil(self.at_once);
+        work(&Soon::new(self.reader.source, pieces, bytes, &ranges))
     }
 
     /// See that the bytes for these rows are on their way, before anybody waits for the first of them.
-    fn prepare(&self, rows: Range<usize>) -> Result<()> {
-        let (source, choice) = (self.reader.source, &self.choice);
+    fn prepare(&self, rows: &Range<usize>, soon: &Soon<'_>) -> Result<()> {
         if self.reader.file.is_none() || rows.is_empty() {
             return Ok(());
         }
-        match choice {
-            Choice::Span(..) => {
-                let range = self.range(choice.row(rows.start), rows.len());
-                // The thread that comes to the next stretch first looks how far away it is.
-                let begins = range.start.next_multiple_of(AHEAD);
-                let at = if rows.start == 0 { range.start } else { begins };
-                if at < range.end && self.is_slow(at)? {
-                    let end = self.range(choice.row(choice.len() - 1), 1).end;
-                    source.prepare(at..end.min((at + 1).next_multiple_of(AHEAD) + AHEAD));
-                }
-            }
-            Choice::List(_) => {
-                let mut runs = choice.runs(rows.clone());
-                let range = |run: Run| self.range(run.first, run.count);
-                let first = runs.next().map(range);
-                let was_slow = self.was_slow.load(Ordering::Relaxed);
-                if let Some(first) = first.filter(|_| was_slow || rows.len() > 1)
-                    && self.is_slow(first.start)?
-                {
-                    runs.map(range).for_each(|range| source.prepare(range));
-                }
-            }
+        let first = self.choice.runs(rows.clone()).next();
+        let range = first.map_or(0..0, |run| self.range(run.first, run.count));
+        let at = match self.choice {
+            // Who comes to the next stretch first looks how far away it is.
+            Choice::Span(..) if rows.start > 0 => range.start.next_multiple_of(STRETCH),
+            Choice::List(_) if rows.len() == 1 => range.end,
+            _ => range.start,
+        };
+        if at < range.end && is_slow(self.reader.source, at)? {
+            self.was_slow.store(true, Ordering::Relaxed);
+        }
+        // Once it was far away it stays so, because what somebody has asked for in time looks near.
+        if self.was_slow.load(Ordering::Relaxed) || slow::is_very_slow() {
+            soon.ask(rows.start / self.at_once);
         }
         Ok(())
     }
 
-    /// Fill `out`, which has a part for each job, with the values in some of the rows. An error can say which of the
-    /// jobs failed.
-    pub fn gather(&self, rows: Range<usize>, out: &mut [&mut [u8]]) -> Result<(), (Option<usize>, Error)> {
+    /// Fill `out`, which has a part for each job, with the values in a piece of the rows, which has `at_once` of them. An
+    /// error can say which of the jobs failed.
+    pub fn gather(
+        &self,
+        rows: Range<usize>,
+        out: &mut [&mut [u8]],
+        soon: &Soon<'_>,
+    ) -> Result<(), (Option<usize>, Error)> {
         let outside = |error| (None, error);
-        self.prepare(rows.clone()).map_err(outside)?;
+        self.prepare(&rows, soon).map_err(outside)?;
         let mut gather = |run: Run, bytes: &[u8]| {
             let at = run.at - rows.start;
             let work = Gather {
@@ -314,7 +321,7 @@ impl<'a> Near<'a> {
 /// Whether the byte at this place comes from slow storage.
 fn is_slow(source: &dyn Source, at: u64) -> Result<bool> {
     let start = Instant::now();
-    source.read_at(&mut [0], at)?;
+    slow::timed(1, || source.read_at(&mut [0], at))?;
     Ok(start.elapsed() > SLOW)
 }
 
@@ -330,12 +337,12 @@ pub(super) fn with_bytes<T>(
     let size = (range.end - range.start) as usize;
     if size > ROOM_SIZE {
         let mut room = Array::new(DType::UInt8, &[size])?;
-        source.read_at(room.bytes_mut(), range.start)?;
+        slow::timed(size as u64, || source.read_at(room.bytes_mut(), range.start))?;
         return work(room.bytes());
     }
     ROOM.with_borrow_mut(|room| {
         room.resize(ROOM_SIZE, 0);
-        source.read_at(&mut room[..size], range.start)?;
+        slow::timed(size as u64, || source.read_at(&mut room[..size], range.start))?;
         work(&room[..size])
     })
 }
@@ -523,9 +530,11 @@ impl Reader<'_> {
     fn fill(&self, choice: Choice<'_>, jobs: &[Job], arrays: &mut [Array]) -> Result<(), (Option<usize>, Error)> {
         let near = Near::new(*self, choice, jobs).map_err(|error| (None, error))?;
         let rows = Rows::new(arrays.iter_mut().map(Array::bytes_mut), choice.len(), near.at_once);
-        pool::try_run(rows.pieces(), self.threads, |i| match rows.take(i) {
-            Some((rows, mut out)) => near.gather(rows, &mut out),
-            None => Ok(()),
+        near.with_soon(|soon| {
+            pool::try_run(rows.pieces(), self.threads, |i| match rows.take(i) {
+                Some((rows, mut out)) => near.gather(rows, &mut out, soon),
+                None => Ok(()),
+            })
         })
     }
 
@@ -617,33 +626,46 @@ impl Reader<'_> {
         }
         // Here every byte is wanted, and a look saves the copy.
         let look = self.file.filter(|_| wanted >= LEAST_SEEN).and_then(File::look);
-        pool::run_each(pieces, self.threads, |(piece, out)| {
-            let range = piece[0].begins..piece[piece.len() - 1].range(element).end;
-            let work = |bytes: &[u8]| {
-                let mut rest = out;
-                for stretch in piece {
-                    let (out, more) = rest.split_at_mut(stretch.count * value);
-                    rest = more;
-                    let Range { start, end } = stretch.range(element);
-                    let cells = Cells {
-                        bytes: &bytes[(start - range.start) as usize..(end - range.start) as usize],
-                        stride: (end - start) as usize,
-                        repeat: stretch.count,
-                        ahead: 0,
-                    };
-                    with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
+        let range = |piece: &[Stretch]| piece[0].begins..piece[piece.len() - 1].range(element).end;
+        let ranges: Vec<_> = pieces.iter().map(|(piece, _)| range(piece)).collect();
+        let bytes = ranges.iter().map(|range| range.end - range.start).sum();
+        let ask = |piece: usize, each: &mut dyn FnMut(Range<u64>)| each(ranges[piece].clone());
+        let soon = Soon::new(self.source, ranges.len(), bytes, &ask);
+        let pieces = pieces.into_iter().enumerate().collect();
+        pool::run_each(
+            pieces,
+            self.threads,
+            |(i, (piece, out)): (usize, (&[Stretch], &mut [u8]))| {
+                let range = ranges[i].clone();
+                if self.file.is_some() && is_slow(self.source, range.start)? {
+                    soon.ask(i);
                 }
-                Ok(())
-            };
-            match &look {
-                Some(look) if !is_slow(self.source, range.start)? => {
-                    let done = work(&look.bytes()[range.start as usize..range.end as usize]);
-                    look.check()?;
-                    done
+                let work = |bytes: &[u8]| {
+                    let mut rest = out;
+                    for stretch in piece {
+                        let (out, more) = rest.split_at_mut(stretch.count * value);
+                        rest = more;
+                        let Range { start, end } = stretch.range(element);
+                        let cells = Cells {
+                            bytes: &bytes[(start - range.start) as usize..(end - range.start) as usize],
+                            stride: (end - start) as usize,
+                            repeat: stretch.count,
+                            ahead: 0,
+                        };
+                        with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
+                    }
+                    Ok(())
+                };
+                match &look {
+                    Some(look) => {
+                        let done = work(&look.bytes()[range.start as usize..range.end as usize]);
+                        look.check()?;
+                        done
+                    }
+                    _ => with_bytes(self.source, range.clone(), work),
                 }
-                _ => with_bytes(self.source, range.clone(), work),
-            }
-        })
+            },
+        )
     }
 }
 
