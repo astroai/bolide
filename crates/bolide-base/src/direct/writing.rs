@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::super::pace::{Disk, Writes};
-use super::super::pieces::Pieces;
+use super::super::pieces::{Make, Pieces};
 use super::{ENOUGH_TO_TELL, PAGE, Queue, Room, WRITE, open_to};
 use crate::pool;
 
@@ -25,11 +25,7 @@ const FLYING: usize = 2;
 const MOST_THREADS: usize = 4;
 
 /// Write pieces past the page cache as long as that is the quicker way. What is left has to go through it.
-pub fn write_past<F: Fn(usize, &mut [u8]) + Sync>(
-    disk: &Disk,
-    pieces: &Pieces<'_, F>,
-    threads: usize,
-) -> io::Result<()> {
+pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) -> io::Result<()> {
     let known = disk.writes();
     // Two pieces can share a page, and then its two parts go the usual way. Where the system has larger pages than this,
     // it would write back the rest of such a page as well, and maybe over what the disk has got in the meantime.
@@ -88,19 +84,18 @@ pub fn write_past<F: Fn(usize, &mut [u8]) + Sync>(
 }
 
 /// Write some pieces through the page cache, and as many past it. The disk is quick if it has its pieces in the same time.
-fn try_both<F: Fn(usize, &mut [u8]) + Sync>(pieces: &Pieces<'_, F>, direct: &File) -> io::Result<Option<Writes>> {
+fn try_both<F: Make>(pieces: &Pieces<'_, F>, direct: &File) -> io::Result<Option<Writes>> {
     let Some(mut way) = Way::new(pieces, direct)? else {
         return Ok(None);
     };
-    let (mut room, mut took, mut bytes) = (Vec::new(), Duration::ZERO, 0);
+    let (mut room, mut took, mut bytes) = (pieces.room()?, Duration::ZERO, 0);
     for _ in 0..FLYING {
         let Some((from, count)) = pieces.next() else {
             return Ok(None);
         };
-        room.resize(count, 0);
-        (pieces.make)(from, &mut room);
+        let piece = pieces.bytes(from, count, &mut room);
         let begin = Instant::now();
-        pieces.file.write_all_at(&room, pieces.at + from as u64)?;
+        pieces.file.write_all_at(piece, pieces.at + from as u64)?;
         took += begin.elapsed();
         bytes += count;
     }
@@ -150,7 +145,7 @@ struct Way<'a, 'b, F> {
     flying: usize,
 }
 
-impl<'a, 'b, F: Fn(usize, &mut [u8]) + Sync> Way<'a, 'b, F> {
+impl<'a, 'b, F: Make> Way<'a, 'b, F> {
     fn new(pieces: &'a Pieces<'b, F>, direct: &'a File) -> io::Result<Option<Way<'a, 'b, F>>> {
         // A piece can begin and end within a page.
         let size = pieces.size.min(pieces.length) + 2 * PAGE;
@@ -192,7 +187,9 @@ impl<'a, 'b, F: Fn(usize, &mut [u8]) + Sync> Way<'a, 'b, F> {
             start,
             end: start + count,
         };
-        (self.pieces.make)(from, &mut self.rooms[slot].bytes_mut()[start..start + count]);
+        self.pieces
+            .make
+            .fill(from, &mut self.rooms[slot].bytes_mut()[start..start + count]);
         self.slots[slot] = Slot::Made(place);
         true
     }

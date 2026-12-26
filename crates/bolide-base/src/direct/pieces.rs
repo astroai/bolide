@@ -12,6 +12,38 @@ use crate::{file, pool};
 
 /// Fewer bytes go through the page cache, and take a few milliseconds there.
 const LEAST: usize = 8 << 20;
+/// Pieces of bytes that are ready still fit into the cache of a processor with this size.
+const PIECE: usize = 1 << 20;
+
+/// Where the bytes of the pieces come from.
+pub(super) trait Make: Sync {
+    /// Fill all of `out` with the bytes that begin so far behind the first one.
+    fn fill(&self, from: usize, out: &mut [u8]);
+
+    /// So many of these bytes, if they are in memory already.
+    fn ready(&self, _from: usize, _count: usize) -> Option<&[u8]> {
+        None
+    }
+}
+
+impl<F: Fn(usize, &mut [u8]) + Sync> Make for F {
+    fn fill(&self, from: usize, out: &mut [u8]) {
+        self(from, out);
+    }
+}
+
+/// Bytes that only have to be written.
+pub(super) struct Ready<'a>(pub &'a [u8]);
+
+impl Make for Ready<'_> {
+    fn fill(&self, from: usize, out: &mut [u8]) {
+        out.copy_from_slice(&self.0[from..from + out.len()]);
+    }
+
+    fn ready(&self, from: usize, count: usize) -> Option<&[u8]> {
+        self.0.get(from..from + count)
+    }
+}
 
 /// Bytes from one place of a file on, of which `make` makes one piece after the other.
 pub(super) struct Pieces<'a, F> {
@@ -24,7 +56,7 @@ pub(super) struct Pieces<'a, F> {
     next: AtomicUsize,
 }
 
-impl<'a, F: Fn(usize, &mut [u8]) + Sync> Pieces<'a, F> {
+impl<'a, F: Make> Pieces<'a, F> {
     pub fn new(file: &'a File, at: u64, length: usize, size: usize, make: F) -> Self {
         let next = AtomicUsize::new(0);
         Pieces {
@@ -43,15 +75,43 @@ impl<'a, F: Fn(usize, &mut [u8]) + Sync> Pieces<'a, F> {
         (from < self.length).then(|| (from, self.size.min(self.length - from)))
     }
 
+    /// Whether the bytes are in memory, so that nobody has to make them.
+    pub fn are_ready(&self) -> bool {
+        self.make.ready(0, 0).is_some()
+    }
+
+    /// Memory where [`bytes`](Pieces::bytes) can make a piece.
+    pub fn room(&self) -> io::Result<Buffer> {
+        let size = if self.are_ready() {
+            0
+        } else {
+            self.size.min(self.length)
+        };
+        // To clear new memory would take as long as to write it.
+        Buffer::new(size).map_err(io::Error::other)
+    }
+
+    /// The bytes of a piece, which are made in `room` if they are not ready.
+    pub fn bytes<'r>(&'r self, from: usize, count: usize, room: &'r mut Buffer) -> &'r [u8] {
+        self.make.ready(from, count).unwrap_or_else(|| {
+            self.make.fill(from, &mut room[..count]);
+            &room[..count]
+        })
+    }
+
     /// Write what is left through the page cache.
     fn write(&self, threads: usize) -> io::Result<()> {
-        let threads = threads.clamp(1, self.length.div_ceil(self.size).max(1));
+        // Only one thread at a time can write to a file, so others help only if there is something to make.
+        let most = if self.are_ready() {
+            1
+        } else {
+            self.length.div_ceil(self.size)
+        };
+        let threads = threads.min(most).max(1);
         pool::run_each(vec![(); threads], threads, |()| {
-            // To clear new memory would take as long as to write it.
-            let mut room = Buffer::new(self.size.min(self.length)).map_err(io::Error::other)?;
+            let mut room = self.room()?;
             while let Some((from, count)) = self.next() {
-                let bytes = &mut room[..count];
-                (self.make)(from, bytes);
+                let bytes = self.bytes(from, count, &mut room);
                 self.file.write_all_at(bytes, self.at + from as u64)?;
             }
             Ok(())
@@ -73,24 +133,23 @@ pub fn write_new(
     threads: usize,
     make: impl Fn(usize, &mut [u8]) + Sync,
 ) -> io::Result<()> {
-    let about = file.metadata()?;
-    if length < LEAST || file::is_far(&about) {
-        let pieces = Pieces::new(file, at, length, piece, make);
-        return pieces.write(threads);
-    }
-    write_to(Disk::on(about.dev()), file, at, length, piece, threads, make)
+    write_pieces(Pieces::new(file, at, length, piece, make), threads)
 }
 
-pub(super) fn write_to(
-    disk: &Disk,
-    file: &File,
-    at: u64,
-    length: usize,
-    piece: usize,
-    threads: usize,
-    make: impl Fn(usize, &mut [u8]) + Sync,
-) -> io::Result<()> {
-    let pieces = Pieces::new(file, at, length, piece, make);
+/// The same for bytes that are in memory already. They are copied only where they go past the page cache.
+pub fn write_new_bytes(file: &File, at: u64, bytes: &[u8], threads: usize) -> io::Result<()> {
+    write_pieces(Pieces::new(file, at, bytes.len(), PIECE, Ready(bytes)), threads)
+}
+
+fn write_pieces(pieces: Pieces<'_, impl Make>, threads: usize) -> io::Result<()> {
+    let about = pieces.file.metadata()?;
+    if pieces.length < LEAST || file::is_far(&about) {
+        return pieces.write(threads);
+    }
+    write_to(Disk::on(about.dev()), pieces, threads)
+}
+
+pub(super) fn write_to(disk: &Disk, pieces: Pieces<'_, impl Make>, threads: usize) -> io::Result<()> {
     system::write_past(disk, &pieces, threads)?;
     pieces.write(threads)
 }

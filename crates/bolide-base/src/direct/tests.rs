@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pace::Writes;
+use super::pieces::{Pieces, Ready};
 use super::*;
 use crate::{Array, DType, Error};
 
@@ -280,11 +281,20 @@ fn new_bytes_are_written_once_and_nothing_else() {
                 let new = bytes(at + from as u64, out.len());
                 out.iter_mut().zip(new).for_each(|(to, byte)| *to = byte);
             };
-            pieces::write_to(disk, &file, at, length, piece, threads, make).unwrap();
+            pieces::write_to(disk, Pieces::new(&file, at, length, piece, make), threads).unwrap();
             assert_eq!(calls.into_inner(), length.div_ceil(piece));
-            let written = std::fs::read(&sample.path).unwrap();
-            assert_eq!(written.len(), at as usize + length);
-            assert!(written[..at as usize] == sample.bytes && written.into_iter().eq(bytes(0, at as usize + length)));
+            let check = || {
+                let written = std::fs::read(&sample.path).unwrap();
+                assert_eq!(written.len(), at as usize + length);
+                assert!(written[..at as usize] == sample.bytes);
+                assert!(written.into_iter().eq(bytes(0, at as usize + length)));
+            };
+            check();
+            // The same from memory.
+            file.set_len(at).unwrap();
+            let ready: Vec<u8> = bytes(at, length).collect();
+            pieces::write_to(disk, Pieces::new(&file, at, length, piece, Ready(&ready)), threads).unwrap();
+            check();
         }
     }
 }
@@ -295,6 +305,7 @@ fn writes_that_fail_say_so() {
     for threads in [1, 4] {
         let failed = write_new(&sample.file, 0, 9 << 20, 1 << 19, threads, |_, _| ());
         assert!(failed.is_err());
+        assert!(write_new_bytes(&sample.file, 0, &vec![1; 9 << 20], threads).is_err());
     }
     let file = File::options().write(true).open(&sample.path).unwrap();
     let disk = Disk::known(None);
@@ -304,7 +315,7 @@ fn writes_that_fail_say_so() {
     });
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let make = |from, _: &mut [u8]| assert!(from < 4 << 20, "on purpose");
-        pieces::write_to(disk, &file, 0, 9 << 20, 1 << 19, 2, make)
+        pieces::write_to(disk, Pieces::new(&file, 0, 9 << 20, 1 << 19, make), 2)
     }));
     assert!(panic.is_err());
 }

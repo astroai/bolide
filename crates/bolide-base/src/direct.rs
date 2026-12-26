@@ -45,7 +45,7 @@ mod system;
 mod tests;
 
 use pace::{Disk, is_huge};
-pub use pieces::write_new;
+pub use pieces::{write_new, write_new_bytes};
 pub use system::{Loaded, is_cached};
 
 /// Disks read whole blocks, into memory that begins where a page does. No disk has larger blocks than this.
