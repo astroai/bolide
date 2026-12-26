@@ -20,7 +20,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::Instant;
 
-use bolide_base::{Error, Result};
+use bolide_base::{Error, Result, pool};
 use bolide_compat::errors::{Done, Fail};
 use bolide_compat::file::File;
 use bolide_compat::storage::Storage;
@@ -49,7 +49,8 @@ pub fn create(path: &str) -> Result<File> {
 /// Write to a file that was just created. Its name should be one that [`names::refuse_programs`] accepts.
 pub fn begin_with(file: std::fs::File, path: &str, begin: Instant) -> Result<File> {
     errors::clear();
-    let storage = Storage::disk(file, begin).map_err(|error| Error::io(path.as_ref(), &error))?;
+    let mut storage = Storage::disk(file, begin).map_err(|error| Error::io(path.as_ref(), &error))?;
+    storage.threads = pool::available();
     Ok(File::new(path.as_bytes(), storage, true))
 }
 
@@ -76,6 +77,7 @@ pub fn change(path: &str, hdu: usize, what: &str) -> Result<File> {
     let mut storage = file
         .and_then(|file| Storage::disk(file, begin))
         .map_err(|error| cannot(&error))?;
+    storage.threads = pool::available();
     let mut start = [0; 2];
     if storage.size() >= 2 && storage.read(0, &mut start).is_ok() && bolide_compat::packed::is_packed(start) {
         return Err(cannot(

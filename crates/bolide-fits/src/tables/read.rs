@@ -29,6 +29,9 @@ const SEEN_PART: usize = 4;
 const SEEN_GAP: usize = 16 << 10;
 /// It takes some microseconds to give the file a place in memory, so a few rows are not worth it.
 const LEAST_SEEN: usize = 256 << 10;
+/// A cell that is not in the cache is on its way there so many rows before it is needed. The processor sees by itself
+/// that it goes on in equal steps, but forgets it at the end of each page.
+const AHEAD_ROWS: usize = 128;
 /// Bytes that are asked for at once from storage that is slow.
 const AHEAD: u64 = 8 << 20;
 /// If a read takes longer than this, the bytes were not in memory.
@@ -214,11 +217,8 @@ impl<'a> Near<'a> {
         start + self.part.start as u64..start + ((count - 1) * row + self.part.end) as u64
     }
 
-    /// Whether the bytes behind a place come from slow storage.
     fn is_slow(&self, at: u64) -> Result<bool> {
-        let start = Instant::now();
-        self.reader.source.read_at(&mut [0], at)?;
-        let is_slow = start.elapsed() > SLOW;
+        let is_slow = is_slow(self.reader.source, at)?;
         self.was_slow.store(is_slow, Ordering::Relaxed);
         Ok(is_slow)
     }
@@ -260,31 +260,39 @@ impl<'a> Near<'a> {
     pub fn gather(&self, rows: Range<usize>, out: &mut [&mut [u8]]) -> Result<(), (Option<usize>, Error)> {
         let outside = |error| (None, error);
         self.prepare(rows.clone()).map_err(outside)?;
-        for run in self.choice.runs(rows.clone()) {
-            let range = self.range(run.first, run.count);
+        let mut gather = |run: Run, bytes: &[u8]| {
             let at = run.at - rows.start;
-            let mut gather = |bytes: &[u8]| {
-                Ok(with_wide_vectors(Gather {
-                    near: self,
-                    bytes,
-                    out: &mut *out,
-                    all: rows.len(),
-                    rows: at..at + run.count,
-                }))
+            let work = Gather {
+                near: self,
+                bytes,
+                out: &mut *out,
+                all: rows.len(),
+                rows: at..at + run.count,
             };
-            let done = match &self.look {
-                Some(look) => {
-                    let done = gather(&look.bytes()[range.start as usize..range.end as usize]);
-                    look.check().map_err(outside)?;
-                    done
-                }
-                None => with_bytes(self.reader.source, range, gather),
-            };
-            done.map_err(outside)?
-                .map_err(|(index, why)| (Some(index), Error::File(why)))?;
+            with_wide_vectors(work).map_err(|(index, why)| (Some(index), Error::File(why)))
+        };
+        let mut runs = self.choice.runs(rows.clone());
+        if let Some(look) = &self.look {
+            let done = runs.try_for_each(|run| {
+                let Range { start, end } = self.range(run.first, run.count);
+                gather(run, &look.bytes()[start as usize..end as usize])
+            });
+            // Cells that are gone from the file were 0, and any other error can come from that.
+            look.check().map_err(outside)?;
+            return done;
         }
-        Ok(())
+        runs.try_for_each(|run| {
+            let range = self.range(run.first, run.count);
+            with_bytes(self.reader.source, range, |bytes| Ok(gather(run, bytes))).map_err(outside)?
+        })
     }
+}
+
+/// Whether the byte at this place comes from slow storage.
+fn is_slow(source: &dyn Source, at: u64) -> Result<bool> {
+    let start = Instant::now();
+    source.read_at(&mut [0], at)?;
+    Ok(start.elapsed() > SLOW)
 }
 
 /// Let `work` have these bytes of a file.
@@ -325,12 +333,20 @@ impl Work for Gather<'_, '_> {
 
     #[inline(always)]
     fn run(self) -> Self::Result {
+        let stride = self.near.reader.table.row;
+        // What a read has just copied is in the cache already.
+        let ahead = if self.near.look.is_some() {
+            AHEAD_ROWS * stride
+        } else {
+            0
+        };
         for (index, (job, out)) in self.near.jobs.iter().zip(self.out).enumerate() {
             let size = out.len() / self.all;
             let cells = Cells {
                 bytes: &self.bytes[job.cell.start - self.near.part.start..],
-                stride: self.near.reader.table.row,
+                stride,
                 repeat: job.repeat,
+                ahead,
             };
             let out = &mut out[self.rows.start * size..self.rows.end * size];
             job.how.run(cells, out).map_err(|why| (index, why))?;
@@ -454,7 +470,7 @@ impl Reader<'_> {
     /// Fill `out` with the values of these stretches of the heap.
     fn read_stretches(&self, column: &Column, stretches: &[Stretch], out: &mut [u8]) -> Result<()> {
         let (element, how) = (column.element, How::new(column));
-        let value = column.dtype().size();
+        let (value, wanted) = (column.dtype().size(), out.len());
         let most = match element {
             Element::Bit => PIECE * 8,
             _ => PIECE / element.dtype().size(),
@@ -479,9 +495,11 @@ impl Reader<'_> {
                 (part, rest) = (more, room);
             }
         }
+        // Here every byte is wanted, and a look saves the copy.
+        let look = self.file.filter(|_| wanted >= LEAST_SEEN).and_then(File::look);
         pool::run_each(pieces, self.threads, |(piece, out)| {
             let range = piece[0].begins..piece[piece.len() - 1].range(element).end;
-            with_bytes(self.source, range.clone(), |bytes| {
+            let work = |bytes: &[u8]| {
                 let mut rest = out;
                 for stretch in piece {
                     let (out, more) = rest.split_at_mut(stretch.count * value);
@@ -491,11 +509,20 @@ impl Reader<'_> {
                         bytes: &bytes[(start - range.start) as usize..(end - range.start) as usize],
                         stride: (end - start) as usize,
                         repeat: stretch.count,
+                        ahead: 0,
                     };
                     with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
                 }
                 Ok(())
-            })
+            };
+            match &look {
+                Some(look) if !is_slow(self.source, range.start)? => {
+                    let done = work(&look.bytes()[range.start as usize..range.end as usize]);
+                    look.check()?;
+                    done
+                }
+                _ => with_bytes(self.source, range.clone(), work),
+            }
         })
     }
 }

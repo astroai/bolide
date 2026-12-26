@@ -25,7 +25,7 @@ const PAGE: u64 = 1 << 12;
 const GROWTH: usize = 16;
 
 /// What [`Storage::write_pieces`] writes at once. It fits into the cache of a processor.
-const PIECE: usize = 1 << 18;
+const PIECE: usize = 1 << 19;
 /// Another thread helps when there are so many bytes to write.
 const BYTES_PER_THREAD: usize = 1 << 22;
 
@@ -56,6 +56,8 @@ pub struct Storage {
     windows: Vec<Window>,
     /// Bytes to read at once at a new place.
     least: usize,
+    /// How many threads may move bytes to another place in the file.
+    pub threads: usize,
 }
 
 enum Place {
@@ -125,6 +127,7 @@ impl Storage {
             size,
             windows: Vec::new(),
             least: SOURCES[0].2,
+            threads: 1,
         }
     }
 
@@ -387,6 +390,63 @@ impl Storage {
         Ok(())
     }
 
+    /// Move bytes by so many, forward or back, on several threads. The file has all of them, and the place that they go
+    /// to. If threads are of no use for that, nothing happens, and the result is false.
+    pub fn shift(&mut self, at: u64, length: u64, by: i64) -> io::Result<bool> {
+        let gap = by.unsigned_abs();
+        let threads = self.threads.min((length / BYTES_PER_THREAD as u64) as usize);
+        let end = at.saturating_add(length);
+        let ends = (at.checked_add_signed(by), end.checked_add_signed(by));
+        let (Some(to), Some(new_end)) = ends else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        if threads < 2 || gap > BYTES_PER_THREAD as u64 / 2 || end.max(new_end) > self.stored {
+            return Ok(false);
+        }
+        self.leave(at.min(to), end.max(new_end))?;
+        let Place::Disk(file) = &self.place else {
+            return Ok(false);
+        };
+        let each = length.div_ceil(threads as u64);
+        let mut parts = Vec::new();
+        for start in (at..end).step_by(each as usize) {
+            // Another thread writes over the edge of this part, maybe before it was read. So that comes first.
+            let part = start..(start + each).min(end);
+            let is_first = if by > 0 { part.start == at } else { part.end == end };
+            let mut edge = vec![0; if is_first { 0 } else { gap as usize }];
+            let (edge_at, rest) = if by > 0 {
+                (part.start, part.start + edge.len() as u64..part.end)
+            } else {
+                let begins = part.end - edge.len() as u64;
+                (begins, part.start..begins)
+            };
+            file.read_exact_at(&mut edge, edge_at)?;
+            parts.push((rest, edge, edge_at));
+        }
+        let to = |from: u64| from.wrapping_add_signed(by);
+        let done = in_parallel(threads, parts, |(mut rest, edge, edge_at)| {
+            let mut room = vec![0; PIECE];
+            let mut work = || {
+                while !rest.is_empty() {
+                    let piece = &mut room[..(rest.end - rest.start).min(PIECE as u64) as usize];
+                    // The last bytes first when they move forward, so that none is overwritten before it was read.
+                    let from = if by > 0 {
+                        rest.end -= piece.len() as u64;
+                        rest.end
+                    } else {
+                        rest.start += piece.len() as u64;
+                        rest.start - piece.len() as u64
+                    };
+                    file.read_exact_at(piece, from)?;
+                    file.write_all_at(piece, to(from))?;
+                }
+                file.write_all_at(&edge, to(edge_at))
+            };
+            work().map_err(|error: io::Error| bolide::Error::File(error.to_string()))
+        });
+        done.map(|()| true).map_err(io::Error::other)
+    }
+
     /// Forget the windows that show any of these bytes, and save them before that.
     fn leave(&mut self, at: u64, end: u64) -> io::Result<()> {
         let is_apart = |window: &Window| window.end() <= at || window.start >= end;
@@ -538,6 +598,39 @@ mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*state >> 33) % most
+    }
+
+    /// Several threads move bytes to the same place as one.
+    #[test]
+    fn threads_move_bytes() {
+        let path = std::env::temp_dir().join(format!("bolide-storage-shift-{}", std::process::id()));
+        let size = 5 * BYTES_PER_THREAD as u64 + 12_345;
+        let mut state = 7;
+        let mut all: Vec<u8> = (0..size).map(|_| next(&mut state, 256) as u8).collect();
+        std::fs::write(&path, &all).unwrap();
+        let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut storage = Storage::disk(file, Instant::now()).unwrap();
+        let half = BYTES_PER_THREAD as i64 / 2;
+        let steps = [1, -1, 2880, -2880, 70_001, -70_001, half, -half];
+        for (i, by) in steps.into_iter().enumerate() {
+            storage.threads = 2 + i % 3;
+            // One byte that only a window has goes along.
+            all[1_000_000] = i as u8;
+            storage.write(1_000_000, &[i as u8]).unwrap();
+            let at = by.unsigned_abs() + next(&mut state, 5000);
+            let length = size - at - by.unsigned_abs() - next(&mut state, 1 << 20);
+            assert!(storage.shift(at, length, by).unwrap());
+            let to = at.wrapping_add_signed(by) as usize;
+            all.copy_within(at as usize..(at + length) as usize, to);
+            storage.flush().unwrap();
+            assert!(std::fs::read(&path).unwrap() == all, "by {by}");
+        }
+        assert!(!storage.shift(100, size - 200, half + 1).unwrap());
+        assert!(!storage.shift(100, BYTES_PER_THREAD as u64, 1).unwrap());
+        assert!(!storage.shift(0, size, 1).unwrap());
+        assert!(storage.shift(100, size - 100, -101).is_err());
+        assert!(std::fs::read(&path).unwrap() == all);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Whatever is read, written, grown and cut, it looks like plain bytes, on disk and in memory.
