@@ -161,6 +161,33 @@ fn windows_and_cutouts() {
 }
 
 #[test]
+fn cutouts_come_from_images_that_are_there() {
+    let temporary = Temporary::new("cut", &file());
+    let cut = |name: &str, hdu: &Which, corners: &[i64], width, height| {
+        images::cut_if_there(name, hdu, corners, width, height, 1)
+            .map(|array| (array.shape().to_vec(), array.numbers::<i16>().to_vec()))
+    };
+    let two = (vec![2, 1, 2], vec![100, 101, 110, 111]);
+    for hdu in [Which::Number(2), name("two")] {
+        assert_eq!(cut(temporary.name(), &hdu, &[0, 0, 2, 2], 2, 1).as_ref(), Some(&two));
+    }
+    let hdu = Which::Number(2);
+    let missing = format!("{}-not", temporary.name());
+    for (name, hdu, corners, width) in [
+        (temporary.name(), &Which::Number(4), &[0, 0][..], 1),
+        (temporary.name(), &Which::Number(9), &[0, 0], 1),
+        (temporary.name(), &hdu, &[], 1),
+        (temporary.name(), &hdu, &[3, 0], 2),
+        (temporary.name(), &hdu, &[-1, 0], 1),
+        (temporary.name(), &hdu, &[0, 0], -1),
+        (&missing, &hdu, &[0, 0], 1),
+        (&format!("{}[2]", temporary.name()), &hdu, &[0, 0], 1),
+    ] {
+        assert_eq!(cut(name, hdu, corners, width, 1), None, "{name} {hdu} {corners:?}");
+    }
+}
+
+#[test]
 fn an_open_file_shows_what_others_write_to_it() {
     let temporary = Temporary::new("held", &file());
     let held = Held::new(Fits::open(temporary.name()).unwrap().for_many_parts(), temporary.name());

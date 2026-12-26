@@ -250,7 +250,8 @@ fn cut_if_there<'py>(
             filename.call_method0(intern!(py, "__fspath__")).ok()?
         };
         let name = path.cast_into_exact::<PyString>().ok()?;
-        let [height, width] = integer(size).map_or_else(|| pair(size), |side| Some([side; 2]))?;
+        let size = integer(size).map_or_else(|| pair(size), |side| Some([side; 2]))?;
+        let [height, width] = Some(size).filter(|size| size.iter().all(|&side| side > 0))?;
         let threads = match threads {
             None => 0,
             Some(threads) => usize::try_from(integer(threads)?).ok()?,

@@ -305,3 +305,29 @@ impl Column {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_found_whatever_its_length() {
+        let texts =
+            "A       = 1|AB      = 2|NAXIS   = 3|NAXIS1  = 4|NAXIS12 = 5|ABCDEFGH= 6|ABCDEFGI= 7|A       = 8|NAXIS|";
+        let cards: Vec<[u8; CARD]> = texts
+            .split('|')
+            .map(|text| format!("{text:80}").into_bytes().try_into().unwrap())
+            .collect();
+        let header = Header {
+            names: cards.iter().map(|card| first_bytes(card)).collect(),
+            cards,
+            size: 0,
+        };
+        let values = |name| header.values(name).collect::<Vec<_>>();
+        assert_eq!((values("A"), values("NAXIS")), (vec!["1", "8"], vec!["3", ""]));
+        for name in "A AB ABC NAXIS NAXIS1 NAXIS12 NAXIS123 ABCDEFG ABCDEFGH ABCDEFGI ABCDEFGHI".split(' ') {
+            let all: Vec<_> = header.cards.iter().filter_map(|card| value(card, name)).collect();
+            assert_eq!(values(name), all, "{name}");
+        }
+    }
+}

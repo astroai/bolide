@@ -471,11 +471,43 @@ mod tests {
                 done[job].fetch_add(1, Relaxed);
                 Ok(())
             };
-            disk(&file, readers)
-                .read_ahead(threads, jobs, |(_, is_prepared)| *is_prepared = true, work)
+            let disk = disk(&file, readers);
+            // As if the last reads had come from there.
+            disk.source.store(random(&mut state, 4) as usize, Relaxed);
+            disk.read_ahead(threads, jobs, |(_, is_prepared)| *is_prepared = true, work)
                 .unwrap();
             assert!(done.iter().all(|times| times.load(Relaxed) == 1));
+
+            disk.source.store(random(&mut state, 4) as usize, Relaxed);
+            let mut ranges = expected.into_iter().flat_map(|(_, ranges)| ranges).collect::<Vec<_>>();
+            ranges.retain(|range| !range.is_empty());
+            let bytes = disk.read_many(ranges.clone()).unwrap();
+            for range in ranges {
+                assert_eq!(bytes.get(range.clone()), content(&range));
+            }
         }
+    }
+
+    #[test]
+    fn a_short_read_takes_what_follows_along() {
+        let disk = disk(&file("short", 100_000), None);
+        for (range, least) in [
+            (5..7, 20_000),
+            (19_000..20_005, 0),
+            (20_004..20_005, 0),
+            (99_990..100_000, 1 << 20),
+        ] {
+            assert_eq!(*disk.read_at_least(least, range.clone()).unwrap(), content(&range));
+            let window = disk.window.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                (window.start, window.data.len() as u64),
+                match least {
+                    0 => (5, 20_000),
+                    _ => (range.start, least.min(100_000 - range.start)),
+                }
+            );
+        }
+        assert!(disk.read_at_least(0, 99_990..100_001).is_err());
     }
 
     #[test]
