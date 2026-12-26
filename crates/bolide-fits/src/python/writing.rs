@@ -27,6 +27,7 @@ use crate::writing::columns::{Payload, Row, Texts};
 use crate::writing::images::Stream;
 use crate::writing::images::{self, Compression};
 use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
+use crate::writing::packed;
 use crate::writing::splice::{self, Piece};
 use crate::writing::tables::{self, Format, New, Null, Schema};
 
@@ -35,6 +36,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_table, module)?)?;
     module.add_function(wrap_pyfunction!(read_places, module)?)?;
     module.add_function(wrap_pyfunction!(assemble_file, module)?)?;
+    module.add_function(wrap_pyfunction!(pack_table, module)?)?;
+    module.add_function(wrap_pyfunction!(unpack_table, module)?)?;
     module.add_function(wrap_pyfunction!(append_rows, module)?)?;
     module.add_function(wrap_pyfunction!(insert_rows, module)?)?;
     module.add_function(wrap_pyfunction!(update_rows, module)?)?;
@@ -692,6 +695,31 @@ fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>) -> PyRes
     };
     let pieces: Vec<Piece> = pieces.try_iter()?.map(piece).collect::<PyResult<_>>()?;
     away(py, || splice::assemble(path, &pieces))
+}
+
+/// Compress a table, and write the data of the new one from the byte `at` of the file `out`, which exists.
+///
+/// Returns what its header has to say: the number of tiles, the rows of each, the bytes of the heap, those of the longest
+/// block of every column, and the codecs.
+#[pyfunction]
+fn pack_table(
+    py: Python<'_>,
+    path: &str,
+    hdu: usize,
+    out: &str,
+    at: u64,
+    codecs: Vec<String>,
+    rows: usize,
+) -> PyResult<(usize, usize, u64, Vec<usize>, Vec<&'static str>)> {
+    let made = away(py, || packed::pack(path, hdu, out, at, &codecs, rows))?;
+    Ok((made.tiles, made.rows, made.heap, made.longest, made.codecs))
+}
+
+/// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and ends
+/// there. Returns where the file ends then.
+#[pyfunction]
+fn unpack_table(py: Python<'_>, path: &str, hdu: usize, out: &str, at: u64) -> PyResult<u64> {
+    away(py, || packed::unpack(path, hdu, out, at))
 }
 
 // ---- changes ----

@@ -8,6 +8,7 @@ use std::os::unix::fs::FileExt;
 use bolide_base::{Error, Result, file};
 
 use crate::Fits;
+use crate::tables::copy_cells;
 
 /// What comes next in a new file.
 pub enum Piece {
@@ -160,40 +161,6 @@ impl Out<'_> {
             self = self.write(out)?;
         }
         Ok(self)
-    }
-}
-
-/// Copy `count` bytes of each row. The next row begins `step` bytes later here, and `stride` bytes there.
-fn copy_cells(from: &[u8], step: usize, out: &mut [u8], stride: usize, count: usize) {
-    fn copy<const N: usize>(from: &[u8], step: usize, out: &mut [u8], stride: usize) {
-        for (from, out) in from.chunks(step).zip(out.chunks_mut(stride)) {
-            if let (Some(from), Some(out)) = (from.first_chunk::<N>(), out.first_chunk_mut()) {
-                *out = *from;
-            }
-        }
-    }
-    // A number of bytes that the compiler knows is copied a lot faster than any other.
-    let mut done = 0;
-    while done < count {
-        let (from, out) = (&from[done..], &mut out[done..]);
-        done += match count - done {
-            32.. => {
-                copy::<32>(from, step, out, stride);
-                32
-            }
-            8.. => {
-                copy::<8>(from, step, out, stride);
-                8
-            }
-            4.. => {
-                copy::<4>(from, step, out, stride);
-                4
-            }
-            _ => {
-                copy::<1>(from, step, out, stride);
-                1
-            }
-        };
     }
 }
 

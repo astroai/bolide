@@ -16,6 +16,44 @@ pub struct Cells<'a> {
     pub repeat: usize,
 }
 
+/// Copy `count` bytes of each row. The next row begins `step` bytes later here, and `stride` bytes there.
+pub fn copy_cells(from: &[u8], step: usize, out: &mut [u8], stride: usize, count: usize) {
+    fn copy<const N: usize>(from: &[u8], step: usize, out: &mut [u8], stride: usize) {
+        for (from, out) in from.chunks(step).zip(out.chunks_mut(stride)) {
+            if let (Some(from), Some(out)) = (from.first_chunk::<N>(), out.first_chunk_mut()) {
+                *out = *from;
+            }
+        }
+    }
+    // A number of bytes that the compiler knows is copied a lot faster than any other.
+    let mut done = 0;
+    while done < count {
+        let (from, out) = (&from[done..], &mut out[done..]);
+        done += match count - done {
+            32.. => {
+                copy::<32>(from, step, out, stride);
+                32
+            }
+            8.. => {
+                copy::<8>(from, step, out, stride);
+                8
+            }
+            4.. => {
+                copy::<4>(from, step, out, stride);
+                4
+            }
+            2.. => {
+                copy::<2>(from, step, out, stride);
+                2
+            }
+            _ => {
+                copy::<1>(from, step, out, stride);
+                1
+            }
+        };
+    }
+}
+
 /// How values are made.
 #[derive(Clone, Debug)]
 pub enum How {

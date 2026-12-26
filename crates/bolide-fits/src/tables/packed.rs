@@ -8,6 +8,9 @@
 //! CFITSIO writes more than it reads: it says GZIP_2 for columns whose bytes it does not shuffle, such as complex numbers.
 //! Here they are read as what they are.
 
+mod pack;
+mod restore;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -24,12 +27,16 @@ use super::read::{Choice, Convert, Reader, Values, with_bytes};
 use crate::about::number_in_name;
 use crate::fits::Hdu;
 
+pub use pack::Summary;
+
 /// Blocks that wait for whoever wants the other rows of their tiles take no more bytes than this.
 const MOST_KEPT: usize = 256 << 20;
 /// Compressed arrays are read and unpacked in pieces of about this size.
 const PIECE: usize = 256 << 10;
 /// It takes about as long to read so many bytes as to begin another read.
 const GAP: usize = 4 << 10;
+/// Whole tiles that are in memory at once take no more bytes than this, if there are several.
+const MOST_TILES: usize = 256 << 20;
 
 /// How a table is compressed.
 pub struct Packed {
@@ -80,6 +87,26 @@ type Key = (usize, usize);
 struct Part {
     tile: usize,
     at: Range<usize>,
+}
+
+impl Codec {
+    /// What ZCTYPn says.
+    fn from_name(name: &[u8]) -> Option<Codec> {
+        match name {
+            b"GZIP_1" | b"GZIP" => Some(Codec::Gzip),
+            b"GZIP_2" => Some(Codec::ShuffledGzip),
+            b"RICE_1" => Some(Codec::Rice),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Codec::Gzip => "GZIP_1",
+            Codec::ShuffledGzip => "GZIP_2",
+            Codec::Rice => "RICE_1",
+        }
+    }
 }
 
 fn corrupt(what: impl std::fmt::Display) -> Error {
@@ -208,11 +235,7 @@ impl Packed {
             return Err(corrupt("ZNAXIS1 does not match the column widths in ZFORMn"));
         }
         for (number, (column, stored)) in (1..).zip(table.columns.iter().zip(&self.columns)) {
-            let is_small = matches!(
-                column.element,
-                Element::Number(DType::UInt8 | DType::Int16 | DType::Int32)
-            );
-            if stored.codec == Codec::Rice && !is_small && !column.cell.is_empty() {
+            if stored.codec == Codec::Rice && !takes_rice(column) && !column.cell.is_empty() {
                 return Err(corrupt(format_args!(
                     "RICE_1 is not valid for column {number} ({})",
                     column.name
@@ -275,15 +298,10 @@ fn stored_columns(hdu: &Hdu, row: usize) -> Result<Vec<Stored>> {
             Some(card) => {
                 let text = cards::parse(cards::text(card)).and_then(|(value, _)| cards::string(&value));
                 let text = text.unwrap_or_default().to_ascii_uppercase();
-                match text.trim_ascii() {
-                    b"GZIP_1" | b"GZIP" => Codec::Gzip,
-                    b"GZIP_2" => Codec::ShuffledGzip,
-                    b"RICE_1" => Codec::Rice,
-                    other => {
-                        let other = String::from_utf8_lossy(other);
-                        return Err(corrupt(format_args!("unsupported column compression ZCTYP '{other}'")));
-                    }
-                }
+                Codec::from_name(text.trim_ascii()).ok_or_else(|| {
+                    let other = String::from_utf8_lossy(text.trim_ascii());
+                    corrupt(format_args!("unsupported column compression ZCTYP '{other}'"))
+                })?
             }
         };
         if column.tdatatype != -bolide_compat::formats::TBYTE {
@@ -368,6 +386,18 @@ fn unit(column: &Column) -> usize {
         (Element::Number(dtype), _) => dtype.size(),
         _ => 1,
     }
+}
+
+fn takes_rice(column: &Column) -> bool {
+    matches!(
+        column.element,
+        Element::Number(DType::UInt8 | DType::Int16 | DType::Int32)
+    )
+}
+
+/// How many tiles of so many bytes are done together, so that all threads have something to do until the end.
+fn tiles_at_once(size: usize, columns: usize, threads: usize) -> usize {
+    (8 * threads).div_ceil(columns.max(1)).min(MOST_TILES / size.max(1)).max(1)
 }
 
 /// A read of some rows of a compressed table.
@@ -604,19 +634,11 @@ impl<'a> Unpacker<'a> {
 
         let size = column.dtype().size();
         let (mut jobs, mut rest) = (Vec::new(), values.bytes_mut());
-        let mut left = &arrays[..];
-        while !left.is_empty() {
-            let mut bytes = 0;
-            let count = left.iter().take_while(|array| {
-                let is_first = bytes == 0;
-                bytes += array.bytes.max(1);
-                is_first || bytes <= PIECE
-            });
-            let (piece, more) = left.split_at(count.count());
+        for piece in pieces(&arrays) {
             let count: usize = piece.iter().map(|array| array.count).sum();
-            let (out, room) = std::mem::take(&mut rest).split_at_mut(count * size);
+            let (out, more) = std::mem::take(&mut rest).split_at_mut(count * size);
             jobs.push((piece, out));
-            (left, rest) = (more, room);
+            rest = more;
         }
         let codec = packed.columns[index].codec;
         pool::run_each(jobs, self.reader.threads, |(arrays, out)| {
@@ -631,7 +653,7 @@ impl<'a> Unpacker<'a> {
         let width = column.cell.len();
         let (said, found) = block.bytes().split_at(block.bytes().len() / (width + 16) * width);
         let there = place(&said[row * width..][..width]).zip(place(&found[row * 16..][..16]));
-        let ((count, _), (bytes, start)) = there.ok_or("has a negative descriptor")?;
+        let ((count, before), (bytes, start)) = there.ok_or("has a negative descriptor")?;
         let heap = (self.packed.heap.end - self.packed.heap.start) as usize;
         if bytes > 0 && start.checked_add(bytes).is_none_or(|end| end > heap) {
             return Err("lies outside the heap");
@@ -643,6 +665,7 @@ impl<'a> Unpacker<'a> {
         Ok(Stretch {
             count,
             size,
+            before,
             start,
             bytes,
         })
@@ -651,8 +674,28 @@ impl<'a> Unpacker<'a> {
     /// Fill `out` with these arrays, one after the other.
     fn unpack_arrays(&self, column: &Column, codec: Codec, arrays: &[Stretch], out: &mut [u8]) -> Result<()> {
         let (how, size) = (How::new(column), column.dtype().size());
-        let heap = self.packed.heap.start;
         let mut rest = out;
+        self.each_array(column, codec, arrays, |array, bytes| {
+            let (out, more) = std::mem::take(&mut rest).split_at_mut(array.count * size);
+            rest = more;
+            let cells = Cells {
+                bytes,
+                stride: array.size,
+                repeat: array.count,
+            };
+            with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)
+        })
+    }
+
+    /// Call `work` with the bytes of each of these arrays, but for empty ones.
+    fn each_array(
+        &self,
+        column: &Column,
+        codec: Codec,
+        arrays: &[Stretch],
+        mut work: impl FnMut(&Stretch, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let heap = self.packed.heap.start;
         let mut plain = Vec::new();
         let there = |array: &&Stretch| array.bytes > 0;
         let some: Vec<_> = arrays.iter().filter(there).collect();
@@ -663,23 +706,15 @@ impl<'a> Unpacker<'a> {
             self.with_heap(range, |bytes| {
                 for array in near {
                     let packed = &bytes[array.start - first.start..][..array.bytes];
-                    let stored = if array.bytes == array.size {
+                    if array.bytes == array.size {
                         // It was not worth it.
-                        packed
-                    } else {
-                        plain.resize(array.size, 0);
-                        unpack(packed, codec, unit(column), &mut plain)
-                            .map_err(|error| corrupt(format_args!("an array fails: {error}")))?;
-                        &plain
-                    };
-                    let (out, more) = std::mem::take(&mut rest).split_at_mut(array.count * size);
-                    rest = more;
-                    let cells = Cells {
-                        bytes: stored,
-                        stride: array.size,
-                        repeat: array.count,
-                    };
-                    with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
+                        work(array, packed)?;
+                        continue;
+                    }
+                    plain.resize(array.size, 0);
+                    unpack(packed, codec, unit(column), &mut plain)
+                        .map_err(|error| corrupt(format_args!("an array fails: {error}")))?;
+                    work(array, &plain)?;
                 }
                 Ok(())
             })?;
@@ -691,12 +726,28 @@ impl<'a> Unpacker<'a> {
 /// A compressed array.
 #[derive(Clone, Copy)]
 struct Stretch {
-    /// Its values, and the bytes that they take.
+    /// Its values, the bytes that they take, and where those were in the heap of the table that was compressed.
     count: usize,
     size: usize,
+    before: usize,
     /// Where it is in the heap, and how many bytes it takes there.
     start: usize,
     bytes: usize,
+}
+
+/// Several arrays at a time, which take about [`PIECE`] bytes in the file.
+fn pieces(mut arrays: &[Stretch]) -> impl Iterator<Item = &[Stretch]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let count = arrays.iter().take_while(|array| {
+            let is_first = bytes == 0;
+            bytes += array.bytes.max(1);
+            is_first || bytes <= PIECE
+        });
+        let (piece, more) = arrays.split_at(count.count());
+        arrays = more;
+        (!piece.is_empty()).then_some(piece)
+    })
 }
 
 fn rows_of(table: &Table, packed: &Packed, tile: usize) -> usize {

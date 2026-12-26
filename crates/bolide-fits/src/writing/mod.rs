@@ -8,6 +8,7 @@
 pub mod cards;
 pub mod columns;
 pub mod images;
+pub mod packed;
 pub mod rows;
 pub mod splice;
 pub mod tables;
