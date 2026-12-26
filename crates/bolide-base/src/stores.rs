@@ -6,14 +6,30 @@
 //! memory that nobody has used yet is in the caches anyway: the system fills each page with zeros when somebody writes to
 //! it for the first time, and to throw those out for each line takes longer than all the rest. [`pays`] knows.
 
+use std::sync::OnceLock;
+
+/// Results with fewer bytes than this stay in the caches of any processor.
+const SHORT: usize = 4 << 20;
+/// Longer ones do so if they take no more than this part of the last cache. Other threads and programs use it as well.
+const PART_OF_CACHE: usize = 5;
+
 /// Results with so many bytes are written like this. It is the size of a whole result, whatever part of it one thread
 /// writes. Other processors than those with this instruction see by themselves when a program writes one line after the
 /// other, and read nothing then.
-pub const LONG: usize = if cfg!(target_arch = "x86_64") {
-    4 << 20
-} else {
-    usize::MAX
-};
+fn long() -> usize {
+    static LONG: OnceLock<usize> = OnceLock::new();
+    match cfg!(target_arch = "x86_64") {
+        true => *LONG.get_or_init(|| SHORT.max(last_cache() / PART_OF_CACHE)),
+        false => usize::MAX,
+    }
+}
+
+/// The bytes of the largest cache that a processor has, or 0 if the system does not tell.
+fn last_cache() -> usize {
+    let size = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index3/size").ok();
+    let kilobytes = size.and_then(|size| size.trim().strip_suffix('K')?.parse::<usize>().ok());
+    kilobytes.map_or(0, |size| size.saturating_mul(1 << 10))
+}
 
 /// Whether [`fill`] is the quickest way to write a whole result here. Ask before anyone writes to it.
 pub fn pays(out: &mut [u8]) -> bool {
@@ -23,7 +39,11 @@ pub fn pays(out: &mut [u8]) -> bool {
 /// The same for the first of so many results of about this size, which are written one after the other. They push each
 /// other out of the caches.
 pub fn pays_for_each(out: &mut [u8], count: usize) -> bool {
-    !out.is_empty() && out.len().saturating_mul(count) >= LONG && has_pages(out)
+    pays_from(long(), out, count)
+}
+
+fn pays_from(long: usize, out: &mut [u8], count: usize) -> bool {
+    !out.is_empty() && out.len().saturating_mul(count) >= long && has_pages(out)
 }
 
 /// Whether the system has given pages to this memory already. The one in the middle speaks for all.
@@ -201,6 +221,8 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn new_memory_is_written_as_usual() {
+        const LONG: usize = SHORT;
+        let pays = |out: &mut [u8]| pays_from(LONG, out, 1);
         // It comes from the system, because an allocator can have some that was used before.
         let (size, rights) = (3 * LONG, libc::PROT_READ | libc::PROT_WRITE);
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
@@ -215,8 +237,11 @@ mod tests {
         assert!(pays(new));
         assert!(pays(&mut new[5..LONG + 77]));
         assert!(!pays(&mut new[..LONG - 1]) && !pays(&mut []));
-        assert!(pays_for_each(&mut new[..LONG / 8], 8) && !pays_for_each(&mut new[..LONG / 8], 7));
+        assert!(pays_from(LONG, &mut new[..LONG / 8], 8) && !pays_from(LONG, &mut new[..LONG / 8], 7));
         assert!(!pays_for_each(&mut [], usize::MAX));
+        // What fits into the last cache is not long.
+        assert!(long() >= LONG && long() >= last_cache() / PART_OF_CACHE);
+        assert!(!pays_for_each(&mut new[..LONG], (long() - 1) / LONG));
         // SAFETY: nobody uses it any more.
         unsafe { libc::munmap(place, size) };
     }
