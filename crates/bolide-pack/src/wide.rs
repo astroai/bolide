@@ -25,6 +25,33 @@ pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
     work.run()
 }
 
+/// The same with AVX-512, for loops that calculate more than they read and write. It takes a processor where such vectors
+/// do not slow the clock down much: those from Ice Lake and Zen 4 on, which have VBMI.
+pub fn with_widest_vectors<W: Work>(work: W) -> W::Result {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx2,bmi1,bmi2,lzcnt,popcnt")]
+        fn with_avx512<W: Work>(work: W) -> W::Result {
+            work.run()
+        }
+        if has_avx512() {
+            // SAFETY: the processor has all of it.
+            return unsafe { with_avx512(work) };
+        }
+    }
+    with_wide_vectors(work)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx512() -> bool {
+    has_avx2()
+        && is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512dq")
+        && is_x86_feature_detected!("avx512vl")
+        && is_x86_feature_detected!("avx512vbmi")
+}
+
 /// Whether the processor has AVX2 and all that comes with it.
 #[cfg(target_arch = "x86_64")]
 pub fn has_avx2() -> bool {

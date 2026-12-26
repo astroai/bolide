@@ -2,7 +2,7 @@
 name = "bolide-base"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "What readers of any format need: arrays that other libraries take over, threads, files and errors"
 license = "MIT"
 
@@ -20,6 +20,8 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+# A list with one range of bytes is meant as that.
+single_range_in_vec_init = "allow"
 
 # A module of Python that tests/test_base.py builds and imports.
 [[example]]

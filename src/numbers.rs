@@ -2,13 +2,17 @@
 //!
 //! The loops are simple on purpose: the compiler turns them into vector instructions.
 
-use bolide_pack::wide::{Work, with_wide_vectors};
+use bolide_base::stores;
+use bolide_pack::wide::{Work, with_wide_vectors, with_widest_vectors};
 
 use crate::fits::Header;
 use crate::kernels::{Kernels, Scaling, ZERO_CODE, prefetch};
 use crate::layout::Layout;
 use crate::plain::{LONG_ROW, ROW_START, ROWS_AHEAD};
 use crate::{Result, dither, file_error};
+
+/// Shorter rows than this are written in the ordinary way, because the lines at their ends are not whole ones.
+const LEAST_LONG: usize = 1 << 10;
 
 /// The type of a stored number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +108,9 @@ pub struct Request<'a> {
     pub to: Type,
     /// Whether BSCALE and BZERO are left out.
     pub is_raw: bool,
+    /// Whether the whole result is so long that plain numbers should go past the processor's caches. Decoders have so much
+    /// else to do that they gain nothing from that.
+    pub is_long: bool,
 }
 
 impl Request<'_> {
@@ -219,12 +226,23 @@ impl Writer<'_> {
 
     /// Write numbers of this kind as they are in the file, without random numbers.
     pub fn rows(&self, rows: Rows, kind: Kind) {
-        let (to, how) = (self.request.to, self.how);
+        let (to, how, is_long) = (self.request.to, self.how, self.request.is_long);
         if self.keeps_bits(kind) {
             let (size, is_flipped) = (to.size(), self.flips_bits());
-            with_wide_vectors(Swap { rows, size, is_flipped });
+            with_widest_vectors(Swap {
+                rows,
+                is_long,
+                size,
+                is_flipped,
+            });
         } else {
-            with_wide_vectors(Conversion { rows, kind, how, to });
+            with_widest_vectors(Conversion {
+                rows,
+                is_long,
+                kind,
+                how,
+                to,
+            });
         }
     }
 
@@ -270,7 +288,7 @@ pub struct Rows<'a> {
 impl Rows<'_> {
     /// Turn every number, which has `FROM` bytes, into an element of `out`, which has `TO` bytes.
     #[inline(always)]
-    fn each<const FROM: usize, const TO: usize>(self, turn: impl Fn([u8; FROM]) -> [u8; TO]) {
+    fn each<const FROM: usize, const TO: usize>(self, is_long: bool, turn: impl Fn([u8; FROM]) -> [u8; TO]) {
         let Rows {
             stored,
             row,
@@ -286,7 +304,20 @@ impl Rows<'_> {
             if let Some(later) = later.next() {
                 prefetch(&later[..bytes.min(ROW_START)]);
             }
-            each(numbers_of(&stored[..bytes]), out, &turn);
+            let mut numbers = numbers_of(&stored[..bytes]);
+            if is_long && out.len() >= LEAST_LONG {
+                stores::fill(
+                    out,
+                    #[inline(always)]
+                    |block| {
+                        let (now, later) = numbers.split_at(block.len() / TO);
+                        numbers = later;
+                        each(now, block, &turn);
+                    },
+                );
+            } else {
+                each(numbers, out, &turn);
+            }
         }
     }
 }
@@ -328,6 +359,7 @@ fn integers(bytes: &[u8], kind: Kind, out: &mut [i32]) {
 /// Big-endian numbers become native ones, maybe with another sign.
 struct Swap<'a> {
     rows: Rows<'a>,
+    is_long: bool,
     size: usize,
     is_flipped: bool,
 }
@@ -337,14 +369,23 @@ impl Work for Swap<'_> {
 
     #[inline(always)]
     fn run(self) {
-        let Swap { rows, size, is_flipped } = self;
+        let Swap {
+            rows,
+            is_long,
+            size,
+            is_flipped,
+        } = self;
         let flip = if is_flipped { 1_u64 << 63 } else { 0 };
         match size {
-            1 if !is_flipped => rows.each(|byte: [u8; 1]| byte),
-            1 => rows.each(|[byte]| [byte ^ 0x80]),
-            2 => rows.each(|bytes| (u16::from_be_bytes(bytes) ^ (flip >> 48) as u16).to_ne_bytes()),
-            4 => rows.each(|bytes| (u32::from_be_bytes(bytes) ^ (flip >> 32) as u32).to_ne_bytes()),
-            _ => rows.each(|bytes| (u64::from_be_bytes(bytes) ^ flip).to_ne_bytes()),
+            1 if !is_flipped => rows.each(is_long, |byte: [u8; 1]| byte),
+            1 => rows.each(is_long, |[byte]| [byte ^ 0x80]),
+            2 => rows.each(is_long, |bytes| {
+                (u16::from_be_bytes(bytes) ^ (flip >> 48) as u16).to_ne_bytes()
+            }),
+            4 => rows.each(is_long, |bytes| {
+                (u32::from_be_bytes(bytes) ^ (flip >> 32) as u32).to_ne_bytes()
+            }),
+            _ => rows.each(is_long, |bytes| (u64::from_be_bytes(bytes) ^ flip).to_ne_bytes()),
         }
     }
 }
@@ -460,9 +501,13 @@ impl Work for ToFloat64<'_> {
     }
 }
 
+/// A float32 can hold all integers up to this one.
+const WHOLE: i32 = 1 << 24;
+
 /// Numbers from a file become floats.
 struct Conversion<'a> {
     rows: Rows<'a>,
+    is_long: bool,
     kind: Kind,
     how: Scaling,
     to: Type,
@@ -476,6 +521,7 @@ impl Work for Conversion<'_> {
         if self.to == Type::F32 {
             let missing = f32::NAN.to_ne_bytes();
             self.to(
+                |whole| (whole as f32).to_ne_bytes(),
                 |float| (float as f32).to_ne_bytes(),
                 |large| (large as f32).to_ne_bytes(),
                 |large| (large as f32).to_ne_bytes(),
@@ -484,6 +530,7 @@ impl Work for Conversion<'_> {
         } else {
             let missing = f64::NAN.to_ne_bytes();
             self.to(
+                |whole| f64::from(whole).to_ne_bytes(),
                 f64::to_ne_bytes,
                 |large| (large as f64).to_ne_bytes(),
                 |large| (large as f64).to_ne_bytes(),
@@ -495,15 +542,30 @@ impl Work for Conversion<'_> {
 
 impl Conversion<'_> {
     /// `real` rounds a value, and `signed` and `unsigned` do this for 64-bit integers, which do not fit into a float64.
+    /// `whole` is for integers up to [`WHOLE`], where there is nothing to round.
     #[inline(always)]
     fn to<const SIZE: usize>(
         self,
+        whole: impl Fn(i32) -> [u8; SIZE],
         real: impl Fn(f64) -> [u8; SIZE],
         signed: impl Fn(i64) -> [u8; SIZE],
         unsigned: impl Fn(u64) -> [u8; SIZE],
         missing: [u8; SIZE],
     ) {
         let Scaling { scale, zero, .. } = self.how;
+        let is_whole = scale == 1.0 && zero.fract() == 0.0 && zero.abs() <= f64::from(WHOLE / 2);
+        if is_whole && matches!(self.kind, Kind::U8 | Kind::I16) {
+            let Conversion { rows, is_long, how, .. } = self;
+            let ((has_blank, blank), zero) = (how.small_blank(), zero as i32);
+            let integer = |stored: i32| {
+                let value = whole(stored + zero);
+                if has_blank & (stored == blank) { missing } else { value }
+            };
+            return match self.kind {
+                Kind::U8 => rows.each(is_long, |[byte]| integer(byte.into())),
+                _ => rows.each(is_long, |bytes| integer(i16::from_be_bytes(bytes).into())),
+            };
+        }
         if (scale, zero) == (1.0, 0.0) {
             return self.with(real, signed, missing);
         }
@@ -522,22 +584,194 @@ impl Conversion<'_> {
         large_value: impl Fn(i64) -> [u8; SIZE],
         missing: [u8; SIZE],
     ) {
-        let Conversion { rows, kind, how, .. } = self;
+        let Conversion {
+            rows,
+            is_long,
+            kind,
+            how,
+            ..
+        } = self;
         let (has_blank, blank) = how.small_blank();
         let integer = |stored: i32| {
             let value = value(stored.into());
             if has_blank & (stored == blank) { missing } else { value }
         };
         match kind {
-            Kind::U8 => rows.each(|[byte]| integer(byte.into())),
-            Kind::I16 => rows.each(|bytes| integer(i16::from_be_bytes(bytes).into())),
-            Kind::I32 => rows.each(|bytes| integer(i32::from_be_bytes(bytes))),
-            Kind::I64 => rows.each(|bytes| match i64::from_be_bytes(bytes) {
+            Kind::U8 => rows.each(is_long, |[byte]| integer(byte.into())),
+            Kind::I16 => rows.each(is_long, |bytes| integer(i16::from_be_bytes(bytes).into())),
+            Kind::I32 => rows.each(is_long, |bytes| integer(i32::from_be_bytes(bytes))),
+            Kind::I64 => rows.each(is_long, |bytes| match i64::from_be_bytes(bytes) {
                 stored if Some(stored) == how.blank => missing,
                 stored => large_value(stored),
             }),
-            Kind::F32 => rows.each(|bytes| value(f32::from_be_bytes(bytes).into())),
-            Kind::F64 => rows.each(|bytes| value(f64::from_be_bytes(bytes))),
+            Kind::F32 => rows.each(is_long, |bytes| value(f32::from_be_bytes(bytes).into())),
+            Kind::F64 => rows.each(is_long, |bytes| value(f64::from_be_bytes(bytes))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers of this kind. Many of them are at its ends, near 0 or like the blank.
+    fn stored(kind: Kind, count: usize) -> Vec<u8> {
+        let (size, mut state) = (kind.size(), 1_u64);
+        let highest = 1 << (size * 8 - 1);
+        let number = |i| {
+            state = state.wrapping_mul(0xd134_2543_de82_ef95).wrapping_add(1);
+            match (i % 8, kind) {
+                (0, _) => u64::MAX,
+                (1, _) => highest,
+                (2, _) => highest - 1,
+                (3, _) => 7,
+                (4, _) => state >> 60,
+                (_, Kind::F32) => (state as i32 as f32 / 1e3).to_bits().into(),
+                (_, Kind::F64) => (state as i64 as f64 / 1e9).to_bits(),
+                _ => state,
+            }
+        };
+        let bytes = |number: u64| number.to_be_bytes().into_iter().skip(8 - size);
+        (0..count).map(number).flat_map(bytes).collect()
+    }
+
+    /// What becomes of one number, as float32 and as float64.
+    fn real(kind: Kind, how: Scaling, bytes: &[u8]) -> (f32, f64) {
+        let large = |value: f64| (value as f32, value);
+        let scaled = |value: f64| match (how.scale, how.zero) {
+            // It keeps the sign of -0.
+            (1.0, 0.0) => large(value),
+            (scale, zero) => large(value * scale + zero),
+        };
+        let whole = match kind {
+            Kind::U8 => bytes[0].into(),
+            Kind::I16 => i16::from_be_bytes(bytes.try_into().unwrap()).into(),
+            Kind::I32 => i32::from_be_bytes(bytes.try_into().unwrap()).into(),
+            Kind::I64 => i64::from_be_bytes(bytes.try_into().unwrap()),
+            Kind::F32 => return scaled(f32::from_be_bytes(bytes.try_into().unwrap()).into()),
+            Kind::F64 => return scaled(f64::from_be_bytes(bytes.try_into().unwrap())),
+        };
+        match (how.scale, how.zero) {
+            _ if how.blank == Some(whole) => (f32::NAN, f64::NAN),
+            (1.0, 0.0) => (whole as f32, whole as f64),
+            (1.0, UNSIGNED) if kind == Kind::I64 => {
+                let whole = whole as u64 ^ 1 << 63;
+                (whole as f32, whole as f64)
+            }
+            _ => scaled(whole as f64),
+        }
+    }
+
+    /// Rows with a few numbers between them, turned with all the instructions that this processor has, into the caches
+    /// and past them, and to places where no line begins.
+    fn in_all_ways(kind: Kind, size: usize, turn: impl Fn(Rows, bool, usize), check: impl Fn(&[u8], &[u8]) -> bool) {
+        let (row, count, gap) = (LEAST_LONG + 5, 3, 2);
+        let pitch = (row + gap) * kind.size();
+        let stored = stored(kind, (row + gap) * count);
+        for (vectors, is_long, skip) in (0..18).map(|i| (i % 3, i / 3 % 2 == 1, [0, 1, 7][i / 6] * size)) {
+            let mut room = vec![0xaa; skip + row * count * size + 64];
+            let (before, out) = room.split_at_mut(skip);
+            let (out, behind) = out.split_at_mut(row * count * size);
+            let rows = Rows {
+                stored: &stored,
+                row,
+                pitch,
+                out: &mut *out,
+            };
+            turn(rows, is_long, vectors);
+            assert!(before.iter().chain(&*behind).all(|&byte| byte == 0xaa));
+            let numbers = stored
+                .chunks(pitch)
+                .flat_map(|row| row[..row.len() - gap * kind.size()].chunks(kind.size()));
+            for (i, (number, found)) in numbers.zip(out.chunks(size)).enumerate() {
+                assert!(
+                    check(number, found),
+                    "{kind:?}, {vectors}, {is_long}, {skip}: number {i}, {number:?} is {found:?}"
+                );
+            }
+        }
+    }
+
+    fn with_vectors<W: Work<Result = ()>>(vectors: usize, work: W) {
+        match vectors {
+            0 => work.run(),
+            1 => with_wide_vectors(work),
+            _ => with_widest_vectors(work),
+        }
+    }
+
+    #[test]
+    fn all_loops_turn_numbers_into_the_same() {
+        const KINDS: [Kind; 6] = [Kind::U8, Kind::I16, Kind::I32, Kind::I64, Kind::F32, Kind::F64];
+        let scalings = [
+            (1.0, 0.0),
+            (1.0, -128.0),
+            (1.0, 32768.0),
+            (1.0, 0.5),
+            (1.0, 2147483648.0),
+            (1.0, UNSIGNED),
+            (1.03, 33651.13),
+        ];
+        for kind in KINDS {
+            for ((scale, zero), blank) in scalings
+                .into_iter()
+                .flat_map(|how| [None, Some(7)].map(|blank| (how, blank)))
+            {
+                let how = Scaling {
+                    scale,
+                    zero,
+                    blank: blank.filter(|_| !kind.is_float()),
+                };
+                for to in [Type::F32, Type::F64] {
+                    let turn = |rows: Rows, is_long, vectors| {
+                        with_vectors(
+                            vectors,
+                            Conversion {
+                                rows,
+                                is_long,
+                                kind,
+                                how,
+                                to,
+                            },
+                        )
+                    };
+                    in_all_ways(kind, to.size(), turn, |number, found| {
+                        let (small, large) = real(kind, how, number);
+                        match found.try_into() {
+                            Ok(found) => {
+                                small.to_bits() == u32::from_ne_bytes(found)
+                                    || small.is_nan() && f32::from_ne_bytes(found).is_nan()
+                            }
+                            Err(_) => {
+                                let found = u64::from_ne_bytes(found.try_into().unwrap());
+                                large.to_bits() == found || large.is_nan() && f64::from_bits(found).is_nan()
+                            }
+                        }
+                    });
+                }
+            }
+            for is_flipped in [false, true] {
+                let size = kind.size();
+                let turn = |rows: Rows, is_long, vectors| {
+                    with_vectors(
+                        vectors,
+                        Swap {
+                            rows,
+                            is_long,
+                            size,
+                            is_flipped,
+                        },
+                    )
+                };
+                in_all_ways(kind, size, turn, |number, found| {
+                    let mut number = number.to_vec();
+                    number[0] ^= if is_flipped { 0x80 } else { 0 };
+                    if cfg!(target_endian = "little") {
+                        number.reverse();
+                    }
+                    number == found
+                });
+            }
         }
     }
 }

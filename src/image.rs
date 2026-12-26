@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use bolide_base::lock::Lock;
 use bolide_base::memory::populate;
+use bolide_base::stores;
 
 use crate::disk::{Bytes, Disk, First, Keep, Reading, Store, in_parallel, merge};
 use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
@@ -195,6 +196,7 @@ impl Image {
             kernels: *self.kernels.lock().unwrap(),
             to,
             is_raw,
+            is_long: false,
         };
         let is_plain = !layout.is_compressed && request.writer(0).keeps_bits(layout.kind);
         is_plain.then_some(first.start)
@@ -325,6 +327,7 @@ impl Image {
             kernels: *self.kernels.lock().unwrap(),
             to,
             is_raw,
+            is_long: out.len() >= stores::LONG,
         };
         if !layout.is_compressed {
             return self.read_plain(&request, starts, shape, threads, out);

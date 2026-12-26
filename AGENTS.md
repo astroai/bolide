@@ -10,7 +10,7 @@ for both.
 
 ## Set up
 
-You need Linux, Python 3.11 or later, Rust 1.88 or later, GCC and bubblewrap. In a copy of the repository:
+You need Linux, Python 3.11 or later, Rust 1.89 or later, GCC and bubblewrap. In a copy of the repository:
 
     python3 -m venv .venv && . .venv/bin/activate
     pip install -e '.[gate]' pytest ruff

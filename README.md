@@ -11,7 +11,7 @@ meteor, and in French also of a very fast car.
 
 ## Install
 
-bolide is not on PyPI yet. In a copy of this repository, with Rust 1.88 or later and a C compiler:
+bolide is not on PyPI yet. In a copy of this repository, with Rust 1.89 or later and a C compiler:
 
     pip install .
 

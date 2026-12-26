@@ -2,7 +2,7 @@
 name = "bolide-compat"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "The functions of CFITSIO that torchfits calls, without CFITSIO"
 license = "MIT"
 

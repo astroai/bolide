@@ -2,7 +2,7 @@
 name = "bolide"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Reads pixels of FITS images without reading or decoding the rest"
 license = "MIT"
 include = ["src", "include", "engines", "build.rs", "LICENSE", "LICENSE-CFITSIO", "README.md"]

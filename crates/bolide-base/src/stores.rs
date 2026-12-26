@@ -1,0 +1,133 @@
+//! Large results past the processor's caches.
+//!
+//! An ordinary store reads the memory that it changes first, and what it has changed waits in the caches until there is no
+//! more room. For a result that is larger than the caches, both are in vain, and take most of the time. [`fill`] writes
+//! whole lines straight to memory instead. A small result should stay in the caches, because somebody needs it soon.
+
+/// Results with so many bytes are written like this. It is the size of a whole result, whatever part of it one thread
+/// writes. Other processors than those with this instruction see by themselves when a program writes one line after the
+/// other, and read nothing then.
+pub const LONG: usize = if cfg!(target_arch = "x86_64") {
+    4 << 20
+} else {
+    usize::MAX
+};
+
+const LINE: usize = 64;
+/// So many bytes stay in the first cache until they are complete.
+const BLOCK: usize = 1 << 10;
+
+#[repr(align(64))]
+struct Block([u8; BLOCK]);
+
+/// Fill these bytes from the first to the last. `next` gets one block after the other for that. Each has a multiple of 64
+/// bytes, apart from the first and the last one, and all of them end where a number ends, if `out` begins where one of its
+/// type can.
+#[inline(always)]
+pub fn fill(out: &mut [u8], mut next: impl FnMut(&mut [u8])) {
+    let first = out.as_ptr().align_offset(LINE).min(out.len());
+    let (first, rest) = out.split_at_mut(first);
+    if !first.is_empty() {
+        next(first);
+    }
+    let (lines, last) = rest.as_chunks_mut::<LINE>();
+    let mut block = Block([0; BLOCK]);
+    {
+        let _fence = Fence;
+        for lines in lines.chunks_mut(BLOCK / LINE) {
+            let (block, _) = block.0[..lines.len() * LINE].as_chunks_mut();
+            next(block.as_flattened_mut());
+            copy(block, lines);
+        }
+    }
+    if !last.is_empty() {
+        next(last);
+    }
+}
+
+/// Nobody may look at the lines before the processor has written all of them. That is also true after a panic.
+struct Fence;
+
+impl Drop for Fence {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: all of these processors have it.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+    }
+}
+
+/// The caller has a [`Fence`].
+fn copy(from: &[[u8; LINE]], to: &mut [[u8; LINE]]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, __m256i, _mm_loadu_si128, _mm_stream_si128, _mm256_loadu_si256, _mm256_stream_si256,
+        };
+        #[target_feature(enable = "avx")]
+        fn with_avx(from: &[[u8; LINE]], to: &mut [[u8; LINE]]) {
+            for (from, to) in from.iter().zip(to) {
+                let (from, to) = (from.as_ptr().cast::<__m256i>(), to.as_mut_ptr().cast::<__m256i>());
+                for i in 0..LINE / size_of::<__m256i>() {
+                    // SAFETY: both have a whole line, `to` begins where one does, and nobody looks at it before the fence.
+                    unsafe { _mm256_stream_si256(to.add(i), _mm256_loadu_si256(from.add(i))) };
+                }
+            }
+        }
+        assert!(to.as_ptr().addr().is_multiple_of(LINE));
+        if is_x86_feature_detected!("avx") {
+            // SAFETY: the processor has it.
+            return unsafe { with_avx(from, to) };
+        }
+        for (from, to) in from.iter().zip(to) {
+            let (from, to) = (from.as_ptr().cast::<__m128i>(), to.as_mut_ptr().cast::<__m128i>());
+            for i in 0..LINE / size_of::<__m128i>() {
+                // SAFETY: as above.
+                unsafe { _mm_stream_si128(to.add(i), _mm_loadu_si128(from.add(i))) };
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    to.copy_from_slice(from);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_byte_is_written_once_and_in_order() {
+        let mut room = vec![0_u8; 100_000];
+        for (start, size) in [
+            (0, 0),
+            (1, 1),
+            (3, 60),
+            (0, 64),
+            (7, 200),
+            (4, 9000),
+            (12, 70_000),
+            (0, 65_536),
+        ] {
+            let start = start + room.as_ptr().align_offset(LINE);
+            room.fill(255);
+            let mut done = 0;
+            fill(&mut room[start..start + size], |block| {
+                assert!(!block.is_empty());
+                for byte in block {
+                    (*byte, done) = ((done % 251) as u8, done + 1);
+                }
+            });
+            assert_eq!(done, size);
+            let written = room[start..start + size].iter().enumerate();
+            assert!(written.into_iter().all(|(i, &byte)| byte == (i % 251) as u8));
+            assert!(
+                room[..start]
+                    .iter()
+                    .chain(&room[start + size..])
+                    .all(|&byte| byte == 255)
+            );
+        }
+    }
+}
