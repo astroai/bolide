@@ -349,23 +349,31 @@ pub fn aligned(buffer: &mut Vec<i32>, n: usize) -> &mut [i32] {
 pub fn prefetch<T>(items: &[T]) {
     const LINE: usize = 64;
     let bytes = items.as_ptr_range();
+    if size_of_val(items) == 1 {
+        // The compiler does not see that the loop below runs once then, and who reads a column asks for every row.
+        return prefetch_line(bytes.start.cast());
+    }
     // Hardly anything starts where a line does, and so it ends in one more.
     for line in (bytes.start.addr() & !(LINE - 1)..bytes.end.addr()).step_by(LINE) {
-        let line = std::ptr::without_provenance::<i8>(line);
-        // SAFETY: a prefetch changes nothing and cannot fault.
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            _mm_prefetch::<_MM_HINT_T0>(line);
-        }
-        // SAFETY: as above.
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            std::arch::asm!("prfm pldl1keep, [{}]", in(reg) line, options(nostack, preserves_flags, readonly));
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let _ = line;
+        prefetch_line(std::ptr::without_provenance(line));
     }
+}
+
+#[inline(always)]
+fn prefetch_line(line: *const i8) {
+    // SAFETY: a prefetch changes nothing and cannot fault.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(line);
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{}]", in(reg) line, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = line;
 }
 
 /// `rice_cells` for every processor.
