@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn many_blocks_are_unpacked_like_single_ones() {
-        let bytes: Vec<u8> = (0..3000_u32).map(|i| (i * i >> 7) as u8).collect();
+        let bytes: Vec<u8> = (0..3000_u32).map(|i| ((i * i) >> 7) as u8).collect();
         let gzip = pack(&bytes, Wrapper::Gzip);
         let two = [pack(&bytes[..1000], Wrapper::Gzip), pack(&bytes[1000..], Wrapper::Gzip)].concat();
         let nothing = pack(&[], Wrapper::Gzip);
