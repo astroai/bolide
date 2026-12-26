@@ -38,8 +38,6 @@ static KEPT: AtomicUsize = AtomicUsize::new(MOST);
 const LONGEST: Duration = Duration::from_secs(10);
 /// All small blocks together take no more than one of so many parts of that.
 const PART_FOR_SMALL: usize = 4;
-/// See [`trim`].
-const LITTLE: usize = 64 << 20;
 /// The same for a [`Buffer`]. Nobody gets one that is so many times larger than what they need, unless it is small.
 const LARGEST_BUFFER: usize = 8 << 20;
 const MOST_IN_BUFFERS: usize = 64 << 20;
@@ -233,10 +231,10 @@ pub fn clear() {
     limit(0);
 }
 
-/// The same, but what was freed last can wait on, if it takes no more than the allocator of a system would keep at most. To
-/// get even that little anew can take a third of the time in which somebody reads an image from a disk.
+/// Give back what waits for longer than it should, and the largest block. Otherwise the next one who frees something does
+/// that.
 pub fn trim() {
-    limit(LITTLE);
+    limit(KEPT.load(Relaxed));
 }
 
 fn limit(most: usize) {
@@ -589,22 +587,30 @@ mod tests {
     }
 
     #[test]
-    fn a_little_waits_on() {
+    fn what_waits_for_too_long_goes_back() {
         let _alone = ALONE.lock();
         clear();
-        // The last ones stay, as many as have room.
-        for megabytes in [100, 20, 40, 10] {
-            drop(Block::new(megabytes << 20).unwrap());
+        // Other tests have blocks as well, but none of these sizes.
+        let sizes = [50, 10, 30, 20].map(|megabytes| layout(megabytes << 20).unwrap().size());
+        let waiting = || {
+            let spare = BLOCKS.lock();
+            let all = spare.waiting.iter().map(|(block, _)| block.layout.size());
+            all.filter(|size| sizes.contains(size)).collect::<Vec<_>>()
+        };
+        for size in sizes {
+            drop(Block::new(size).unwrap());
         }
-        drop(Block::new(SMALL_PAGE).unwrap());
         trim();
-        assert_eq!((waiting(), small()), (50 << 20, SMALL_PAGE));
-        // This one is too large, so nothing stays.
-        drop(Block::new(100 << 20).unwrap());
+        assert_eq!(waiting(), sizes);
+        for (block, since) in &mut BLOCKS.lock().waiting {
+            if sizes[..2].contains(&block.layout.size()) {
+                *since -= LONGEST;
+            }
+        }
         trim();
-        assert_eq!(waiting(), 0);
+        assert_eq!(waiting(), sizes[2..]);
         clear();
-        assert_eq!((waiting(), small()), (0, 0));
+        assert!(waiting().is_empty());
     }
 
     #[test]

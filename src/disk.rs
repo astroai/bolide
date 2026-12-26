@@ -1129,11 +1129,7 @@ pub struct Store {
 
 impl Store {
     pub fn new(mut disk: Disk, tiles: Range<u64>, keep: Keep, is_compressed: bool) -> Store {
-        disk.direct = if is_compressed {
-            Direct::for_decoders(tiles.clone())
-        } else {
-            Direct::new(tiles.clone())
-        };
+        disk.direct = Direct::new(tiles.clone());
         let (spent, mut all, buying) = Default::default();
         if matches!(disk.origin, Origin::Memory(_)) && disk.can_map(&tiles) {
             all = disk.map(&tiles).map_or_else(|_| OnceLock::new(), OnceLock::from);

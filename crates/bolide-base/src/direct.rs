@@ -6,12 +6,11 @@
 //! way at the same time, and the threads of the caller work with those that have arrived.
 //!
 //! But then nothing stays in memory, and whoever reads the same again waits for the disk again. So this is the best way
-//! only for a disk that is quicker than the page cache can take its bytes, because it also delivers them again as fast as
-//! they would come from memory. A process does not know that before it has seen it. So the first bytes of its first large
-//! request go through the page cache, and tell whether the thread or the disk was the slower one. If it was the disk,
-//! nothing more goes past the page cache for a while. The same is true as soon as threads have to wait for such reads,
-//! because they are too many for the disk, or because other processes use it. What is so large that it would not stay in
-//! memory always takes this way.
+//! only for a quick disk, and only for the first time: what somebody wants again goes through the page cache, which keeps it
+//! from then on. A process does not know how quick a disk is before it has seen it. So the first bytes of its first large
+//! request go through the page cache, and tell that. If the disk is not quick, or not any more, because other processes use
+//! it, nothing more goes past the page cache for a while. What is so large that it would not stay in memory always takes
+//! this way.
 //!
 //! [`write_new`] does the same for new parts of files.
 
@@ -44,6 +43,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
+pub use pace::forget;
 use pace::{Disk, is_huge};
 pub use pieces::{write_new, write_new_bytes};
 pub use system::{Loaded, is_cached};
@@ -72,7 +72,6 @@ const SHOWN_FIRST: u64 = 1 << 20;
 pub struct Direct {
     /// Everything that belongs to it.
     whole: Range<u64>,
-    has_decoders: bool,
     /// The file, opened once more, if the system has a way past the page cache for it.
     file: OnceLock<Option<File>>,
 }
@@ -84,7 +83,6 @@ pub struct Way<'a> {
     file: &'a File,
     direct: &'a File,
     disk: &'static Disk,
-    has_decoders: bool,
     is_far: bool,
     is_huge: bool,
 }
@@ -145,19 +143,11 @@ pub fn is_far(file: &File) -> bool {
 }
 
 impl Direct {
-    /// For whoever reads from these bytes of a file, and does something simple with them, such as to swap them.
+    /// For whoever reads from these bytes of a file.
     pub fn new(whole: Range<u64>) -> Direct {
         Direct {
             whole,
             ..Direct::default()
-        }
-    }
-
-    /// The same for bytes that a decoder reads, which takes much longer than to copy them.
-    pub fn for_decoders(whole: Range<u64>) -> Direct {
-        Direct {
-            has_decoders: true,
-            ..Direct::new(whole)
         }
     }
 
@@ -195,11 +185,14 @@ impl Direct {
         if !is_worth_it || seems_cached(file, ranges)? {
             return None;
         }
+        let direct = self.file.get_or_init(|| system::open(file)).as_ref()?;
+        if !is_huge && disk.comes_again(about.ino(), &(first.start..last.end)) {
+            return None;
+        }
         Some(Way {
             file,
-            direct: self.file.get_or_init(|| system::open(file)).as_ref()?,
+            direct,
             disk,
-            has_decoders: self.has_decoders,
             is_far,
             is_huge,
         })

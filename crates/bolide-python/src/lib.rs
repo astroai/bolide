@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use bolide_base::python::os_error;
-use bolide_base::{files, memory, pool, publish, recent};
+use bolide_base::{direct, files, memory, pool, publish, recent};
 use bolide_fits::guess;
 use pyo3::prelude::*;
 
@@ -19,14 +19,15 @@ fn forget_file(path: PathBuf) {
     files::forget(path);
 }
 
-/// Forget all files, and what they say about others.
+/// Forget all files, what they say about others, and what was read of them.
 #[pyfunction]
 fn forget_all_files() {
     files::clear();
     guess::forget();
+    direct::forget();
 }
 
-/// Give the memory back that waits for the next array, but for the last few megabytes, and what was unpacked last.
+/// Give back what was unpacked last, and the memory that has waited too long for the next array.
 #[pyfunction]
 fn give_memory_back() {
     recent::clear();

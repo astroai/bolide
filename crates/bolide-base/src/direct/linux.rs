@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use std::{io, slice, thread};
 
 use super::{Direct, PAGE, Way};
-use crate::clock::busy;
 use crate::lock::{Lock, process};
 use crate::memory::Spare;
 use crate::{Error, Result, file, pool};
@@ -979,7 +978,7 @@ fn run<B: Block, E: From<Error> + Send>(
         read_first(way, blocks, &mut ready, deep)?;
         blocks = rest;
     }
-    let is_best = way.is_huge || way.disk.feeds(threads, way.has_decoders);
+    let is_best = way.is_huge || way.disk.is_quick() == Some(true);
     let Some(queue) = Some(())
         .filter(|()| is_best && !blocks.is_empty())
         .and_then(|()| Queue::take())
@@ -1009,13 +1008,14 @@ fn run<B: Block, E: From<Error> + Send>(
         come: Condvar::new(),
         waited: AtomicU64::new(0),
     };
+    let start = Instant::now();
     pool::run(threads, threads, |_| {
         let _watch = Watch(&reads);
         reads.work(&finish);
     });
     if bytes >= ENOUGH_TO_TELL {
         let waited = Duration::from_nanos(reads.waited.load(Relaxed));
-        way.disk.note(threads, way.has_decoders, bytes, waited);
+        way.disk.note(bytes, start.elapsed(), threads, waited);
     }
     let error = reads.state().error.take();
     error.map_or(Ok(()), |(_, error)| Err(error))
@@ -1030,10 +1030,11 @@ fn read_first<B: Block>(
 ) -> Result<()> {
     let reads = blocks.iter_mut().map(|block| block.begin(deep));
     let reads = reads.collect::<Result<Vec<_>>>()?;
-    let (start, before) = (Instant::now(), busy());
+    let start = Instant::now();
     blocks.iter().for_each(|block| hint(way, block.range()));
     reads.iter().flatten().try_for_each(|read| read.as_usual(way.file))?;
-    way.disk.note_first(start.elapsed(), busy().saturating_sub(before));
+    let bytes = blocks.iter().map(|block| block.range().end - block.range().start).sum();
+    way.disk.note_first(bytes, start.elapsed());
     blocks.into_iter().for_each(|block| block.end(ready));
     Ok(())
 }

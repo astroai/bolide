@@ -36,7 +36,6 @@ impl Sample {
             file: &self.file,
             direct,
             disk: Disk::known(is_quick),
-            has_decoders: false,
             is_far: false,
             is_huge: false,
         }
@@ -190,7 +189,11 @@ fn can_forget(sample: &Sample) -> bool {
 fn only_cold_ranges_of_quick_disks_have_a_way() {
     let sample = Sample::new("cached", 8 << 20);
     let direct = Direct::new(0..8 << 20);
-    let has_way = |ranges: &[Range<u64>]| direct.way(&sample.file, ranges).is_some();
+    let has_way_again = |ranges: &[Range<u64>]| direct.way(&sample.file, ranges).is_some();
+    let has_way = |ranges: &[Range<u64>]| {
+        forget();
+        has_way_again(ranges)
+    };
     let (all, ms) = ([0..8 << 20], std::time::Duration::from_millis);
     // It was just written.
     assert_ne!(seems_cached(&sample.file, &all), Some(false));
@@ -201,18 +204,20 @@ fn only_cold_ranges_of_quick_disks_have_a_way() {
     // Nobody knows the disk yet.
     assert!(has_way(&all));
     let disk = Disk::on(sample.file.metadata().unwrap().dev());
-    disk.note_first(ms(2), ms(1));
+    disk.note_first(8 << 20, ms(20));
     assert!(!has_way(&all));
-    disk.note_first(ms(2), ms(2));
+    disk.note_first(8 << 20, ms(2));
     assert!(has_way(&all) && has_way(&[LEAST..2 * LEAST]));
-    // A read of this file leaves nothing in the page cache, so the next one goes the same way.
+    // A read of this file leaves nothing in the page cache. So the next one goes through it.
     let mut out = Array::for_bytes_at(0, DType::UInt8, &[8 << 20]).unwrap();
+    forget();
     let way = direct.way(&sample.file, &all).unwrap();
     way.read_into(0, out.bytes_mut(), 1, |_| ()).unwrap();
     assert!(out.bytes() == sample.bytes);
     assert_eq!(seems_cached(&sample.file, &all), Some(false));
-    disk.note_first(ms(2), ms(2));
-    assert!(has_way(&all));
+    disk.note_first(8 << 20, ms(2));
+    assert!(!has_way_again(&all) && has_way_again(&all));
+    assert!(!has_way_again(&[LEAST..2 * LEAST]) && has_way_again(&[LEAST..2 * LEAST]));
     // Not for little, or if only a little is wanted of what the disk would read.
     assert!(!has_way(&[0..LEAST - 1]));
     let rows = |size: u64| (0..100).map(|i| i * 40_000..i * 40_000 + size).collect::<Vec<_>>();
