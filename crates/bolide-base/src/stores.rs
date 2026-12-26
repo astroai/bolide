@@ -67,12 +67,56 @@ pub fn fill(out: &mut [u8], mut next: impl FnMut(&mut [u8])) {
         for lines in lines.chunks_mut(BLOCK / LINE) {
             let (block, _) = block.0[..lines.len() * LINE].as_chunks_mut();
             next(block.as_flattened_mut());
-            copy(block, lines);
+            stream(block, lines);
         }
     }
     if !last.is_empty() {
         next(last);
     }
+}
+
+/// The same with bytes that are ready somewhere else, such as those that a map of a file shows. That is quicker than
+/// [`fill`] with a copy in it. Both have the same number of bytes.
+pub fn copy(from: &[u8], out: &mut [u8]) {
+    assert_eq!(from.len(), out.len());
+    let first = out.as_ptr().align_offset(LINE).min(out.len());
+    let ((first, rest), (first_out, rest_out)) = (from.split_at(first), out.split_at_mut(first));
+    let ((lines, last), (lines_out, last_out)) = (rest.as_chunks::<LINE>(), rest_out.as_chunks_mut::<LINE>());
+    first_out.copy_from_slice(first);
+    if !lines.is_empty() {
+        let _fence = Fence;
+        let (pages, rest) = lines.as_chunks::<PAGES>();
+        let (pages_out, rest_out) = lines_out.as_chunks_mut::<PAGES>();
+        for (from, to) in pages.iter().zip(pages_out) {
+            // The processor fetches ahead only up to the end of a page, because the next one can be anywhere. So the first
+            // lines of each page take long, and meanwhile those of the others come.
+            for line in 0..PAGE {
+                for at in (line..PAGES).step_by(PAGE) {
+                    fetch(from, at + AHEAD);
+                    stream(&from[at..=at], &mut to[at..=at]);
+                }
+            }
+        }
+        stream(rest, rest_out);
+    }
+    last_out.copy_from_slice(last);
+}
+
+/// Lines of a page, of the pages that [`copy`] goes through at the same time, and how far it asks ahead in each.
+const PAGE: usize = 4096 / LINE;
+const PAGES: usize = 4 * PAGE;
+const AHEAD: usize = 4;
+
+/// Tell the processor that this line will be read soon, if there is one.
+#[inline(always)]
+fn fetch(lines: &[[u8; LINE]], at: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(line) = lines.get(at) {
+        // SAFETY: all of these processors have it, and it changes nothing.
+        unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(line.as_ptr().cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (lines, at);
 }
 
 /// Nobody may look at the lines before the processor has written all of them. That is also true after a panic.
@@ -90,7 +134,7 @@ impl Drop for Fence {
 }
 
 /// The caller has a [`Fence`].
-fn copy(from: &[[u8; LINE]], to: &mut [[u8; LINE]]) {
+fn stream(from: &[[u8; LINE]], to: &mut [[u8; LINE]]) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{
@@ -126,6 +170,33 @@ fn copy(from: &[[u8; LINE]], to: &mut [[u8; LINE]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_all_bytes_and_no_others() {
+        let from: Vec<u8> = (0..80_000).map(|i| (i * 7 % 251) as u8).collect();
+        for (before, size) in [
+            (0, 0),
+            (1, 1),
+            (3, 60),
+            (0, 64),
+            (5, 200),
+            (64, 1024),
+            (33, 4000),
+            (7, 70_000),
+        ] {
+            for shift in [0, 1, 32] {
+                let (mut out, from) = (vec![0xaa; 80_000], &from[shift..shift + size]);
+                copy(from, &mut out[before..before + size]);
+                assert_eq!(&out[before..before + size], from);
+                assert!(
+                    out[..before]
+                        .iter()
+                        .chain(&out[before + size..])
+                        .all(|&byte| byte == 0xaa)
+                );
+            }
+        }
+    }
 
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
