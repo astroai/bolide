@@ -56,7 +56,7 @@ mod tests;
 use pace::{Counts, Disk, is_huge, will_stay};
 pub use pace::{forget, read_through_everything};
 pub use pieces::{write_new, write_new_bytes};
-pub use system::{Loaded, is_cached};
+pub use system::{Loaded, is_cached, read_if_cached};
 
 /// Disks read whole blocks, into memory that begins where a page does. No disk has larger blocks than this.
 pub const PAGE: usize = 1 << 12;

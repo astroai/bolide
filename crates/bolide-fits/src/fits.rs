@@ -15,6 +15,7 @@ use bolide::image::Options;
 use bolide_base::file::Bytes;
 use bolide_base::files::{self, Fact};
 use bolide_base::lock::{Lock, process};
+use bolide_base::memory::Buffer;
 use bolide_base::{Error, File, Result, Source, Version};
 use bolide_compat::cards::Card;
 use bolide_compat::errors::{self, Done, Fail};
@@ -190,25 +191,26 @@ pub(crate) fn error(what: impl std::fmt::Display, Fail(status): Fail) -> Error {
     Error::File(format!("{what} ({text})"))
 }
 
-/// The file at this path, which can lack some endings. `name` is what the caller asked for. If the file is not in memory,
-/// it begins to come with these ranges, and with those that `more` finds.
+/// The file at this path, which can lack some endings. `name` is what the caller asked for. For the rest, see
+/// [`files::open_with`].
 fn find_file(
     path: &str,
     name: &str,
     first: &[Range<u64>],
+    start: u64,
     more: impl FnOnce(&File) -> Vec<Range<u64>>,
-) -> Result<Arc<File>> {
+) -> Result<(Arc<File>, Option<Buffer>)> {
     let at_home = || Some(PathBuf::from(std::env::var_os("HOME")?).join(path.strip_prefix("~/")?));
     let at_home = if path.starts_with("~/") { at_home() } else { None };
     let place = at_home.as_deref().unwrap_or(Path::new(path));
-    let mut file = files::open_with(place, first, more);
+    let mut file = files::open_with(place, first, start as usize, more);
     if let Err(Error::Missing(_)) = file {
         let packed = ENDINGS.iter().find_map(|ending| {
             let mut place = place.as_os_str().to_owned();
             place.push(ending);
             files::open(place).ok()
         });
-        file = packed.map_or(file, Ok);
+        file = packed.map_or(file, |file| Ok((file, None)));
     }
     file.map_err(|error| {
         let why = error.text();
@@ -257,14 +259,17 @@ impl Fits {
                 }
                 cut => cut.map_err(failed)?,
             };
-            Fits {
+            let fits = Fits {
                 first,
                 ..Fits::in_memory(bytes)
-            }
+            };
+            fits.check(text, &[])?;
+            fits
         } else {
-            Fits::new(find_file(parts.path, name, &disk::FIRST_READS, |_| Vec::new())?, name)?
+            let start = FIRST_BLOCKS * BLOCK;
+            let (file, start) = find_file(parts.path, name, &disk::FIRST_READS, start, |_| Vec::new())?;
+            Fits::new(file, start, name)?
         };
-        fits.check(name)?;
         if !parts.rest.is_empty() && !parts.has_section {
             let name = compat_names::Existing::parse(name.as_bytes()).map_err(failed)?;
             if let Some(extension) = name.extension {
@@ -276,10 +281,9 @@ impl Fits {
 
     /// Open the file at this path. Brackets in it are a part of the path, and no extension or section.
     pub fn open_path(path: &str) -> Result<Fits> {
-        errors::clear();
-        let fits = Fits::new(files::open_for(path, &disk::FIRST_READS)?, path)?;
-        fits.check(path)?;
-        Ok(fits)
+        let start = (FIRST_BLOCKS * BLOCK) as usize;
+        let (file, start) = files::open_with(path, &disk::FIRST_READS, start, |_| Vec::new())?;
+        Fits::new(file, start, path)
     }
 
     /// The image in an HDU of what a name asks for.
@@ -289,13 +293,15 @@ impl Fits {
             && names::is_plain(name)
         {
             let mut guess = Guess::new(name, number as usize, needs);
-            if let Ok(file) = find_file(name, name, first_reads(number, needs), |file| guess.ranges(file)) {
+            let first = first_reads(number, needs);
+            let start = if number == 0 { MOST_HEADERS } else { first[0].end };
+            if let Ok((file, start)) = find_file(name, name, first, start, |file| guess.ranges(file)) {
                 let size = file.size();
                 let (mut fits, was_seen) = Fits::begin(file);
                 if let Some(image) = fits.known_image(number) {
                     return Ok(image);
                 }
-                if let Some(image) = fits.open_first_image(number as usize, was_seen) {
+                if let Some(image) = fits.open_first_image(number as usize, start, was_seen) {
                     guess.learn(size, image.layout());
                     return Ok(image);
                 }
@@ -306,12 +312,16 @@ impl Fits {
     }
 
     /// The image in one of the first two HDUs, if that is quickly found. One read takes the header, and also shows
-    /// whether the file is packed.
-    fn open_first_image(&mut self, index: usize, was_seen: bool) -> Option<Arc<Image>> {
+    /// whether the file is packed. That can be the one that brought the `start` of the file.
+    fn open_first_image(&mut self, index: usize, start: Option<Buffer>, was_seen: bool) -> Option<Arc<Image>> {
         if self.known_hdu(index).is_some() {
             return None;
         }
-        let disk = self.disk().ok()?;
+        let mut disk = self.disk().ok()?;
+        // If somebody has seen the file, it can be one that was unpacked.
+        if let Some(start) = start.filter(|_| !was_seen) {
+            disk = disk.with_start(start);
+        }
         if !was_seen {
             let start = if index == 0 {
                 disk.read_at_least(MOST_HEADERS, 0..2)
@@ -328,11 +338,25 @@ impl Fits {
         Some(self.keep_image(index, image))
     }
 
-    pub fn new(file: Arc<File>, name: &str) -> Result<Fits> {
+    /// A file that is open already, and of which the first bytes may be here. CFITSIO reads the first header at once, so a
+    /// file that is none does not open.
+    fn new(file: Arc<File>, start: Option<Buffer>, name: &str) -> Result<Fits> {
         let (mut fits, was_seen) = Fits::begin(file.clone());
+        // If somebody has seen the file, it can be one that was unpacked.
+        let mut known = start.as_deref().filter(|_| !was_seen).unwrap_or_default();
         if !was_seen {
-            let (mut start, mut source) = ([0; 2], None);
-            if file.size() >= 2 && file.read_at(&mut start, 0).is_ok() && packed::is_packed(start) {
+            let read = || {
+                let mut first = [0; 2];
+                file.read_at(&mut first, 0).ok().map(|()| first)
+            };
+            let mut source = None;
+            if known
+                .first_chunk()
+                .copied()
+                .or_else(read)
+                .is_some_and(packed::is_packed)
+            {
+                known = &[];
                 let unpacked = packed::unpack(&file.read_all()?);
                 let bytes = unpacked.map_err(|_| {
                     let why = "failed to uncompress file into memory (compress_open)";
@@ -342,6 +366,7 @@ impl Fits {
             }
             fits.keep_source(source);
         }
+        fits.check(name, known)?;
         Ok(fits)
     }
 
@@ -395,9 +420,11 @@ impl Fits {
         }
     }
 
-    /// CFITSIO reads the first header at once, so a file that is none does not open.
-    fn check(&self, name: &str) -> Result<()> {
-        let header = self.load(0).and_then(|header| header.ok_or(Fail(status::END_OF_FILE)));
+    /// Read the first header, of which the first bytes may be `known`.
+    fn check(&self, name: &str, known: &[u8]) -> Result<()> {
+        errors::clear();
+        let header = self.load_with(0, known);
+        let header = header.and_then(|header| header.ok_or(Fail(status::END_OF_FILE)));
         header.map_err(|fail| error(format_args!("Could not open FITS file: {name}"), fail))?;
         Ok(())
     }
@@ -411,10 +438,11 @@ impl Fits {
         let (first, keep) = (self.first, self.keep);
         let file = Arc::new(file.again()?);
         let name = file.path().display().to_string();
-        let fits = Fits::new(file, &name)?;
-        errors::clear();
-        fits.check(&name)?;
-        Ok(Fits { first, keep, ..fits })
+        Ok(Fits {
+            first,
+            keep,
+            ..Fits::new(file, None, &name)?
+        })
     }
 
     /// Where the bytes come from.
@@ -465,13 +493,18 @@ impl Fits {
 
     /// The HDU with this index, or None behind the last one.
     fn load(&self, index: usize) -> Done<Option<Arc<Hdu>>> {
+        self.load_with(index, &[])
+    }
+
+    /// The same if the first bytes of it may be `known`.
+    fn load_with(&self, index: usize, known: &[u8]) -> Done<Option<Arc<Hdu>>> {
         if let Some(hdu) = self.known_hdu(index) {
             return Ok(Some(hdu));
         }
         let Some(start) = self.start(index)? else {
             return Ok(None);
         };
-        let hdu = Arc::new(self.read(index, start, &[])?);
+        let hdu = Arc::new(self.read(index, start, known)?);
         let mut facts = self.known.facts.lock();
         facts.put(index, start, hdu.data.end, Some(hdu.clone()));
         Ok(Some(hdu))
@@ -658,7 +691,7 @@ impl Fits {
                 return Err(Fail(status::END_OF_FILE));
             }
             let known = cards.len();
-            cards.resize(known + count, [b' '; CARD as usize]);
+            cards.resize(known + count, [0; CARD as usize]);
             let done = self.source.read_at(cards[known..].as_flattened_mut(), at);
             done.map_err(|error| {
                 errors::push(error.text());

@@ -363,6 +363,16 @@ impl Disk {
         }
     }
 
+    /// The same for somebody who has the first bytes of the file already.
+    pub fn with_start(self, start: Buffer) -> Disk {
+        let window = Mutex::new(Some(Piece {
+            part: 0..start.len(),
+            data: Arc::new(start),
+            start: 0,
+        }));
+        Disk { window, ..self }
+    }
+
     /// Use the bytes of a file that is in memory.
     pub fn from_memory(bytes: Shared) -> Disk {
         let size = (*bytes).as_ref().len() as u64;

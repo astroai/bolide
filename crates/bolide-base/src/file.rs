@@ -52,9 +52,30 @@ impl Version {
         }
     }
 
-    /// The version of an open file now. This is the quickest question to the system that tells it, and small requests ask it
-    /// each time.
+    /// The version of an open file now. Small requests ask for it each time.
     pub fn now(file: &std::fs::File) -> io::Result<Version> {
+        About::now(file).map(|about| about.version)
+    }
+
+    /// The version that a path leads to now.
+    pub fn at(path: &Path) -> Result<Version> {
+        let about = look_up(path).map_err(|error| Error::io(path, &error))?;
+        Ok(Version::of(&about))
+    }
+}
+
+/// What the system says about an open file.
+struct About {
+    version: Version,
+    is_file: bool,
+    is_folder: bool,
+    /// The size of its blocks, or rather of the requests that its file system likes best.
+    block: u64,
+}
+
+impl About {
+    /// This is the quickest question to the system that tells all of it.
+    fn now(file: &std::fs::File) -> io::Result<About> {
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             use std::os::fd::AsRawFd;
@@ -67,21 +88,27 @@ impl Version {
             // SAFETY: it did.
             let about = unsafe { about.assume_init() };
             let ns = |seconds: i64, rest: i64| seconds.wrapping_mul(1_000_000_000).wrapping_add(rest);
-            Ok(Version {
-                device: about.st_dev,
-                inode: about.st_ino,
-                size: about.st_size as u64,
-                modified_ns: ns(about.st_mtime, about.st_mtime_nsec),
-                changed_ns: ns(about.st_ctime, about.st_ctime_nsec),
+            let kind = about.st_mode & libc::S_IFMT;
+            Ok(About {
+                version: Version {
+                    device: about.st_dev,
+                    inode: about.st_ino,
+                    size: about.st_size as u64,
+                    modified_ns: ns(about.st_mtime, about.st_mtime_nsec),
+                    changed_ns: ns(about.st_ctime, about.st_ctime_nsec),
+                },
+                is_file: kind == libc::S_IFREG,
+                is_folder: kind == libc::S_IFDIR,
+                block: about.st_blksize as u64,
             })
         }
         #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-        file.metadata().map(|about| Version::of(&about))
-    }
-
-    /// The version that a path leads to now.
-    pub fn at(path: &Path) -> Result<Version> {
-        find(path).map(|about| Version::of(&about))
+        file.metadata().map(|about| About {
+            version: Version::of(&about),
+            is_file: about.is_file(),
+            is_folder: about.is_dir(),
+            block: about.blksize(),
+        })
     }
 }
 
@@ -100,9 +127,53 @@ pub fn look_up(path: &Path) -> io::Result<Metadata> {
     Ok(about)
 }
 
-/// The same, with an error that names the path.
-pub(crate) fn find(path: &Path) -> Result<Metadata> {
-    look_up(path).map_err(|error| Error::io(path, &error))
+/// Open a file and ask nothing before that, because where it comes from a server, each question is a round trip. The result
+/// is None if there is no ordinary file, or if anything else goes wrong.
+fn open_at_once(path: &Path) -> Option<(About, std::fs::File)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    // To open a device can have an effect.
+    if path.starts_with("/dev") {
+        return None;
+    }
+    // Without the flag, opening a pipe would wait for its other end.
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let about = About::now(&file).ok().filter(|about| about.is_file)?;
+    // Some file systems, such as Lustre, would also refuse to wait in each read.
+    // SAFETY: this changes nothing but the flags of a file that is ours.
+    let is_usual = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } == 0;
+    is_usual.then_some((about, file))
+}
+
+/// Open a file after a look at what is there, and find out what is wrong if something is.
+fn open_with_care(path: &Path) -> io::Result<(About, std::fs::File)> {
+    let no_file = || io::Error::other("this is not a file");
+    // Opening a pipe would wait for its other end.
+    if !look_up(path)?.is_file() {
+        return Err(no_file());
+    }
+    let mut tries = 0;
+    loop {
+        let opened = std::fs::File::open(path).and_then(|file| Ok((About::now(&file)?, file)));
+        match &opened {
+            // [`look_up`] says how a file can be a folder now.
+            Ok((about, _)) if about.is_folder && tries < TRIES => std::thread::yield_now(),
+            Ok((about, _)) if !about.is_file => return Err(no_file()),
+            Err(error) => match error.raw_os_error() {
+                // This process has as many open files as it may.
+                Some(libc::EMFILE) if tries == 0 => files::clear(),
+                // macOS says so when somebody replaces a symbolic link at this moment.
+                Some(libc::EINVAL) if cfg!(target_os = "macos") && tries < TRIES => std::thread::yield_now(),
+                _ => return opened,
+            },
+            _ => return opened,
+        }
+        tries += 1;
+    }
 }
 
 /// Where the bytes of a file come from: a disk, memory, or a server that sends parts of a file.
@@ -200,58 +271,45 @@ pub struct Look<'a> {
 
 impl File {
     pub fn open(path: impl Into<PathBuf>) -> Result<File> {
-        let path = path.into();
-        let about = find(&path)?;
-        File::open_found(path, &about, &[], |_| Vec::new())
+        File::open_with(path.into(), &[], 0, |_| Vec::new()).map(|(file, _)| file)
     }
 
-    /// Open the file at a path where somebody has just found this, for somebody who needs some ranges of it next. They can
-    /// come while that thread goes on, and so can `more`, which is only asked for if they are not in memory.
-    pub(crate) fn open_found(
+    /// Open a file for somebody who needs some ranges of it next. They can come while that thread goes on, and so can
+    /// `more`, which is only asked for if they are not in memory. If they are, the first `start` bytes of the file come
+    /// along.
+    pub(crate) fn open_with(
         path: PathBuf,
-        about: &Metadata,
         first: &[Range<u64>],
+        start: usize,
         more: impl FnOnce(&File) -> Vec<Range<u64>>,
-    ) -> Result<File> {
+    ) -> Result<(File, Option<Buffer>)> {
         let now = clock::now();
-        let open = || {
-            // Opening a pipe would wait for its other end.
-            if !about.is_file() {
-                return Err(io::Error::other("this is not a file"));
-            }
-            for tries in 0.. {
-                let opened = std::fs::File::open(&path).and_then(|file| Ok((file.metadata()?, file)));
-                match &opened {
-                    // `find` says how a file can be a folder now.
-                    Ok((about, _)) if about.is_dir() && tries < TRIES => std::thread::yield_now(),
-                    Err(error) => match error.raw_os_error() {
-                        // This process has as many open files as it may.
-                        Some(libc::EMFILE) if tries == 0 => files::clear(),
-                        // macOS says so when somebody replaces a symbolic link at this moment.
-                        Some(libc::EINVAL) if cfg!(target_os = "macos") && tries < TRIES => std::thread::yield_now(),
-                        _ => return opened,
-                    },
-                    _ => return opened,
-                }
-            }
-            unreachable!()
-        };
-        let (about, file) = open().map_err(|error| Error::io(&path, &error))?;
+        let opened = open_at_once(&path).map_or_else(|| open_with_care(&path), Ok);
+        let (about, file) = opened.map_err(|error| Error::io(&path, &error))?;
         let mut file = File::with(file, &about, path, now);
-        file.begin_with(first, more);
+        let start = file.begin_with(first, start, more);
         file.begun = first
             .iter()
             .fold(0, |end, next| if next.start <= end { end.max(next.end) } else { end });
-        Ok(file)
+        Ok((file, start))
     }
 
-    fn begin_with(&self, first: &[Range<u64>], more: impl FnOnce(&File) -> Vec<Range<u64>>) {
-        let Some(start) = first.first().map(|range| range.start) else {
-            return;
+    fn begin_with(
+        &self,
+        first: &[Range<u64>],
+        count: usize,
+        more: impl FnOnce(&File) -> Vec<Range<u64>>,
+    ) -> Option<Buffer> {
+        let start = first.first()?.start;
+        let count = usize::try_from(self.version.size).unwrap_or(count).min(count);
+        let mut bytes = if count > 0 { Buffer::new(count).ok() } else { None };
+        let is_here = match &mut bytes {
+            Some(bytes) => direct::read_if_cached(&self.file, bytes, 0),
+            None => direct::is_cached(&self.file, start),
         };
         // Some file systems do not tell what is in memory. A few questions too many are nothing for those far away.
-        if direct::is_cached(&self.file, start).unwrap_or(!self.is_far()) {
-            return;
+        if is_here.unwrap_or(!self.is_far()) {
+            return bytes.filter(|_| is_here.is_some());
         }
         let more = more(self);
         if !self.is_far() {
@@ -261,17 +319,18 @@ impl File {
             self.prepare(start..start + AROUND);
         }
         more.into_iter().for_each(|range| self.prepare(range));
+        None
     }
 
     /// Read from a file that is open already.
     pub fn new(file: std::fs::File, path: impl Into<PathBuf>) -> Result<File> {
         let (path, now) = (path.into(), clock::now());
-        let about = file.metadata().map_err(|error| Error::io(&path, &error))?;
+        let about = About::now(&file).map_err(|error| Error::io(&path, &error))?;
         Ok(File::with(file, &about, path, now))
     }
 
-    fn with(file: std::fs::File, about: &Metadata, path: PathBuf, now: Option<i64>) -> File {
-        let is_far = is_far(about);
+    fn with(file: std::fs::File, about: &About, path: PathBuf, now: Option<i64>) -> File {
+        let is_far = is_far_away(about.block, about.version.device);
         if is_far {
             read_nothing_else(&file);
         }
@@ -280,7 +339,7 @@ impl File {
             path,
             ahead: is_far.then(Lock::default),
             begun: 0,
-            version: Version::of(about),
+            version: about.version,
             opened: now,
             known: Known::default(),
             map: OnceLock::new(),
@@ -513,7 +572,11 @@ const MOST_AHEAD: u64 = 8 << 20;
 /// Whether each read of a file is a round trip through a network, as far as the size of its blocks and its file system
 /// tell.
 pub fn is_far(about: &Metadata) -> bool {
-    about.blksize() >= LARGE_BLOCKS || mounts::is_program(about.dev())
+    is_far_away(about.blksize(), about.dev())
+}
+
+fn is_far_away(block: u64, device: u64) -> bool {
+    block >= LARGE_BLOCKS || mounts::is_program(device)
 }
 
 /// Tell the system to read only what somebody asks for. From storage that [is far away](is_far), it would bring a whole
@@ -762,6 +825,57 @@ mod tests {
     #[test]
     fn what_is_no_file_does_not_open() {
         assert!(matches!(File::open("/no/such/file"), Err(Error::Missing(_))));
-        assert!(matches!(File::open(std::env::temp_dir()), Err(Error::File(_))));
+        let pipe = std::env::temp_dir().join(format!("bolide-base-{}-pipe", std::process::id()));
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: the name ends with a 0.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // Nobody has the other end of the pipe, so whoever waits for it waits forever.
+        for path in [std::env::temp_dir(), "/dev/null".into(), pipe.clone()] {
+            let error = File::open(&path).err().unwrap();
+            assert!(
+                matches!(&error, Error::File(text) if text.contains("not a file")),
+                "{error}"
+            );
+        }
+        std::fs::remove_file(pipe).unwrap();
+    }
+
+    #[test]
+    fn an_open_file_waits_as_usual() {
+        use std::os::fd::AsRawFd;
+        let path = temporary("flags", b"some");
+        let link = path.with_extension("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        for path in [&path, &link] {
+            let (about, file) = open_at_once(path).unwrap();
+            assert_eq!(about.version, Version::at(path).unwrap());
+            // SAFETY: this only asks for the flags of an open file.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(flags & (libc::O_NONBLOCK | libc::O_ACCMODE), libc::O_RDONLY);
+        }
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_first_bytes_come_along() {
+        let _alone = crate::memory::tests::ALONE.lock();
+        let bytes: Vec<u8> = (0..=250).cycle().take(20_000).collect();
+        let path = temporary("start", &bytes);
+        let open = |start| {
+            File::open_with(path.clone(), &[0..30_000], start, |_| Vec::new())
+                .unwrap()
+                .1
+        };
+        // A file that was just written is in memory, and Linux says so for most file systems.
+        for start in [2, 5760, 20_000, 70_000] {
+            if let Some(there) = open(start) {
+                assert_eq!(there[..], bytes[..start.min(20_000)]);
+            }
+        }
+        assert!(open(0).is_none());
+        std::fs::write(&path, b"").unwrap();
+        assert!(open(10).is_none());
+        std::fs::remove_file(path).unwrap();
     }
 }

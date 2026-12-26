@@ -75,17 +75,21 @@ pub fn is_cached(file: &File, at: u64) -> Option<bool> {
             CAN_COUNT.store(false, Relaxed);
         }
     }
-    // Read the byte, unless this thread would have to wait for it.
-    let mut byte = 0_u8;
+    read_if_cached(file, &mut [0], at)
+}
+
+/// Read these bytes unless this thread would have to wait for some of them. The result says if it has, and it is None if the
+/// system cannot tell.
+pub fn read_if_cached(file: &File, out: &mut [u8], at: u64) -> Option<bool> {
     let part = libc::iovec {
-        iov_base: (&raw mut byte).cast(),
-        iov_len: 1,
+        iov_base: out.as_mut_ptr().cast(),
+        iov_len: out.len(),
     };
-    // SAFETY: there is room for the byte.
+    // SAFETY: there is room for so many bytes.
     let read = unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, at as libc::off_t, libc::RWF_NOWAIT) };
-    match read {
-        0.. => Some(true),
-        _ => (errno() == libc::EAGAIN).then_some(false),
+    match usize::try_from(read) {
+        Ok(read) => Some(read == out.len()),
+        Err(_) => (errno() == libc::EAGAIN).then_some(false),
     }
 }
 

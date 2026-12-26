@@ -11,8 +11,8 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::file::find;
 use crate::lock::{Lock, Locked, process};
+use crate::memory::Buffer;
 use crate::{File, Result, Version, clock};
 
 const MOST_FILES: usize = 256;
@@ -101,48 +101,43 @@ fn share() -> usize {
 /// A file whose last change is less than some seconds old does not stay open, and neither does one on a file system
 /// whose times say too little. There another change could go unnoticed.
 pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
-    open_for(path, &[])
+    open_with(path, &[], 0, |_| Vec::new()).map(|(file, _)| file)
 }
 
-/// The same for somebody who needs these ranges next. If the file was not open yet, a disk [begins](file::begin) with them
-/// at once.
-pub fn open_for(path: impl AsRef<Path>, first: &[Range<u64>]) -> Result<Arc<File>> {
-    open_with(path, first, |_| Vec::new())
-}
-
-/// The same for somebody who can guess what they need after that. If the first range has to come from a disk or through a
-/// network, `more` is asked for the others, and all of them come at the same time.
+/// The same for somebody who needs the ranges `first` of the file next. If it was not open yet, a disk
+/// [begins](crate::file::begin) with them at once. If they have to come from a disk or through a network, `more` is asked
+/// what else will be needed, and all of it comes at the same time.
+///
+/// If the file was not open yet and is in memory, its first `start` bytes come along, or all if there are fewer. Two
+/// questions to the system are only one then.
 pub fn open_with(
     path: impl AsRef<Path>,
     first: &[Range<u64>],
+    start: usize,
     more: impl FnOnce(&File) -> Vec<Range<u64>>,
-) -> Result<Arc<File>> {
+) -> Result<(Arc<File>, Option<Buffer>)> {
     let path = path.as_ref();
     let now = clock::now();
-    let about = find(path)?;
-    let version = Version::of(&about);
-    {
+    let (known, gone) = {
         let mut open = list();
         open.uses += 1;
         let uses = open.uses;
-        if let Some((used, file)) = open
-            .files
-            .get_mut(path.as_os_str())
-            .filter(|(_, file)| file.version == version)
-        {
+        let known = open.files.get_mut(path.as_os_str()).map(|(used, file)| {
             *used = uses;
-            let file = file.clone();
-            let gone = if uses.is_multiple_of(USES) {
-                open.limit(true)
-            } else {
-                Vec::new()
-            };
-            drop(open);
-            drop(gone);
-            return Ok(file);
-        }
+            file.clone()
+        });
+        let is_time = known.is_some() && uses.is_multiple_of(USES);
+        let gone = if is_time { open.limit(true) } else { Vec::new() };
+        (known, gone)
+    };
+    drop(gone);
+    if let Some(file) = known
+        && Version::at(path)? == file.version
+    {
+        return Ok((file, None));
     }
-    let file = Arc::new(File::open_found(path.into(), &about, first, more)?);
+    let (file, start) = File::open_with(path.into(), first, start, more)?;
+    let file = Arc::new(file);
     if clock::is_settled(&file.version, now, &file.file) {
         let mut open = list();
         let used = open.uses;
@@ -151,7 +146,7 @@ pub fn open_with(
         drop(open);
         drop((old, gone));
     }
-    Ok(file)
+    Ok((file, start))
 }
 
 /// Close a file as soon as nobody uses it any more, under all its names. Call it before you change or replace a file,

@@ -14,6 +14,11 @@ pub fn is_cached(_file: &File, _at: u64) -> Option<bool> {
     None
 }
 
+/// Read these bytes if nobody has to wait for them, and if the system tells.
+pub fn read_if_cached(_file: &File, _out: &mut [u8], _at: u64) -> Option<bool> {
+    None
+}
+
 pub fn open(_file: &File) -> Option<File> {
     None
 }
