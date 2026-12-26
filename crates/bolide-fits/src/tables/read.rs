@@ -249,7 +249,8 @@ impl<'a> Near<'a> {
     }
 
     /// The way past the page cache, if that is the best one. It is only for those who take nearly everything that the rows
-    /// have. Everybody else may come back for other columns, and wants to find the rows in memory then.
+    /// have. Everybody else may come back for other columns, and wants to find the rows in memory then. So do those who
+    /// want the same again, because it takes hardly any time to gather what is there.
     fn way(&mut self) -> Option<Way<'a>> {
         let wanted: usize = self.jobs.iter().map(|job| job.cell.len()).sum();
         if wanted < self.reader.table.row / 4 * 3 {
@@ -260,7 +261,7 @@ impl<'a> Near<'a> {
         };
         let (file, table) = (self.reader.file?, self.reader.table);
         let range = self.range(first, end.checked_sub(first).filter(|&count| count > 0)?);
-        let way = table.direct.way(file.file(), &[range])?;
+        let way = table.direct.way(file.file(), &[range]).filter(|way| !way.stays())?;
         (self.look, self.are_new) = (None, true);
         self.at_once = (READ_PIECE / table.row.max(1)).clamp(1, MOST_ROWS);
         Some(way)

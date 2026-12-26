@@ -463,10 +463,18 @@ impl Disk {
 
     /// The way past the page cache for these ranges, which are in the order of the file, if it is the best one.
     fn way(&self, ranges: &[Range<u64>]) -> Option<Way<'_>> {
-        let is_there = ranges.last().is_some_and(|last| last.end <= self.size);
-        // Somebody who sets the number of reads wants to see what they do.
-        let file = self.file().filter(|_| is_there && self.reading.readers.is_none())?;
-        self.direct.way(file, ranges)
+        self.direct.way(self.file_up_to(ranges.last()?.end)?, ranges)
+    }
+
+    /// The same for a range that goes to one place in memory.
+    fn way_into(&self, range: &Range<u64>) -> Option<Way<'_>> {
+        self.direct.way_into(self.file_up_to(range.end)?, range)
+    }
+
+    /// The file, if it has so many bytes. Somebody who sets the number of reads wants to see what they do.
+    fn file_up_to(&self, end: u64) -> Option<&File> {
+        self.file()
+            .filter(|_| end <= self.size && self.reading.readers.is_none())
     }
 
     /// The same, when `place` says where to look for one of so many samples, and `look` takes that byte of the file from
@@ -671,7 +679,7 @@ impl Disk {
             (numbers.write)(&piece, out);
             return Ok(true);
         }
-        if let Some(way) = self.way(std::slice::from_ref(&range)) {
+        if let Some(way) = self.way_into(&range) {
             let Some(turn) = numbers.turn else {
                 return Ok(false);
             };

@@ -6,7 +6,10 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::pace::{Writes, read_through_everything};
+use super::pace::{
+    Counts::{All, Waits},
+    Writes, read_through_everything,
+};
 use super::pieces::{Pieces, Ready};
 use super::*;
 use crate::{Array, DType, Error};
@@ -30,14 +33,14 @@ impl Sample {
         Sample { path, bytes, file }
     }
 
-    /// Where it is known whether the disk is quick, or not yet.
-    fn way<'a>(&'a self, direct: &'a File, is_quick: Option<bool>) -> Way<'a> {
+    fn way<'a>(&'a self, direct: &'a File, known: Known) -> Way<'a> {
         Way {
             file: &self.file,
             direct,
-            disk: Disk::known(is_quick),
+            disk: Disk::known(known.0, known.1),
             is_far: false,
             is_huge: false,
+            stays: Some(0),
         }
     }
 
@@ -53,7 +56,13 @@ impl Drop for Sample {
     }
 }
 
-const ALL: [Option<bool>; 3] = [None, Some(false), Some(true)];
+/// How many nanoseconds a byte takes that comes through the page cache, and what one costs that comes past it.
+type Known = (Option<f64>, Option<f64>);
+
+/// A disk that keeps up.
+const QUICK: Known = (Some(f64::INFINITY), Some(0.0));
+/// The others are unknown, slow, and one that is tried, but nobody may wait for it.
+const ALL: [Known; 4] = [QUICK, (None, None), (Some(1.0), Some(f64::INFINITY)), (Some(0.0), None)];
 
 #[test]
 fn bytes_are_those_of_the_file() {
@@ -62,7 +71,7 @@ fn bytes_are_those_of_the_file() {
         return;
     };
     let all = sample.bytes.len() as u64;
-    for (threads, is_quick) in [1, 3].into_iter().flat_map(|n| ALL.map(|is_quick| (n, is_quick))) {
+    for (threads, known) in [1, 3].into_iter().flat_map(|n| ALL.map(|known| (n, known))) {
         for (start, end) in [
             (0, all),
             (2880, all),
@@ -85,7 +94,7 @@ fn bytes_are_those_of_the_file() {
                 seen.fetch_add(part.len(), Ordering::Relaxed);
                 part.iter_mut().for_each(|byte| *byte ^= 1);
             };
-            let way = sample.way(&direct, is_quick);
+            let way = sample.way(&direct, known);
             way.read_into(start, out, threads, work).unwrap();
             assert_eq!(seen.into_inner(), size);
             let expected = &sample.bytes[start as usize..end as usize];
@@ -114,7 +123,7 @@ fn bytes_are_those_of_the_file() {
             done.fetch_add(1, Ordering::Relaxed);
             Ok::<_, Error>(())
         };
-        let way = sample.way(&direct, is_quick);
+        let way = sample.way(&direct, known);
         way.read_each(jobs, threads, work).unwrap();
         assert_eq!(done.into_inner(), 117);
     }
@@ -127,8 +136,8 @@ fn errors_and_panics_leave_nothing_behind() {
         return;
     };
     let jobs = |end: u64| (0..end).map(|i| (i, vec![i << 16..(i + 1) << 16])).collect::<Vec<_>>();
-    for (threads, is_quick) in [1, 4].into_iter().flat_map(|n| ALL.map(|is_quick| (n, is_quick))) {
-        let way = sample.way(&direct, is_quick);
+    for (threads, known) in [1, 4].into_iter().flat_map(|n| ALL.map(|known| (n, known))) {
+        let way = sample.way(&direct, known);
         let failed: Result<()> = way.read_each(jobs(96), threads, |i, _| match i {
             5.. => Err(Error::Argument(format!("{i}"))),
             _ => Ok(()),
@@ -172,7 +181,7 @@ fn a_job_can_have_more_reads_than_the_queue() {
             }
             Ok::<_, Error>(())
         };
-        let way = sample.way(&direct, Some(true));
+        let way = sample.way(&direct, QUICK);
         way.read_each(jobs, threads, work).unwrap();
         assert_eq!(done.into_inner(), 1500);
     }
@@ -186,50 +195,118 @@ fn can_forget(sample: &Sample) -> bool {
 }
 
 #[test]
-fn only_cold_ranges_of_quick_disks_have_a_way() {
+fn only_cold_ranges_have_a_way_and_only_if_the_disk_keeps_up() {
+    const MANY: u64 = 1_000_000_000;
     let sample = Sample::new("cached", 8 << 20);
     let direct = Direct::new(0..8 << 20);
     let has_way_again = |ranges: &[Range<u64>]| direct.way(&sample.file, ranges).is_some();
     let has_way = |ranges: &[Range<u64>]| {
         forget();
-        read_through_everything();
         has_way_again(ranges)
     };
-    let (all, ms) = ([0..8 << 20], std::time::Duration::from_millis);
+    let all = [0..8 << 20];
     // It was just written.
     assert_ne!(seems_cached(&sample.file, &all), Some(false));
     assert!(!has_way(&all));
     if !can_forget(&sample) {
         return;
     }
-    // The page cache would keep it.
-    forget();
-    assert!(!has_way_again(&all));
     // Nobody knows the disk yet.
     assert!(has_way(&all));
     let disk = Disk::on(sample.file.metadata().unwrap().dev());
-    disk.note_first(8 << 20, ms(20));
+    let is_like = |usual: f64, past: [f64; 2]| {
+        disk.forget();
+        let took = Duration::from_nanos((usual * MANY as f64) as u64);
+        disk.note_usual(MANY, took, took);
+        for (counts, past) in [All, Waits].into_iter().zip(past) {
+            disk.note_past(counts, MANY, past * MANY as f64, 1.0);
+        }
+    };
+    let has_way_into = |range: &Range<u64>| {
+        forget();
+        direct.way_into(&sample.file, range).is_some()
+    };
+    is_like(0.4, [0.29, 0.29]);
+    assert!(!has_way(&all) && !has_way_into(&all[0]));
+    is_like(0.4, [0.29, 0.27]);
+    assert!(has_way(&all) && !has_way_into(&all[0]));
+    is_like(0.4, [0.27, 0.27]);
+    assert!(has_way(&all) && has_way_into(&all[0]) && has_way(&[LEAST..2 * LEAST]));
+    // Each time that somebody comes again counts.
+    assert!(has_way(&all));
+    let stays = || direct.way(&sample.file, &all).and_then(|way| way.stays);
+    assert_eq!([stays(), stays()], [Some(1), Some(2)]);
+    // Not for little, or if only a little is wanted of what the disk would read.
+    let rows = |size: u64| (0..100).map(|i| i * 40_000..i * 40_000 + size).collect::<Vec<_>>();
+    assert!(!has_way(&[0..LEAST - 1]) && !has_way(&rows(100)));
+    assert!(!has_way(&rows(5_000)) && has_way(&rows(12_000)));
+    // What does not stay there anyway may take a little longer.
+    let is_new = |ranges: &[Range<u64>]| {
+        forget();
+        read_through_everything();
+        has_way_again(ranges)
+    };
+    is_like(0.4, [0.49, 0.49]);
     assert!(!has_way(&all));
-    disk.note_first(8 << 20, ms(2));
-    assert!(has_way(&all) && has_way(&[LEAST..2 * LEAST]));
-    // Such a read leaves nothing in the page cache. So the next one goes through it.
-    let mut out = Array::for_bytes_at(0, DType::UInt8, &[8 << 20]).unwrap();
+    assert!(is_new(&rows(12_000)) && is_new(&[LEAST..3 * LEAST]));
+    // But the same again can stay.
+    assert!(!has_way_again(&[LEAST..3 * LEAST]));
+    // Such a read leaves nothing in the page cache.
     forget();
     read_through_everything();
+    let mut out = Array::for_bytes_at(0, DType::UInt8, &[8 << 20]).unwrap();
     let way = direct.way(&sample.file, &all).unwrap();
     way.read_into(0, out.bytes_mut(), 1, |_| ()).unwrap();
     assert!(out.bytes() == sample.bytes);
     assert_eq!(seems_cached(&sample.file, &all), Some(false));
-    disk.note_first(8 << 20, ms(2));
-    assert!(!has_way_again(&all) && !has_way_again(&[LEAST..2 * LEAST]));
-    // Not for little, or if only a little is wanted of what the disk would read.
-    assert!(!has_way(&[0..LEAST - 1]));
-    let rows = |size: u64| (0..100).map(|i| i * 40_000..i * 40_000 + size).collect::<Vec<_>>();
-    assert!(!has_way(&rows(100)) && has_way(&rows(30_000)));
+    is_like(0.4, [0.51, 0.51]);
+    assert!(!is_new(&all));
+    is_like(0.4, [0.0, 0.0]);
     let mut bytes = vec![0; 8 << 20];
     sample.file.read_exact_at(&mut bytes, 0).unwrap();
     assert_eq!(seems_cached(&sample.file, &all), Some(true));
     assert!(!has_way(&all));
+    forget();
+}
+
+#[test]
+fn what_comes_often_goes_through_the_page_cache() {
+    let sample = Sample::new("often", 12 << 20);
+    let Some(direct) = system::open(&sample.file).filter(|_| can_forget(&sample)) else {
+        return;
+    };
+    let all = [0..12 << 20];
+    let mut out = Array::for_bytes_at(0, DType::UInt8, &[12 << 20]).unwrap();
+    // Three of them together lose nearly as much time as it takes to bring the bytes to the page cache.
+    for (times, is_there) in [(3, false), (4, true)] {
+        let mut way = sample.way(&direct, (Some(1e9), Some(3e8)));
+        way.is_huge = true;
+        way.stays = Some(times);
+        way.read_into(0, out.bytes_mut(), 1, |_| ()).unwrap();
+        assert!(out.bytes() == sample.bytes);
+        assert_eq!(seems_cached(&sample.file, &all), Some(is_there), "{times}");
+    }
+}
+
+#[test]
+fn what_was_tried_is_in_memory_afterwards() {
+    let sample = Sample::new("tried", 12 << 20);
+    let Some(direct) = system::open(&sample.file).filter(|_| can_forget(&sample)) else {
+        return;
+    };
+    // This is too little to know the first disk, and a byte of the other one may cost nothing.
+    for (usual, size) in [(f64::INFINITY, 6 << 20), (0.0, 12 << 20)] {
+        sample.forget();
+        let mut out = Array::for_bytes_at(0, DType::UInt8, &[size]).unwrap();
+        let way = sample.way(&direct, (Some(usual), None));
+        way.read_into(0, out.bytes_mut(), 2, |_| ()).unwrap();
+        assert!(out.bytes() == &sample.bytes[..size]);
+        let start = Instant::now();
+        while seems_cached(&sample.file, &[0..size as u64]) != Some(true) {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 #[test]
@@ -279,7 +356,7 @@ fn new_bytes_are_written_once_and_nothing_else() {
             }
             let sample = Sample::new(&format!("new-{i}-{threads}"), at as usize);
             let file = File::options().read(true).write(true).open(&sample.path).unwrap();
-            let disk = Disk::known(None);
+            let disk = Disk::known(None, None);
             if let Some(writes) = writes {
                 disk.note_writes(writes);
             }
@@ -317,7 +394,7 @@ fn writes_that_fail_say_so() {
         assert!(write_new_bytes(&sample.file, 0, &vec![1; 9 << 20], threads).is_err());
     }
     let file = File::options().write(true).open(&sample.path).unwrap();
-    let disk = Disk::known(None);
+    let disk = Disk::known(None, None);
     disk.note_writes(Writes {
         is_quick: true,
         cost: 0.5,

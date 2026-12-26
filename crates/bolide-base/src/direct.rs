@@ -5,21 +5,28 @@
 //! machines several times as long. Here a disk writes straight to where the bytes are wanted. Many such reads are on their
 //! way at the same time, and the threads of the caller work with those that have arrived.
 //!
-//! But then nothing stays in memory, and whoever reads the same again, also with another process, waits for the disk again.
-//! So this way is only for what would not stay there: for something very large, and for whoever reads through more than the
-//! memory can hold, such as a training with a large set of files. Until a process has read that much, all goes through the
-//! page cache, and so does later what somebody wants again soon.
+//! But then nothing stays in memory, and whoever reads the same again, also with another process, needs the disk again. So
+//! this way is for two cases:
+//! - What would not stay there: something very large, and what a process reads once it has gone through more than the
+//!   memory can hold, such as a training with a large set of files.
+//! - Disks that keep up with the threads. The best ones give a byte in less time than a processor needs to bring it to the
+//!   page cache and to copy it. And if threads unpack what comes, they can have so much to do that they do not wait for
+//!   any disk.
 //!
-//! For very large things this is always the best way. For others it is only if the disk is quick. A process does not know
-//! that before it has seen it. So the first bytes of its first request of this kind go through the page cache, and tell. If
-//! the disk is not quick, or not any more, because other processes use it, nothing more goes past the page cache for a
-//! while.
+//! A process does not know a disk before it has seen it, and others may use it at the same time. So the first bytes of its
+//! first request come through the page cache, which shows for how long they keep a processor busy. The next ones come past
+//! it, unless the thread had to wait for the disk already, and the request measures what they cost. If that is more, it
+//! leaves the rest to the page cache, and so do the next requests for a while.
+//!
+//! Most files are read once. Of those that come again and again, a copy from the page cache takes less time than any disk.
+//! So a request that has come often goes there: once the disk has cost as much more as it takes to bring the bytes there.
 //!
 //! [`write_new`] does the same for new parts of files.
 
 use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
+use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -46,7 +53,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-use pace::{Disk, is_huge, will_stay};
+use pace::{Counts, Disk, is_huge, will_stay};
 pub use pace::{forget, read_through_everything};
 pub use pieces::{write_new, write_new_bytes};
 pub use system::{Loaded, is_cached};
@@ -88,6 +95,8 @@ pub struct Way<'a> {
     disk: &'static Disk,
     is_far: bool,
     is_huge: bool,
+    /// If the page cache would still have the bytes when somebody wants them again, how often somebody has already.
+    stays: Option<u32>,
 }
 
 /// Whether the page cache has all of these ranges, as far as a few pages of them tell. The result is None where the
@@ -154,17 +163,25 @@ impl Direct {
         }
     }
 
-    /// The way past the page cache, if it can be the best one for these ranges, which are in the order of the file and do
-    /// not overlap. The caller has to read them all then.
+    /// The way past the page cache for [`Way::read_each`], if it can be the best one for these ranges, which are in the
+    /// order of the file and do not overlap. The caller has to read them all then.
     pub fn way<'a>(&'a self, file: &'a File, ranges: &[Range<u64>]) -> Option<Way<'a>> {
+        self.way_that(Counts::Waits, file, ranges)
+    }
+
+    /// The same for [`Way::read_into`].
+    pub fn way_into<'a>(&'a self, file: &'a File, range: &Range<u64>) -> Option<Way<'a>> {
+        self.way_that(Counts::All, file, slice::from_ref(range))
+    }
+
+    fn way_that<'a>(&'a self, counts: Counts, file: &'a File, ranges: &[Range<u64>]) -> Option<Way<'a>> {
         let (first, last) = (ranges.first()?, ranges.last()?);
         if last.end - first.start < LEAST {
             return None;
         }
         let about = file.metadata().ok()?;
         let (is_far, is_huge) = (file::is_far(&about), is_huge(self.whole.end - self.whole.start));
-        let disk = Disk::on(about.dev());
-        if !is_huge && (is_far || disk.is_quick() == Some(false)) {
+        if is_far && !is_huge {
             return None;
         }
         let (gap, most_more) = if is_far {
@@ -189,7 +206,10 @@ impl Direct {
             return None;
         }
         let direct = self.file.get_or_init(|| system::open(file)).as_ref()?;
-        if !is_huge && will_stay([about.dev(), about.ino()], &(first.start..last.end)) {
+        let stays = will_stay([about.dev(), about.ino()], &(first.start..last.end)).filter(|_| !is_huge);
+        let disk = Disk::on(about.dev());
+        let limit = disk.limit(stays.is_some(), counts, 1);
+        if !is_huge && disk.past(counts).is_some_and(|past| past > limit) {
             return None;
         }
         Some(Way {
@@ -198,6 +218,7 @@ impl Direct {
             disk,
             is_far,
             is_huge,
+            stays,
         })
     }
 
@@ -228,6 +249,12 @@ impl Way<'_> {
         work: impl Fn(T, Vec<Loaded>) -> Result<(), E> + Sync,
     ) -> Result<(), E> {
         system::read_each(self, jobs, threads, work)
+    }
+
+    /// Whether the bytes would stay in the page cache until somebody wants them again. Whoever could work with them there
+    /// in much less time than any disk takes should leave this way then.
+    pub fn stays(&self) -> bool {
+        self.stays.is_some()
     }
 
     /// Ranges of a job that are closer than this should be one, because one more read costs as much as so many bytes.

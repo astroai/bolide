@@ -14,10 +14,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{io, slice, thread};
 
+use super::pace::{Counts, ENOUGH_TO_TELL, FIRST};
 use super::{Direct, PAGE, Way};
 use crate::lock::{Lock, process};
 use crate::memory::Spare;
-use crate::{Error, Result, file, pool};
+use crate::{Error, Result, clock, file, pool};
 
 mod writing;
 pub use writing::write_past;
@@ -44,10 +45,6 @@ const FAR: Depth = Depth {
 };
 /// Ranges for several jobs come with one read if that has no more bytes than this.
 const SHARED: u64 = 256 << 10;
-/// So many bytes through the page cache tell how quick a disk is.
-const FIRST: u64 = 4 << 20;
-/// Fewer bytes past it do not tell whether threads have to wait for the disk.
-const ENOUGH_TO_TELL: u64 = 4 << 20;
 /// When so many jobs for each thread have their bytes, no new reads begin.
 const ENOUGH: usize = 8;
 /// A queue has room for so many reads.
@@ -442,7 +439,8 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
         Ok(())
     };
     match Unshared::new(out) {
-        Some(_unshared) => run(way, parts, none, threads, deep, finish),
+        // Through the page cache, the bytes would come to a small room first, and be turned on the way to their place.
+        Some(_unshared) => run(way, parts, none, threads, deep, Counts::All, finish),
         None => run_as_usual(way, parts, none, threads, deep, finish),
     }
 }
@@ -546,9 +544,15 @@ pub fn read_each<T: Send, E: From<Error> + Send>(
             }),
         }
     }
-    run(way, blocks, ready, threads, depth(way), |(what, loaded)| {
-        work(what, loaded)
-    })
+    run(
+        way,
+        blocks,
+        ready,
+        threads,
+        depth(way),
+        Counts::Waits,
+        |(what, loaded)| work(what, loaded),
+    )
 }
 
 /// A list of reads that the system does, and of those that it has done.
@@ -723,6 +727,10 @@ struct State<B: Block, E> {
     flying: usize,
     bytes: isize,
     waiting: usize,
+    /// So many bytes have come.
+    arrived: u64,
+    /// The blocks that nobody has begun when it turned out that this is not the best way.
+    left: Vec<B>,
     /// Jobs that have everything, with their numbers.
     ready: VecDeque<(usize, B::Job)>,
     /// What went wrong, in the first job where something did. Those before it are still done, so that this is always the
@@ -743,6 +751,16 @@ impl<B: Block, E> State<B, E> {
             self.error = Some((job, error));
         }
     }
+
+    /// Begin nothing more.
+    fn leave_the_rest(&mut self) {
+        let rest = self.slots.split_off(self.next);
+        self.missing -= rest.len();
+        self.left.extend(rest.into_iter().filter_map(|slot| match slot {
+            Slot::Waiting(block) => Some(block),
+            _ => None,
+        }));
+    }
 }
 
 /// The reads for some blocks.
@@ -750,6 +768,13 @@ struct Reads<'a, B: Block, E> {
     way: &'a Way<'a>,
     queue: ManuallyDrop<Queue>,
     deep: Depth,
+    threads: usize,
+    start: Instant,
+    counts: Counts,
+    /// So many nanoseconds each byte may cost the request.
+    limit: f64,
+    /// Whether this process knows already that it does not cost more.
+    is_known: bool,
     /// So many jobs at once, which are ready, are enough for all threads.
     enough: usize,
     state: Mutex<State<B, E>>,
@@ -757,6 +782,8 @@ struct Reads<'a, B: Block, E> {
     come: Condvar,
     /// For how many nanoseconds threads have waited, all of them together.
     waited: AtomicU64,
+    /// How long the system took to give them new memory.
+    touched: AtomicU64,
 }
 
 /// The number of a read has that of its block, and this many bits for its place among those of the block.
@@ -775,6 +802,15 @@ impl<B: Block, E: From<Error>> Reads<'_, B, E> {
         result
     }
 
+    /// How many nanoseconds all bytes that have come cost the request.
+    fn cost(&self) -> f64 {
+        let each = |all: &AtomicU64| all.load(Relaxed) as f64 / self.threads as f64;
+        match self.counts {
+            Counts::All => self.start.elapsed().as_nanos() as f64 - each(&self.touched),
+            Counts::Waits => each(&self.waited),
+        }
+    }
+
     /// The next block, as long as there is room for it. It is also time for one when nobody has anything to do.
     fn next(&self) -> Option<(usize, B)> {
         let mut state = self.state();
@@ -789,9 +825,13 @@ impl<B: Block, E: From<Error>> Reads<'_, B, E> {
         if state.next == state.slots.len() {
             return None;
         }
+        // Until it is known that this is the best way, no more bytes come on it than are needed to tell.
+        let most = match ENOUGH_TO_TELL.saturating_sub(state.arrived) {
+            missing @ 1.. if !self.is_known => missing as isize,
+            _ => self.deep.bytes as isize,
+        };
         // Whoever cannot keep up with the disk does not need more bytes.
-        let has_room =
-            state.flying < self.deep.reads && state.bytes < self.deep.bytes as isize && state.ready.len() < self.enough;
+        let has_room = state.flying < self.deep.reads && state.bytes < most && state.ready.len() < self.enough;
         if !has_room && (!state.ready.is_empty() || state.flying > state.waiting) {
             return None;
         }
@@ -814,6 +854,10 @@ impl<B: Block, E: From<Error>> Reads<'_, B, E> {
                 return self.come.notify_all();
             }
         };
+        if let Counts::All = self.counts {
+            let took = touch(&reads).as_nanos() as u64;
+            self.touched.fetch_add(took, Relaxed);
+        }
         let (all, left) = (reads.clone(), reads.len());
         self.state().slots[i] = Slot::Begun { block, reads, left };
         let mut next = 0;
@@ -887,6 +931,12 @@ impl<B: Block, E: From<Error>> Reads<'_, B, E> {
             };
             let (read, job) = (reads[place], block.job());
             state.bytes -= read.length as isize;
+            state.arrived += read.needed as u64;
+            // Every disk is slow for a moment at times.
+            let limit = if self.is_known { 2.0 * self.limit } else { self.limit };
+            if state.arrived >= ENOUGH_TO_TELL && self.cost() > limit * state.arrived as f64 {
+                state.leave_the_rest();
+            }
             (read, state.is_over(job))
         };
         let done = if is_over || result >= read.needed as i64 {
@@ -964,9 +1014,14 @@ fn run<B: Block, E: From<Error> + Send>(
     mut ready: VecDeque<(usize, B::Job)>,
     threads: usize,
     deep: Depth,
+    counts: Counts,
     finish: impl Fn(B::Job) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
-    if !way.is_huge && way.disk.is_quick().is_none() {
+    let is_often = |times| way.disk.is_often(times, counts, threads);
+    if way.stays.is_some_and(is_often) {
+        return run_as_usual(way, blocks, ready, threads, deep, finish);
+    }
+    if way.stays() && way.disk.usual().is_none() {
         let mut bytes = 0;
         let is_first = |block: &B| {
             let range = block.range();
@@ -978,21 +1033,25 @@ fn run<B: Block, E: From<Error> + Send>(
         read_first(way, blocks, &mut ready, deep)?;
         blocks = rest;
     }
-    let is_best = way.is_huge || way.disk.is_quick() == Some(true);
-    let Some(queue) = Some(())
-        .filter(|()| is_best && !blocks.is_empty())
-        .and_then(|()| Queue::take())
-    else {
+    let limit = match way.is_huge {
+        true => f64::INFINITY,
+        false => way.disk.limit(way.stays(), counts, threads),
+    };
+    let known = way.disk.past(counts).map(|past| past <= limit);
+    let may_be_best = !blocks.is_empty() && known != Some(false);
+    let Some(queue) = may_be_best.then(Queue::take).flatten() else {
         return run_as_usual(way, blocks, ready, threads, deep, finish);
     };
-    let bytes = blocks
-        .iter()
-        .map(|block| block.range().end - block.range().start)
-        .sum::<u64>();
+    let places: Vec<_> = blocks.iter().map(Block::range).collect();
     let reads = Reads {
         way,
         queue: ManuallyDrop::new(queue),
         deep,
+        threads,
+        start: Instant::now(),
+        counts,
+        limit,
+        is_known: way.is_huge || known == Some(true),
         enough: ENOUGH * threads,
         state: Mutex::new(State {
             next: 0,
@@ -1001,27 +1060,54 @@ fn run<B: Block, E: From<Error> + Send>(
             flying: 0,
             bytes: 0,
             waiting: 0,
+            arrived: 0,
+            left: Vec::new(),
             ready,
             error: None,
             is_broken: false,
         }),
         come: Condvar::new(),
         waited: AtomicU64::new(0),
+        touched: AtomicU64::new(0),
     };
-    let start = Instant::now();
     pool::run(threads, threads, |_| {
         let _watch = Watch(&reads);
         reads.work(&finish);
     });
-    if bytes >= ENOUGH_TO_TELL {
-        let waited = Duration::from_nanos(reads.waited.load(Relaxed));
-        way.disk.note(bytes, start.elapsed(), threads, waited);
+    let (arrived, left, error) = {
+        let mut state = reads.state();
+        way.disk.note_past(counts, state.arrived, reads.cost(), limit);
+        (state.arrived, std::mem::take(&mut state.left), state.error.take())
+    };
+    drop(reads);
+    if let Some((_, error)) = error {
+        return Err(error);
     }
-    let error = reads.state().error.take();
-    error.map_or(Ok(()), |(_, error)| Err(error))
+    if way.stays() && arrived <= 2 * ENOUGH_TO_TELL && way.disk.past(counts).is_none_or(|past| past > limit) {
+        // It was only a try, and the next ones take the usual way, or can. If they want the same, all of it should be there.
+        let begun = &places[..places.len() - left.len()];
+        begun.iter().for_each(|range| hint(way, range.clone()));
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    run_as_usual(way, left, VecDeque::new(), threads, deep, finish)
 }
 
-/// Read the first blocks through the page cache, to see how quick the disk is. Their jobs are `ready` then.
+/// Write to each page of the memory for these reads, and say how long that took. The system gives new memory when somebody
+/// writes to it, and that says nothing about a disk.
+fn touch(reads: &[Read]) -> Duration {
+    let start = Instant::now();
+    for read in reads {
+        for place in (0..read.length).step_by(PAGE) {
+            // SAFETY: as `Block` says, the memory is there, and nobody else has it. The read writes to all of it later.
+            unsafe { read.to.add(place).write_volatile(0) };
+        }
+    }
+    start.elapsed()
+}
+
+/// Read the first blocks through the page cache, to see how long that takes. Their jobs are `ready` then.
 fn read_first<B: Block>(
     way: &Way,
     mut blocks: Vec<B>,
@@ -1030,11 +1116,14 @@ fn read_first<B: Block>(
 ) -> Result<()> {
     let reads = blocks.iter_mut().map(|block| block.begin(deep));
     let reads = reads.collect::<Result<Vec<_>>>()?;
-    let start = Instant::now();
+    for reads in &reads {
+        touch(reads);
+    }
+    let (start, busy) = (Instant::now(), clock::busy());
     blocks.iter().for_each(|block| hint(way, block.range()));
     reads.iter().flatten().try_for_each(|read| read.as_usual(way.file))?;
     let bytes = blocks.iter().map(|block| block.range().end - block.range().start).sum();
-    way.disk.note_first(bytes, start.elapsed());
+    way.disk.note_usual(bytes, start.elapsed(), clock::busy() - busy);
     blocks.into_iter().for_each(|block| block.end(ready));
     Ok(())
 }
