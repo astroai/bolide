@@ -210,8 +210,9 @@ pub fn forget() {
     *STREAM.lock() = Stream::EMPTY;
 }
 
-/// Let this process have read through more than any memory can hold.
-#[cfg(test)]
+/// Let this process have read through more than any memory can hold. Tests need this to come past the page cache with
+/// small files.
+#[doc(hidden)]
 pub fn read_through_everything() {
     STREAM.lock().bytes = u64::MAX;
 }

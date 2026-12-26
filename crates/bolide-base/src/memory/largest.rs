@@ -1,18 +1,24 @@
 //! The last block that was larger than everything else that waits.
 //!
 //! For an image of some gigabytes, the system takes as long to set new memory to 0 as it takes to read the pixels from
-//! the page cache. So this block waits as well, but whoever looks at what the program takes sees it as long as it is
-//! there. So it goes after a short while, and does not need another call for that.
+//! the page cache. So this block waits as well, and the system can [take its pages](super::settle) meanwhile if it needs
+//! them. But whoever looks at what the program takes sees them as long as they are there. So it does not need another call
+//! to go.
 
 use std::alloc::Layout;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Block, available, free, has_large_pages};
+use super::{Block, LONGEST, available, free, has_large_pages};
 use crate::lock::{Lock, process};
 
-const WHILE: Duration = Duration::from_secs(2);
+/// The tests cannot wait for that long.
+const WHILE: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    LONGEST
+};
 /// It takes no more than one of so many parts of the memory that is left.
 const PART: u64 = 2;
 

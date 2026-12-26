@@ -46,8 +46,8 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-pub use pace::forget;
 use pace::{Disk, is_huge, will_stay};
+pub use pace::{forget, read_through_everything};
 pub use pieces::{write_new, write_new_bytes};
 pub use system::{Loaded, is_cached};
 
