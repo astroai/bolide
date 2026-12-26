@@ -10,8 +10,9 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::file::find;
 use crate::lock::{Lock, Locked, process};
-use crate::{Error, File, Result, Version, clock};
+use crate::{File, Result, Version, clock};
 
 const MOST_FILES: usize = 256;
 const MOST_MEMORY: usize = 128 << 20;
@@ -101,7 +102,7 @@ fn share() -> usize {
 pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
     let path = path.as_ref();
     let now = clock::now();
-    let about = std::fs::metadata(path).map_err(|error| Error::io(path, &error))?;
+    let about = find(path)?;
     let version = Version::of(&about);
     {
         let mut open = list();

@@ -6,6 +6,7 @@ use bolide_base::{Array, DType, Error};
 use bolide_fits::Fits;
 use bolide_fits::tables::arrow::{self, Encoding, Wishes};
 use bolide_fits::tables::{Choice, Literal, Op, Plan, Table, Terms, Test, Values};
+use bolide_fits::writing::packed::unpack;
 use common::{Random, Temporary};
 use made::{Described, all_kinds, ragged, table};
 use pack::pack;
@@ -411,5 +412,38 @@ fn damaged_tables_are_errors() {
     {
         ask(good.clone());
         (0..2000).for_each(|_| ask(random.damage(&good)));
+    }
+}
+
+#[test]
+fn whole_tables_come_back() {
+    let primary = &all_kinds()[..common::BLOCK];
+    for plain in [all_kinds(), ragged()] {
+        for (tile, codec) in [(1, "GZIP_1"), (7, "GZIP_2"), (13, "RICE_1"), (600, "GZIP_2")] {
+            let packed = Temporary::new("packed", &pack(&plain, tile, codec));
+            let out = Temporary::new("unpacked", primary);
+            let end = unpack(packed.name(), 1, out.name(), primary.len() as u64).unwrap();
+            let bytes = std::fs::read(&out.0).unwrap();
+            assert!(
+                end as usize == bytes.len() && bytes == plain,
+                "tiles of {tile}, {codec}"
+            );
+        }
+    }
+}
+
+#[test]
+fn damaged_tables_do_not_come_back() {
+    let mut random = Random::default();
+    let out = Temporary::new("damaged-out", b"");
+    for good in [pack(&all_kinds(), 200, "GZIP_2"), pack(&ragged(), 7, "RICE_1")] {
+        let mut errors = 0;
+        for _ in 0..1000 {
+            let damaged = Temporary::new("damaged-in", &random.damage(&good));
+            errors += i32::from(unpack(damaged.name(), 1, out.name(), 0).is_err());
+            // Whatever the cards say, the disk does not fill up.
+            assert!(std::fs::metadata(&out.0).unwrap().len() < 100_000_000);
+        }
+        assert!((100..1000).contains(&errors), "{errors}");
     }
 }
