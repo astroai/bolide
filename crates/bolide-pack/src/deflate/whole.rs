@@ -45,6 +45,9 @@ const ENTRIES: usize = SYMBOLS_AT + {
 /// enough.
 const MOSTLY_LITERALS: u32 = (1 << MOST_BITS) / 8;
 
+/// The most bits that an entry can stand for: a whole match with the extra bits of its distance.
+const MATCH_BITS: u32 = WIDEST as u32 + DISTANCES[DISTANCES.len() - 1].1 as u32;
+
 /// The loop reads so many bytes at once.
 const INPUT_AHEAD: usize = size_of::<u64>();
 /// A step writes less than this: literals, and a match behind them.
@@ -253,6 +256,8 @@ pub struct Whole {
     width: usize,
     /// Whether matches are so rare that it is worth it to look for a row of literals first.
     mostly_literals: bool,
+    /// These two, if a test wants others than those that take the least time.
+    pub chosen: Option<(usize, bool)>,
 }
 
 impl Then {
@@ -285,6 +290,7 @@ impl Tables for Whole {
         next_steps: [0; _],
         width: WIDEST,
         mostly_literals: false,
+        chosen: None,
     };
 
     #[inline(always)]
@@ -296,6 +302,10 @@ impl Tables for Whole {
             let shares = Shares::new(codes);
             self.mostly_literals = shares.matches < MOSTLY_LITERALS;
             self.width = shares.best_width(bits, longest);
+        }
+        if let Some((width, mostly_literals)) = self.chosen {
+            let narrowest = longest.clamp(NARROWEST_OF_ALL, NARROWEST);
+            (self.width, self.mostly_literals) = (width.clamp(narrowest, WIDEST), mostly_literals);
         }
         self.fill_distances(&codes.distances);
         self.fill_symbols(&codes.symbols);
@@ -607,7 +617,7 @@ unsafe fn literal_steps(tables: &Whole, ends: &Ends, state: &mut At) {
     let mut at = *state;
     'next: while at.next <= ends.last && at.out <= ends.last_out {
         // SAFETY: a table has entries for so many bits. There is room for the literals of some steps, and for a match if
-        // it is looked at. All steps take at most as many bits as there are.
+        // it is looked at. The steps for literals take at most as many bits as there are.
         unsafe {
             at.refill();
             let entry = 'other: {
@@ -635,7 +645,11 @@ unsafe fn literal_steps(tables: &Whole, ends: &Ends, state: &mut At) {
                 }
                 break 'next;
             };
-            // The entry is there already, and so are enough bits for a match. A literal can come before it.
+            // The entry is there already, but there may be too few bits for a match, which a literal can come before. Then
+            // nobody has read any since the look at the end of the input.
+            if at.n & 63 < MATCH_BITS {
+                at.refill();
+            }
             *state = at;
             let (bits, code, base) = ((*entry).bits, (*entry).code, (*entry).base);
             if code != OPEN {

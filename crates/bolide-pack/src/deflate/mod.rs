@@ -92,6 +92,21 @@ pub fn unpack(packed: &[u8], wrapper: Wrapper, out: &mut [u8]) -> Result<(usize,
     unpack_with(&mut block, packed, wrapper, out)
 }
 
+/// The same as [`unpack`] with tables of this width, and with or without the loop for blocks of mostly literals. They are
+/// chosen by how long they take, so few streams would show what is wrong with one of them.
+#[doc(hidden)]
+pub fn unpack_with_tables(
+    packed: &[u8],
+    wrapper: Wrapper,
+    out: &mut [u8],
+    width: usize,
+    mostly_literals: bool,
+) -> Result<(usize, usize), Trouble> {
+    let mut block = Block::<Whole>::EMPTY;
+    block.tables.chosen = Some((width, mostly_literals));
+    unpack_with(&mut block, packed, wrapper, out)
+}
+
 /// Unpack a stream, and add at most `most` bytes to `out`. Returns how many bytes the stream has. When it is cut, all
 /// that came out before the end is there.
 pub fn unpack_more(packed: &[u8], wrapper: Wrapper, most: usize, out: &mut Vec<u8>) -> Result<usize, Trouble> {

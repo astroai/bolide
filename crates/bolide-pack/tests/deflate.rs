@@ -69,6 +69,11 @@ fn compare(stream: &[u8], wrapper: Wrapper, room: usize, about: &str) -> bool {
     let unpacked = deflate::unpack(stream, wrapper, &mut out[..room]);
     assert!(out[room..] == [0xaa; 64], "{about}: bytes behind the room");
     check(&unpacked, &out, &bytes, &result, about);
+    let (width, mostly_literals) = (4 + stream.len() % 8, bytes.len() % 2 == 0);
+    let unpacked = deflate::unpack_with_tables(stream, wrapper, &mut out[..room], width, mostly_literals);
+    let about = &format!("{about}, tables of {width} bits, mostly literals: {mostly_literals}");
+    assert!(out[room..] == [0xaa; 64], "{about}: bytes behind the room");
+    check(&unpacked, &out, &bytes, &result, about);
     let mut more = b"before".to_vec();
     let read = deflate::unpack_more(stream, wrapper, room, &mut more);
     match result {
@@ -302,6 +307,38 @@ fn codes(lengths: &[u8]) -> Vec<(usize, usize)> {
     codes
 }
 
+/// Say how long the codes of a block are.
+fn push_codes(bits: &mut Bits, symbols: &[u8], distances: &[u8]) {
+    bits.push(symbols.len() - 257 + ((distances.len() - 1) << 5) + (15 << 10), 14);
+    // 13 codes with 4 bits and 6 with 5 of them, in the order that DEFLATE has for them.
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let code: Vec<u8> = (0..19).map(|i| if i < 13 { 4 } else { 5 }).collect();
+    ORDER.iter().for_each(|&i| bits.push(code[i].into(), 3));
+    let code = codes(&code);
+    let all = [symbols, distances].concat();
+    let mut i = 0;
+    while i < all.len() {
+        let same = all[i..].iter().take_while(|&&length| length == all[i]).count();
+        if all[i] == 0 && same >= 11 {
+            bits.push_code(code[18]);
+            bits.push(same.min(138) - 11, 7);
+            i += same.min(138);
+        } else if all[i] == 0 && same >= 3 {
+            bits.push_code(code[17]);
+            bits.push(same - 3, 3);
+            i += same;
+        } else {
+            bits.push_code(code[usize::from(all[i])]);
+            i += 1;
+            if same >= 4 {
+                bits.push_code(code[16]);
+                bits.push((same - 1).min(6) - 3, 2);
+                i += (same - 1).min(6);
+            }
+        }
+    }
+}
+
 /// Blocks of all kinds with codes that no real encoder would choose. Most of them are right.
 fn random_stream(random: &mut Random) -> Vec<u8> {
     let (mut bits, mut written) = (Bits::default(), 0);
@@ -335,35 +372,7 @@ fn random_stream(random: &mut Random) -> Vec<u8> {
                     random_code(random, n, Some(256)),
                     random_code(random, n_distances.max(2), None),
                 );
-                let n_distances = distances.len();
-                bits.push(n - 257 + ((n_distances - 1) << 5) + (15 << 10), 14);
-                // 13 codes with 4 bits and 6 with 5 of them, in the order that DEFLATE has for them.
-                const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
-                let code: Vec<u8> = (0..19).map(|i| if i < 13 { 4 } else { 5 }).collect();
-                ORDER.iter().for_each(|&i| bits.push(code[i].into(), 3));
-                let code = codes(&code);
-                let all = [&symbols[..], &distances].concat();
-                let mut i = 0;
-                while i < all.len() {
-                    let same = all[i..].iter().take_while(|&&length| length == all[i]).count();
-                    if all[i] == 0 && same >= 11 {
-                        bits.push_code(code[18]);
-                        bits.push(same.min(138) - 11, 7);
-                        i += same.min(138);
-                    } else if all[i] == 0 && same >= 3 {
-                        bits.push_code(code[17]);
-                        bits.push(same - 3, 3);
-                        i += same;
-                    } else {
-                        bits.push_code(code[usize::from(all[i])]);
-                        i += 1;
-                        if same >= 4 {
-                            bits.push_code(code[16]);
-                            bits.push((same - 1).min(6) - 3, 2);
-                            i += (same - 1).min(6);
-                        }
-                    }
-                }
+                push_codes(&mut bits, &symbols, &distances);
                 (symbols, distances)
             }
         };
@@ -372,9 +381,17 @@ fn random_stream(random: &mut Random) -> Vec<u8> {
                 .filter(|&symbol| lengths[symbol] > 0)
                 .collect::<Vec<_>>()
         };
-        let (used_symbols, used_distances) = (used(&symbols), used(&distances));
+        let (mut used_symbols, used_distances) = (used(&symbols), used(&distances));
+        if random.below(2) == 0 {
+            // Then each symbol comes as often as its code says.
+            let times = |&symbol: &usize| 1 << (15 - symbols[symbol]);
+            used_symbols = used_symbols
+                .iter()
+                .flat_map(|symbol| vec![*symbol; times(symbol)])
+                .collect();
+        }
         let (symbols, distances) = (codes(&symbols), codes(&distances));
-        for _ in 0..random.pick(&[0, 10, 1000, 5000]) {
+        for _ in 0..random.pick(&[0, 10, 10, 1000, 1000, 5000, 5000, 30_000]) {
             let symbol = random.pick(&used_symbols);
             if symbol == 256 {
                 continue;
@@ -440,6 +457,26 @@ fn unpacks_what_zlib_packs() {
 }
 
 #[test]
+fn unpacks_the_same_with_all_tables() {
+    for seed in 0..cases(200) {
+        let mut random = Random(seed);
+        let n = random.below(1_000_000);
+        let bytes = random_numbers(&mut random, n);
+        let level = random.below(10) as u32;
+        let stream = packed(&bytes, level, Wrapper::None);
+        let mut out = vec![0; bytes.len()];
+        for (width, mostly_literals) in (9..12).flat_map(|width| [(width, false), (width, true)]) {
+            let unpacked = deflate::unpack_with_tables(&stream, Wrapper::None, &mut out, width, mostly_literals);
+            let is_right = unpacked == Ok((stream.len(), bytes.len())) && out == bytes;
+            assert!(
+                is_right,
+                "seed {seed}, level {level}, {width} bits, mostly literals: {mostly_literals}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unpacks_codes_that_nobody_would_choose() {
     let mut random = Random(2);
     let mut right = 0;
@@ -453,6 +490,37 @@ fn unpacks_codes_that_nobody_would_choose() {
         }
     }
     assert!(right > cases / 2 && right < cases, "{right} of {cases} are right");
+}
+
+#[test]
+fn unpacks_matches_that_need_all_bits() {
+    let mut random = Random(3);
+    // Together, two literals can take 11 bits, which is the most that a look-up stands for. A match from far away takes
+    // as many, and then the 13 extra ones of its distance.
+    let mut symbols = [0; 258];
+    symbols[..20].fill(5);
+    symbols[20..39].fill(6);
+    (symbols[256], symbols[257]) = (6, 4);
+    let mut distances = [0; 30];
+    distances[22..].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 7]);
+    let mut bits = Bits::default();
+    bits.push(0b101, 3);
+    push_codes(&mut bits, &symbols, &distances);
+    let (symbols, distances) = (codes(&symbols), codes(&distances));
+    for step in 0..60_000 {
+        if step < 20_000 || random.below(10) > 0 {
+            bits.push_code(symbols[random.below(20)]);
+            bits.push_code(symbols[20 + random.below(19)]);
+        } else {
+            bits.push_code(symbols[257]);
+            bits.push_code(distances[29]);
+            bits.push(random.below(1 << 13), 13);
+        }
+    }
+    bits.push_code(symbols[256]);
+    let stream = bits.bytes();
+    let (bytes, _) = expected(&stream, Wrapper::None, 200_000);
+    assert!(compare(&stream, Wrapper::None, bytes.len(), "all bits"));
 }
 
 #[test]
@@ -493,7 +561,13 @@ fn unpacks_many_together() {
     let (mut right, mut all) = (0, 0);
     for case in 0..cases(6000) {
         let wrapper = random.pick(&WRAPPERS);
-        let (most, is_damaged) = (random.pick(&[10, 300, 5000, 30_000]), random.below(2) == 0);
+        let is_large = random.below(50) == 0;
+        let most = if is_large {
+            400_000
+        } else {
+            random.pick(&[10, 300, 5000, 30_000])
+        };
+        let is_damaged = random.below(2) == 0;
         // Neighbours are often of one kind, as in an image.
         let mut kind = 0;
         let streams: Vec<_> = (0..random.below(9))
