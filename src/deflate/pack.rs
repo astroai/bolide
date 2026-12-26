@@ -39,6 +39,8 @@ const MOST_STORED: usize = u16::MAX as usize;
 const HASH_BITS: u32 = 14;
 /// A window that takes fewer bits is mostly runs.
 const FEW_BITS: u32 = 1 << 12;
+/// In such a window, fewer matches cannot save what the codes for more distances take.
+const FEW_MATCHES: usize = 96;
 /// Counts of bits have so many parts of a bit, and what single bytes and matches cost so many.
 const PARTS_OF_BIT: u32 = 1 << 10;
 const COST_OF_BIT: i32 = 1 << 4;
@@ -336,7 +338,7 @@ impl Packer {
         } = *window;
         let bits = self.near.bits();
         if bits < FEW_BITS {
-            return bits > FEW_BITS / 8 && self.runs_repeat(window);
+            return bits > FEW_BITS / 8 && self.near.matches.len() >= FEW_MATCHES && self.runs_repeat(window);
         }
         let mut costs = [[0; 256]; PARTS];
         for (costs, part) in costs.iter_mut().zip(&self.near.parts) {
