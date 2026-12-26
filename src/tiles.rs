@@ -1,32 +1,43 @@
 //! Tiles without cells: plain numbers, of which only the wanted ones are read, and tiles that can only be decoded as a
-//! whole. `image` calls [`locate`] to find out which bytes a tile needs, and [`read`] once they are there.
+//! whole. `image` calls [`locate`] to find out which bytes a tile needs, [`read`] once they are there, and [`finish`]
+//! at the end, because some tiles are decoded together.
 
 use std::ops::Range;
+use std::slice;
 
 use bolide_pack::bzip2;
-use bolide_pack::deflate::{self, Wrapper};
+use bolide_pack::deflate::{self, Job, Jobs, Trouble, Wrapper};
 use bolide_pack::wide::{Work, with_wide_vectors};
 
 use crate::disk::Bytes;
 use crate::layout::{Coding, Layout, Tile};
 use crate::numbers::{Kind, Request, Type};
 use crate::plan::Segment;
-use crate::{Result, file_error, plio};
+use crate::{Error, Result, file_error, plio};
 
 /// So many numbers of GZIP_2 are put together at once.
 const SHUFFLED_AT_ONCE: usize = 256;
+/// So many tiles that GZIP packed wait for each other. Of these, only the last ones are decoded alone.
+const GZIPPED_AT_ONCE: usize = 64;
 
-/// Memory for one tile after the other.
+/// Memory for one tile after the other, and for those that wait.
 #[derive(Default)]
 pub struct Room {
     unpacked: Vec<u8>,
     sorted: Vec<u8>,
     bzip2: bzip2::Unpacker,
+    deflate: deflate::Unpacker,
+    /// Room for the tiles that DEFLATE is busy with.
+    rooms: Vec<u8>,
+    /// Tiles that GZIP packed, and which of the segments behind this are wanted from each.
+    gzipped: Vec<(usize, Range<usize>)>,
+    wanted: Vec<Segment>,
 }
 
 impl Room {
     pub fn size(&self) -> usize {
-        self.unpacked.capacity() + self.sorted.capacity() + self.bzip2.size()
+        let own = self.unpacked.capacity() + self.sorted.capacity() + self.rooms.capacity();
+        own + self.bzip2.size() + self.deflate.size() + self.wanted.capacity() * size_of::<Segment>()
     }
 }
 
@@ -47,7 +58,8 @@ fn plain_range(tile: &Tile, kind: Kind, segment: &Segment) -> Range<u64> {
     at(segment.pixel)..at(segment.pixel + segment.n)
 }
 
-/// Put the numbers of these segments of a tile into the outputs. `bytes` holds the ranges that `locate` returns.
+/// Put the numbers of these segments of a tile into the outputs, now or together with those of others. `bytes` holds the
+/// ranges that `locate` returns.
 pub fn read(
     request: &Request,
     tile: usize,
@@ -59,7 +71,6 @@ pub fn read(
     let (layout, size, writer) = (request.layout, request.to.size(), request.writer(tile));
     let place = &layout.tiles[tile];
     let pixels = layout.grid.pixels(tile);
-    let damaged = || file_error!("tile {tile}: the compressed data are damaged");
     // Every segment as the number of its first pixel, their number, and its output.
     let wanted = segments
         .iter()
@@ -71,43 +82,24 @@ pub fn read(
                 writer.bytes(pixel, stored, kind, &mut outputs[i][at])?;
             }
         }
-        Coding::Gzip { .. } | Coding::Bzip2(_) => {
-            let (packed, data) = (bytes.get(place.range()), &mut room.unpacked);
-            let most = pixels * size_of::<f64>();
-            data.clear();
-            let done = if matches!(place.coding, Coding::Gzip { .. }) {
-                deflate::unpack_more(packed, Wrapper::Gzip, most, data).is_ok()
-            } else {
-                room.bzip2.unpack(packed, most, data).is_some()
-            };
-            if !done {
-                return Err(damaged());
-            }
-            // The header does not say how long the numbers of GZIP are. Old files have 32-bit integers for BITPIX = 16.
-            let kind = match (place.coding, data.len() / pixels) {
-                _ if data.len() % pixels != 0 => None,
-                (Coding::Bzip2(kind), size) => Some(kind).filter(|kind| kind.size() == size),
-                (Coding::Gzip { floats: true, .. }, 4) => Some(Kind::F32),
-                (Coding::Gzip { floats: true, .. }, 8) => Some(Kind::F64),
-                (Coding::Gzip { floats: false, .. }, 1) => Some(Kind::U8),
-                (Coding::Gzip { floats: false, .. }, 2) => Some(Kind::I16),
-                (Coding::Gzip { floats: false, .. }, 4) => Some(Kind::I32),
-                (Coding::Gzip { floats: false, .. }, 8) => Some(Kind::I64),
-                _ => None,
-            };
-            let kind = kind.ok_or_else(damaged)?;
-            for (pixel, n, i, at) in wanted {
-                let stored = if matches!(place.coding, Coding::Gzip { shuffled: true, .. }) && kind.size() > 1 {
-                    unshuffle(data, kind.size(), pixel, n, &mut room.sorted);
-                    &room.sorted
-                } else {
-                    &data[pixel * kind.size()..][..n * kind.size()]
-                };
-                writer.bytes(pixel, stored, kind, &mut outputs[i][at])?;
+        Coding::Gzip { .. } => {
+            let first = room.wanted.len();
+            room.wanted.extend_from_slice(segments);
+            room.gzipped.push((tile, first..room.wanted.len()));
+            if room.gzipped.len() == GZIPPED_AT_ONCE {
+                finish(request, bytes, outputs, room)?;
             }
         }
+        Coding::Bzip2(_) => {
+            let data = &mut room.unpacked;
+            data.clear();
+            room.bzip2
+                .unpack(bytes.get(place.range()), pixels * size_of::<f64>(), data)
+                .ok_or_else(|| damaged(tile))?;
+            write(request, tile, data, segments, outputs, &mut room.sorted)?;
+        }
         Coding::Plio { shift } => {
-            let mut stored = plio::decode(bytes.get(place.range()), pixels).ok_or_else(damaged)?;
+            let mut stored = plio::decode(bytes.get(place.range()), pixels).ok_or_else(|| damaged(tile))?;
             // CFITSIO ignores this shift when it calculates floats, and `Layout::scaling` does what it does instead.
             if !request.to.is_float() && shift != 0 {
                 stored
@@ -135,7 +127,7 @@ pub fn read(
             request
                 .kernels
                 .hcompress_box(stream, (height, width), wanted_box, wide, smooth, &mut stored)
-                .ok_or_else(damaged)?;
+                .ok_or_else(|| damaged(tile))?;
             if request.to == Type::I16 {
                 // The codec can leave the range of the type when it is lossy, and CFITSIO allows it for this type.
                 let (least, most) = (i16::MIN.into(), i16::MAX.into());
@@ -149,6 +141,121 @@ pub fn read(
             }
         }
         Coding::Rice => unreachable!("a tile of cells"),
+    }
+    Ok(())
+}
+
+fn damaged(tile: usize) -> Error {
+    file_error!("tile {tile}: the compressed data are damaged")
+}
+
+/// Decode the tiles that [`read`] has left for later.
+pub fn finish(request: &Request, bytes: &Bytes, outputs: &mut [&mut [u8]], room: &mut Room) -> Result<()> {
+    if room.gzipped.is_empty() {
+        return Ok(());
+    }
+    let (layout, rooms) = (request.layout, room.gzipped.len().min(deflate::AT_ONCE));
+    let size = layout.grid.pixels(0) * layout.kind.size().max(size_of::<i32>()) + deflate::SPARE;
+    if room.rooms.len() < rooms * size {
+        // New memory costs nothing where nobody uses it, other than zeros that somebody writes.
+        room.rooms = vec![0; rooms * size];
+    }
+    let mut gzipped = Gzipped {
+        request,
+        bytes,
+        tiles: room.gzipped.iter(),
+        wanted: &room.wanted,
+        outputs,
+        rooms: room.rooms.chunks_exact_mut(size).take(rooms).collect(),
+        sorted: &mut room.sorted,
+        result: Ok(()),
+    };
+    room.deflate.unpack_each(Wrapper::Gzip, &mut gzipped);
+    let result = gzipped.result;
+    room.gzipped.clear();
+    room.wanted.clear();
+    result
+}
+
+/// Tiles that GZIP packed, one after the other.
+struct Gzipped<'a, 'r, 'o> {
+    request: &'r Request<'r>,
+    bytes: &'a Bytes,
+    tiles: slice::Iter<'r, (usize, Range<usize>)>,
+    wanted: &'r [Segment],
+    outputs: &'r mut [&'o mut [u8]],
+    rooms: Vec<&'a mut [u8]>,
+    sorted: &'r mut Vec<u8>,
+    /// The first error. After it, nobody wants the other tiles.
+    result: Result<()>,
+}
+
+impl<'a, 'r> Jobs<'a> for Gzipped<'a, 'r, '_> {
+    type Label = &'r (usize, Range<usize>);
+
+    fn next(&mut self) -> Option<Job<'a, Self::Label>> {
+        let tile = self.tiles.next().filter(|_| self.result.is_ok())?;
+        Some(Job {
+            packed: self.bytes.get(self.request.layout.tiles[tile.0].range()),
+            out: self.rooms.pop().expect("there is one for each that is under way"),
+            label: tile,
+        })
+    }
+
+    fn done(&mut self, job: Job<'a, Self::Label>, result: Result<(usize, usize), Trouble>) {
+        let &(tile, ref wanted) = job.label;
+        let mut more = Vec::new();
+        let data = match result {
+            Ok((_, size)) => Ok(&job.out[..size]),
+            // The header does not say how long the numbers are.
+            Err(Trouble::TooLong) => {
+                let most = self.request.layout.grid.pixels(tile) * size_of::<f64>();
+                deflate::unpack_more(job.packed, Wrapper::Gzip, most, &mut more).map(|_| &more[..])
+            }
+            Err(trouble) => Err(trouble),
+        };
+        let segments = &self.wanted[wanted.clone()];
+        let written = data
+            .map_err(|_| damaged(tile))
+            .and_then(|data| write(self.request, tile, data, segments, self.outputs, self.sorted));
+        self.result = std::mem::replace(&mut self.result, Ok(())).and(written);
+        self.rooms.push(job.out);
+    }
+}
+
+/// Put the numbers of these segments into the outputs. `data` are the big-endian numbers of a whole tile.
+fn write(
+    request: &Request,
+    tile: usize,
+    data: &[u8],
+    segments: &[Segment],
+    outputs: &mut [&mut [u8]],
+    sorted: &mut Vec<u8>,
+) -> Result<()> {
+    let (coding, pixels) = (request.layout.tiles[tile].coding, request.layout.grid.pixels(tile));
+    // Old files have 32-bit integers for BITPIX = 16.
+    let kind = match (coding, data.len() / pixels) {
+        _ if data.len() % pixels != 0 => None,
+        (Coding::Bzip2(kind), size) => Some(kind).filter(|kind| kind.size() == size),
+        (Coding::Gzip { floats: true, .. }, 4) => Some(Kind::F32),
+        (Coding::Gzip { floats: true, .. }, 8) => Some(Kind::F64),
+        (Coding::Gzip { floats: false, .. }, 1) => Some(Kind::U8),
+        (Coding::Gzip { floats: false, .. }, 2) => Some(Kind::I16),
+        (Coding::Gzip { floats: false, .. }, 4) => Some(Kind::I32),
+        (Coding::Gzip { floats: false, .. }, 8) => Some(Kind::I64),
+        _ => None,
+    };
+    let kind = kind.ok_or_else(|| damaged(tile))?;
+    let is_shuffled = matches!(coding, Coding::Gzip { shuffled: true, .. }) && kind.size() > 1;
+    let (writer, size) = (request.writer(tile), request.to.size());
+    for &Segment { pixel, n, place, at } in segments {
+        let stored = if is_shuffled {
+            unshuffle(data, kind.size(), pixel, n, sorted);
+            &sorted[..]
+        } else {
+            &data[pixel * kind.size()..][..n * kind.size()]
+        };
+        writer.bytes(pixel, stored, kind, &mut outputs[place][at * size..(at + n) * size])?;
     }
     Ok(())
 }

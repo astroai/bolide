@@ -379,7 +379,8 @@ impl Image {
                     worker.add(tile, pixels, segments)
                 })?;
                 worker.visit()?;
-                worker.decode()
+                worker.decode()?;
+                tiles::finish(&worker.request, bytes, &mut worker.outputs, worker.room)
             },
         )
     }

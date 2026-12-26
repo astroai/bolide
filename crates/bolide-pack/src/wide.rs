@@ -28,9 +28,19 @@ pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
 /// Whether the processor has AVX2 and all that comes with it.
 #[cfg(target_arch = "x86_64")]
 pub fn has_avx2() -> bool {
+    #[cfg(test)]
+    if IS_PLAIN.get() {
+        return false;
+    }
     is_x86_feature_detected!("avx2")
         && is_x86_feature_detected!("bmi1")
         && is_x86_feature_detected!("bmi2")
         && is_x86_feature_detected!("lzcnt")
         && is_x86_feature_detected!("popcnt")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread does as if the processor had nothing but what all of them have.
+    pub static IS_PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

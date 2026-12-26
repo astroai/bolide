@@ -4,7 +4,7 @@
 
 use std::env;
 
-use bolide_pack::deflate::{self, Packer, Trouble, Wrapper};
+use bolide_pack::deflate::{self, AT_ONCE, Job, Jobs, Packer, SPARE, Trouble, Unpacker, Wrapper};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
 struct Random(u64);
@@ -62,37 +62,106 @@ fn expected(stream: &[u8], wrapper: Wrapper, room: usize) -> (Vec<u8>, Result<us
     (out, result)
 }
 
-/// Unpack in both ways, compare all of it with zlib-rs, and return whether the stream is right.
+/// Unpack in every way, compare all of it with zlib-rs, and return whether the stream is right.
 fn compare(stream: &[u8], wrapper: Wrapper, room: usize, about: &str) -> bool {
     let (bytes, result) = expected(stream, wrapper, room);
     let mut out = vec![0xaa; room + 64];
     let unpacked = deflate::unpack(stream, wrapper, &mut out[..room]);
     assert!(out[room..] == [0xaa; 64], "{about}: bytes behind the room");
+    check(&unpacked, &out, &bytes, &result, about);
     let mut more = b"before".to_vec();
     let read = deflate::unpack_more(stream, wrapper, room, &mut more);
-    assert_eq!(unpacked.is_ok(), read.is_ok(), "{about}");
     match result {
-        Ok(size) => {
-            assert_eq!((unpacked, read), (Ok((size, bytes.len())), Ok(size)), "{about}");
-            assert!(
-                out[..bytes.len()] == bytes && more[..6] == *b"before" && more[6..] == bytes,
-                "{about}"
-            );
-        }
-        // Where a stream is cut and wrong too, and where it is also too long, nobody has to find the same first.
-        Err(Trouble::TooLong) => assert!(unpacked.is_err(), "{about}"),
-        Err(trouble) => {
-            assert_eq!((unpacked.err(), read.err()), (Some(trouble), Some(trouble)), "{about}");
-            // Files that are cut can be read as far as they go.
-            assert!(
-                trouble == Trouble::Invalid || more[6..] == bytes,
-                "{about}: {} {}",
-                more.len() - 6,
-                bytes.len()
-            );
-        }
+        Err(Trouble::TooLong) => assert!(read.is_err(), "{about}"),
+        _ => assert_eq!(read, result, "{about}"),
     }
+    // Files that are cut can be read as far as they go.
+    assert!(
+        more[..6] == *b"before" && (matches!(read, Err(Trouble::Invalid | Trouble::TooLong)) || more[6..] == bytes),
+        "{about}: {} {}",
+        more.len() - 6,
+        bytes.len()
+    );
     result.is_ok()
+}
+
+/// Compare what we unpacked into `out` with what zlib-rs made of the same stream.
+fn check(
+    unpacked: &Result<(usize, usize), Trouble>,
+    out: &[u8],
+    bytes: &[u8],
+    result: &Result<usize, Trouble>,
+    about: &str,
+) {
+    match *result {
+        Ok(size) => {
+            assert_eq!(*unpacked, Ok((size, bytes.len())), "{about}");
+            assert!(out[..bytes.len()] == *bytes, "{about}");
+        }
+        // Where a stream is also too long, nobody has to find the same first.
+        Err(Trouble::TooLong) => assert!(unpacked.is_err(), "{about}"),
+        Err(trouble) => assert_eq!(*unpacked, Err(trouble), "{about}"),
+    }
+}
+
+/// Streams that are unpacked together, and what became of them.
+struct Together<'a> {
+    left: Vec<Job<'a, usize>>,
+    done: Vec<Option<Result<(usize, usize), Trouble>>>,
+    under_way: usize,
+}
+
+impl<'a> Jobs<'a> for Together<'a> {
+    type Label = usize;
+
+    fn next(&mut self) -> Option<Job<'a, usize>> {
+        let job = self.left.pop()?;
+        self.under_way += 1;
+        assert!(self.under_way <= AT_ONCE);
+        Some(job)
+    }
+
+    fn done(&mut self, job: Job<'a, usize>, result: Result<(usize, usize), Trouble>) {
+        assert!(
+            self.done[job.label].replace(result).is_none(),
+            "job {} is done twice",
+            job.label
+        );
+        self.under_way -= 1;
+    }
+}
+
+/// Unpack streams together, each with its room, and compare each with zlib-rs. Returns how many are right.
+fn compare_together(unpacker: &mut Unpacker, streams: &[(Vec<u8>, usize)], wrapper: Wrapper, about: &str) -> usize {
+    const GAP: usize = 64;
+    let mut out = vec![0xaa; streams.iter().map(|(_, room)| room + GAP).sum()];
+    let (mut left, mut rest) = (Vec::new(), &mut out[..]);
+    for (label, (packed, room)) in streams.iter().enumerate() {
+        let (out, more) = rest.split_at_mut(room + GAP);
+        left.push(Job {
+            packed,
+            out: &mut out[..*room],
+            label,
+        });
+        rest = more;
+    }
+    let mut jobs = Together {
+        left,
+        done: vec![None; streams.len()],
+        under_way: 0,
+    };
+    unpacker.unpack_each(wrapper, &mut jobs);
+    let (done, mut right, mut rest) = (jobs.done, 0, &out[..]);
+    for (i, ((packed, room), unpacked)) in streams.iter().zip(done).enumerate() {
+        let (out, more) = rest.split_at(room + GAP);
+        rest = more;
+        let about = format!("{about}, stream {i} of {}, room for {room} bytes", streams.len());
+        let (bytes, result) = expected(packed, wrapper, *room);
+        assert!(out[*room..] == [0xaa; GAP], "{about}: bytes behind the room");
+        check(&unpacked.expect(&about), out, &bytes, &result, &about);
+        right += usize::from(result.is_ok());
+    }
+    right
 }
 
 fn packed(bytes: &[u8], level: u32, wrapper: Wrapper) -> Vec<u8> {
@@ -415,6 +484,59 @@ fn refuses_the_same_damage_as_zlib() {
         right > cases / 10 && right < cases * 9 / 10,
         "{right} of {cases} are right"
     );
+}
+
+#[test]
+fn unpacks_many_together() {
+    let mut random = Random(9);
+    let mut unpacker = Unpacker::default();
+    let (mut right, mut all) = (0, 0);
+    for case in 0..cases(6000) {
+        let wrapper = random.pick(&WRAPPERS);
+        let (most, is_damaged) = (random.pick(&[10, 300, 5000, 30_000]), random.below(2) == 0);
+        // Neighbours are often of one kind, as in an image.
+        let mut kind = 0;
+        let streams: Vec<_> = (0..random.below(9))
+            .map(|i| {
+                if i == 0 || random.below(4) == 0 {
+                    kind = random.below(if wrapper == Wrapper::None { 4 } else { 3 });
+                }
+                let n = random.below(most + 1);
+                let level = random.below(10) as u32;
+                let (mut stream, size) = match kind {
+                    0 => (packed(&random_bytes(&mut random, n), level, wrapper), n),
+                    1 => (packed(&random_numbers(&mut random, n), level, wrapper), n),
+                    // Nothing but literals.
+                    2 => {
+                        let bytes: Vec<u8> = (0..n).map(|_| (random.next() % 200) as u8).collect();
+                        (packed(&bytes, level, wrapper), n)
+                    }
+                    _ => {
+                        let stream = random_stream(&mut random);
+                        let size = expected(&stream, wrapper, 1_000_000).0.len();
+                        (stream, size)
+                    }
+                };
+                if is_damaged && random.below(3) == 0 {
+                    stream.truncate(random.below(stream.len() + 1));
+                }
+                if is_damaged && random.below(3) == 0 && !stream.is_empty() {
+                    let within = random.pick(&[20, 100, usize::MAX]).min(stream.len());
+                    stream[random.below(within)] ^= 1 << random.below(8);
+                }
+                let more = random.pick(&[0, 0, 1, SPARE, SPARE, 500]);
+                let room = if random.below(10) == 0 {
+                    random.below(size + 1)
+                } else {
+                    size + more
+                };
+                (stream, room)
+            })
+            .collect();
+        all += streams.len();
+        right += compare_together(&mut unpacker, &streams, wrapper, &format!("case {case}, {wrapper:?}"));
+    }
+    assert!(right > all / 2 && right < all * 9 / 10, "{right} of {all} are right");
 }
 
 #[test]

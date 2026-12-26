@@ -1,20 +1,31 @@
 //! DEFLATE, bare or inside of zlib or gzip, for blocks of which all bytes are in memory. So nothing has to be set up
 //! and kept, as a library for streams has to do it, and that costs as much as the work for a small tile.
 //!
-//! [`unpack`] takes and refuses the same streams as zlib does. [`Packer`] has one level: about as small as the fastest
-//! one of zlib. Its bytes are the same on every processor.
+//! [`unpack`] takes and refuses the same streams as zlib does. [`Unpacker::unpack_each`] does the same for many streams,
+//! some of them at the same time on one core, which takes about half as long. [`Packer`] has one level: about as small
+//! as the fastest one of zlib. Its bytes are the same on every processor.
 
+mod codes;
+mod copy;
+mod flat;
+mod lanes;
 mod pack;
+mod pairs;
+mod turns;
 mod unpack;
 
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
 
 use crate::wide::{Work, with_wide_vectors};
+use flat::Flat;
 use pack::{Pack, Writer};
-use unpack::{Stop, Unpack, Unpacker};
+use pairs::Pairs;
+use unpack::{Block, Stop, Stream, Unpack};
 
+pub use lanes::{Job, Jobs};
 pub use pack::Packer;
+pub use turns::{AT_ONCE, SPARE};
 
 /// The longest code of DEFLATE.
 const MOST_BITS: usize = 15;
@@ -76,51 +87,126 @@ pub enum Trouble {
 /// Unpack a stream into `out`. Returns how many bytes it has, and how many came out. Whatever follows it does not
 /// matter.
 pub fn unpack(packed: &[u8], wrapper: Wrapper, out: &mut [u8]) -> Result<(usize, usize), Trouble> {
-    let start = header(packed, wrapper)?;
-    let mut unpacker = Unpacker::new(&packed[start..]);
-    // SAFETY: this is all of `out`.
-    let work = unsafe { Unpack::new(&mut unpacker, out.as_mut_ptr(), out.len()) };
-    with_wide_vectors(work).map_err(|stop| match stop {
-        Stop::Trouble(trouble) => trouble,
-        Stop::Full => Trouble::TooLong,
-    })?;
-    let (end, written) = (start + unpacker.read(), unpacker.written);
-    Ok((end + trailer(&packed[end..], wrapper, &out[..written])?, written))
+    let mut block = Block::EMPTY;
+    unpack_with(&mut block, packed, wrapper, out)
 }
 
 /// Unpack a stream, and add at most `most` bytes to `out`. Returns how many bytes the stream has. When it is cut, all
 /// that came out before the end is there.
 pub fn unpack_more(packed: &[u8], wrapper: Wrapper, most: usize, out: &mut Vec<u8>) -> Result<usize, Trouble> {
+    let mut block = Block::EMPTY;
+    unpack_more_with(&mut block, packed, wrapper, most, out)
+}
+
+/// Unpacks any number of streams. It keeps its memory, which saves about a microsecond for each of them.
+#[derive(Default)]
+pub struct Unpacker {
+    block: Option<Box<Block<Pairs>>>,
+    blocks: Option<Box<[Block<Flat>; AT_ONCE]>>,
+}
+
+impl Unpacker {
+    /// The same as the function [`unpack`].
+    pub fn unpack(&mut self, packed: &[u8], wrapper: Wrapper, out: &mut [u8]) -> Result<(usize, usize), Trouble> {
+        unpack_with(self.block(), packed, wrapper, out)
+    }
+
+    /// The same as the function [`unpack_more`].
+    pub fn unpack_more(
+        &mut self,
+        packed: &[u8],
+        wrapper: Wrapper,
+        most: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<usize, Trouble> {
+        unpack_more_with(self.block(), packed, wrapper, most, out)
+    }
+
+    /// Unpack many streams, [`AT_ONCE`] of them at the same time. The processor does the work for one of them while it
+    /// would only wait with the others.
+    pub fn unpack_each<'a>(&mut self, wrapper: Wrapper, jobs: &mut impl Jobs<'a>) {
+        let blocks = self
+            .blocks
+            .get_or_insert_with(|| Box::new([const { Block::EMPTY }; AT_ONCE]));
+        lanes::unpack_each(blocks, wrapper, jobs);
+    }
+
+    /// The bytes of memory that it keeps.
+    pub fn size(&self) -> usize {
+        let block = self.block.as_ref().map_or(0, |block| size_of_val(&**block));
+        block + self.blocks.as_ref().map_or(0, |blocks| size_of_val(&**blocks))
+    }
+
+    fn block(&mut self) -> &mut Block<Pairs> {
+        self.block.get_or_insert_with(|| Box::new(Block::EMPTY))
+    }
+}
+
+fn unpack_with(
+    block: &mut Block<Pairs>,
+    packed: &[u8],
+    wrapper: Wrapper,
+    out: &mut [u8],
+) -> Result<(usize, usize), Trouble> {
+    let start = header(packed, wrapper)?;
+    let mut stream = Stream::new(&packed[start..]);
+    // SAFETY: this is all of `out`.
+    with_wide_vectors(Finish(unsafe {
+        Unpack::new(&mut stream, block, out.as_mut_ptr(), out.len())
+    }))?;
+    let (end, written) = (start + stream.bits.finish_byte(), stream.written);
+    Ok((end + trailer(&packed[end..], wrapper, &out[..written])?, written))
+}
+
+fn unpack_more_with(
+    block: &mut Block<Pairs>,
+    packed: &[u8],
+    wrapper: Wrapper,
+    most: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, Trouble> {
     /// More room than anything needs, so that the end of the output is no special case.
     const SPARE: usize = 512;
     let start = header(packed, wrapper)?;
-    let mut unpacker = Unpacker::new(&packed[start..]);
+    let mut stream = Stream::new(&packed[start..]);
     let before = out.len();
     // Most streams need no more than this.
     let mut room = packed.len().saturating_mul(4);
-    let result = loop {
+    loop {
         room = room.min(most).saturating_add(SPARE);
         if out.try_reserve(room - (out.len() - before)).is_err() {
-            break Err(Trouble::TooLong);
+            return Err(Trouble::TooLong);
         }
         let spare = out.capacity() - before;
         // SAFETY: the vector has room for so many bytes from there on, and the first ones are those that are written.
-        let result = with_wide_vectors(unsafe { Unpack::new(&mut unpacker, out.as_mut_ptr().add(before), spare) });
+        let unpack = unsafe { Unpack::new(&mut stream, block, out.as_mut_ptr().add(before), spare) };
+        let result = with_wide_vectors(Finish(unpack));
         // SAFETY: they are written now.
-        unsafe { out.set_len(before + unpacker.written) };
+        unsafe { out.set_len(before + stream.written) };
         match result {
-            _ if unpacker.written > most => {
+            _ if stream.written > most => {
                 out.truncate(before + most);
-                break Err(Trouble::TooLong);
+                return Err(Trouble::TooLong);
             }
-            Ok(()) => break Ok(()),
-            Err(Stop::Trouble(trouble)) => break Err(trouble),
+            Ok(()) => break,
+            Err(Stop::Trouble(trouble)) => return Err(trouble),
             Err(Stop::Full) => room = spare.saturating_mul(2),
         }
-    };
-    result?;
-    let end = start + unpacker.read();
+    }
+    let end = start + stream.bits.finish_byte();
     Ok(end + trailer(&packed[end..], wrapper, &out[before..])?)
+}
+
+/// Go on with a stream until its end.
+struct Finish<'r, 'a>(Unpack<'r, 'a, Pairs>);
+
+impl Work for Finish<'_, '_> {
+    type Result = Result<(), Stop>;
+
+    #[inline(always)]
+    fn run(mut self) -> Self::Result {
+        self.0.finish()
+    }
 }
 
 impl Packer {
@@ -277,25 +363,34 @@ impl Work for Adler32<'_> {
     #[inline(always)]
     fn run(self) -> u32 {
         const PRIME: u64 = 65521;
+        /// After so many bytes, nothing has left 64 bits yet.
+        const PART: usize = 1 << 16;
         /// Bytes that are added side by side.
-        const WIDTH: usize = 32;
-        /// After so many rows of them, nothing has left 32 bits yet.
-        const ROWS: usize = 1024;
+        const WIDTH: usize = 64;
+        /// After so many rows of them, nothing has left 16 bits yet.
+        const ROWS: usize = 22;
+        const { assert!(ROWS * (ROWS - 1) / 2 * u8::MAX as usize <= u16::MAX as usize) };
         let (mut sum, mut sum_of_sums) = (1, 0);
-        for bytes in self.0.chunks(ROWS * WIDTH) {
+        for bytes in self.0.chunks(PART) {
             let (rows, rest) = bytes.as_chunks::<WIDTH>();
-            // The sum of each column, and the sum of all the sums that it had before each row.
-            let (mut columns, mut before) = ([0_u32; WIDTH], [0_u32; WIDTH]);
-            for row in rows {
-                for i in 0..WIDTH {
-                    before[i] += columns[i];
-                    columns[i] += u32::from(row[i]);
+            for rows in rows.chunks(ROWS) {
+                // The sum of each column, and the sum of all the sums that it had before each row.
+                let (mut columns, mut before) = ([0_u16; WIDTH], [0_u16; WIDTH]);
+                for row in rows {
+                    for i in 0..WIDTH {
+                        before[i] += columns[i];
+                        columns[i] += u16::from(row[i]);
+                    }
                 }
-            }
-            sum_of_sums += (rows.len() * WIDTH) as u64 * sum;
-            for (i, (&column, &before)) in columns.iter().zip(&before).enumerate() {
-                sum += u64::from(column);
-                sum_of_sums += WIDTH as u64 * u64::from(before) + (WIDTH - i) as u64 * u64::from(column);
+                let (mut all, mut all_before, mut within) = (0_u32, 0_u32, 0_u32);
+                for i in 0..WIDTH {
+                    all += u32::from(columns[i]);
+                    all_before += u32::from(before[i]);
+                    within += (WIDTH - i) as u32 * u32::from(columns[i]);
+                }
+                sum_of_sums += (rows.len() * WIDTH) as u64 * sum + WIDTH as u64 * u64::from(all_before);
+                sum_of_sums += u64::from(within);
+                sum += u64::from(all);
             }
             for &byte in rest {
                 sum += u64::from(byte);
@@ -310,6 +405,25 @@ impl Work for Adler32<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wide::IS_PLAIN;
+
+    /// Streams and their rooms, and what came of them.
+    struct All<'a> {
+        left: Vec<Job<'a, usize>>,
+        results: Vec<Option<Result<(usize, usize), Trouble>>>,
+    }
+
+    impl<'a> Jobs<'a> for All<'a> {
+        type Label = usize;
+
+        fn next(&mut self) -> Option<Job<'a, usize>> {
+            self.left.pop()
+        }
+
+        fn done(&mut self, job: Job<'a, usize>, result: Result<(usize, usize), Trouble>) {
+            self.results[job.label] = Some(result);
+        }
+    }
 
     /// Without the instructions that only some processors have, all is the same.
     #[test]
@@ -319,33 +433,55 @@ mod tests {
             state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
             state >> 33
         };
-        for case in 0..60 {
-            let (n, noise, size) = (1 << (case % 18), 1 << (case % 13), 1 << (case % 4));
+        // Miri takes a thousand times as long.
+        let (cases, longest) = if cfg!(miri) { (40, 9) } else { (120, 17) };
+        let mut group = Vec::new();
+        for case in 0..cases {
+            let (n, noise, size) = (1 << (case % longest), 1 << (case % 13), 1 << (case % 4));
             let rare = [1, 1, 50][case % 3];
             let numbers = (0..n).map(|_| 1000 + random() % noise * u64::from(random() % rare == 0));
             let bytes: Vec<u8> = numbers
                 .flat_map(|number| number.to_be_bytes().into_iter().skip(8 - size))
                 .collect();
-            let mut out = [(); 2].map(|()| vec![0; Packer::most(bytes.len())]);
-            let ends = [0, 1].map(|way| {
-                let work = Pack {
-                    packer: &mut Packer::default(),
-                    bytes: &bytes,
-                    start: 0,
-                    is_last: true,
-                    out: Writer::new(&mut out[way], 0),
-                };
-                let end = if way == 0 { work.run() } else { with_wide_vectors(work) };
-                end.unwrap()
+            let streams = [false, true].map(|is_plain| {
+                IS_PLAIN.set(is_plain);
+                let (mut stream, mut back) = (vec![0; Packer::most(bytes.len())], vec![0; bytes.len()]);
+                let size = Packer::default().pack(&bytes, Wrapper::Zlib, &mut stream).unwrap();
+                stream.truncate(size);
+                assert_eq!(unpack(&stream, Wrapper::Zlib, &mut back), Ok((size, bytes.len())));
+                assert!(back == bytes, "case {case}");
+                stream
             });
-            assert!(ends[0] == ends[1] && out[0] == out[1], "case {case}");
-
-            let mut back = vec![0; bytes.len()];
-            let mut unpacker = Unpacker::new(&out[0][..ends[0]]);
-            // SAFETY: this is all of `back`.
-            let work = unsafe { Unpack::new(&mut unpacker, back.as_mut_ptr(), back.len()) };
-            assert!(work.run().is_ok() && back == bytes, "case {case}");
-            assert_eq!(Adler32(&bytes).run(), adler32(&bytes));
+            assert!(streams[0] == streams[1], "case {case}");
+            let [mut stream, _] = streams;
+            if random() % 4 == 0 {
+                let at = random() as usize % stream.len();
+                stream[at] ^= 1 << (random() % 8);
+            }
+            group.push((stream, bytes.len()));
+            if group.len() < 1 + case % 7 {
+                continue;
+            }
+            let results = [false, true].map(|is_plain| {
+                IS_PLAIN.set(is_plain);
+                let mut rooms: Vec<Vec<u8>> = group.iter().map(|(_, size)| vec![0; *size]).collect();
+                let jobs = group.iter().zip(&mut rooms).enumerate();
+                let mut all = All {
+                    results: vec![None; group.len()],
+                    left: jobs
+                        .map(|(label, ((packed, _), out))| Job { packed, out, label })
+                        .collect(),
+                };
+                Unpacker::default().unpack_each(Wrapper::Zlib, &mut all);
+                let results = all.results;
+                (results, rooms)
+            });
+            for (i, (ours, plain)) in results[0].0.iter().zip(&results[1].0).enumerate() {
+                assert!(ours.is_some() && ours == plain, "case {case}, stream {i}");
+                assert!(!matches!(ours, Some(Ok(_))) || results[0].1[i] == results[1].1[i]);
+            }
+            group.clear();
         }
+        IS_PLAIN.set(false);
     }
 }
