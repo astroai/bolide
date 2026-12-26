@@ -24,10 +24,13 @@ const MOST_ROWS: usize = 16 << 10;
 const APART: usize = 256;
 /// It takes about as long to read so many bytes as to begin another read.
 const GAP: usize = 4 << 10;
-/// A look at the file where the system has it is faster than reads when at most this part of each row is wanted, or when so
-/// many bytes lie between two rows on average.
-const SEEN_PART: usize = 4;
+/// A look at the file where the system has it is faster than reads, unless so many bytes lie between two rows on average.
 const SEEN_GAP: usize = 16 << 10;
+/// With more than this part of each row, all of it comes to the cache first, in pieces that fit into the smallest one.
+/// But every piece has a cost for each column, so there are more rows in it if they are long.
+const MOST_SEEN_PART: usize = 4;
+const SMALLEST_CACHE: usize = 32 << 10;
+const LEAST_ROWS: usize = 256;
 /// It takes some microseconds to give the file a place in memory, so a few rows are not worth it.
 const LEAST_SEEN: usize = 256 << 10;
 /// A cell that is not in the cache is on its way there so many rows before it is needed. The processor sees by itself
@@ -162,6 +165,8 @@ pub(super) struct Near<'a> {
     part: Range<usize>,
     /// The whole file, if a look at it is better than reads.
     look: Option<Look<'a>>,
+    /// Whether most of each row is wanted, so that all of it comes to the cache first.
+    is_dense: bool,
     was_slow: AtomicBool,
 }
 
@@ -188,23 +193,26 @@ impl<'a> Near<'a> {
             at_once: (READ_PIECE / row).clamp(1, MOST_ROWS),
             part: part.unwrap_or(0..0),
             look: None,
+            is_dense: false,
             was_slow: AtomicBool::new(false),
         };
         if let (Some(file), Some((first, last))) = (reader.file, choice.extent()) {
             let range = near.range(first, last - first + 1);
             let span = (range.end - range.start) as usize;
             let wanted: usize = jobs.iter().map(|job| job.cell.len()).sum();
-            let pays = match choice {
-                Choice::Span(..) => wanted * SEEN_PART <= row,
-                Choice::List(rows) => span / SEEN_GAP <= rows.len(),
-            };
-            if pays
+            if span / SEEN_GAP <= choice.len()
                 && span >= LEAST_SEEN
                 && let Some(look) = file.look()
             {
                 near.look = Some(look);
                 let most = (AHEAD as usize / row).clamp(1, MOST_ROWS);
-                near.at_once = (PIECE / wanted.max(1)).clamp(1, most);
+                near.is_dense = wanted * MOST_SEEN_PART > row;
+                near.at_once = if near.is_dense {
+                    (SMALLEST_CACHE / row).max(LEAST_ROWS.min(READ_PIECE / row))
+                } else {
+                    PIECE / wanted.max(1)
+                };
+                near.at_once = near.at_once.clamp(1, most);
             }
         }
         if near.look.is_none() && matches!(choice, Choice::List(_)) {
@@ -378,10 +386,13 @@ impl Work for Gather<'_, '_> {
     fn run(self) -> Self::Result {
         let stride = self.near.reader.table.row;
         // What a read has just copied is in the cache already.
-        let ahead = if self.near.look.is_some() {
-            AHEAD_ROWS * stride
-        } else {
-            0
+        let ahead = match self.near.look {
+            Some(_) if self.near.is_dense => {
+                prefetch(self.bytes);
+                0
+            }
+            Some(_) => AHEAD_ROWS * stride,
+            None => 0,
         };
         for (index, (job, out)) in self.near.jobs.iter().zip(self.out).enumerate() {
             let size = out.len() / self.all;
@@ -457,8 +468,8 @@ fn pick<const N: usize>(cells: &[u8], stride: usize, rows: &[usize], out: &mut [
 /// Let the cell come to the cache that is wanted some time after the one `at` this place of `rows`.
 #[inline(always)]
 fn fetch_row(cells: &[u8], stride: usize, rows: &[usize], at: usize) {
-    if let Some(first) = rows.get(at + AHEAD_ROWS).map(|row| row * stride)
-        && let Some(cell) = cells.get(first..=first)
+    if let Some(row) = rows.get(at + AHEAD_ROWS)
+        && let Some(cell) = cells.get(row * stride..).and_then(<[u8]>::first_chunk::<1>)
     {
         prefetch(cell);
     }

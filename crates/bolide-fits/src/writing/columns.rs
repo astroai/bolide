@@ -121,6 +121,14 @@ pub(super) enum Change {
     },
 }
 
+/// The letter for each byte of a truth value. Compilers make a branch of anything else in a loop over rows, and nobody
+/// can guess where values go that look like chance.
+const LETTERS: [u8; 256] = {
+    let mut letters = [b'T'; 256];
+    letters[0] = b'F';
+    letters
+};
+
 const PLAIN: Meaning = Meaning { scale: 1.0, zero: 0.0 };
 
 /// The type of numbers that a column has.
@@ -276,9 +284,13 @@ impl Change {
                 }
             }
             Change::Logical => {
-                for (from, out) in from.chunks_exact(each).zip(out.chunks_mut(stride)) {
-                    for (out, &is_true) in out.iter_mut().zip(from) {
-                        *out = if is_true == 0 { b'F' } else { b'T' };
+                if each == 1 {
+                    one_in_each_row(from, out, stride, |&[is_true]| [LETTERS[usize::from(is_true)]]);
+                } else {
+                    for (from, out) in from.chunks_exact(each).zip(out.chunks_mut(stride)) {
+                        for (out, &is_true) in out.iter_mut().zip(from) {
+                            *out = if is_true == 0 { b'F' } else { b'T' };
+                        }
                     }
                 }
             }
@@ -335,6 +347,21 @@ impl Change {
     }
 }
 
+/// Write one cell into each row, whose cells begin `stride` bytes apart. The last row can end with its cell.
+#[inline(always)]
+fn one_in_each_row<const N: usize>(from: &[u8], out: &mut [u8], stride: usize, change: impl Fn(&[u8; N]) -> [u8; N]) {
+    let Some((last, from)) = from.as_chunks::<N>().0.split_last() else {
+        return;
+    };
+    // The compiler sees here that each row has room, so that it does not ask for every one of them.
+    assert!(stride >= N, "a cell is longer than its row");
+    let (rows, end) = out.split_at_mut(from.len() * stride);
+    for (from, out) in from.iter().zip(rows.chunks_exact_mut(stride)) {
+        *out.first_chunk_mut().expect("a row has the whole cell") = change(from);
+    }
+    *end.first_chunk_mut().expect("there is room for a cell") = change(last);
+}
+
 struct Swap<'a, const SWAPS: bool> {
     from: &'a [u8],
     unit: usize,
@@ -362,37 +389,40 @@ impl<const SWAPS: bool> Work for Swap<'_, SWAPS> {
                 const N: usize = size_of::<$type>();
                 let flip: $type = if flips { 1 << (<$type>::BITS - 1) } else { 0 };
                 let flip = <$type>::from_ne_bytes(flip.to_be_bytes());
-                #[inline(always)]
-                fn change<const SWAPS: bool>(from: &[u8; N], out: &mut [u8; N], flip: $type) {
+                let change = |from: &[u8; N]| {
                     let number = <$type>::from_ne_bytes(*from);
-                    *out = (if SWAPS { number.swap_bytes() } else { number } ^ flip).to_ne_bytes();
-                }
+                    (if SWAPS { number.swap_bytes() } else { number } ^ flip).to_ne_bytes()
+                };
                 if stride == cell {
                     for (from, out) in from.as_chunks::<N>().0.iter().zip(out.as_chunks_mut::<N>().0) {
-                        change::<SWAPS>(from, out, flip);
+                        *out = change(from);
                     }
-                } else if cell == N {
-                    // The last row can end with this cell.
-                    let Some((last, from)) = from.as_chunks::<N>().0.split_last() else {
-                        return;
+                    return;
+                }
+                // Loops for short arrays, such as a color or a place in space, in which the compiler knows the length.
+                macro_rules! short {
+                    ($count:literal) => {
+                        one_in_each_row::<{ $count * N }>(from, out, stride, |from| {
+                            let mut cell = *from;
+                            cell.as_chunks_mut::<N>()
+                                .0
+                                .iter_mut()
+                                .for_each(|number| *number = change(number));
+                            cell
+                        })
                     };
-                    let (rows, end) = out.split_at_mut(from.len() * stride);
-                    for (from, out) in from.iter().zip(rows.chunks_exact_mut(stride)) {
-                        change::<SWAPS>(
-                            from,
-                            out.first_chunk_mut().expect("a row has the whole cell"),
-                            flip,
-                        );
-                    }
-                    change::<SWAPS>(
-                        last,
-                        end.first_chunk_mut().expect("there is room for a cell"),
-                        flip,
-                    );
-                } else {
-                    for (from, out) in from.chunks_exact(cell).zip(out.chunks_mut(stride)) {
-                        for (from, out) in from.as_chunks::<N>().0.iter().zip(out.as_chunks_mut::<N>().0) {
-                            change::<SWAPS>(from, out, flip);
+                }
+                match cell / N {
+                    1 => short!(1),
+                    2 => short!(2),
+                    3 => short!(3),
+                    4 => short!(4),
+                    5 => short!(5),
+                    _ => {
+                        for (from, out) in from.chunks_exact(cell).zip(out.chunks_mut(stride)) {
+                            for (from, out) in from.as_chunks::<N>().0.iter().zip(out.as_chunks_mut::<N>().0) {
+                                *out = change(from);
+                            }
                         }
                     }
                 }
@@ -1038,5 +1068,45 @@ impl Arrays<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_go_between_others_as_they_go_side_by_side() {
+        let types = [
+            DType::Int8,
+            DType::Int16,
+            DType::Float32,
+            DType::Float64,
+            DType::Complex64,
+        ];
+        let swaps = types.iter().flat_map(|&dtype| {
+            let each = |(flips, is_swapped)| (Change::swap(dtype, flips, is_swapped), dtype.size());
+            [(false, false), (true, false), (true, true)].map(each)
+        });
+        for (change, size) in swaps.chain([(Change::Logical, 1)]) {
+            for (each, gap, rows) in (1..=7).flat_map(|each| {
+                [0, 1, 40]
+                    .into_iter()
+                    .flat_map(move |gap| (1..=6).map(move |rows| (each, gap, rows)))
+            }) {
+                let (cell, stride) = (each * size, each * size + gap);
+                let from: Vec<u8> = (0..rows * cell).map(|i| (i * 37 % 5 * 60) as u8).collect();
+                let mut expected = vec![b'.'; (rows - 1) * stride + cell];
+                for (from, out) in from.chunks_exact(cell).zip(expected.chunks_mut(stride)) {
+                    change.run(from, each, &mut out[..cell], cell);
+                }
+                let mut out = vec![b'.'; expected.len()];
+                change.run(&from, each, &mut out, stride);
+                assert!(
+                    out == expected,
+                    "{change:?}, {rows} rows of {each} values, {gap} bytes apart"
+                );
+            }
+        }
     }
 }

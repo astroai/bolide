@@ -4,7 +4,7 @@ use bolide_base::DType;
 use bolide_compat::numbers::{self, Fields};
 use bolide_compat::{errors, status};
 
-use super::cells::Cells;
+use super::cells::{Cells, copy};
 use super::layout::{Column, Element, Meaning, Null};
 
 /// How the text of a column becomes values.
@@ -19,9 +19,121 @@ pub struct Field {
     scale: Option<(f64, f64)>,
 }
 
+/// What the text of a number consists of, if it is like the numbers that programs write: a sign, up to 19 digits that can
+/// have a decimal point among them, and an exponent, with nothing but blanks around all of it.
+struct Usual<'a> {
+    text: &'a [u8],
+    is_negative: bool,
+    /// All digits before the exponent as one number.
+    digits: u64,
+    /// How many of them come after the decimal point, if there is one.
+    behind: Option<i32>,
+    exponent: Option<i32>,
+}
+
+impl<'a> Usual<'a> {
+    #[inline(always)]
+    fn read(field: &'a [u8]) -> Option<Usual<'a>> {
+        fn digits(text: &mut &[u8], number: &mut u64) -> usize {
+            let before = text.len();
+            while let [digit @ b'0'..=b'9', rest @ ..] = *text {
+                *number = number.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'));
+                *text = rest;
+            }
+            before - text.len()
+        }
+        fn is_negative(text: &mut &[u8]) -> bool {
+            if let [sign @ (b'-' | b'+'), rest @ ..] = *text {
+                *text = rest;
+                return *sign == b'-';
+            }
+            false
+        }
+        let text = trimmed(field);
+        let mut rest = text;
+        let mut out = Usual {
+            text,
+            is_negative: is_negative(&mut rest),
+            digits: 0,
+            behind: None,
+            exponent: None,
+        };
+        let mut count = digits(&mut rest, &mut out.digits);
+        if let [b'.', more @ ..] = rest {
+            rest = more;
+            let behind = digits(&mut rest, &mut out.digits);
+            out.behind = Some(i32::try_from(behind).ok()?);
+            count += behind;
+        }
+        if let [b'E' | b'D', more @ ..] = rest {
+            rest = more;
+            let (is_negative, mut exponent) = (is_negative(&mut rest), 0);
+            if !(1..=4).contains(&digits(&mut rest, &mut exponent)) {
+                return None;
+            }
+            let exponent = exponent as i32;
+            out.exponent = Some(if is_negative { -exponent } else { exponent });
+        }
+        ((1..=19).contains(&count) && rest.is_empty()).then_some(out)
+    }
+
+    /// The number, if one step makes it from two that are exact, because then it is the closest one that there is.
+    #[inline(always)]
+    fn real(&self, decimals: i32) -> Option<f64> {
+        const POWERS: [f64; 23] = [
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+            1e19, 1e20, 1e21, 1e22,
+        ];
+        if self.digits > 1 << f64::MANTISSA_DIGITS {
+            return None;
+        }
+        let power = self.exponent.unwrap_or(0) - self.behind.unwrap_or(decimals);
+        let digits = self.digits as f64;
+        let by = *POWERS.get(power.unsigned_abs() as usize)?;
+        let number = if power < 0 { digits / by } else { digits * by };
+        Some(if self.is_negative { -number } else { number })
+    }
+
+    /// The same text, if this is how Rust reads it.
+    #[inline(always)]
+    fn text<'b>(&self, decimals: i32, room: &'b mut Vec<u8>) -> Option<&'b str> {
+        if self.behind.is_none() && decimals != 0 {
+            return None;
+        }
+        room.clear();
+        room.extend(self.text.iter().map(|&c| if c == b'D' { b'E' } else { c }));
+        std::str::from_utf8(room).ok()
+    }
+}
+
+/// A real number of a type that rounds once.
+trait Real: Sized + std::str::FromStr {
+    /// The number of this type that is closest to what `number` was rounded from, if that is certain.
+    fn round(number: f64) -> Option<Self>;
+}
+
+impl Real for f64 {
+    fn round(number: f64) -> Option<f64> {
+        Some(number)
+    }
+}
+
+impl Real for f32 {
+    fn round(number: f64) -> Option<f32> {
+        // The number before it was rounded lies on the same side of the middle between two neighbours, unless this is the
+        // middle. Numbers that are too large or too small for that are rare.
+        const BITS: u32 = f64::MANTISSA_DIGITS - f32::MANTISSA_DIGITS;
+        let is_middle = number.to_bits() & ((1 << BITS) - 1) == 1 << (BITS - 1);
+        let is_usual = (f64::from(f32::MIN_POSITIVE)..f64::from(f32::MAX)).contains(&number.abs()) || number == 0.0;
+        (is_usual && !is_middle).then_some(number as f32)
+    }
+}
+
 /// A number that the text of a field can stand for.
 trait Number: numbers::Number + PartialEq {
     const MISSING: Self;
+    /// The number in a field that looks like most of them, or None if [`Number::read`] has to find out more.
+    fn usual(field: &[u8], decimals: i32, room: &mut Vec<u8>) -> Option<Self>;
     fn read(field: &[u8], decimals: i32, room: &mut Vec<u8>) -> Option<Self>;
     fn is(self, null: i64) -> bool;
 }
@@ -30,6 +142,13 @@ macro_rules! integers {
     ($($type:ty)*) => {$(
         impl Number for $type {
             const MISSING: $type = <$type>::MIN;
+
+            #[inline(always)]
+            fn usual(field: &[u8], _decimals: i32, _room: &mut Vec<u8>) -> Option<$type> {
+                let number = Usual::read(field).filter(|number| number.behind.is_none() && number.exponent.is_none())?;
+                let size = i64::try_from(number.digits).ok()?;
+                (if number.is_negative { -size } else { size }).try_into().ok()
+            }
 
             fn read(field: &[u8], _decimals: i32, _room: &mut Vec<u8>) -> Option<$type> {
                 let field = field.trim_ascii();
@@ -61,6 +180,15 @@ macro_rules! reals {
     ($($type:ty)*) => {$(
         impl Number for $type {
             const MISSING: $type = <$type>::NAN;
+
+            #[inline(always)]
+            fn usual(field: &[u8], decimals: i32, room: &mut Vec<u8>) -> Option<$type> {
+                let number = Usual::read(field)?;
+                number
+                    .real(decimals)
+                    .and_then(Real::round)
+                    .or_else(|| number.text(decimals, room)?.parse().ok())
+            }
 
             fn read(field: &[u8], decimals: i32, room: &mut Vec<u8>) -> Option<$type> {
                 spell(field, decimals, room)?;
@@ -169,7 +297,8 @@ impl Field {
             {
                 return Ok((T::MISSING, true));
             }
-            let number = T::read(field, self.decimals, &mut room).filter(|_| ends(field));
+            let number = T::usual(field, self.decimals, &mut room)
+                .or_else(|| T::read(field, self.decimals, &mut room).filter(|_| ends(field)));
             let number = number.ok_or_else(|| why_not(field))?;
             Ok::<_, String>((number, matches!(self.null, Null::Number(null) if number.is(null))))
         };
@@ -237,10 +366,115 @@ pub fn shown(cell: &[u8], strips: bool) -> &[u8] {
 /// A zero byte ends the text, and blanks follow.
 fn copy_text(cells: Cells<'_>, out: &mut [u8]) {
     let size = cells.repeat;
-    for (from, to) in cells.bytes.chunks(cells.stride).zip(out.chunks_exact_mut(size)) {
-        let from = &from[..size];
-        let end = from.iter().position(|&c| c == 0).unwrap_or(size);
-        to[..end].copy_from_slice(&from[..end]);
-        to[end..].fill(b' ');
+    copy(cells, out);
+    // To look at all of them at once is a lot faster, and hardly any text has a zero.
+    if !out.contains(&0) {
+        return;
+    }
+    for text in out.chunks_exact_mut(size) {
+        let end = text.iter().position(|&c| c == 0).unwrap_or(size);
+        text[end..].fill(b' ');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers of all kinds as programs write them, and what comes close to that.
+    fn fields() -> impl Iterator<Item = Vec<u8>> {
+        let mut state = 1_u64;
+        let mut next = move |below: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % below
+        };
+        let digits = |count: u64, next: &mut dyn FnMut(u64) -> u64| -> String {
+            (0..count).map(|_| (b'0' + next(10) as u8) as char).collect()
+        };
+        (0..300_000).map(move |_| {
+            let mut text = " ".repeat(next(3) as usize);
+            text += ["", "", "-", "+"][next(4) as usize];
+            let most = [3, 9, 21][next(3) as usize];
+            text += &digits(next(most), &mut next);
+            if next(4) > 0 {
+                text += ".";
+                text += &digits(next(most), &mut next);
+            }
+            if next(2) > 0 {
+                text += ["E", "D", "E+", "E-", "D+", "D-"][next(6) as usize];
+                let most = [2, 3, 6][next(3) as usize];
+                text += &digits(next(most), &mut next);
+            }
+            text += &" ".repeat(next(3) as usize);
+            let mut text = text.into_bytes();
+            // Something that does not belong there.
+            if next(8) == 0 && !text.is_empty() {
+                let at = next(text.len() as u64) as usize;
+                text[at] = b" ,.xe\0-E1\t"[next(10) as usize];
+            }
+            text
+        })
+    }
+
+    #[test]
+    fn usual_numbers_are_what_any_other_way_makes_of_them() {
+        let mut room = Vec::new();
+        let (mut whole, mut real, mut narrow) = (0, 0, 0);
+        for field in fields() {
+            let shown = String::from_utf8_lossy(&field);
+            for decimals in [0, 3] {
+                if let Some(number) = <f64 as Number>::usual(&field, decimals, &mut room) {
+                    let same = <f64 as Number>::read(&field, decimals, &mut room).filter(|_| ends(&field));
+                    assert_eq!(Some(number.to_bits()), same.map(f64::to_bits), "{shown:?} {decimals}");
+                    real += 1;
+                }
+                if let Some(number) = <f32 as Number>::usual(&field, decimals, &mut room) {
+                    let same = <f32 as Number>::read(&field, decimals, &mut room).filter(|_| ends(&field));
+                    assert_eq!(Some(number.to_bits()), same.map(f32::to_bits), "{shown:?} {decimals}");
+                    narrow += 1;
+                }
+            }
+            macro_rules! integer {
+                ($type:ty) => {
+                    if let Some(number) = <$type as Number>::usual(&field, 0, &mut room) {
+                        let same = <$type as Number>::read(&field, 0, &mut room).filter(|_| ends(&field));
+                        assert_eq!(Some(number), same, "{shown:?}");
+                        whole += 1;
+                    }
+                };
+            }
+            integer!(i16);
+            integer!(i32);
+            integer!(i64);
+        }
+        assert!(
+            whole > 10_000 && real > 300_000 && narrow > 300_000,
+            "{whole} {real} {narrow}"
+        );
+    }
+
+    #[test]
+    fn real_numbers_in_the_middle_between_two_others() {
+        let mut room = Vec::new();
+        // The first one lies between two numbers with 24 bits, and the others next to it. As a number with 53 bits, the
+        // last two are the same as the first.
+        for (text, number) in [
+            ("16777217", 16777216.0),
+            ("16777217.5", 16777218.0),
+            ("16777219", 16777220.0),
+            ("16777217.0000000001", 16777218.0),
+            ("16777216.9999999999", 16777216.0),
+            ("3.4028235E38", f32::MAX),
+            ("3.5E38", f32::INFINITY),
+            ("1E-45", 1e-45),
+            ("-0", -0.0),
+        ] {
+            let field = text.as_bytes();
+            let found = <f32 as Number>::usual(field, 0, &mut room);
+            let found = found.or_else(|| <f32 as Number>::read(field, 0, &mut room));
+            assert_eq!(found.map(f32::to_bits), Some(f32::to_bits(number)), "{text}");
+        }
     }
 }

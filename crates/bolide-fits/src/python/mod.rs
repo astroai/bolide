@@ -3,6 +3,7 @@
 mod file;
 mod headers;
 mod images;
+mod lists;
 mod progress;
 mod tables;
 mod texts;
@@ -23,6 +24,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     file::register(module)?;
     tables::register(module)?;
     progress::register(module)?;
+    lists::register(module)?;
     texts::register(module)?;
     writing::register(module)
 }
