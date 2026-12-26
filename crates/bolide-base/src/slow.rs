@@ -1,0 +1,502 @@
+//! Disks and networks that take a while to answer, such as the shared storage of a cluster. Who asks there for one
+//! piece after the other waits for each of them, maybe 50 milliseconds. Asked for all at once, they arrive together.
+//! A disk nearby needs none of this. So all reads are timed, and it begins when one was slow.
+//!
+//! [`Timed`] and [`timed`] watch the reads. [`Soon`] asks for the next pieces while threads work on those before them, and
+//! [`Together`] makes one question of those that are close together. [`wait_for_all`] is for questions that nobody can ask
+//! ahead of time, for example what a small file says, or where the next one is.
+
+use std::ops::Range;
+use std::panic::resume_unwind;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::array::Shared;
+use crate::lock::Lock;
+use crate::{Result, Source, Version};
+
+/// No more bytes than this are asked for before somebody reads them, and no more pieces.
+pub const WINDOW: u64 = 128 << 20;
+const MOST_PIECES: usize = 4096;
+/// One thread asks for about so many bytes, and at most so many pieces, before another one may ask for the next ones.
+const TURN: u64 = 8 << 20;
+const MOST_IN_TURN: u64 = 64;
+/// What lies closer together than this comes as one.
+const GAP: u64 = 256 << 10;
+/// In pieces from this size on, Linux reads ahead by itself.
+const LONG: u64 = 512 << 10;
+/// Linux reads no more than this for one question about most disks, and drops the rest of the question.
+const QUESTION: u64 = 128 << 10;
+/// So many threads wait at the same time, however few processors there are.
+const MOST_WAITING: usize = 24;
+/// So many reads count as slow after one that was, and all for so many milliseconds after they were very slow.
+const AFTER: i32 = 64;
+const WHILE: u64 = 2000;
+
+/// A read that takes longer than this is slow, apart from half a nanosecond for each byte. A disk nearby has such reads
+/// as well. Questions about bytes that are there cost up to a third of the time to list a file, so they end soon.
+const SLOW: Duration = Duration::from_micros(50);
+/// Where reads take longer than this on average, many threads should wait at the same time. One read of a disk nearby can
+/// take a few milliseconds as well, so the last ones count together. Here, each byte may take 2 nanoseconds: a disk that
+/// reads no more than 500 MB in a second makes nobody wait for its answer.
+const VERY_SLOW: Duration = Duration::from_millis(1);
+/// The average is about that of so many reads. One that takes longer than all of them may is enough.
+const LAST: u64 = 8;
+/// What takes less than this is no wait. Then the average stays 0, and no thread has to tell the others.
+const NO_WAIT: Duration = Duration::from_micros(100);
+/// A call that is quicker than this did not wait for anything.
+const QUICK: Duration = Duration::from_micros(300);
+
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// How many reads are left for which something counts.
+struct Left(AtomicI32);
+
+impl Left {
+    fn begin(&self) {
+        self.0.store(AFTER, Ordering::Relaxed);
+    }
+
+    /// Without a change most of the time, so that threads do not wait for each other here.
+    fn count(&self) {
+        if self.is_some() {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn is_some(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > 0
+    }
+}
+
+/// How long reads take lately.
+struct Pace {
+    /// The next reads that count as slow.
+    slow: Left,
+    /// The average that `VERY_SLOW` is about, in nanoseconds.
+    wait: AtomicU64,
+    /// Until when all count as very slow, in milliseconds of `now`.
+    very_slow_until: AtomicU64,
+}
+
+/// All files share it, because it is only a hint.
+static PACE: Pace = Pace::new();
+
+impl Pace {
+    const fn new() -> Self {
+        Pace {
+            slow: Left(AtomicI32::new(0)),
+            wait: AtomicU64::new(0),
+            very_slow_until: AtomicU64::new(0),
+        }
+    }
+
+    /// Note how long a read of so many bytes took.
+    fn note(&self, took: Duration, bytes: u64) {
+        if took > SLOW + Duration::from_nanos(bytes / 2) {
+            self.slow.begin();
+        } else {
+            self.slow.count();
+        }
+        let wait = took.saturating_sub(Duration::from_nanos(bytes.saturating_mul(2)));
+        let wait = if wait < NO_WAIT { 0 } else { wait.as_nanos() as u64 };
+        let before = self.wait.load(Ordering::Relaxed);
+        if before > 0 || wait > 0 {
+            let average = before - before.div_ceil(LAST) + wait / LAST;
+            self.wait.store(average, Ordering::Relaxed);
+            if average > VERY_SLOW.as_nanos() as u64 {
+                self.expect_very_slow();
+            }
+        }
+    }
+
+    fn expect_very_slow(&self) {
+        self.very_slow_until.store(now() + WHILE, Ordering::Relaxed);
+    }
+
+    fn is_slow(&self) -> bool {
+        self.slow.is_some() || self.is_very_slow()
+    }
+
+    /// Whether one of the last reads was, which may have been an accident.
+    fn may_be_very_slow(&self) -> bool {
+        self.wait.load(Ordering::Relaxed) > VERY_SLOW.as_nanos() as u64 / LAST || self.is_very_slow()
+    }
+
+    fn is_very_slow(&self) -> bool {
+        let until = self.very_slow_until.load(Ordering::Relaxed);
+        until > 0 && now() < until
+    }
+}
+
+/// Whether somebody had to wait for a file lately. Then it is worth to ask for what comes next, with [`Source::prepare`]
+/// or [`Soon`].
+pub fn is_slow() -> bool {
+    PACE.is_slow()
+}
+
+/// Whether that took so long that many threads should wait at the same time, and that a megabyte would hardly have taken
+/// longer than a few bytes.
+pub fn is_very_slow() -> bool {
+    PACE.is_very_slow()
+}
+
+/// Go on for two seconds as if reads were very slow. Tests need this on a quick disk, to come to code for others.
+pub fn expect_very_slow() {
+    PACE.expect_very_slow();
+}
+
+/// Read so many `bytes`, and note if that takes longer than to copy them from the memory of the system.
+pub fn timed<T>(bytes: u64, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    let done = read()?;
+    PACE.note(start.elapsed(), bytes);
+    Ok(done)
+}
+
+/// A source whose reads are all [`timed`].
+pub struct Timed<S>(pub S);
+
+impl<S: Source> Source for Timed<S> {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+        timed(out.len() as u64, || self.0.read_at(out, at))
+    }
+
+    fn view(&self, range: Range<u64>) -> Option<&[u8]> {
+        self.0.view(range)
+    }
+
+    fn prepare(&self, range: Range<u64>) {
+        for start in range.clone().step_by(QUESTION as usize) {
+            self.0.prepare(start..range.end.min(start + QUESTION));
+        }
+    }
+
+    fn version(&self) -> Option<Version> {
+        self.0.version()
+    }
+
+    fn whole(&self) -> Option<Shared> {
+        self.0.whole()
+    }
+}
+
+/// Calls `work` with every number below `n`, on many threads as soon as one call takes a while, because all that they do
+/// is to wait for the source. The answers are in order, and an error is the one of the first call that failed.
+pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    let mut found = Vec::new();
+    while found.len() < n {
+        let start = Instant::now();
+        found.push(work(found.len())?);
+        if start.elapsed() > QUICK {
+            break;
+        }
+    }
+    let (next, failed) = (AtomicUsize::new(found.len()), AtomicBool::new(false));
+    let some = || {
+        let mut answers = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            let answer = work(i);
+            failed.fetch_or(answer.is_err(), Ordering::Relaxed);
+            answers.push((i, answer));
+        }
+        answers
+    };
+    let mut answers = thread::scope(|scope| {
+        // Without more threads, there are fewer answers at the same time.
+        let threads: Vec<_> = (1..(n - found.len()).min(MOST_WAITING))
+            .map_while(|_| thread::Builder::new().spawn_scoped(scope, some).ok())
+            .collect();
+        let mut answers = some();
+        for thread in threads {
+            answers.extend(thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
+        }
+        answers
+    });
+    answers.sort_unstable_by_key(|answer| answer.0);
+    for (_, answer) in answers {
+        found.push(answer?);
+    }
+    Ok(found)
+}
+
+/// Calls `work` for ranges, which come in order. Those that are close together become one.
+pub struct Together<F: FnMut(Range<u64>)> {
+    range: Range<u64>,
+    work: F,
+}
+
+impl<F: FnMut(Range<u64>)> Together<F> {
+    pub fn new(work: F) -> Self {
+        Together { range: 0..0, work }
+    }
+
+    pub fn add(&mut self, range: Range<u64>) {
+        if range.start >= self.range.start && range.start <= self.range.end.saturating_add(GAP) {
+            if self.range.is_empty() {
+                self.range.start = range.start;
+            }
+            self.range.end = self.range.end.max(range.end);
+        } else {
+            self.finish();
+            self.range = range;
+        }
+    }
+
+    /// There are no more ranges.
+    pub fn finish(&mut self) {
+        let range = std::mem::take(&mut self.range);
+        if !range.is_empty() {
+            (self.work)(range);
+        }
+    }
+}
+
+/// Calls its last argument with the ranges of a piece.
+pub type Ranges<'a> = dyn Fn(usize, &mut dyn FnMut(Range<u64>)) + Sync + 'a;
+
+/// How to ask for pieces.
+enum Ask<'a> {
+    /// They are ranges of a source, and close ones become one question.
+    Ranges(&'a dyn Source, &'a Ranges<'a>),
+    /// Each is a question for itself, by its number.
+    Each(&'a (dyn Fn(usize) + Sync)),
+}
+
+/// Pieces that threads read one after the other. While reads are slow, they also ask for the next ones.
+pub struct Soon<'a> {
+    ask: Ask<'a>,
+    count: usize,
+    /// How many are asked for ahead of time, and by one thread at once.
+    ahead: usize,
+    turn: usize,
+    /// Whether it is worth to ask in any case, and now.
+    needed: (bool, fn() -> bool),
+    /// The first piece that nobody has asked for.
+    next: Lock<usize>,
+}
+
+impl<'a> Soon<'a> {
+    /// Pieces of a source. All `count` of them together have about so many bytes.
+    pub fn new(source: &'a dyn Source, count: usize, bytes: u64, ranges: &'a Ranges<'a>) -> Self {
+        Self::when((false, is_slow), Ask::Ranges(source, ranges), count, bytes)
+    }
+
+    /// The same for pieces that somebody only copies, without other work between them. The system itself reads ahead
+    /// in long ones. On a quick disk, bytes that come long before they are needed only leave the caches again.
+    pub fn of_copies(source: &'a dyn Source, count: usize, bytes: u64, ranges: &'a Ranges<'a>) -> Self {
+        let is_long = bytes / count.max(1) as u64 >= LONG;
+        // If there is a doubt, the questions come before the first piece. Later, Linux forgets those about folders that
+        // are programs (FUSE).
+        let needed: (bool, fn() -> bool) = if is_long {
+            (PACE.may_be_very_slow(), is_very_slow)
+        } else {
+            (false, is_slow)
+        };
+        Self::when(needed, Ask::Ranges(source, ranges), count, bytes)
+    }
+
+    /// Pieces that can be anywhere, for example each in a file of its own. `ask` gets the number of a piece, and should
+    /// not wait for it.
+    pub fn of_each(count: usize, bytes: u64, ask: &'a (dyn Fn(usize) + Sync)) -> Self {
+        Self::when((false, is_slow), Ask::Each(ask), count, bytes)
+    }
+
+    fn when(needed: (bool, fn() -> bool), ask: Ask<'a>, count: usize, bytes: u64) -> Self {
+        let mean = (bytes / count.max(1) as u64).max(1);
+        Soon {
+            ask,
+            count,
+            ahead: ((WINDOW / mean) as usize).clamp(1, MOST_PIECES),
+            turn: (TURN / mean).clamp(1, MOST_IN_TURN) as usize,
+            needed,
+            next: Lock::default(),
+        }
+    }
+
+    /// Who is about to read this piece asks for it, because even one read of a long piece can become many short ones, and
+    /// for others that come after it.
+    pub fn ask(&self, piece: usize) {
+        while self.needed.0 || (self.needed.1)() {
+            let mine = {
+                let mut next = self.next.lock();
+                let start = (*next).max(piece);
+                let end = self.count.min(piece + 1 + self.ahead);
+                // Not one by one, whenever the window moves on by one piece.
+                if start >= end || start > piece && end < self.count && end - start < self.turn {
+                    return;
+                }
+                *next = end.min(start + self.turn);
+                start..*next
+            };
+            match self.ask {
+                Ask::Each(ask) => mine.for_each(ask),
+                Ask::Ranges(source, ranges) => {
+                    let mut together = Together::new(|range| source.prepare(range));
+                    for piece in mine {
+                        ranges(piece, &mut |range| together.add(range));
+                    }
+                    together.finish();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::{Error, pool};
+
+    /// Remembers what it was asked for.
+    #[derive(Default)]
+    struct Questions(Mutex<Vec<Range<u64>>>);
+
+    impl Source for Questions {
+        fn size(&self) -> u64 {
+            1 << 40
+        }
+
+        fn read_at(&self, _out: &mut [u8], _at: u64) -> Result<()> {
+            Ok(())
+        }
+
+        fn prepare(&self, range: Range<u64>) {
+            self.0.lock().unwrap().push(range);
+        }
+    }
+
+    #[test]
+    fn one_slow_read_is_an_accident() {
+        let pace = Pace::new();
+        let note = |took, times| (0..times).for_each(|_| pace.note(took, 0));
+        let quick = SLOW / 2;
+        note(quick, 10);
+        assert!(!pace.is_slow());
+        for took in [SLOW * 2, VERY_SLOW * 5] {
+            note(took, 1);
+            assert!(pace.is_slow() && !pace.is_very_slow());
+            assert_eq!(pace.may_be_very_slow(), took > VERY_SLOW);
+            note(quick, AFTER - 1);
+            assert!(pace.is_slow());
+            note(quick, 1);
+            assert!(!pace.is_slow() && !pace.may_be_very_slow());
+        }
+        // What the shared storage of a cluster takes is enough at once.
+        note(VERY_SLOW * 13, 1);
+        assert!(pace.is_very_slow());
+        note(quick, 10 * AFTER);
+        assert!(pace.is_slow() && pace.is_very_slow() && pace.wait.load(Ordering::Relaxed) == 0);
+        // Less than that is enough after a few reads.
+        let pace = Pace::new();
+        let reads = (1..100).find(|_| {
+            pace.note(VERY_SLOW * 2, 0);
+            pace.is_very_slow()
+        });
+        assert!((2..=8).contains(&reads.unwrap()), "{reads:?}");
+        // A disk that reads 800 MB in a second, with a hiccup now and then.
+        let pace = Pace::new();
+        for i in 0..100 {
+            pace.note(Duration::from_micros(if i % 30 == 0 { 9_000 } else { 2_500 }), 2 << 20);
+            assert!(pace.is_slow() && !pace.is_very_slow());
+        }
+    }
+
+    #[test]
+    fn answers_are_in_order_and_the_first_error_counts() {
+        assert_eq!(wait_for_all(1000, Ok).unwrap(), (0..1000).collect::<Vec<_>>());
+        // All but the first 7 calls wait for each other, which only many threads can do.
+        let many = std::sync::Barrier::new(MOST_WAITING);
+        let wait = |i| {
+            match i {
+                6 => thread::sleep(2 * QUICK),
+                7.. => drop(many.wait()),
+                _ => {}
+            }
+            Ok(i)
+        };
+        let n = 7 + 5 * MOST_WAITING;
+        assert_eq!(wait_for_all(n, wait).unwrap(), (0..n).collect::<Vec<_>>());
+        assert!(wait_for_all(0, Ok).unwrap().is_empty());
+        let failed = wait_for_all(1000, |i| match i % 100 {
+            7 => Err(Error::File(i.to_string())),
+            _ => Ok(i),
+        });
+        assert!(failed.unwrap_err().to_string().contains('7'));
+    }
+
+    #[test]
+    fn close_ranges_become_one() {
+        let mut found = Vec::new();
+        let mut together = Together::new(|range| found.push(range));
+        for range in [
+            0..0,
+            5..10,
+            10..20,
+            7..9,
+            1000..1001,
+            1 << 30..(1 << 30) + 1,
+            3..4,
+            1 << 30..1 << 31,
+        ] {
+            together.add(range);
+        }
+        together.finish();
+        assert_eq!(found, [5..1001, 1 << 30..(1 << 30) + 1, 3..4, 1 << 30..1 << 31]);
+    }
+
+    #[test]
+    fn pieces_are_asked_for_once_and_not_too_early() {
+        const PIECE: u64 = 4 << 20;
+        const COUNT: usize = 100;
+        let bytes = PIECE * COUNT as u64;
+        expect_very_slow();
+
+        // One after the other, with gaps between them that are too long for one question.
+        let place = |piece: usize| {
+            let start = 2 * PIECE * piece as u64;
+            start..start + PIECE
+        };
+        let ranges = |piece: usize, add: &mut dyn FnMut(Range<u64>)| add(place(piece));
+        let source = Timed(Questions::default());
+        let soon = Soon::new(&source, COUNT, bytes, &ranges);
+        for piece in 0..COUNT {
+            soon.ask(piece);
+            let asked = source.0.0.lock().unwrap();
+            let last = asked.last().unwrap().end;
+            assert!(last >= place(piece).end && last <= place(piece).end + 2 * WINDOW);
+        }
+        let asked = source.0.0.into_inner().unwrap();
+        let expected = (0..COUNT).flat_map(|piece| place(piece).step_by(QUESTION as usize));
+        assert!(asked.iter().map(|range| range.start).eq(expected));
+        assert!(asked.iter().all(|range| range.end == range.start + QUESTION));
+
+        // Each for itself, by several threads.
+        let asked: Vec<_> = (0..COUNT).map(|_| AtomicUsize::new(0)).collect();
+        let ask = |piece: usize| {
+            asked[piece].fetch_add(1, Ordering::Relaxed);
+        };
+        let soon = Soon::of_each(COUNT, bytes, &ask);
+        pool::run(COUNT, 4, |piece| soon.ask(piece));
+        let asked: Vec<_> = asked.iter().map(|asked| asked.load(Ordering::Relaxed)).collect();
+        assert!(
+            asked.iter().all(|&asked| asked <= 1) && asked.iter().sum::<usize>() > COUNT - 10,
+            "{asked:?}"
+        );
+    }
+}
