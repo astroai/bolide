@@ -422,10 +422,10 @@ fn has_large_pages() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// The tests share the list.
+    /// The tests share the list, and so do others that have large arrays.
     pub static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn waiting() -> usize {

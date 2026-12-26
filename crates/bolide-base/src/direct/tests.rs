@@ -12,6 +12,7 @@ use super::pace::{
 };
 use super::pieces::{Pieces, Ready};
 use super::*;
+use crate::memory::tests::ALONE;
 use crate::{Array, DType, Error};
 
 /// A file with other bytes in each page.
@@ -66,6 +67,7 @@ const ALL: [Known; 4] = [QUICK, (None, None), (Some(1.0), Some(f64::INFINITY)), 
 
 #[test]
 fn bytes_are_those_of_the_file() {
+    let _alone = ALONE.lock();
     let sample = Sample::new("bytes", (9 << 20) + 1234);
     let Some(direct) = system::open(&sample.file) else {
         return;
@@ -196,6 +198,7 @@ fn can_forget(sample: &Sample) -> bool {
 
 #[test]
 fn only_cold_ranges_have_a_way_and_only_if_the_disk_keeps_up() {
+    let _alone = ALONE.lock();
     const MANY: u64 = 1_000_000_000;
     let sample = Sample::new("cached", 8 << 20);
     let direct = Direct::new(0..8 << 20);
@@ -271,6 +274,7 @@ fn only_cold_ranges_have_a_way_and_only_if_the_disk_keeps_up() {
 
 #[test]
 fn what_comes_often_goes_through_the_page_cache() {
+    let _alone = ALONE.lock();
     let sample = Sample::new("often", 12 << 20);
     let Some(direct) = system::open(&sample.file).filter(|_| can_forget(&sample)) else {
         return;
@@ -290,6 +294,7 @@ fn what_comes_often_goes_through_the_page_cache() {
 
 #[test]
 fn what_was_tried_is_in_memory_afterwards() {
+    let _alone = ALONE.lock();
     let sample = Sample::new("tried", 12 << 20);
     let Some(direct) = system::open(&sample.file).filter(|_| can_forget(&sample)) else {
         return;
