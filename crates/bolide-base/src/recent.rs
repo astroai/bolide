@@ -123,7 +123,7 @@ where
         if bytes > limit {
             return;
         }
-        if TAKEN.load(Relaxed).saturating_add(bytes) > limit {
+        if !has_room(bytes) {
             if !drives_out {
                 return;
             }
@@ -157,6 +157,12 @@ impl<K: Eq + Hash, V: Clone> Values<K, V> {
         kept.used = used;
         Some(kept.value.clone())
     }
+}
+
+/// Whether [`Recent::keep`] has room for so many bytes more, and nobody has to go for them. Whoever does not want to drive
+/// out others asks this before anything is copied or unpacked for later.
+pub fn has_room(bytes: usize) -> bool {
+    TAKEN.load(Relaxed).saturating_add(bytes) <= LIMIT.load(Relaxed)
 }
 
 /// Let all values together take no more bytes than this from now on.
@@ -287,6 +293,7 @@ mod tests {
         assert_eq!((one.memory(), other.memory(), TAKEN.load(Relaxed)), (800, 200, 1000));
 
         // There is no room, and nobody has to go for this.
+        assert!(has_room(0) && !has_room(1));
         other.keep((1, 1), "c".into(), 100, false);
         assert!(other.get((1, 1)).is_none());
         // These were used last.

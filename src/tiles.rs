@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::slice;
 use std::sync::Arc;
 
-use bolide_base::recent::Recent;
+use bolide_base::recent::{self, Recent};
 use bolide_pack::bzip2;
 use bolide_pack::deflate::{self, Job, Jobs, Trouble, Wrapper};
 use bolide_pack::wide::{Work, with_wide_vectors};
@@ -289,8 +289,9 @@ fn write(
     let is_shuffled = matches!(coding, Coding::Gzip { shuffled: true, .. }) && kind.size() > 1;
     let is_whole = segments.iter().map(|segment| segment.n).sum::<usize>() >= pixels;
     // It takes about as long to keep a tile as to unpack it again. That pays off soon for somebody who wants a part of it,
-    // but whoever reads whole images has to come once more.
-    if let Some(kept) = request.kept.filter(|kept| kept.times(tile) > u32::from(is_whole)) {
+    // but whoever reads whole images has to come once more. They often read all tiles, so none of these drives out others.
+    let pays = |kept: &Kept| kept.times(tile) > u32::from(is_whole) && (!is_whole || recent::has_room(data.len()));
+    if let Some(kept) = request.kept.filter(|kept| pays(kept)) {
         let mut numbers = Vec::new();
         if is_shuffled {
             unshuffle(data, kind.size(), 0, pixels, &mut numbers);
@@ -298,7 +299,6 @@ fn write(
             numbers.extend_from_slice(data);
         }
         let unpacked = Arc::new(Unpacked { kind, numbers });
-        // Whoever reads whole tiles often reads all of them.
         kept.keep(tile, unpacked.clone(), data.len(), !is_whole);
         return unpacked.write(request, tile, segments, outputs);
     }
