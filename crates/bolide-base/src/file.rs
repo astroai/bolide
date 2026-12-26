@@ -15,6 +15,8 @@ use crate::{Error, Result};
 
 /// Bytes that are copied at once.
 const COPIED: usize = 256 << 10;
+/// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
+const AT_ONCE: usize = 512 << 10;
 
 /// One version of one file. Every change of a file, of its name or of its rights sets the last of these times, and no
 /// program can set it back. So two versions that are equal have the same bytes, as exactly as the file system tells the
@@ -244,27 +246,7 @@ impl Source for File {
     }
 
     fn prepare(&self, range: Range<u64>) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            // Linux reads no more for each call than a disk reads ahead, and forgets the rest. That is 128 KB on most.
-            const AT_ONCE: usize = 128 << 10;
-            let end = range.end.min(self.version.size);
-            for at in (range.start..end).step_by(AT_ONCE) {
-                let length = (end - at).min(AT_ONCE as u64);
-                // SAFETY: this only gives advice about a file that is open.
-                unsafe {
-                    libc::posix_fadvise(
-                        self.file.as_raw_fd(),
-                        at as libc::off_t,
-                        length as libc::off_t,
-                        libc::POSIX_FADV_WILLNEED,
-                    )
-                };
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = range;
+        will_need(&self.file, range.start..range.end.min(self.version.size));
     }
 
     fn version(&self) -> Option<Version> {
@@ -320,6 +302,35 @@ impl<T: Source + ?Sized> Source for Arc<T> {
 
     fn whole(&self) -> Option<Shared> {
         (**self).whole()
+    }
+}
+
+/// Tell the system that somebody needs these bytes soon. A disk reads them into the page cache while this thread does
+/// something else, and whoever comes for them later waits less or not at all. It is only a hint.
+pub fn will_need(file: &std::fs::File, range: Range<u64>) {
+    use std::os::fd::AsRawFd;
+    // Linux reads no more for each call than the device takes at once, and forgets the rest.
+    for at in range.clone().step_by(AT_ONCE) {
+        let length = (range.end - at).min(AT_ONCE as u64);
+        // SAFETY: this only gives advice about a file that is open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                at as libc::off_t,
+                length as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            )
+        };
+        // SAFETY: as above.
+        #[cfg(target_vendor = "apple")]
+        unsafe {
+            let hint = libc::radvisory {
+                ra_offset: at as libc::off_t,
+                ra_count: length as libc::c_int,
+            };
+            libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &hint)
+        };
     }
 }
 

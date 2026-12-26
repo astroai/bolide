@@ -573,14 +573,33 @@ impl Image {
             self.spare.lock().unwrap().push(scratch);
             Ok(())
         };
-        let done = if held.is_none() && parts.len() > 1 && !self.store.disk().seems_near() {
-            let disk = self.store.disk();
-            disk.read_ahead(threads, parts, prepare, |part, bytes| {
+        // As long as the page cache has everything, nobody waits for it. When a disk or a server turns out to have the
+        // bytes of some parts, those that are left are read ahead.
+        let (disk, only_one) = (self.store.disk(), parts.len() == 1);
+        let is_near = || held.is_some() || only_one || disk.seems_near();
+        let (mut done, mut left) = (Ok(()), parts);
+        if is_near() {
+            let far = Mutex::new(Vec::new());
+            done = in_parallel(
+                threads,
+                left.into_iter().enumerate().collect(),
+                |(i, (part, ranges))| {
+                    if is_near() {
+                        return with_buffers(part, held, ranges);
+                    }
+                    far.lock().unwrap().push((i, (part, ranges)));
+                    Ok(())
+                },
+            );
+            let mut far = far.into_inner().unwrap();
+            far.sort_unstable_by_key(|(i, _)| *i);
+            left = far.into_iter().map(|(_, part)| part).collect();
+        }
+        if done.is_ok() && !left.is_empty() {
+            done = disk.read_ahead(threads, left, prepare, |part, bytes| {
                 with_buffers(part, Some(bytes), Vec::new())
-            })
-        } else {
-            in_parallel(threads, parts, |(part, ranges)| with_buffers(part, held, ranges))
-        };
+            });
+        }
         // The large ones were only for the next parts.
         let is_small = |spare: &Scratch| spare.memory() <= LARGEST_SPARE;
         self.spare.lock().unwrap().retain(is_small);

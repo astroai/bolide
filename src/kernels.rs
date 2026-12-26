@@ -345,19 +345,26 @@ pub fn aligned(buffer: &mut Vec<i32>, n: usize) -> &mut [i32] {
 }
 
 /// Ask for these bytes early, so that they are in the cache when a kernel wants them.
+#[inline(always)]
 pub fn prefetch<T>(items: &[T]) {
-    for line in items.chunks((64 / size_of::<T>()).max(1)) {
+    const LINE: usize = 64;
+    let bytes = items.as_ptr_range();
+    // Hardly anything starts where a line does, and so it ends in one more.
+    for line in (bytes.start.addr() & !(LINE - 1)..bytes.end.addr()).step_by(LINE) {
+        let line = std::ptr::without_provenance::<i8>(line);
         // SAFETY: a prefetch changes nothing and cannot fault.
         #[cfg(target_arch = "x86_64")]
         unsafe {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast());
+            _mm_prefetch::<_MM_HINT_T0>(line);
         }
         // SAFETY: as above.
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            std::arch::asm!("prfm pldl1keep, [{}]", in(reg) line.as_ptr(), options(nostack, preserves_flags, readonly));
+            std::arch::asm!("prfm pldl1keep, [{}]", in(reg) line, options(nostack, preserves_flags, readonly));
         }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = line;
     }
 }
 

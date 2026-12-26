@@ -618,7 +618,7 @@ def test_other_kernels(path, tmp_path):
             image.cutouts([[5, 128]], 1, 64)
         fresh = open_image(path)  # there is no index yet that could disagree
         fresh.use("rice_cells", library, symbol)
-        with pytest.raises(OSError, match="cell 0"):
+        with pytest.raises(OSError, match=r"tile (8|71): the compressed data are damaged"):
             fresh.cutouts([[8, 128]], 64, 64)
     image.use("rice_cells", library, "good")
     image.use("to_float32", library, "one")

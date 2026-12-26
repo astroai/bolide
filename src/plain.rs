@@ -11,7 +11,7 @@ use crate::numbers::{Rows, Writer};
 /// Rows that follow each other in the file are cut into new ones with so many numbers.
 const LONGEST_ROW: usize = 1 << 17;
 /// So many rows are on their way to the cache while one is copied, unless they have more bytes than this.
-pub const ROWS_AHEAD: usize = 8;
+pub const ROWS_AHEAD: usize = 16;
 pub const LONG_ROW: usize = 1 << 12;
 
 /// Some rows of a box: where they are in the file, from the first byte to the last, and where their numbers go.
@@ -124,14 +124,15 @@ impl<'a> Boxes<'a> {
     pub fn copy(&self, writer: &Writer, bytes: &Bytes, pieces: &mut [Piece]) {
         let kind = self.layout.kind;
         let (row, pitch) = (self.row * kind.size(), self.pitch * kind.size());
-        for i in 0..pieces.len() {
-            if let Some((later, _)) = pieces.get(i + 1).filter(|_| row <= LONG_ROW) {
-                bytes
-                    .get(later.clone())
-                    .chunks(pitch)
-                    .take(ROWS_AHEAD)
-                    .for_each(|later| prefetch(&later[..row]));
+        let first_rows = |piece: Option<&Piece>| {
+            if let Some((range, _)) = piece.filter(|_| row <= LONG_ROW) {
+                let rows = bytes.get(range.clone()).chunks(pitch).take(ROWS_AHEAD);
+                rows.for_each(|stored| prefetch(&stored[..row]));
             }
+        };
+        first_rows(pieces.first());
+        for i in 0..pieces.len() {
+            first_rows(pieces.get(i + 1));
             let (range, out) = &mut pieces[i];
             let stored = bytes.get(range.clone());
             // Rows that follow each other are one row.

@@ -18,10 +18,15 @@ fn forget_file(path: PathBuf) {
     files::forget(path);
 }
 
-/// Forget all files, and give the memory back that waits for the next array.
+/// Forget all files.
 #[pyfunction]
 fn forget_all_files() {
     files::clear();
+}
+
+/// Give the memory back that waits for the next array.
+#[pyfunction]
+fn give_memory_back() {
     memory::clear();
 }
 
@@ -79,6 +84,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(open_files, module)?)?;
     module.add_function(wrap_pyfunction!(forget_file, module)?)?;
     module.add_function(wrap_pyfunction!(forget_all_files, module)?)?;
+    module.add_function(wrap_pyfunction!(give_memory_back, module)?)?;
     module.add_function(wrap_pyfunction!(keep_files, module)?)?;
     module.add_function(wrap_pyfunction!(keep_memory, module)?)?;
     module.add_function(wrap_pyfunction!(publish_file, module)?)?;

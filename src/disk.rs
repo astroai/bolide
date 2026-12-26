@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bolide_base::file::will_need;
 use bolide_base::pool;
 use bolide_map::Map;
 
@@ -34,6 +35,8 @@ const MAPPING: u64 = 8;
 /// A read through a network counts as much as so many from memory, and all of them count no more than this together.
 const FAR: u32 = 2;
 const MOST_FAR: u32 = 4 * FAR;
+/// The system knows about so many of the bytes that come next, if they come from a disk.
+const KNOWN: u64 = 4 << 20;
 /// When fewer than one of so many reads had to wait, the page cache has nearly everything.
 const FEW_WAIT: u32 = 8;
 /// No system has smaller pages.
@@ -403,18 +406,37 @@ impl Disk {
         if wanted == 0 {
             return Ok(true);
         }
-        let read = |(at, bytes): (u64, &mut [u8])| {
+        // While this thread waits for the first bytes, and copies them, a disk reads those that come next.
+        let place = |(at, bytes): &(u64, &mut [u8])| *at..*at + bytes.len() as u64;
+        let (is_disk, places) = (source == 1, jobs.iter().map(place).collect::<Vec<_>>());
+        let hinted = AtomicUsize::new(0);
+        let hint = |job: usize| {
+            let end = wanted.min(job + 1 + (KNOWN as usize / LONGEST_TURN));
+            let first = hinted.fetch_max(end, Relaxed);
+            places[first.min(end)..end].iter().for_each(|range| self.hint(range));
+        };
+        let read = |(job, (at, bytes)): (usize, (u64, &mut [u8]))| {
             let is_farther = effort.lock().unwrap().source() > source;
             if is_farther {
                 return Ok(());
+            }
+            if is_disk {
+                hint(job);
             }
             self.read_exact(at, bytes, &effort)?;
             finish(bytes);
             Ok(())
         };
-        match self.reading.readers.unwrap_or(SOURCES[source].readers) {
-            readers if readers > threads => with_more_threads(readers, jobs, read)?,
-            _ => in_parallel(threads, jobs, read)?,
+        let jobs = jobs.into_iter().enumerate().collect();
+        let readers = self.reading.readers.unwrap_or_else(|| match source {
+            // The hints do more than other threads, which would only take the processor from this one.
+            1 => pool::cores().min(threads + 1),
+            source => SOURCES[source].readers,
+        });
+        if readers > threads {
+            with_more_threads(readers, jobs, read)?;
+        } else {
+            in_parallel(threads, jobs, read)?;
         }
         let effort = effort.into_inner().unwrap();
         self.remember(&effort);
@@ -496,6 +518,13 @@ impl Disk {
             ));
         }
         Ok((range.end - range.start) as usize)
+    }
+
+    /// Tell the system that this range is needed soon.
+    fn hint(&self, range: &Range<u64>) {
+        if let Origin::File(file) = &self.origin {
+            will_need(file, range.clone());
+        }
     }
 
     /// Fill `bytes`, and remember where they came from.
@@ -651,8 +680,15 @@ impl Store {
             return Err(file_error!("its size has changed since it was opened"));
         }
         let look = |at: u64| {
-            let (_, effort) = Effort::of(1, || black_box(map.bytes()[(at - self.tiles.start) as usize]));
-            self.disk.remember(&effort);
+            // A small cutout takes about as long as a question to the system whether this had to wait.
+            let start = Instant::now();
+            black_box(map.bytes()[(at - self.tiles.start) as usize]);
+            self.disk.remember(&Effort {
+                reads: 1,
+                bytes: 1,
+                time: start.elapsed(),
+                waited: None,
+            });
             Ok(())
         };
         Ok(if self.disk.is_near_in(span, look)? { all } else { None })

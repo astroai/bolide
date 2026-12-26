@@ -93,6 +93,24 @@ pub fn processors() -> usize {
     thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+/// The processors that this thread may run on now. Unlike [`processors`], this is quick enough for every call, and it
+/// does not know how much of them a container gets.
+pub fn cores() -> usize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cores = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
+        // SAFETY: the system fills no more than the size that it gets, and all of it is 0 already.
+        let count = unsafe {
+            let is_told = libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), cores.as_mut_ptr()) == 0;
+            is_told.then(|| libc::CPU_COUNT(&cores.assume_init()))
+        };
+        if let Some(count) = count.and_then(|count| usize::try_from(count).ok()) {
+            return count.max(1);
+        }
+    }
+    processors()
+}
+
 /// The threads that a call can have now.
 pub fn available() -> usize {
     if IS_WORKER.get() {
