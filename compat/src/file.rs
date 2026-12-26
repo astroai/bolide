@@ -661,6 +661,16 @@ impl File {
                 .and_then(|()| self.write_at(moved?, part));
             work.inspect_err(|_| push("Error while shifting block (ffshft)"))?;
             done += part.len() as i64;
+            // From now on, nothing makes the file longer, so a full disk cannot leave a part of the bytes behind.
+            let rest = (length - done) as u64;
+            let start = if by > 0 { at } else { at + done };
+            if done >= by {
+                let moved = self.storage.shift(start as u64, rest, by);
+                let moved = moved.map_err(|error| self.unwritable(error));
+                if moved.inspect_err(|_| push("Error while shifting block (ffshft)"))? {
+                    break;
+                }
+            }
         }
         Ok(())
     }

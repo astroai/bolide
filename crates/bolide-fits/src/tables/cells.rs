@@ -1,5 +1,6 @@
 //! From the bytes of cells to values.
 
+use bolide::kernels::prefetch;
 use bolide_base::DType;
 
 use super::layout::{Column, Element, Form, Meaning, Null};
@@ -14,6 +15,20 @@ pub struct Cells<'a> {
     pub stride: usize,
     /// How many values each of them has.
     pub repeat: usize,
+    /// While a cell is made into values, the one that begins so many bytes later comes to the cache. With 0, none does.
+    pub ahead: usize,
+}
+
+impl Cells<'_> {
+    /// `at` is where a cell begins.
+    #[inline(always)]
+    fn fetch_after(&self, at: usize) {
+        if self.ahead > 0
+            && let Some(first) = self.bytes.get(at + self.ahead..=at + self.ahead)
+        {
+            prefetch(first);
+        }
+    }
 }
 
 /// Copy `count` bytes of each row. The next row begins `step` bytes later here, and `stride` bytes there.
@@ -177,7 +192,8 @@ fn each<const N: usize, const M: usize>(
         let one = |from: &[u8], to: &mut [u8; M]| {
             *to = make(*from.first_chunk().expect("a row has the whole cell"));
         };
-        for (from, to) in most.chunks_exact(cells.stride).zip(rows.as_chunks_mut().0) {
+        for (row, (from, to)) in most.chunks_exact(cells.stride).zip(rows.as_chunks_mut().0).enumerate() {
+            cells.fetch_after(row * cells.stride);
             one(from, to);
         }
         one(last, end.first_chunk_mut().expect("there is room for a cell"));
@@ -216,6 +232,7 @@ fn short<const N: usize, const M: usize, const K: usize>(
     };
     let n = (from / cells.stride + 1).min(to / room + 1);
     for row in 0..n {
+        cells.fetch_after(row * cells.stride);
         let from = cells.bytes[row * cells.stride..][..read]
             .as_chunks::<N>()
             .0

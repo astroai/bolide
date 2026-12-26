@@ -372,11 +372,23 @@ impl<const SWAPS: bool> Work for Swap<'_, SWAPS> {
                         change::<SWAPS>(from, out, flip);
                     }
                 } else if cell == N {
-                    for (from, out) in from.as_chunks::<N>().0.iter().zip(out.chunks_mut(stride)) {
-                        if let Some(out) = out.first_chunk_mut() {
-                            change::<SWAPS>(from, out, flip);
-                        }
+                    // The last row can end with this cell.
+                    let Some((last, from)) = from.as_chunks::<N>().0.split_last() else {
+                        return;
+                    };
+                    let (rows, end) = out.split_at_mut(from.len() * stride);
+                    for (from, out) in from.iter().zip(rows.chunks_exact_mut(stride)) {
+                        change::<SWAPS>(
+                            from,
+                            out.first_chunk_mut().expect("a row has the whole cell"),
+                            flip,
+                        );
                     }
+                    change::<SWAPS>(
+                        last,
+                        end.first_chunk_mut().expect("there is room for a cell"),
+                        flip,
+                    );
                 } else {
                     for (from, out) in from.chunks_exact(cell).zip(out.chunks_mut(stride)) {
                         for (from, out) in from.as_chunks::<N>().0.iter().zip(out.as_chunks_mut::<N>().0) {
