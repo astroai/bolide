@@ -22,8 +22,12 @@ use crate::{Error, Result, file_error, plio};
 const SHUFFLED_AT_ONCE: usize = 256;
 /// So many tiles that GZIP packed wait for each other. Of these, only the last ones are decoded alone.
 const GZIPPED_AT_ONCE: usize = 64;
-/// A stream that is so many times shorter than its tile is unpacked as fast as somebody can read the tile from memory.
+/// Whole images keep a tile after so many readings.
+const READINGS: u32 = 2;
+/// A stream that is so many times shorter than its tile is unpacked nearly as fast as somebody can read the tile from
+/// memory, so it takes more of them until that pays off.
 const SHORT_STREAM: usize = 32;
+const READINGS_OF_SHORT: u32 = 7;
 
 /// Memory for one tile after the other, and for those that wait.
 #[derive(Default)]
@@ -310,11 +314,11 @@ fn write(
     let is_shuffled = matches!(coding, Coding::Gzip { shuffled: true, .. }) && kind.size() > 1;
     let is_whole = segments.iter().map(|segment| segment.n).sum::<usize>() >= pixels;
     // It takes about as long to keep a tile as to unpack it again. That pays off soon for somebody who wants a part of it,
-    // but whoever reads whole images has to come once more. They often read all tiles, so none of these drives out others.
-    // And to unpack a very short stream takes less time than to read its tile from memory.
+    // but whoever reads whole images has to come more often. They often read all tiles, so none of these drives out others.
     let is_short = (request.layout.tiles[tile].len as usize).saturating_mul(SHORT_STREAM) < data.len();
+    let readings = if is_short { READINGS_OF_SHORT } else { READINGS };
     let pays = |kept: &Kept| match is_whole {
-        true => !is_short && kept.times(tile) > 1 && recent::has_room(data.len()),
+        true => kept.times(tile) >= readings && recent::has_room(data.len()),
         false => kept.times(tile) > 0,
     };
     if let Some(kept) = request.kept.filter(|kept| pays(kept)) {
