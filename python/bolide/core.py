@@ -27,9 +27,9 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
     keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as much,
         so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
-        cache is mapped instead, so nobody should cut it off meanwhile: that would end this process.
-    readers: how many reads every thread of a request has under way at the same time. None lets the time of the last
-        reads decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage.
+        cache is mapped instead. When another program cuts it off meanwhile, the next request is an error.
+    readers: how many reads there are at the same time. None lets the last reads decide: one for every thread when the
+        page cache has the file, up to 8 on a disk, and 64 on shared storage.
     gap: ranges of the file that are closer than this many bytes are read as one. None takes 4 KB, 32 KB or 256 KB.
     header: the first byte of the header of this HDU, if that is known. Then no other header is read.
     framework: whose tensors the pixels become: "torch", "jax", "numpy", or the name of any other module that has

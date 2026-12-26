@@ -103,7 +103,7 @@ impl Wanted {
 
 impl Header {
     pub fn new(cards: Vec<Card>) -> Header {
-        let keys = cards.iter().map(|card| key_of(card)).collect();
+        let keys = cards.iter().map(key_of).collect();
         Header { cards, keys, next: 0 }
     }
 

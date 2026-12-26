@@ -123,13 +123,21 @@ threads has to wait for all of them, and on a busy machine that can take some mi
 images, there is [`fitsio.h`](../compat/include/fitsio.h), whose library has all functions of `bolide_core.h` too.
 
 **How requests read.** A request reads the ranges that it needs, `readers` of them at the same time, and ranges closer
-than `gap` bytes as one. When the caller gives no numbers, the average time of the last reads decides whether the file
-comes from the page cache, from a disk or from shared storage, and each of them has numbers of its own.
+than `gap` bytes as one. When the caller gives no numbers, the last reads decide whether the file comes from the page
+cache, from a disk or from shared storage, and each of them has numbers of its own. The page cache had it if the thread
+did not have to wait, which Linux tells. Elsewhere, and between a disk and shared storage, the average time decides.
+
+**A file that is not in memory** is read ahead. Two threads or more only read, always the parts that come next, while
+the `threads` of the request decode those that are there. So decoding costs the caller no more processors than it
+allows, and the storage does not wait for it. When those who decode have nothing to do, the number of reads doubles.
+Whoever has read a part also has the system find the pages for its pixels, because new memory often takes as long as a
+third of the decoding.
 
 **When an image stays in memory.** bolide adds up what the reads of an image have cost. When this reaches the cost of
 reading all of it, it is read once and kept, unless `keep` is false. So a visit never costs more than about twice as
 much as the best plan. A first request for the whole image keeps nothing, because it is often the only one. An image in
 the page cache is mapped instead of read, already at an eighth of that cost, and takes no memory of its own. When a
-program makes such a file shorter meanwhile, the next access ends the process, as with every mapped file.
+program makes such a file shorter meanwhile, the next request is an error, and the process goes on
+([`bolide-map`](../crates/bolide-map/src/lib.rs)).
 
 The command line ends with 0 for yes, 1 for no, and 2 when there is no answer.

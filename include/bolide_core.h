@@ -34,8 +34,8 @@ const char *bl_error(void);
  * keep      0 to read from the file always. Otherwise the compressed image is read once and kept in memory, as soon as
  *           the requests have cost about as much as that. When the page cache has the file, it is mapped instead, and
  *           with 2 nothing but that happens, so that an image that stays open takes little memory (1)
- * readers   the number of reads at the same time, for every thread of a request, or 0 to let the time of the last reads
- *           decide: 1 when the page cache has the file, 8 on a disk, and 64 on shared storage (0)
+ * readers   the number of reads at the same time, or 0 to let the last reads decide: one for every thread when the page
+ *           cache has the file, up to 8 on a disk, and 64 on shared storage (0)
  * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 4 KB, 32 KB or 256 KB
  *           (-1)
  * checked   1 if the caller asks the system before each request whether the file has changed. Otherwise bl_read asks for
@@ -53,8 +53,8 @@ typedef struct {
 } bl_options;
 
 /* Open an image. This reads the header and the table, and everything else is read when it is first needed. The files
- * must not change while the image is open. Many changes would go unnoticed and give wrong pixels, and when a file is
- * cut off, the system can end the process, because bolide maps files into memory.
+ * must not change while the image is open. Many changes would go unnoticed and give wrong pixels. When a file is cut
+ * off, requests for what is gone are errors.
  *
  * The file is given by its name, by a descriptor, or by all of its bytes. bolide has a descriptor of its own
  * afterwards, and never moves the position in the file. The bytes stay with the caller, who must not change or free
