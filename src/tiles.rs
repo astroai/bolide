@@ -12,9 +12,10 @@ use bolide_pack::deflate::{self, Job, Jobs, Trouble, Wrapper};
 use bolide_pack::wide::{Work, with_wide_vectors};
 
 use crate::disk::Bytes;
+use crate::kernels::prefetch;
 use crate::layout::{Coding, Layout, Tile};
 use crate::numbers::{Kind, Request, Type};
-use crate::plan::Segment;
+use crate::plan::{Place, Segment, walk};
 use crate::{Error, Result, file_error, plio};
 
 /// So many numbers of GZIP_2 are put together at once.
@@ -74,6 +75,24 @@ impl Ready {
     pub fn get(&self, tile: usize) -> Option<&Unpacked> {
         let at = self.0.binary_search_by_key(&tile, |(tile, _)| *tile).ok()?;
         Some(&self.0[at].1)
+    }
+
+    /// Put everything that these places want into their outputs, when all their tiles are here.
+    pub fn write(&self, request: &Request, places: &[Place], width: usize, outputs: &mut [&mut [u8]]) -> Result<()> {
+        // Every tile has its own memory. If it is no longer in a cache, all of them are on their way before the first one is
+        // read.
+        let (grid, mut tiles) = (&request.layout.grid, self.0.iter());
+        walk(grid, places, width, |_, _, segments| {
+            let (_, unpacked) = tiles.next().expect("every tile is ready");
+            segments.iter().for_each(|segment| prefetch(unpacked.stored(segment)));
+            Ok(())
+        })?;
+        let mut tiles = self.0.iter();
+        walk(grid, places, width, |tile, _, segments| {
+            let (this, unpacked) = tiles.next().expect("every tile is ready");
+            debug_assert_eq!(*this, tile);
+            unpacked.write(request, tile, segments, outputs)
+        })
     }
 }
 
@@ -316,16 +335,17 @@ fn write(
 }
 
 impl Unpacked {
+    fn stored(&self, segment: &Segment) -> &[u8] {
+        let size = self.kind.size();
+        &self.numbers[segment.pixel * size..(segment.pixel + segment.n) * size]
+    }
+
     fn write(&self, request: &Request, tile: usize, segments: &[Segment], outputs: &mut [&mut [u8]]) -> Result<()> {
-        let (writer, size, from) = (request.writer(tile), request.to.size(), self.kind.size());
-        segments.iter().try_for_each(|&Segment { pixel, n, place, at }| {
-            let stored = &self.numbers[pixel * from..(pixel + n) * from];
-            writer.bytes(
-                pixel,
-                stored,
-                self.kind,
-                &mut outputs[place][at * size..(at + n) * size],
-            )
+        let (writer, size) = (request.writer(tile), request.to.size());
+        segments.iter().try_for_each(|segment| {
+            let &Segment { pixel, n, place, at } = segment;
+            let out = &mut outputs[place][at * size..(at + n) * size];
+            writer.bytes(pixel, self.stored(segment), self.kind, out)
         })
     }
 }

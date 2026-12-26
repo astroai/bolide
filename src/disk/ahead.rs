@@ -13,7 +13,7 @@ use bolide_base::direct;
 use bolide_base::memory::Buffer;
 use bolide_base::pool;
 
-use super::{Bytes, Disk, Effort, FAR_AWAY, KNOWN, NEAR, Piece, SOURCES, group, merge, weight};
+use super::{Bytes, Disk, Effort, FAR_AWAY, KNOWN, LONGEST_TURN, NEAR, Piece, SOURCES, group, merge, weight};
 use crate::{Error, Result, file_error};
 
 /// Two are enough for most disks, because one of them reads while the other prepares something. There are twice as many
@@ -271,7 +271,7 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
                 let sizes = rest.iter().map(|(_, range)| range.end - range.start);
                 // The first ones show where the bytes come from.
                 let is_first = source == NEAR && state.next < self.threads + state.readers;
-                let count = if is_first { 1 } else { group(sizes) };
+                let count = if is_first { 1 } else { group(sizes, LONGEST_TURN as u64) };
                 (count, rest[..count].iter().map(|(_, range)| range.clone()).collect())
             }
         };

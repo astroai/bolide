@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bolide::Image;
 use bolide::numbers::Type;
-use bolide_base::{Array, DType, Error, Result, pool};
+use bolide_base::{Array, DType, Error, Result, pool, stores};
 
 use crate::{Fits, Which, about, names};
 
@@ -41,11 +41,17 @@ fn failed(image: &Image, error: &bolide::Error) -> Error {
 
 /// All pixels of an image.
 pub fn read_whole(image: &Image, is_raw: bool, threads: usize) -> Result<Array> {
+    read_one_of(1, image, is_raw, threads)
+}
+
+/// The same for one of so many images that somebody reads one after the other.
+fn read_one_of(count: usize, image: &Image, is_raw: bool, threads: usize) -> Result<Array> {
     let (to, shape) = (type_of(image, is_raw), &image.layout().grid.shape);
     let place = image.place(to, is_raw).unwrap_or(0);
     let mut array = Array::for_bytes_at(place, dtype(to), shape)?;
+    let (start, is_long) = (vec![0; shape.len()], stores::pays_for_each(array.bytes_mut(), count));
     image
-        .read(to, is_raw, &vec![0; shape.len()], shape, threads, array.bytes_mut())
+        .read_with(to, is_raw, &start, shape, threads, is_long, array.bytes_mut())
         .map_err(|error| failed(image, &error))?;
     Ok(array)
 }
@@ -194,7 +200,7 @@ pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
     let mut arrays: Vec<Option<Array>> = names.iter().map(|_| None).collect();
     pool::run_each(names.iter().zip(&mut arrays).collect(), files, |(name, array)| {
         let image = Fits::open_image_of(name, &Which::Number(hdu));
-        let read = image.and_then(|image| read_whole(&image, false, of_each));
+        let read = image.and_then(|image| read_one_of(names.len(), &image, false, of_each));
         *array = Some(read.map_err(|error| error.at(format_args!("Error reading {name}")))?);
         Ok(())
     })?;

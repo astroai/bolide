@@ -1,7 +1,5 @@
-//! How quick disks are, as far as this process has seen.
+//! How quick disks are, and the system with their files, as far as this process has seen.
 
-use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -18,6 +16,9 @@ const QUICK: u32 = 4;
 /// So many nanoseconds takes a thread to copy a byte that the page cache has. Threads are too many for a disk if they wait
 /// longer than that for its bytes.
 const COPY: f64 = 0.15;
+/// A system that shows many pages at once needs half of this for a byte or less, and one that shows each alone twice as
+/// much, which is as long as a copy takes on a good machine.
+const SHOWN: f64 = 0.04;
 /// Files with fewer bytes than this always stay in memory.
 const LARGE: u64 = 512 << 20;
 
@@ -25,7 +26,8 @@ const LARGE: u64 = 512 << 20;
 pub struct Disk {
     device: u64,
     shown: Lock<Shown>,
-    writes: Lock<Option<SeenWrites>>,
+    writes: Lock<Option<Seen<Writes>>>,
+    maps: Lock<Option<Seen<bool>>>,
 }
 
 /// What a disk has shown when somebody wrote to it.
@@ -37,11 +39,34 @@ pub struct Writes {
     pub cost: f64,
 }
 
+/// Something that was seen, and until when that counts.
 #[derive(Clone, Copy)]
-struct SeenWrites {
-    writes: Writes,
+struct Seen<T> {
+    what: T,
     until: Instant,
+    /// If it was not good, how long the next one counts that is not good either.
     next_chance: Duration,
+}
+
+impl<T: Copy> Seen<T> {
+    fn last(seen: &Lock<Option<Seen<T>>>) -> Option<T> {
+        let seen = seen.lock().filter(|seen| Instant::now() <= seen.until);
+        seen.map(|seen| seen.what)
+    }
+
+    fn note(seen: &Lock<Option<Seen<T>>>, what: T, is_good: bool) {
+        let mut seen = seen.lock();
+        let next_chance = seen.as_ref().map_or(NEXT_CHANCE, |seen| seen.next_chance);
+        let (lasts, next_chance) = match is_good {
+            true => (WHILE, NEXT_CHANCE),
+            false => (next_chance, WHILE.min(next_chance * 2)),
+        };
+        *seen = Some(Seen {
+            what,
+            until: Instant::now() + lasts,
+            next_chance,
+        });
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -54,10 +79,10 @@ struct Shown {
 }
 
 impl Disk {
-    /// The disk with this file.
-    pub fn of(about: &Metadata) -> &'static Disk {
+    /// The disk with this number, which the system gives to each.
+    pub fn on(device: u64) -> &'static Disk {
         static ALL: Lock<Vec<&'static Disk>> = Lock::new(Vec::new());
-        let (device, mut all) = (about.dev(), ALL.lock());
+        let mut all = ALL.lock();
         if let Some(disk) = all.iter().find(|disk| disk.device == device) {
             return disk;
         }
@@ -66,6 +91,7 @@ impl Disk {
             device,
             shown: Lock::default(),
             writes: Lock::default(),
+            maps: Lock::default(),
         }));
         all.push(disk);
         disk
@@ -84,6 +110,7 @@ impl Disk {
             device: 0,
             shown: Lock::new(shown),
             writes: Lock::default(),
+            maps: Lock::default(),
         }))
     }
 
@@ -117,22 +144,24 @@ impl Disk {
 
     /// What this process has seen lately when it wrote to the disk.
     pub fn writes(&self) -> Option<Writes> {
-        let seen = self.writes.lock().filter(|seen| Instant::now() <= seen.until);
-        seen.map(|seen| seen.writes)
+        Seen::last(&self.writes)
     }
 
     pub fn note_writes(&self, writes: Writes) {
-        let mut seen = self.writes.lock();
-        let next_chance = seen.as_ref().map_or(NEXT_CHANCE, |seen| seen.next_chance);
-        let (lasts, next_chance) = match writes.is_quick {
-            true => (WHILE, NEXT_CHANCE),
-            false => (next_chance, WHILE.min(next_chance * 2)),
-        };
-        *seen = Some(SeenWrites {
-            writes,
-            until: Instant::now() + lasts,
-            next_chance,
-        });
+        Seen::note(&self.writes, writes, writes.is_quick);
+    }
+
+    /// Whether the system shows a page of the disk's files in less time than it takes to copy it, if this process has
+    /// seen that lately.
+    pub fn shows_quickly(&self) -> Option<bool> {
+        Seen::last(&self.maps)
+    }
+
+    /// It took so long to show so many bytes that the page cache has.
+    pub fn note_shown(&self, bytes: u64, took: Duration) -> bool {
+        let is_quick = took.as_nanos() as f64 <= SHOWN * bytes as f64;
+        Seen::note(&self.maps, is_quick, is_quick);
+        is_quick
     }
 
     /// Threads have read so many bytes past the page cache, and all of them together waited for so long.
@@ -198,5 +227,8 @@ mod tests {
         assert_eq!([false, false, false, true, false].map(note), [1, 2, 4, 60, 1]);
         assert_eq!((0..9).map(|_| note(false)).max(), Some(60));
         assert!(!disk.writes().unwrap().is_quick);
+        assert_eq!(disk.shows_quickly(), None);
+        assert!(disk.note_shown(1_000_000, Duration::from_micros(20)) && disk.shows_quickly() == Some(true));
+        assert!(!disk.note_shown(1_000_000, Duration::from_micros(80)) && disk.shows_quickly() == Some(false));
     }
 }

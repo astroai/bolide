@@ -107,6 +107,27 @@ impl Map {
         &pages[self.part.clone()]
     }
 
+    /// Have the system show all pages with these bytes now. That takes less time than to look at one after the other. The
+    /// result is false if it cannot do that, and then it shows them when somebody looks.
+    pub fn show(&self, bytes: Range<usize>) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let all = &self.bytes()[bytes];
+            let before = all.as_ptr().addr() % signal::page_size();
+            // SAFETY: these pages belong to this map, and nothing in them changes.
+            let shown = unsafe {
+                let first = all.as_ptr().cast_mut().byte_sub(before);
+                libc::madvise(first.cast(), before + all.len(), libc::MADV_POPULATE_READ)
+            };
+            shown == 0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = bytes;
+            false
+        }
+    }
+
     /// Whether everything that anybody saw was in the file. If not, some of it was 0 instead, and the map is of no use any
     /// more. This takes less than a microsecond.
     pub fn is_whole(&self) -> bool {

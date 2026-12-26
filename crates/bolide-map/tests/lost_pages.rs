@@ -37,6 +37,11 @@ fn any_part_of_a_file() {
         SIZE - 1..SIZE,
     ] {
         let map = map(&file, range.start as u64..range.end as u64);
+        // Not every system can show pages before somebody looks, and it makes no difference to what is there.
+        let size = range.len();
+        for part in [0..size, size / 3..size.div_ceil(2), size..size] {
+            map.show(part);
+        }
         assert!(map.bytes() == &bytes[range] && map.is_whole());
     }
     // SAFETY: as above.

@@ -3,17 +3,19 @@
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
+use std::slice;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use bolide_base::lock::Lock;
 use bolide_base::memory::populate;
 use bolide_base::stores;
 
-use crate::disk::{Bytes, Disk, First, Keep, Reading, Store, in_parallel, merge, middle_of};
+use crate::disk::{Bytes, Disk, First, Keep, Numbers, Reading, Store, in_parallel, merge, middle_of};
 use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout};
-use crate::numbers::{Request, Type};
+use crate::numbers::{Request, Rows, Type};
 use crate::plain::{Boxes, Piece};
 use crate::plan::{Chunk, Job, Place, Segment, TileCell, places, split, walk};
 use crate::rice::State;
@@ -29,8 +31,12 @@ const MOST_PIXELS: usize = 1 << 20;
 const PART: usize = 1 << 20;
 /// They are larger when every read is a round trip through a network.
 const FAR_PART: usize = 1 << 22;
-/// A single request for so many bytes of a plain image takes less time from the mapped page cache than with reads.
-const LARGE_PLAIN: usize = 1 << 22;
+/// A request for so many bytes of a plain image takes less time from the mapped page cache than with reads, if a single
+/// thread is at work, and if there are several. The second numbers are for a system that shows pages slowly.
+const MAPPED_BY_ONE: [u64; 2] = [1 << 18, 1 << 20];
+const MAPPED_BY_MANY: [u64; 2] = [1 << 22, u64::MAX];
+/// Otherwise a map only pays after so many requests, or after one if a single thread is at work.
+const READS_BEFORE_MAPPING: u64 = 3;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
 /// So many tiles without states are decoded side by side, unless their cells are large.
@@ -43,11 +49,11 @@ const MANY_TILES: usize = 16;
 /// threads.
 const LARGEST_SPARE: usize = 1 << 20;
 const MOST_SPARE: usize = 64;
-/// Another thread is only worth its start when there are so many more pixels to copy, or to decode.
-const COPIED_PER_THREAD: usize = 1 << 21;
-const fn pixels_per_thread(coding: Coding) -> usize {
+/// Another thread is only worth its start when there are so many more bytes to copy, or pixels to decode.
+const COPIED_PER_THREAD: usize = 1 << 20;
+const fn pixels_per_thread(coding: Coding, size: usize) -> usize {
     match coding {
-        Coding::Plain(_) => COPIED_PER_THREAD,
+        Coding::Plain(_) => COPIED_PER_THREAD / size,
         Coding::Rice | Coding::Hcompress { .. } => 1 << 17,
         Coding::Gzip { .. } | Coding::Plio { .. } => 1 << 14,
         Coding::Bzip2(_) => 1 << 12,
@@ -96,6 +102,25 @@ pub struct Image {
 struct Scratch {
     chunk: Chunk,
     room: Room,
+}
+
+/// So many requests read a whole plain image from its file at this moment.
+static AT_WORK: AtomicUsize = AtomicUsize::new(0);
+
+/// One of them.
+struct AtWork;
+
+impl AtWork {
+    /// Another one, and whether it is alone.
+    fn begin() -> (AtWork, bool) {
+        (AtWork, AT_WORK.fetch_add(1, Relaxed) == 0)
+    }
+}
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        AT_WORK.fetch_sub(1, Relaxed);
+    }
 }
 
 /// What finished parts have left, for the next ones.
@@ -161,11 +186,7 @@ impl Image {
         };
         let index = Index::new(&layout, options.cell_px, saved)?;
         let kept = (layout.is_compressed && options.keep != Keep::Nothing).then(Kept::default);
-        let keep = match options.keep {
-            Keep::Mapped if layout.is_compressed => Keep::Nothing,
-            keep => keep,
-        };
-        let store = Store::new(disk, layout.span.clone(), keep, layout.is_compressed);
+        let store = Store::new(disk, layout.span.clone(), options.keep, layout.is_compressed);
         Ok(Image {
             layout,
             index,
@@ -279,7 +300,7 @@ impl Image {
     /// The compressed bytes of a tile.
     pub fn stream(&self, tile: usize) -> Result<Vec<u8>> {
         let range = self.layout.tile(tile)?.range();
-        let held = self.store.pay(&range, std::slice::from_ref(&range), First::Buys)?;
+        let held = self.store.pay(&range, slice::from_ref(&range), First::Buys)?;
         let mut stream = Vec::new();
         let part = (&mut stream, vec![range.clone()]);
         self.in_parts(1, held, vec![part], nothing, |stream, bytes, _, _| {
@@ -301,6 +322,22 @@ impl Image {
         starts: &[i64],
         shape: &[usize],
         threads: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        self.read_with(to, is_raw, starts, shape, threads, stores::pays(out), out)
+    }
+
+    /// The same for somebody who fills many outputs, and knows whether it is best to do that [past the caches of the
+    /// processor](stores::pays_for_each).
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_with(
+        &self,
+        to: Type,
+        is_raw: bool,
+        starts: &[i64],
+        shape: &[usize],
+        threads: usize,
+        is_long: bool,
         out: &mut [u8],
     ) -> Result<()> {
         let (layout, size) = (&self.layout, to.size());
@@ -332,7 +369,7 @@ impl Image {
             kernels: *self.kernels.lock().unwrap(),
             to,
             is_raw,
-            is_long: stores::pays(out),
+            is_long,
             kept: self.kept.as_ref(),
         };
         if layout.is_compressed {
@@ -380,6 +417,11 @@ impl Image {
             let tiles = self.touched(&places, width)?;
             ready = Ready::of(kept, &tiles);
             are_all_ready = ready.count() == tiles.len();
+            if are_all_ready && (threads == 1 || bytes < COPIED_PER_THREAD) {
+                let mut outputs: Vec<&mut [u8]> = jobs.into_iter().map(|(_, out)| out).collect();
+                let done = ready.write(&request, &places, width, &mut outputs);
+                return self.store.check(false).and(done);
+            }
         }
         let nothing = Bytes::default();
         let mut held = if are_all_ready {
@@ -398,9 +440,9 @@ impl Image {
             }
         };
         let per_thread = if are_all_ready {
-            COPIED_PER_THREAD
+            COPIED_PER_THREAD / size
         } else {
-            pixels_per_thread(first.coding)
+            pixels_per_thread(first.coding, size)
         };
         let threads = threads.min(pixels / per_thread + 1);
         let mut parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
@@ -460,7 +502,7 @@ impl Image {
     fn size_of_parts(&self, span: &Range<u64>, bytes: usize) -> Result<usize> {
         let disk = self.store.disk();
         // A small request is a single part. It makes no difference then, and the answer can take a read.
-        let is_far = bytes > PART && !disk.is_near(std::slice::from_ref(span))? && disk.is_far();
+        let is_far = bytes > PART && !disk.is_near(slice::from_ref(span))? && disk.is_far();
         Ok(if is_far { FAR_PART } else { PART })
     }
 
@@ -475,21 +517,66 @@ impl Image {
     ) -> Result<()> {
         let (layout, store, writer) = (&self.layout, &self.store, request.writer(0));
         let (bytes, size) = (out.len(), request.to.size());
-        let threads = threads.min(bytes / size / COPIED_PER_THREAD + 1);
+        let threads = threads.min(bytes / COPIED_PER_THREAD + 1);
         let boxes = Boxes::new(layout, starts, shape);
         let span = boxes.span();
         if let Some(bytes) = store.in_memory() {
             boxes.fetch(bytes);
         }
-        if let Some(held) = store.all(&span, |sample, samples| boxes.place(sample, samples))? {
+        let copy = |held: &Bytes, shows_all: bool, out: &mut [u8]| {
             let parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
             let rows = (bytes / size / boxes.row).div_ceil(parts);
             let mut pieces = boxes.pieces(rows, size, out);
             let each = pieces.len().div_ceil(parts);
-            return in_parallel(threads, pieces.chunks_mut(each).collect(), |pieces| {
+            in_parallel(threads, pieces.chunks_mut(each).collect(), |pieces| {
+                if let (true, [(first, _), ..], [.., (last, _)]) = (shows_all, &*pieces, &*pieces) {
+                    held.show(&(first.start..last.end));
+                }
                 boxes.copy(&writer, held, pieces);
                 Ok(())
-            });
+            })
+        };
+        if let Some(held) = store.all(&span, |sample, samples| boxes.place(sample, samples))? {
+            return copy(held, false, out);
+        }
+        let is_one = starts.len() == shape.len() && boxes.is_whole;
+        if is_one {
+            let (_work, is_alone) = AtWork::begin();
+            let (length, is_single) = (span.end - span.start, is_alone && threads == 1);
+            let [least, least_if_slow] = if is_single { MAPPED_BY_ONE } else { MAPPED_BY_MANY };
+            let shows_quickly = length >= least && store.disk().shows_quickly(&span);
+            let first = match (shows_quickly || length >= least_if_slow, is_single) {
+                (true, _) => First::Buys,
+                (false, true) => First::Rents(1),
+                (false, false) => First::Rents(READS_BEFORE_MAPPING),
+            };
+            if let Some(held) = store.pay(&span, slice::from_ref(&span), first)? {
+                // Where the system shows pages slowly, threads that ask for many at once wait for each other.
+                return copy(held, shows_quickly || is_single, out);
+            }
+            let (kind, turn) = (layout.kind, |numbers: &mut [u8]| writer.turn(numbers));
+            let write = |stored: &[u8], out: &mut [u8]| {
+                let (row, pitch) = (stored.len() / kind.size(), stored.len());
+                writer.rows(
+                    Rows {
+                        stored,
+                        row,
+                        pitch,
+                        out,
+                    },
+                    kind,
+                );
+            };
+            let numbers = Numbers {
+                sizes: (kind.size(), size),
+                // Those that keep their bits need no other place than their own.
+                turn: if writer.keeps_bits(kind) { Some(&turn) } else { None },
+                write: &write,
+                is_long: request.is_long,
+            };
+            if store.disk().read_whole(span.clone(), out, threads, &numbers)? {
+                return Ok(());
+            }
         }
         let mut rows = boxes.pieces(1, size, out);
         let ranges = |rows: &[Piece]| {
@@ -498,19 +585,10 @@ impl Image {
                 store.disk().gap(),
             )
         };
-        // Numbers that follow each other and keep their bits need no other place than their own.
-        let is_direct = starts.len() == shape.len() && boxes.is_whole && writer.keeps_bits(layout.kind);
-        let first = if is_direct && bytes < LARGE_PLAIN {
-            First::Rents
-        } else {
-            First::RentsAll
+        let held = match is_one {
+            true => None,
+            false => store.pay(&span, &ranges(&rows), First::RentsAll)?,
         };
-        let held = store.pay(&span, &ranges(&rows), first)?;
-        if held.is_none() && is_direct {
-            return store
-                .disk()
-                .read_into(span, out, threads, |numbers| writer.turn(numbers));
-        }
         // In the order of the file, no two parts need the same bytes.
         rows.sort_unstable_by_key(|(range, _)| range.start);
         let mut parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };

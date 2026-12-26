@@ -17,7 +17,13 @@ pub const LONG: usize = if cfg!(target_arch = "x86_64") {
 
 /// Whether [`fill`] is the quickest way to write a whole result here. Ask before anyone writes to it.
 pub fn pays(out: &mut [u8]) -> bool {
-    out.len() >= LONG && has_pages(out)
+    pays_for_each(out, 1)
+}
+
+/// The same for the first of so many results of about this size, which are written one after the other. They push each
+/// other out of the caches.
+pub fn pays_for_each(out: &mut [u8], count: usize) -> bool {
+    !out.is_empty() && out.len().saturating_mul(count) >= LONG && has_pages(out)
 }
 
 /// Whether the system has given pages to this memory already. The one in the middle speaks for all.
@@ -138,6 +144,8 @@ mod tests {
         assert!(pays(new));
         assert!(pays(&mut new[5..LONG + 77]));
         assert!(!pays(&mut new[..LONG - 1]) && !pays(&mut []));
+        assert!(pays_for_each(&mut new[..LONG / 8], 8) && !pays_for_each(&mut new[..LONG / 8], 7));
+        assert!(!pays_for_each(&mut [], usize::MAX));
         // SAFETY: nobody uses it any more.
         unsafe { libc::munmap(place, size) };
     }

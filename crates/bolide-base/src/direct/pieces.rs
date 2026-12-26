@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::pace::Disk;
@@ -75,7 +75,7 @@ pub fn write_new(
         let pieces = Pieces::new(file, at, length, piece, make);
         return pieces.write(threads);
     }
-    write_to(Disk::of(&about), file, at, length, piece, threads, make)
+    write_to(Disk::on(about.dev()), file, at, length, piece, threads, make)
 }
 
 pub(super) fn write_to(

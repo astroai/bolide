@@ -356,13 +356,14 @@ impl<'a> Soon<'a> {
     }
 
     /// The same for pieces that somebody only copies, without other work between them. The system itself reads ahead
-    /// in long ones. On a quick disk, bytes that come long before they are needed only leave the caches again.
+    /// in long ones. On a quick disk, bytes that come long before they are needed only leave the caches again, and one
+    /// with a limit does not become quicker by questions.
     pub fn of_copies(source: &'a dyn Source, count: usize, bytes: u64, ranges: &'a Ranges<'a>) -> Self {
         let is_long = bytes / count.max(1) as u64 >= LONG;
-        // If there is a doubt, the questions come before the first piece. Later, Linux forgets those about folders that
-        // are programs (FUSE).
+        // If there is a doubt about a network, the questions come before the first piece. Later, Linux forgets those about
+        // folders that are programs (FUSE).
         let needed: (bool, fn() -> bool) = if is_long {
-            (PACE.may_be_very_slow(), is_very_slow)
+            (source.is_far() && PACE.may_be_very_slow(), is_very_slow)
         } else {
             (false, is_slow)
         };

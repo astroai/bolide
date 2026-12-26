@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
-use crate::disk::Disk;
+use crate::disk::{Disk, Piece};
 use crate::numbers::Kind;
 use crate::{Result, file_error};
 
@@ -15,11 +15,14 @@ const CARD: usize = 80;
 const MOST: u64 = 999;
 /// The search for END gives up after so many cards. A damaged file can have none, and any size.
 const MOST_CARDS: usize = 1 << 20;
+/// So many names are compared in one go.
+const TOGETHER: usize = 32;
 
 pub struct Header {
-    /// The cards before END, as they are in the file, and the first bytes of each, where its name is. Few of them are
-    /// ever looked at, and that is quicker when their names lie side by side.
-    cards: Vec<[u8; CARD]>,
+    /// The header as it is in the file, and maybe what follows it there.
+    bytes: Piece,
+    /// The names of the cards before END, see [`name_of`]. Few of the cards are ever looked at, and that is quicker when
+    /// their names lie side by side.
     names: Vec<u64>,
     /// Bytes in the file.
     pub size: u64,
@@ -27,35 +30,36 @@ pub struct Header {
 
 impl Header {
     pub fn read(disk: &Disk, start: u64) -> Result<Header> {
-        let mut header = Header {
-            cards: Vec::new(),
-            names: Vec::new(),
-            size: 0,
-        };
         let first: &[u8] = if start == 0 { b"SIMPLE  =" } else { b"XTENSION" };
+        let (mut names, mut size) = (Vec::new(), 0);
         loop {
-            let at = start + header.size;
-            let block = disk.read(at..at + BLOCK)?;
-            if header.size == 0 && !block.starts_with(first) {
-                if block.starts_with(b"\x1f\x8b") {
+            let bytes = disk.read(start..start + size + BLOCK)?.with_the_rest();
+            if size == 0 && !bytes.starts_with(first) {
+                if bytes.starts_with(b"\x1f\x8b") {
                     return Err(file_error!("gzip has packed the whole file, so unpack it first"));
                 }
-                return Err(file_error!("there is no FITS header at byte {at}"));
+                return Err(file_error!("there is no FITS header at byte {start}"));
             }
-            header.size += BLOCK;
-            let (cards, _) = block.as_chunks();
-            let end = cards.iter().position(|card| card.starts_with(b"END     "));
-            let cards = &cards[..end.unwrap_or(cards.len())];
-            header.cards.extend(cards);
-            header.names.extend(cards.iter().map(|card| first_bytes(card)));
-            if end.is_some() {
-                header.check()?;
-                return Ok(header);
-            }
-            if header.cards.len() >= MOST_CARDS {
-                return Err(file_error!("the header at byte {start} has no END"));
+            for block in bytes[size as usize..].chunks_exact(BLOCK as usize) {
+                size += BLOCK;
+                let (cards, _) = block.as_chunks();
+                let end = cards.iter().position(|card| card.starts_with(b"END     "));
+                names.extend(cards[..end.unwrap_or(cards.len())].iter().map(name_of));
+                if end.is_some() {
+                    let header = Header { bytes, names, size };
+                    header.check()?;
+                    return Ok(header);
+                }
+                if names.len() >= MOST_CARDS {
+                    return Err(file_error!("the header at byte {start} has no END"));
+                }
             }
         }
+    }
+
+    /// The cards before END.
+    fn cards(&self) -> &[[u8; CARD]] {
+        &self.bytes.as_chunks().0[..self.names.len()]
     }
 
     /// Every header begins with the same keywords. Like CFITSIO, this refuses the ones where a keyword is missing or
@@ -71,7 +75,7 @@ impl Header {
             return Err(file_error!("the first card of a header has no value"));
         }
         let expect = |place: usize, name: &str, allowed: RangeInclusive<i64>| {
-            let value = self.cards.get(place).and_then(|card| value(card, name));
+            let value = self.cards().get(place).and_then(|card| value(card, name));
             let number = value.and_then(|value| value.parse().ok());
             let number = number.filter(|number| allowed.contains(number));
             number.ok_or_else(|| file_error!("card {} should be {name} with a number that fits", place + 1))
@@ -99,10 +103,15 @@ impl Header {
     /// What is on the cards with this keyword, in the order of the file: numbers and words without the comment, and
     /// text with its quotes.
     fn values(&self, name: &str) -> impl DoubleEndedIterator<Item = &str> {
-        let (wanted, others) = (first_bytes(name.as_bytes()), 64 - 8 * name.len().min(8) as u32);
-        let cards = self.names.iter().zip(&self.cards);
-        let cards = cards.filter(move |(first, _)| (**first ^ wanted).checked_shr(others).unwrap_or(0) == 0);
-        cards.filter_map(move |(_, card)| value(card, name))
+        let wanted = first_bytes(name.as_bytes());
+        let groups = self.names.chunks(TOGETHER).zip(self.cards().chunks(TOGETHER));
+        let has_name = move |names: &[u64]| names.iter().fold(false, |has, &this| has | (this == wanted));
+        groups
+            .filter(move |(names, _)| has_name(names))
+            .flat_map(move |(names, cards)| {
+                let cards = names.iter().zip(cards).filter(move |(this, _)| **this == wanted);
+                cards.filter_map(move |(_, card)| value(card, name))
+            })
     }
 
     /// Whether the first card with this name says so. CFITSIO looks only at the first letter.
@@ -230,12 +239,27 @@ impl Header {
     }
 }
 
-/// The first 8 bytes as a number, of which the first one is the highest. There can be fewer.
+/// The first 8 bytes as a number. There can be fewer, and it has zeros for the others.
 fn first_bytes(bytes: &[u8]) -> u64 {
     let mut first = [0; 8];
     let n = bytes.len().min(8);
     first[..n].copy_from_slice(&bytes[..n]);
-    u64::from_be_bytes(first)
+    u64::from_le_bytes(first)
+}
+
+/// The same for the name of a card, which ends before a blank or a `=`.
+fn name_of(card: &[u8; CARD]) -> u64 {
+    const EACH: u64 = u64::from_le_bytes([1; 8]);
+    let (word, _) = card.split_first_chunk().expect("a card has 80 characters");
+    let word = u64::from_le_bytes(*word);
+    // The highest bit of the first byte that is `c`. One behind it can have that bit as well, even if it is not.
+    let is = |c: u8| {
+        let same = word ^ (EACH * u64::from(c));
+        same.wrapping_sub(EACH) & !same & (EACH << 7)
+    };
+    let ends = is(b' ') | is(b'=');
+    // All bits below that one, or all of them if there is none.
+    word & ((ends & ends.wrapping_neg()) >> 7).wrapping_sub(1)
 }
 
 /// What a card with this name says: a number or a word without the comment, or text with its quotes. None when the card
@@ -313,26 +337,61 @@ impl Column {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+
+    /// A file in memory with these cards and END.
+    fn disk(cards: &[String]) -> Disk {
+        let cards = cards.iter().map(String::as_str).chain(["END"]);
+        let mut bytes: Vec<u8> = cards.flat_map(|card| format!("{card:80}").into_bytes()).collect();
+        bytes.resize(bytes.len().next_multiple_of(BLOCK as usize), b' ');
+        Disk::from_memory(Arc::new(bytes))
+    }
 
     #[test]
     fn a_name_is_found_whatever_its_length() {
-        let texts =
-            "A       = 1|AB      = 2|NAXIS   = 3|NAXIS1  = 4|NAXIS12 = 5|ABCDEFGH= 6|ABCDEFGI= 7|A       = 8|NAXIS|";
-        let cards: Vec<[u8; CARD]> = texts
-            .split('|')
-            .map(|text| format!("{text:80}").into_bytes().try_into().unwrap())
-            .collect();
-        let header = Header {
-            names: cards.iter().map(|card| first_bytes(card)).collect(),
-            cards,
-            size: 0,
-        };
-        let values = |name| header.values(name).collect::<Vec<_>>();
-        assert_eq!((values("A"), values("NAXIS")), (vec!["1", "8"], vec!["3", ""]));
-        for name in "A AB ABC NAXIS NAXIS1 NAXIS12 NAXIS123 ABCDEFG ABCDEFGH ABCDEFGI ABCDEFGHI".split(' ') {
-            let all: Vec<_> = header.cards.iter().filter_map(|card| value(card, name)).collect();
-            assert_eq!(values(name), all, "{name}");
+        let start = "SIMPLE  = T|BITPIX  = 8|NAXIS   = 0";
+        let some =
+            "A       = 1|AB      = 2|NAXIS   = 3|NAXIS1= 4|NAXIS12 = 5|ABCDEFGH= 6|ABCDEFGI= 7|A       = 8|NAXIS||=";
+        // The names are in all places of a group, and the last header does not come with a single read.
+        for count in [0, 1, 7, 31, 32, 300, 2000] {
+            let others = (0..count).map(|i| format!("OTHER{:<3}= {i}", i % 1000));
+            let mut cards: Vec<String> = start.split('|').map(str::to_owned).collect();
+            cards.extend(some.split('|').map(str::to_owned));
+            cards.extend(others.clone());
+            cards.extend(some.split('|').map(|card| format!("{card}9")));
+            cards.extend(others);
+            let header = Header::read(&disk(&cards), 0).unwrap();
+            assert_eq!(header.cards().len(), cards.len());
+            assert_eq!(
+                header.size,
+                ((cards.len() + 1) * CARD).next_multiple_of(BLOCK as usize) as u64
+            );
+            let values = |name| header.values(name).collect::<Vec<_>>();
+            assert_eq!(values("A"), ["1", "8", "19", "89"]);
+            assert_eq!(values("NAXIS1"), ["4", "49"]);
+            for name in "A AB ABC NAXIS NAXIS1 NAXIS12 NAXIS123 ABCDEFG ABCDEFGH ABCDEFGI ABCDEFGHI OTHER7 B".split(' ')
+            {
+                let all: Vec<_> = header.cards().iter().filter_map(|card| value(card, name)).collect();
+                assert_eq!(values(name), all, "{name}");
+                assert_eq!(header.values(name).next_back(), all.last().copied(), "{name}");
+            }
         }
+    }
+
+    #[test]
+    fn a_header_has_to_end() {
+        let mut bytes = b"SIMPLE  =".to_vec();
+        bytes.resize(MOST_CARDS * CARD + 100_000, b' ');
+        let error = |bytes| {
+            Header::read(&Disk::from_memory(Arc::new(bytes)), 0)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(error(bytes.clone()), "the header at byte 0 has no END");
+        bytes.truncate(100_000);
+        assert_eq!(error(bytes), "the file ends at byte 100000, before byte 100800");
     }
 }

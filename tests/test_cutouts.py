@@ -103,6 +103,31 @@ def test_the_quick_way_leaves_what_is_unusual_to_others(path, change):
     assert native.cut_if_there(**{**asked, **change}) is None
 
 
+@pytest.mark.parametrize("codec", ["RICE_1", "GZIP_2", "HCOMPRESS_1"])
+def test_many_cutouts_one_by_one(tmp_path, codec):
+    """At first they come from the file, and later from the page cache, or from tiles that are unpacked already."""
+    fitsio, path = pytest.importorskip("fitsio"), tmp_path / "image.fits"
+    tile = (16, 700) if codec == "HCOMPRESS_1" else (1, 700)
+
+    def write(seed):
+        random = torch.Generator().manual_seed(seed)
+        pixels = (torch.randn(500, 700, generator=random) * 40 + 1000).to(torch.int16)
+        fitsio.write(tmp_path / "new.fits", pixels.numpy(), compress=codec, tile_dims=tile, clobber=True)
+        path.write_bytes((tmp_path / "new.fits").read_bytes())
+        return pixels
+
+    pixels = write(0)
+    reader = native.ImageReader(str(path), 1)
+    for i in range(300):
+        x, y, width, height = i * 131 % 600, i * 67 % 400, 1 + i % 90, 1 + i * 7 % 90
+        assert torch.equal(reader.read(x, y, x + width, y + height), pixels[y : y + height, x : x + width]), i
+    if codec == "RICE_1" and Path("/proc/self/maps").exists():
+        assert str(path) in Path("/proc/self/maps").read_text()
+    time.sleep(0.02)
+    pixels = write(1)
+    assert torch.equal(reader.read(5, 10, 300, 400), pixels[10:400, 5:300])
+
+
 @pytest.mark.parametrize("pack", [bytes, gzip.compress], ids=["plain", "gzip"])
 def test_an_open_image_sees_every_change(tmp_path, pixels, pack):
     """Nobody asks the system before a cutout whether the file has changed, but only once, when it is done."""

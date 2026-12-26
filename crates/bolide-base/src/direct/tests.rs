@@ -199,7 +199,7 @@ fn only_cold_ranges_of_quick_disks_have_a_way() {
     }
     // Nobody knows the disk yet.
     assert!(has_way(&all));
-    let disk = Disk::of(&sample.file.metadata().unwrap());
+    let disk = Disk::on(sample.file.metadata().unwrap().dev());
     disk.note_first(ms(2), ms(1));
     assert!(!has_way(&all));
     disk.note_first(ms(2), ms(2));

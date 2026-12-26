@@ -17,8 +17,12 @@
 
 use std::fs::File;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bolide_map::Map;
 
 use crate::memory::ALIGNED;
 use crate::{Error, Result, file};
@@ -56,6 +60,8 @@ const MOST_MORE: u64 = 3;
 const FAR_MOST_MORE: u64 = 64;
 /// So many places in a range tell whether the page cache has it.
 const SAMPLES: u64 = 4;
+/// So many bytes tell how quickly the system shows them.
+const SHOWN_FIRST: u64 = 1 << 20;
 
 /// Reads of one thing in a file, such as an image or a table, that can go past the page cache.
 #[derive(Default)]
@@ -97,6 +103,29 @@ pub fn seems_cached(file: &File, ranges: &[Range<u64>]) -> Option<bool> {
     Some(here > SAMPLES / 2)
 }
 
+/// Whether the system shows these bytes of a file on this disk in less time than it takes to copy them to a thread. Newer
+/// systems show many pages at once, and older ones show each alone, and hold up other threads of the process meanwhile.
+/// If this process has not seen that lately, a look at some of these bytes tells, unless the page cache does not have
+/// them.
+pub fn shows_quickly(file: &Arc<File>, device: u64, range: &Range<u64>) -> bool {
+    let disk = Disk::on(device);
+    disk.shows_quickly().unwrap_or_else(|| {
+        let sample = range.start..range.end.min(range.start.saturating_add(SHOWN_FIRST));
+        if sample.is_empty() || is_cached(file, sample.start) != Some(true) {
+            return false;
+        }
+        let show = || {
+            // SAFETY: nobody takes anything from these bytes.
+            let map = unsafe { Map::new(file.clone(), sample.clone()) }.ok()?;
+            let start = Instant::now();
+            map.show(0..map.bytes().len()).then(|| start.elapsed())
+        };
+        // The first time shows how far away the system had what it knows about these pages.
+        let took = show().and_then(|_| show()).unwrap_or(Duration::MAX);
+        disk.note_shown(sample.end - sample.start, took)
+    })
+}
+
 /// A number below `end`, another one each time.
 fn somewhere(end: u64) -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -136,7 +165,7 @@ impl Direct {
         }
         let about = file.metadata().ok()?;
         let (is_far, is_huge) = (file::is_far(&about), is_huge(self.whole.end - self.whole.start));
-        let disk = Disk::of(&about);
+        let disk = Disk::on(about.dev());
         if !is_huge && (is_far || disk.is_quick() == Some(false)) {
             return None;
         }
