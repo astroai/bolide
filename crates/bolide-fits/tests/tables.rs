@@ -390,6 +390,46 @@ const TERMS: Terms = Terms {
     encoding: None,
 };
 
+/// The values come in the same pass as the test where the file is in memory, and are the same as in two passes.
+#[test]
+fn values_of_rows_that_pass_a_test() {
+    const ROWS: usize = 20_000;
+    let temporary = Temporary::new("passing-rows", &all_kinds_in(ROWS));
+    let on_disk = Fits::open(temporary.name()).unwrap();
+    let (in_memory, table) = open(all_kinds_in(ROWS));
+    let backwards: Vec<_> = (0..ROWS).rev().step_by(2).collect();
+    let real = |op, number| is("REAL", op, Literal::Real(number));
+    let tests = [
+        real(Op::Greater, 1000.0),
+        real(Op::Greater, 4999.0),
+        real(Op::Less, -1.0),
+        Test::And(
+            Box::new(is("FLAG", Op::Equal, Literal::Bool(true))),
+            Box::new(real(Op::Different, 3.0)),
+        ),
+    ];
+    let indexes: Vec<_> = (0..table.columns.len()).rev().collect();
+    for test in &tests {
+        let plan = Plan::new(&table, test, TERMS).unwrap();
+        for choice in [
+            Choice::Span(0, ROWS),
+            Choice::Span(5, 5),
+            Choice::Span(77, ROWS - 1),
+            Choice::List(&backwards),
+        ] {
+            let expected = in_memory.reader(&table, 1);
+            let rows = expected.matches(choice, &plan).unwrap();
+            let expected = expected.read(Choice::List(&rows), &indexes).unwrap();
+            for threads in [1, 3] {
+                let reader = on_disk.reader(&table, threads);
+                let (count, found) = reader.read_matches(choice, &plan, &indexes).unwrap();
+                assert_eq!(count, rows.len());
+                assert!(found.len() == indexes.len() && found.iter().zip(&expected).all(|(a, b)| is_same(a, b)));
+            }
+        }
+    }
+}
+
 #[test]
 fn rows_that_pass_a_test() {
     let (fits, table) = open(all_kinds());

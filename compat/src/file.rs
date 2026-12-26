@@ -50,6 +50,9 @@ pub struct File {
     pub is_last: bool,
     /// Whether some data of the current HDU were missing in the file when it was loaded.
     pub is_cut_off: bool,
+    /// Whether the file ends with the header of the current HDU for now, and its data come later. Then closing the HDU
+    /// leaves out everything that belongs to the data.
+    pub is_alone: bool,
     /// As the caller wrote it, but without `!`.
     pub name: Vec<u8>,
     /// How the next images are compressed.
@@ -88,6 +91,7 @@ impl File {
             header: Header::default(),
             is_last: false,
             is_cut_off: false,
+            is_alone: false,
             name: name.to_vec(),
             request: Request::default(),
             encoding: None,
@@ -406,6 +410,9 @@ impl File {
         }
         let mut work = || {
             self.redefine()?;
+            if self.is_alone {
+                return Ok(());
+            }
             if self.layout.heapsize > 0 {
                 self.update_formats()?;
             }

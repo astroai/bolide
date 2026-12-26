@@ -67,25 +67,23 @@ impl<'a> Request<'a> {
         })
     }
 
-    /// Give `work` the rows of a table that this asks for.
-    fn with<T>(
-        &self,
-        reader: &Reader<'_>,
-        work: impl FnOnce(Choice<'_>) -> bolide_base::Result<T>,
-    ) -> bolide_base::Result<T> {
-        let choice = match &self.rows {
+    /// The rows of a table that this asks for, before the test.
+    fn choice(&self, table: &tables::Table) -> Choice<'_> {
+        match &self.rows {
             Some(rows) => Choice::List(rows),
-            None => {
-                let all = reader.table.rows;
-                Choice::Span(self.start.min(all), self.stop.unwrap_or(all).min(all))
-            }
-        };
+            None => Choice::Span(
+                self.start.min(table.rows),
+                self.stop.unwrap_or(table.rows).min(table.rows),
+            ),
+        }
+    }
+
+    /// The values of some columns in the rows that this asks for, and how many these are.
+    fn read(&self, reader: &Reader<'_>, columns: &[usize]) -> bolide_base::Result<(usize, Vec<Values>)> {
+        let choice = self.choice(reader.table);
         match &self.test {
-            Some(test) => {
-                let plan = Plan::new(reader.table, test, self.terms)?;
-                work(Choice::List(&reader.matches(choice, &plan)?))
-            }
-            None => work(choice),
+            Some(test) => reader.read_matches(choice, &Plan::new(reader.table, test, self.terms)?, columns),
+            None => Ok((choice.len(), reader.read(choice, columns)?)),
         }
     }
 }
@@ -395,7 +393,7 @@ impl Table {
         let found = self.with(py, |fits, table| {
             let wanted = table.find(request.columns)?;
             let reader = fits.reader(table, pool::available());
-            let values = request.with(&reader, |choice| reader.read(choice, &wanted))?;
+            let (_, values) = request.read(&reader, &wanted)?;
             let names = wanted.iter().map(|&index| table.columns[index].name.clone());
             Ok(names.zip(values).collect::<Vec<_>>())
         })?;
@@ -447,13 +445,10 @@ impl Table {
             let wanted = table.find(request.columns)?;
             let threads = pool::available();
             let reader = fits.reader(table, threads);
-            request.with(&reader, |choice| {
-                let rows = choice.len();
-                let values = reader.read(choice, &wanted)?;
-                let columns = wanted.iter().map(|&index| &table.columns[index]).zip(values);
-                let columns = columns.map(|(column, values)| arrow::column(column, values, rows, wishes, threads));
-                Ok(Column::rows(columns.collect::<bolide_base::Result<_>>()?, rows))
-            })
+            let (rows, values) = request.read(&reader, &wanted)?;
+            let columns = wanted.iter().map(|&index| &table.columns[index]).zip(values);
+            let columns = columns.map(|(column, values)| arrow::column(column, values, rows, wishes, threads));
+            Ok(Column::rows(columns.collect::<bolide_base::Result<_>>()?, rows))
         })?;
         Ok(Batch(std::sync::Mutex::new(Some(batch))))
     }
@@ -479,10 +474,11 @@ impl Table {
         let request = Request::new(&None, start, stop, rows, Some(r#where), terms)?;
         let rows = self.with(py, |fits, table| {
             let reader = fits.reader(table, pool::available());
-            request.with(&reader, |choice| match choice {
-                Choice::List(rows) => row_numbers(rows),
-                Choice::Span(..) => Err(Error::Internal("a test gives a list".into())),
-            })
+            let choice = request.choice(table);
+            match &request.test {
+                Some(test) => row_numbers(&reader.matches(choice, &Plan::new(table, test, request.terms)?)?),
+                None => Err(Error::Internal("there is no test".into())),
+            }
         })?;
         give(py, rows)
     }
