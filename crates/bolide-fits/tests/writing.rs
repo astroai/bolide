@@ -236,6 +236,33 @@ fn write_sums(name: &str, hdu: usize) {
 }
 
 #[test]
+fn a_header_gets_room_for_checksums_before_its_data_come() {
+    // With two more cards it takes another block.
+    let more: Vec<String> = (0..30).map(|i| format!("{:8}= {i:20}", format!("KEY{i}"))).collect();
+    let bytes = image(16, &more.iter().map(String::as_str).collect::<Vec<_>>());
+    let (header, data) = bytes.split_at(BLOCK);
+    assert_eq!(data.len(), BLOCK);
+    let (once, twice) = (
+        Temporary::new("sums-once", &bytes),
+        Temporary::new("sums-twice", header),
+    );
+    write_sums(once.name(), 0);
+    writing::make_room_for_sums(twice.name(), 0, "a test").unwrap();
+    let longer = fs::read(&twice.0).unwrap();
+    assert_eq!(longer.len(), 2 * BLOCK);
+    fs::write(&twice.0, [&longer, data].concat()).unwrap();
+    write_sums(twice.name(), 0);
+    let read = |file: &Temporary| {
+        assert!(sums_are_right(file.name(), 0));
+        let (cards, data) = (fs::read(&file.0).unwrap(), BLOCK * 2);
+        let names: Vec<Vec<u8>> = cards[..data].chunks(80).map(|card| card[..8].to_vec()).collect();
+        (names, cards[data..].to_vec())
+    };
+    assert_eq!(read(&once), read(&twice));
+    assert_eq!(read(&once).1, data);
+}
+
+#[test]
 fn checksums_follow_from_what_changes() {
     let file = Temporary::new("sums", &[&all_kinds()[..], &ragged()[BLOCK..]].concat());
     let name = file.name();

@@ -1021,12 +1021,17 @@ fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str, is_alone: bool)
 }
 
 /// Write DATASUM and CHECKSUM of an HDU, or bring them up to date. After a change of nothing but its header, a DATASUM
-/// that is there is believed, and no data are read.
+/// that is there is believed, and no data are read. When `is_alone` is true, the file ends with this header, and its data
+/// come later. Another call has to follow then, and does not have to move them.
 #[pyfunction]
-#[pyo3(signature = (path, hdu, *, only_header=false))]
-fn write_checksums(py: Python<'_>, path: &str, hdu: usize, only_header: bool) -> PyResult<()> {
+#[pyo3(signature = (path, hdu, *, only_header=false, is_alone=false))]
+fn write_checksums(py: Python<'_>, path: &str, hdu: usize, only_header: bool, is_alone: bool) -> PyResult<()> {
+    let why = "to write its checksums";
     change(py, path, || {
-        let mut file = writing::change(path, hdu, "to write its checksums")?;
+        if is_alone {
+            return writing::make_room_for_sums(path, hdu, why);
+        }
+        let mut file = writing::change(path, hdu, why)?;
         let what = if only_header { What::Header } else { What::Anything };
         let sums = Sums::before(&mut file, what, pool::available())?;
         sums.unwrap_or(Sums::Unknown).after(&mut file, pool::available())?;

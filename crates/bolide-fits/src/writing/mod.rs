@@ -183,6 +183,14 @@ pub fn sum_up(file: &mut File, threads: usize) -> Result<()> {
     set_checksums(file, Some(sum))
 }
 
+/// Put both cards into a header whose data come later, so that it has its final size. [`sum_up`] brings them up to date
+/// when the data are there.
+pub fn make_room_for_sums(path: &str, hdu: usize, what: &str) -> Result<()> {
+    let mut file = change_alone(path, hdu, what)?;
+    set_checksums(&mut file, Some(0))?;
+    finish(file, what)
+}
+
 /// Write DATASUM as the caller has computed it, and bring CHECKSUM up to date if there is one.
 pub fn set_datasum(file: &mut File, sum: &str) -> Result<()> {
     file.header.next = 0;
