@@ -10,7 +10,7 @@ use bolide_fits::tables::{Choice, Table, Values};
 use bolide_fits::writing::cards::{self, Put};
 use bolide_fits::writing::columns::Payload;
 use bolide_fits::writing::rows::{self, Batch, Stored, Way};
-use bolide_fits::writing::{self, boxes, splice};
+use bolide_fits::writing::{self, boxes, images, splice};
 use bolide_fits::{Fits, Which};
 use common::{BLOCK, Random, Temporary, hdu};
 use made::{all_kinds, ragged};
@@ -282,6 +282,35 @@ fn checksums_follow_from_what_changes() {
 type Change<'a> = &'a dyn Fn(&str) -> bool;
 
 /// Whatever is wrong with a file, a change of it is made or refused, and the file does not grow without limit.
+#[test]
+fn new_ones_come_behind_what_a_file_has() {
+    // The table has blanks behind its data, which somebody who closes it would repair.
+    let mut bytes = ragged();
+    *bytes.last_mut().unwrap() = b' ';
+    let file = Temporary::new("behind", &bytes);
+    let pixels = bytes_of(&[1i16, 2, 3, 4], |v| v.to_ne_bytes());
+    let add = |name: &str| {
+        let mut file = writing::append(name)?;
+        let new = plain(&pixels, DType::Int16, &[2, 2]);
+        images::add(&mut file, Some(&new), cards::Header::default(), true, 1)?;
+        images::add(&mut file, Some(&new), cards::Header::default(), false, 1)?;
+        writing::finish(file, "a test")
+    };
+    add(file.name()).unwrap();
+    let found = fs::read(file.name()).unwrap();
+    assert!(found.starts_with(&bytes));
+    assert_eq!(found.len(), bytes.len() + 4 * BLOCK);
+    assert_eq!(&found[bytes.len()..][..20], b"XTENSION= 'IMAGE   '");
+    assert_eq!(Fits::open_path(file.name()).unwrap().count().unwrap(), 4);
+    assert!(sums_are_right(file.name(), 2));
+    // Nothing can follow these.
+    for bytes in [&bytes[..bytes.len() - 1], &[]] {
+        let file = Temporary::new("behind", bytes);
+        assert!(matches!(add(file.name()), Err(Error::File(_))));
+        assert!(fs::read(file.name()).unwrap() == bytes);
+    }
+}
+
 #[test]
 fn damaged_files_are_errors() {
     let sums = ["DATASUM = '1234    '", "CHECKSUM= 'aaaaaaaaaaaaaaaa'"];

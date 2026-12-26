@@ -303,6 +303,7 @@ def write_file(
     algorithm: str | None = None,
     replace: bool | None = None,
     lasts: bool = False,
+    at_end: bool = False,
 ) -> None: ...
 def write_table(
     path: str,

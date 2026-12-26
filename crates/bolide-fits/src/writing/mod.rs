@@ -28,6 +28,7 @@ use bolide_compat::storage::Storage;
 use bolide_compat::structure::{DATA_UNDEFINED, IMAGE_HDU};
 use bolide_compat::{errors, status};
 
+use crate::fits::BLOCK;
 use crate::{Fits, checksums, fits, names};
 
 /// Why something could not be written.
@@ -49,10 +50,27 @@ pub fn create(path: &str) -> Result<File> {
 
 /// Write to a file that was just created. Its name should be one that [`names::refuse_programs`] accepts.
 pub fn begin_with(file: std::fs::File, path: &str, begin: Instant) -> Result<File> {
+    Ok(File::new(path.as_bytes(), storage(file, path, begin)?, true))
+}
+
+/// Add HDUs to a file that exists, and ends with whole blocks. What it has already does not change.
+pub fn append(path: &str) -> Result<File> {
+    let begin = Instant::now();
+    let file = OpenOptions::new().read(true).write(true).open(path);
+    let storage = storage(file.map_err(|error| Error::io(path.as_ref(), &error))?, path, begin)?;
+    if storage.size() == 0 || storage.size() % BLOCK != 0 {
+        return Err(Error::File(format!(
+            "{path}: nothing can follow a file that does not end with a whole block"
+        )));
+    }
+    Ok(File::behind(path.as_bytes(), storage))
+}
+
+fn storage(file: std::fs::File, path: &str, begin: Instant) -> Result<Storage> {
     errors::clear();
     let mut storage = Storage::disk(file, begin).map_err(|error| Error::io(path.as_ref(), &error))?;
     storage.threads = pool::available();
-    Ok(File::new(path.as_bytes(), storage, true))
+    Ok(storage)
 }
 
 /// Open a file to change one of its HDUs, counted from the one that the name asks for. `what` says what for. A name means

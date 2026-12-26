@@ -580,13 +580,15 @@ fn finish(py: Python<'_>, file: File, draft: Option<Draft>, path: &str, lasts: b
 }
 
 /// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the new
-/// one is complete. Without it, nothing may be there. If the file `lasts`, it survives a power failure.
+/// one is complete. Without it, nothing may be there. If the file `lasts`, it survives a power failure. With `at_end`, the
+/// HDUs come behind those of a file that exists, whose bytes stay as they are.
 ///
 /// Each has the pixels of an image in `data`, or what its method `to_tensor()` returns, or the columns of a table in
 /// `_raw_data`, with `_schema` and `_logical_nulls`. `header` has its keywords, and `_cards` more of them with their
 /// comments. With an algorithm, images are compressed as `_compression` says, and an empty HDU comes before all others.
 #[pyfunction]
-#[pyo3(signature = (path, hdus, *, checksum=false, algorithm=None, replace=None, lasts=false))]
+#[expect(clippy::too_many_arguments, reason = "all but two have names in Python")]
+#[pyo3(signature = (path, hdus, *, checksum=false, algorithm=None, replace=None, lasts=false, at_end=false))]
 fn write_file(
     py: Python<'_>,
     path: &str,
@@ -595,6 +597,7 @@ fn write_file(
     algorithm: Option<&str>,
     replace: Option<bool>,
     lasts: bool,
+    at_end: bool,
 ) -> PyResult<()> {
     let codec = algorithm.map(images::codec).transpose().map_err(raised)?;
     let mut headers = Vec::new();
@@ -605,8 +608,12 @@ fn write_file(
         let cards = cards(hdu.get("_cards")?.as_ref())?;
         headers.push((hdu, keys, cards));
     }
-    let (mut file, draft) = begin(py, path, replace)?;
-    if codec.is_some() {
+    let (mut file, draft) = if at_end {
+        (away(py, || writing::append(path))?, None)
+    } else {
+        begin(py, path, replace)?
+    };
+    if codec.is_some() && !at_end {
         away(py, || images::add(&mut file, None, Header::default(), checksum, 1))?;
     }
     for (hdu, keys, cards) in headers {

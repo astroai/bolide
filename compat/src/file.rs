@@ -101,6 +101,16 @@ impl File {
         }
     }
 
+    /// A file for new HDUs, which come behind those that it has. Nobody looks at these, so all of their bytes stay.
+    pub fn behind(name: &[u8], storage: Storage) -> File {
+        let mut file = File::new(name, storage, true);
+        let end = file.size();
+        // How many there are does not matter, only that there is a first one.
+        (file.starts, file.curhdu, file.maxhdu) = (vec![0, end, end], 1, 1);
+        file.layout = Layout::empty(end);
+        file
+    }
+
     /// Read the first header.
     pub fn begin(&mut self) -> Done {
         self.load(0)
