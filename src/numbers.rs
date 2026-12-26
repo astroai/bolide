@@ -7,7 +7,7 @@ use bolide_pack::wide::{Work, with_wide_vectors};
 use crate::fits::Header;
 use crate::kernels::{Kernels, Scaling, ZERO_CODE, prefetch};
 use crate::layout::Layout;
-use crate::plain::{LONG_ROW, ROWS_AHEAD};
+use crate::plain::{LONG_ROW, ROW_START, ROWS_AHEAD};
 use crate::{Result, dither, file_error};
 
 /// The type of a stored number.
@@ -284,7 +284,7 @@ impl Rows<'_> {
             .skip(if bytes <= LONG_ROW { ROWS_AHEAD } else { usize::MAX });
         for (stored, out) in stored.chunks(pitch).zip(out.chunks_exact_mut(row * TO)) {
             if let Some(later) = later.next() {
-                prefetch(&later[..bytes]);
+                prefetch(&later[..bytes.min(ROW_START)]);
             }
             each(numbers_of(&stored[..bytes]), out, &turn);
         }

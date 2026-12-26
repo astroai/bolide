@@ -13,6 +13,9 @@ const LONGEST_ROW: usize = 1 << 17;
 /// So many rows are on their way to the cache while one is copied, unless they have more bytes than this.
 pub const ROWS_AHEAD: usize = 16;
 pub const LONG_ROW: usize = 1 << 12;
+/// Only so many bytes of each of them, because the processor sees by itself how a row goes on. More would push out what
+/// is about to be read, and hold up what is written.
+pub const ROW_START: usize = 512;
 
 /// Some rows of a box: where they are in the file, from the first byte to the last, and where their numbers go.
 pub type Piece<'a> = (Range<u64>, &'a mut [u8]);
@@ -127,7 +130,7 @@ impl<'a> Boxes<'a> {
         let first_rows = |piece: Option<&Piece>| {
             if let Some((range, _)) = piece.filter(|_| row <= LONG_ROW) {
                 let rows = bytes.get(range.clone()).chunks(pitch).take(ROWS_AHEAD);
-                rows.for_each(|stored| prefetch(&stored[..row]));
+                rows.for_each(|stored| prefetch(&stored[..row.min(ROW_START)]));
             }
         };
         first_rows(pieces.first());
