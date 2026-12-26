@@ -5,7 +5,7 @@ use std::cell::Cell;
 use bolide_base::python::{Library, View};
 use bolide_base::{Array, Error, pool};
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyString, PyType};
+use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::wrap_pyfunction;
 
 use super::away;
@@ -102,7 +102,46 @@ fn read_window<'py>(
     give(py, array)
 }
 
-/// What a caller wants to have cut out: `corners` is a tensor with the first column and row of each cutout.
+/// The first column and row of each cutout.
+enum Corners {
+    Tensor(View),
+    List(Vec<[i64; 2]>),
+}
+
+impl Corners {
+    /// They are a tensor (n, 2), or a list of tuples of two integers. To make a tensor of a short list takes longer than
+    /// to read a small cutout.
+    fn of(object: &Bound<'_, PyAny>) -> PyResult<Corners> {
+        let list = object.cast_exact::<PyList>().ok().and_then(|list| {
+            let corner = |corner: Bound<'_, PyAny>| {
+                let corner = corner.cast_exact::<PyTuple>().ok()?;
+                let number = |place: usize| {
+                    let number = corner.get_borrowed_item(place).ok()?;
+                    number.cast_exact::<PyInt>().ok()?.extract::<i64>().ok()
+                };
+                (corner.len() == 2).then(|| Some([number(0)?, number(1)?])).flatten()
+            };
+            list.iter().map(corner).collect::<Option<Vec<_>>>()
+        });
+        list.map_or_else(|| View::of(object).map(Corners::Tensor), |list| Ok(Corners::List(list)))
+    }
+
+    /// Column and row, one corner after the other.
+    fn numbers(&self) -> bolide_base::Result<&[i64]> {
+        match self {
+            Corners::Tensor(tensor) => match *tensor.shape() {
+                [_, 2] => tensor.numbers(),
+                _ => Err(Error::Argument(format!(
+                    "corners have the shape {:?}, and not (n, 2)",
+                    tensor.shape()
+                ))),
+            },
+            Corners::List(corners) => Ok(corners.as_flattened()),
+        }
+    }
+}
+
+/// What a caller wants to have cut out. See [`Corners`].
 struct Request<'a, 'py> {
     corners: &'a Bound<'py, PyAny>,
     width: i64,
@@ -119,7 +158,7 @@ impl<'py> Request<'_, 'py> {
         open: impl FnOnce() -> bolide_base::Result<std::sync::Arc<bolide::Image>> + Send,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = self.corners.py();
-        let corners = View::of(self.corners)?;
+        let corners = Corners::of(self.corners)?;
         let mut out = self.out.map(View::of).transpose()?;
         let (width, height) = (self.width, self.height);
         let threads = if self.threads > 0 {
@@ -128,11 +167,8 @@ impl<'py> Request<'_, 'py> {
             pool::available()
         };
         let array = away(py, || {
-            if corners.shape().len() != 2 || corners.shape()[1] != 2 {
-                let text = format!("corners have the shape {:?}, and not (n, 2)", corners.shape());
-                return Err(Error::Argument(text));
-            }
-            let cutouts = Cutouts::new(open()?, corners.numbers()?, width, height)?;
+            let corners = corners.numbers()?;
+            let cutouts = Cutouts::new(open()?, corners, width, height)?;
             let Some(out) = &mut out else {
                 return cutouts.read(threads).map(Some);
             };

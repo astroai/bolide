@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
 
+use bolide_base::lock::Lock;
 use bolide_base::memory::populate;
 
 use crate::disk::{Bytes, Disk, First, Keep, Reading, Store, in_parallel, merge};
@@ -37,8 +38,10 @@ const VISITS_AT_ONCE: usize = 64;
 const LARGEST_GROUP: u64 = 1 << 20;
 /// Somebody who wants so many whole tiles gets them from their starts, side by side and without a look at their states.
 const MANY_TILES: usize = 16;
-/// The buffers of a request that take more memory than this are not kept for the next one.
+/// The memory of a request is kept for the next ones of any image, but not if it is more than this, and only for so many
+/// threads.
 const LARGEST_SPARE: usize = 1 << 20;
+const MOST_SPARE: usize = 64;
 /// Another thread is only worth its start when there are so many more pixels to copy, or to decode.
 const COPIED_PER_THREAD: usize = 1 << 21;
 const fn pixels_per_thread(coding: Coding) -> usize {
@@ -84,19 +87,44 @@ pub struct Image {
     index: Index,
     store: Store,
     kernels: Mutex<Kernels>,
-    /// The memory of finished parts of requests, for the next ones.
-    spare: Mutex<Vec<Scratch>>,
 }
 
+/// Where the parts of a request are decoded.
 struct Scratch {
     chunk: Chunk,
-    bytes: Bytes,
     room: Room,
 }
 
+/// What finished parts have left, for the next ones.
+static SPARE: Lock<Vec<Scratch>> = Lock::new(Vec::new());
+
 impl Scratch {
-    fn memory(&self) -> usize {
-        self.chunk.pixels.capacity() * size_of::<i32>() + self.bytes.room() + self.room.size()
+    fn new(cell_px: usize) -> Scratch {
+        let Some(mut spare) = SPARE.lock().pop() else {
+            return Scratch {
+                chunk: Chunk::new(cell_px, PIXELS_AT_ONCE),
+                room: Room::default(),
+            };
+        };
+        spare.chunk.start(cell_px);
+        spare
+    }
+
+    /// Leave it to the next one.
+    fn end(self) {
+        let mut spare = SPARE.lock();
+        if spare.len() < MOST_SPARE {
+            spare.push(self);
+        }
+    }
+
+    /// Give back what is only good for more parts of the same request.
+    fn forget_large_ones() {
+        let is_small = |spare: &mut Scratch| {
+            spare.chunk.pixels.capacity() * size_of::<i32>() + spare.room.size() <= LARGEST_SPARE
+        };
+        let large: Vec<_> = SPARE.lock().extract_if(.., |spare| !is_small(spare)).collect();
+        drop(large);
     }
 }
 
@@ -137,13 +165,11 @@ impl Image {
             keep => keep,
         };
         let store = Store::new(disk, tiles.unwrap_or(0..0), keep);
-        let (kernels, spare) = Default::default();
         Ok(Image {
             layout,
             index,
             store,
-            kernels,
-            spare,
+            kernels: Mutex::default(),
         })
     }
 
@@ -162,8 +188,7 @@ impl Image {
 
     /// About how many bytes of memory the image takes.
     pub fn memory(&self) -> usize {
-        let spare: usize = self.spare.lock().unwrap().iter().map(Scratch::memory).sum();
-        self.layout.tiles.len() * size_of::<Tile>() + self.index.memory() + self.store.copied() + spare
+        self.layout.tiles.len() * size_of::<Tile>() + self.index.memory() + self.store.copied()
     }
 
     /// Complete the index, on up to `threads` threads.
@@ -555,22 +580,13 @@ impl Image {
         prepare: impl Fn(&mut T) + Sync,
         work: impl Fn(T, &Bytes, &mut Chunk, &mut Room) -> Result<()> + Sync,
     ) -> Result<()> {
-        let with_buffers = |part: T, held: Option<&Bytes>, ranges: Vec<Range<u64>>| {
-            let spare = self.spare.lock().unwrap().pop();
-            let mut scratch = spare.unwrap_or_else(|| Scratch {
-                chunk: Chunk::new(self.index.cell_px, PIXELS_AT_ONCE),
-                bytes: Bytes::default(),
-                room: Room::default(),
-            });
-            if held.is_none() {
-                self.store.read(ranges, &mut scratch.bytes)?;
-            }
-            let bytes = held.unwrap_or(&scratch.bytes);
+        let with_bytes = |part: T, bytes: &Bytes| {
+            let mut scratch = Scratch::new(self.index.cell_px);
             let result = work(part, bytes, &mut scratch.chunk, &mut scratch.room);
             // That says more than an error about zeros in a stream.
             bytes.check()?;
             result?;
-            self.spare.lock().unwrap().push(scratch);
+            scratch.end();
             Ok(())
         };
         // As long as the page cache has everything, nobody waits for it. When a disk or a server turns out to have the
@@ -584,8 +600,11 @@ impl Image {
                 threads,
                 left.into_iter().enumerate().collect(),
                 |(i, (part, ranges))| {
+                    if let Some(held) = held {
+                        return with_bytes(part, held);
+                    }
                     if is_near() {
-                        return with_buffers(part, held, ranges);
+                        return with_bytes(part, &self.store.read(ranges)?);
                     }
                     far.lock().unwrap().push((i, (part, ranges)));
                     Ok(())
@@ -596,13 +615,9 @@ impl Image {
             left = far.into_iter().map(|(_, part)| part).collect();
         }
         if done.is_ok() && !left.is_empty() {
-            done = disk.read_ahead(threads, left, prepare, |part, bytes| {
-                with_buffers(part, Some(bytes), Vec::new())
-            });
+            done = disk.read_ahead(threads, left, prepare, with_bytes);
         }
-        // The large ones were only for the next parts.
-        let is_small = |spare: &Scratch| spare.memory() <= LARGEST_SPARE;
-        self.spare.lock().unwrap().retain(is_small);
+        Scratch::forget_large_ones();
         done
     }
 }

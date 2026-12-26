@@ -183,6 +183,12 @@ impl Chunk {
         }
     }
 
+    /// Use it for another image.
+    pub fn start(&mut self, cell_px: usize) {
+        self.cell_px = cell_px;
+        self.clear();
+    }
+
     pub fn clear(&mut self) {
         self.cells.clear();
         self.n_px = 0;

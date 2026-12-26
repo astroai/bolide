@@ -2,10 +2,11 @@
 //!
 //! The system sets every page to 0 before a program gets it, and that takes longer than to read an image from the page
 //! cache. A loop that reads one image after the other needs as much memory each time, and what the last but one had is
-//! free by then. So the blocks that were freed last stay here for a while.
+//! free by then. So what was freed last stays here for a while.
 
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -24,6 +25,12 @@ const PAGE: usize = 2 << 20;
 const MOST: usize = 256 << 20;
 static KEPT: AtomicUsize = AtomicUsize::new(MOST);
 const LONGEST: Duration = Duration::from_secs(10);
+/// The same for a [`Buffer`]. Nobody gets one that is so many times larger than what they need, unless it is small.
+const LARGEST_BUFFER: usize = 8 << 20;
+const MOST_IN_BUFFERS: usize = 64 << 20;
+const TOO_LARGE: usize = 4;
+const SMALL_BUFFER: usize = 256 << 10;
+const SMALLEST_BUFFER: usize = 64 << 10;
 
 /// Room for some bytes, which can be anything at first.
 pub(crate) struct Block {
@@ -34,28 +41,60 @@ pub(crate) struct Block {
 // SAFETY: a `Block` owns its bytes.
 unsafe impl Send for Block {}
 
-/// Blocks that are free, with those at the end that were freed last.
-#[derive(Default)]
-struct Spare {
-    blocks: Vec<(Block, Instant)>,
-    /// The process that they were freed in. A child process would have to copy every page before it can write to it.
+/// What was freed, with that at the end which was freed last.
+struct Spare<T> {
+    waiting: Vec<(T, Instant)>,
+    /// The process where that was. A child process would have to copy every page before it can write to it.
     process: u32,
 }
 
-static SPARE: Lock<Spare> = Lock::new(Spare {
-    blocks: Vec::new(),
-    process: 0,
-});
+static BLOCKS: Lock<Spare<Block>> = Lock::new(Spare::new());
+static BUFFERS: Lock<Spare<Vec<u8>>> = Lock::new(Spare::new());
+
+impl<T> Default for Spare<T> {
+    fn default() -> Spare<T> {
+        Spare::new()
+    }
+}
+
+impl<T> Spare<T> {
+    const fn new() -> Spare<T> {
+        Spare {
+            waiting: Vec::new(),
+            process: 0,
+        }
+    }
+
+    /// Those of this process.
+    fn ours(&self) -> &[(T, Instant)] {
+        if self.process == process() { &self.waiting } else { &[] }
+    }
+
+    /// Let one more wait, together with those before it that have room among `most` bytes and have not waited for long.
+    /// The others are for the caller to free, once the lock is open again.
+    fn put(&mut self, one: T, size: impl Fn(&T) -> usize, most: usize) -> Vec<(T, Instant)> {
+        let (now, mut room) = (Instant::now(), most.saturating_sub(size(&one)));
+        let stay = self.ours().iter().rev().take_while(|(other, since)| {
+            let fits = size(other) <= room;
+            room = room.saturating_sub(size(other));
+            fits && now.duration_since(*since) < LONGEST
+        });
+        let old = self.waiting.len() - stay.count();
+        let old = self.waiting.drain(..old).collect();
+        self.waiting.push((one, now));
+        self.process = process();
+        old
+    }
+}
 
 impl Block {
     pub fn new(size: usize) -> Result<Block> {
         let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
         let layout = layout(size).ok_or_else(no_room)?;
         if layout.size() >= SMALLEST {
-            let mut spare = SPARE.lock();
-            let known = spare.blocks.iter().rposition(|(block, _)| block.layout == layout);
-            if let Some(index) = known.filter(|_| spare.process == process()) {
-                return Ok(spare.blocks.remove(index).0);
+            let mut spare = BLOCKS.lock();
+            if let Some(place) = spare.ours().iter().rposition(|(block, _)| block.layout == layout) {
+                return Ok(spare.waiting.remove(place).0);
             }
         }
         // SAFETY: the size is not 0.
@@ -91,21 +130,7 @@ impl Drop for Block {
             start: self.start,
             layout: self.layout,
         };
-        let old = {
-            let mut spare = SPARE.lock();
-            let (now, mut room) = (Instant::now(), most - size);
-            let is_ours = spare.process == process();
-            let stay = spare.blocks.iter().rev().take_while(|(block, since)| {
-                let fits = block.layout.size() <= room;
-                room = room.saturating_sub(block.layout.size());
-                fits && is_ours && now.duration_since(*since) < LONGEST
-            });
-            let old = spare.blocks.len() - stay.count();
-            let old: Vec<_> = spare.blocks.drain(..old).collect();
-            spare.blocks.push((us, now));
-            spare.process = process();
-            old
-        };
+        let old = BLOCKS.lock().put(us, |block| block.layout.size(), most);
         free(old);
     }
 }
@@ -124,8 +149,83 @@ pub fn keep(most: usize) {
 
 /// Give all memory back that nobody needs.
 pub fn clear() {
-    let blocks = std::mem::take(&mut SPARE.lock().blocks);
+    let blocks = std::mem::take(&mut BLOCKS.lock().waiting);
     free(blocks);
+    let buffers = std::mem::take(&mut BUFFERS.lock().waiting);
+    drop(buffers);
+}
+
+/// Bytes to read a file into, or for anything else that takes the place of all of them. They hold what the last one who
+/// had them left there, because it would take longer to clear them than to read a small part of a file.
+#[derive(Default)]
+pub struct Buffer {
+    bytes: Vec<u8>,
+    size: usize,
+}
+
+impl Buffer {
+    pub fn new(size: usize) -> Result<Buffer> {
+        let most = SMALL_BUFFER.max(size.saturating_mul(TOO_LARGE));
+        let mut spare = BUFFERS.lock();
+        let fitting = spare.ours().iter().enumerate();
+        let fitting = fitting.filter(|(_, (bytes, _))| (size..=most).contains(&bytes.len()));
+        // Of those that are equally large, the last one is the most likely to be in the processor's cache.
+        let best = fitting.rev().min_by_key(|(_, (bytes, _))| bytes.len());
+        let known = best
+            .map(|(place, _)| place)
+            .map(|place| spare.waiting.remove(place).0);
+        drop(spare);
+        let bytes = known.map_or_else(|| zeros(size), Ok)?;
+        Ok(Buffer { bytes, size })
+    }
+}
+
+impl Deref for Buffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.size]
+    }
+}
+
+impl DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.size]
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if (1..=LARGEST_BUFFER).contains(&self.bytes.len()) {
+            let old = BUFFERS
+                .lock()
+                .put(std::mem::take(&mut self.bytes), Vec::len, MOST_IN_BUFFERS);
+            drop(old);
+        }
+    }
+}
+
+/// New bytes, at least so many. A small file can claim to be larger than the memory, so there may be no room.
+fn zeros(size: usize) -> Result<Vec<u8>> {
+    let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let rounded = size.checked_next_multiple_of(SMALLEST_BUFFER).and_then(layout);
+    let rounded = rounded.and_then(|layout| Layout::from_size_align(layout.size(), 1).ok());
+    let layout = rounded.ok_or_else(no_room)?;
+    // SAFETY: the size is not 0.
+    let start = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or_else(no_room)?;
+    // SAFETY: the allocation has this size and the alignment of bytes, and all of them are 0.
+    let bytes = unsafe { Vec::from_raw_parts(start.as_ptr(), layout.size(), layout.size()) };
+    #[cfg(target_os = "linux")]
+    if bytes.len() >= LARGE {
+        let start = bytes.as_ptr() as usize;
+        let (first, end) = (start.next_multiple_of(PAGE), (start + bytes.len()) / PAGE * PAGE);
+        // SAFETY: these pages are ours, and this only says what kind of pages would be best.
+        unsafe { libc::madvise(first as *mut libc::c_void, end - first, libc::MADV_HUGEPAGE) };
+    }
+    Ok(bytes)
 }
 
 /// Have the system find the pages for these bytes now, which stay as they are. That is for a thread that has time, so
@@ -183,7 +283,8 @@ mod tests {
     static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn waiting() -> usize {
-        SPARE.lock().blocks.iter().map(|(block, _)| block.layout.size()).sum()
+        let blocks = BLOCKS.lock();
+        blocks.waiting.iter().map(|(block, _)| block.layout.size()).sum()
     }
 
     #[test]
@@ -273,6 +374,40 @@ mod tests {
     }
 
     #[test]
+    fn buffers_come_back() {
+        let _alone = ALONE.lock();
+        clear();
+        let mut one = Buffer::new(100_000).unwrap();
+        assert_eq!(*one, [0; 100_000]);
+        one.fill(1);
+        let start = one.as_ptr();
+        drop(one);
+        // A small one is good for all that are smaller, and nobody has cleared it.
+        let (two, three) = (Buffer::new(5).unwrap(), Buffer::new(5).unwrap());
+        assert_eq!((two.as_ptr(), &*two), (start, &[1; 5][..]));
+        assert_ne!(three.as_ptr(), start);
+        drop((two, three));
+        // The smallest one that is large enough comes first, and none that is much too large.
+        drop(Buffer::new(5 << 20).unwrap());
+        assert_ne!(Buffer::new(1 << 20).unwrap().bytes.len(), 5 << 20);
+        assert_eq!(Buffer::new(3 << 20).unwrap().bytes.len(), 5 << 20);
+        assert!(Buffer::new(100_000).unwrap().bytes.len() < SMALL_BUFFER);
+        assert_eq!(Buffer::new(0).unwrap().len(), 0);
+
+        let size = |buffers: &Spare<Vec<u8>>| buffers.waiting.iter().map(|(bytes, _)| bytes.len()).sum::<usize>();
+        let many: Vec<_> = (0..20).map(|_| Buffer::new(LARGEST_BUFFER).unwrap()).collect();
+        drop(many);
+        let waiting = size(&BUFFERS.lock());
+        assert!((MOST_IN_BUFFERS / 2..=MOST_IN_BUFFERS).contains(&waiting));
+        clear();
+        drop(Buffer::new(LARGEST_BUFFER + 1).unwrap());
+        assert_eq!(size(&BUFFERS.lock()), 0);
+        for size in [usize::MAX, isize::MAX as usize, 1 << 60] {
+            assert!(matches!(Buffer::new(size), Err(Error::Memory(_))));
+        }
+    }
+
+    #[test]
     fn a_child_takes_none_of_its_parent() {
         let _alone = ALONE.lock();
         clear();
@@ -282,9 +417,9 @@ mod tests {
             let child = libc::fork();
             if child == 0 {
                 let block = Block::new(LARGE);
-                let is_new = block.is_ok() && SPARE.lock().blocks.len() == 1;
+                let is_new = block.is_ok() && BLOCKS.lock().waiting.len() == 1;
                 drop(block);
-                libc::_exit(i32::from(!is_new || SPARE.lock().blocks.len() != 1));
+                libc::_exit(i32::from(!is_new || BLOCKS.lock().waiting.len() != 1));
             }
             let mut status = -1;
             libc::waitpid(child, &mut status, 0);

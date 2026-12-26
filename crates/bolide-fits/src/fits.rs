@@ -34,6 +34,12 @@ const FIRST_BLOCKS: u64 = 2;
 const MOST_BLOCKS: u64 = 64;
 /// What a name can lack, in the order in which CFITSIO tries it.
 const ENDINGS: [&str; 7] = [".gz", ".bz2", ".Z", ".z", ".zip", "-z", "-gz"];
+/// A file that others can change is looked at before each use, in `files::open` and in [`Held`](crate::Held).
+const READING: Reading = Reading {
+    readers: None,
+    gap: None,
+    is_checked: true,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -159,6 +165,27 @@ pub(crate) fn error(what: impl std::fmt::Display, Fail(status): Fail) -> Error {
     Error::File(format!("{what} ({text})"))
 }
 
+/// The file at this path, which can lack some endings. `name` is what the caller asked for.
+fn find_file(path: &str, name: &str) -> Result<Arc<File>> {
+    let place = |ending: &str| match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(format!("{rest}{ending}")),
+        _ => PathBuf::from(format!("{path}{ending}")),
+    };
+    let mut file = files::open(place(""));
+    if let Err(Error::Missing(_)) = file {
+        let packed = ENDINGS.iter().find_map(|ending| files::open(place(ending)).ok());
+        file = packed.map_or(file, Ok);
+    }
+    file.map_err(|error| {
+        let text = format!("Could not open FITS file: {name} ({})", error.text());
+        match error {
+            Error::Missing(_) => Error::Missing(text),
+            Error::Forbidden(_) => Error::Forbidden(text),
+            _ => Error::File(text),
+        }
+    })
+}
+
 impl Fits {
     /// Open what a name asks for, see [`names`].
     pub fn open(name: &str) -> Result<Fits> {
@@ -196,7 +223,7 @@ impl Fits {
                 ..Fits::in_memory(bytes)
             }
         } else {
-            Fits::open_file(parts.path, name)?
+            Fits::new(find_file(parts.path, name)?, name)?
         };
         fits.check(name)?;
         if !parts.rest.is_empty() && !parts.has_section {
@@ -221,71 +248,81 @@ impl Fits {
         // The first two HDUs are found without everything that the headers say, which takes longer than a small image.
         if let &Which::Number(number @ 0..=1) = hdu
             && names::is_plain(name)
-            && let Ok(fits) = Fits::open_file(name, name)
+            && let Ok(file) = find_file(name, name)
         {
+            let (mut fits, was_seen) = Fits::begin(file);
             if let Some(image) = fits.known_image(number) {
                 return Ok(image);
             }
-            let index = number as usize;
-            if fits.known_hdu(index).is_none()
-                && let Ok(image) = fits.open_image(index, None)
-            {
-                return Ok(fits.keep_image(index, image));
+            if let Some(image) = fits.open_first_image(number as usize, was_seen) {
+                return Ok(image);
             }
         }
         let fits = Fits::open(name)?;
         fits.image(fits.number(hdu)?)
     }
 
-    /// Open a file by its path.
-    fn open_file(path: &str, name: &str) -> Result<Fits> {
-        let place = |ending: &str| match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-            (Some(rest), Some(home)) => PathBuf::from(home).join(format!("{rest}{ending}")),
-            _ => PathBuf::from(format!("{path}{ending}")),
-        };
-        let mut file = files::open(place(""));
-        if let Err(Error::Missing(_)) = file {
-            let packed = ENDINGS.iter().find_map(|ending| files::open(place(ending)).ok());
-            file = packed.map_or(file, Ok);
+    /// The image in one of the first two HDUs, if that is quickly found. One read takes the header, and also shows
+    /// whether the file is packed.
+    fn open_first_image(&mut self, index: usize, was_seen: bool) -> Option<Arc<Image>> {
+        if self.known_hdu(index).is_some() {
+            return None;
         }
-        let file = file.map_err(|error| {
-            let text = format!("Could not open FITS file: {name} ({})", error.text());
-            match error {
-                Error::Missing(_) => Error::Missing(text),
-                Error::Forbidden(_) => Error::Forbidden(text),
-                _ => Error::File(text),
+        let disk = self.disk().ok()?;
+        if !was_seen {
+            let start = disk.read(0..2).ok()?;
+            if packed::is_packed([start[0], start[1]]) {
+                return None;
             }
-        })?;
-        Fits::new(file, name)
+            self.keep_source(None);
+        }
+        let image = self.image_from(disk, index, None).ok()?;
+        Some(self.keep_image(index, image))
     }
 
     pub fn new(file: Arc<File>, name: &str) -> Result<Fits> {
-        let known = file.known::<Known>();
-        let (was_seen, unpacked) = {
-            let facts = known.facts.lock();
-            (facts.was_seen, facts.unpacked.clone())
-        };
-        let mut source = unpacked;
+        let (mut fits, was_seen) = Fits::begin(file.clone());
         if !was_seen {
-            let mut start = [0; 2];
+            let (mut start, mut source) = ([0; 2], None);
             if file.size() >= 2 && file.read_at(&mut start, 0).is_ok() && packed::is_packed(start) {
                 let unpacked = packed::unpack(&file.read_range(0..file.size())?);
                 let bytes = unpacked.map_err(|_| {
                     let why = "failed to uncompress file into memory (compress_open)";
                     Error::File(format!("Could not open FITS file: {name} ({why})"))
                 })?;
-                source = Some(Arc::new(Bytes(Arc::new(bytes))));
+                source = Some(Arc::new(Bytes(Arc::new(bytes))) as Arc<dyn Source>);
             }
-            let mut facts = known.facts.lock();
-            (facts.was_seen, facts.unpacked) = (true, source.clone());
+            fits.keep_source(source);
         }
-        Ok(Fits {
-            source: source.unwrap_or_else(|| file.clone()),
+        Ok(fits)
+    }
+
+    /// The file with what is known about it, and whether somebody has looked if it is packed. If not, it is taken as it
+    /// is.
+    fn begin(file: Arc<File>) -> (Fits, bool) {
+        let known = file.known::<Known>();
+        let (was_seen, unpacked) = {
+            let facts = known.facts.lock();
+            (facts.was_seen, facts.unpacked.clone())
+        };
+        let fits = Fits {
+            source: unpacked.unwrap_or_else(|| file.clone()),
             file: Some(file),
             known,
             first: 0,
             keep: Keep::Mapped,
-        })
+        };
+        (fits, was_seen)
+    }
+
+    /// Remember that somebody has looked, and the whole file if it was packed.
+    fn keep_source(&mut self, unpacked: Option<Arc<dyn Source>>) {
+        let mut facts = self.known.facts.lock();
+        (facts.was_seen, facts.unpacked) = (true, unpacked.clone());
+        drop(facts);
+        if let Some(bytes) = unpacked {
+            self.source = bytes;
+        }
     }
 
     pub fn in_memory(bytes: Vec<u8>) -> Fits {
@@ -472,23 +509,26 @@ impl Fits {
     }
 
     fn open_image(&self, index: usize, start: Option<u64>) -> bolide::Result<Image> {
-        // A file that others can change is looked at before each use, here and in `files::open`.
-        let reading = Reading {
-            is_checked: true,
-            ..Reading::default()
-        };
-        let disk = match (self.source.whole(), &self.file) {
-            (Some(bytes), _) => Disk::from_memory(bytes),
-            (None, Some(file)) => Disk::from_file(file.file().clone(), reading)?,
-            (None, None) => return Err(bolide::Error::File("its bytes are not here".into())),
-        };
+        self.image_from(self.disk()?, index, start)
+    }
+
+    /// Where an image reads its bytes.
+    fn disk(&self) -> bolide::Result<Disk> {
+        match (self.source.whole(), &self.file) {
+            (Some(bytes), _) => Ok(Disk::from_memory(bytes)),
+            (None, Some(file)) => Ok(Disk::from_known(file.file().clone(), file.size(), READING)),
+            (None, None) => Err(bolide::Error::File("its bytes are not here".into())),
+        }
+    }
+
+    fn image_from(&self, disk: Disk, index: usize, start: Option<u64>) -> bolide::Result<Image> {
         let options = Options {
             hdu: Some(index),
             header: start,
             index: None,
             cell_px: None,
             keep: self.keep,
-            reading,
+            reading: READING,
         };
         Image::from(disk, &options)
     }

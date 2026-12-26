@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
-use crate::disk::{Bytes, Disk, Reading};
+use crate::disk::{Disk, Reading};
 use crate::kernels::{Cell, FEW_CELLS, Kernels, PADDING, aligned, prefetch};
 use crate::layout::{Coding, Layout};
 use crate::rice::{State, unzigzag, wrap, zigzag};
@@ -393,8 +393,7 @@ impl Index {
                 }
                 ranges.push(states + u64::from(start)..states + u64::from(end));
             }
-            let mut bytes = Bytes::default();
-            saved.disk.read_many(ranges.clone(), &mut bytes)?;
+            let bytes = saved.disk.read_many(ranges.clone())?;
             for (&tile, range) in tiles.iter().zip(ranges) {
                 let packed = bytes.get(range);
                 let is_whole = hash(tile as u64, packed) as u32 == entry(tile)[1];

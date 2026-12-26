@@ -18,11 +18,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bolide_base::file::will_need;
+use bolide_base::memory::Buffer;
 use bolide_base::pool;
 use bolide_map::Map;
 
 use crate::kernels::PADDING;
-use crate::{Result, file_error};
+use crate::{Error, Result, file_error};
 
 /// Longer ranges are read in parts of this size, so that all readers have work.
 const LONGEST_READ: usize = 1 << 20;
@@ -35,8 +36,14 @@ const MAPPING: u64 = 8;
 /// A read through a network counts as much as so many from memory, and all of them count no more than this together.
 const FAR: u32 = 2;
 const MOST_FAR: u32 = 4 * FAR;
-/// The system knows about so many of the bytes that come next, if they come from a disk.
+/// The system knows about so many of the bytes that come next, if they come from a disk. Every read counts as at least so
+/// many, because a disk does not work on more than some hundred at once.
 const KNOWN: u64 = 4 << 20;
+const LEAST_KNOWN: u64 = KNOWN / 128;
+/// So many short reads are one piece of work, unless each of them is a round trip.
+const READS_AT_ONCE: usize = 64;
+/// The system reads so many bytes in one go, and needs no hint for that.
+const AT_ONCE: u64 = 1 << 19;
 /// When fewer than one of so many reads had to wait, the page cache has nearly everything.
 const FEW_WAIT: u32 = 8;
 /// No system has smaller pages.
@@ -58,7 +65,7 @@ struct Source {
 }
 
 /// The nearest one first.
-const SOURCES: [Source; 3] = [
+const SOURCES: [Source; 4] = [
     // The page cache. No disk answers in 25 microseconds.
     Source {
         wait_us: 25,
@@ -66,7 +73,14 @@ const SOURCES: [Source; 3] = [
         readers: 1,
         gap: 1 << 12,
     },
-    // A disk without moving parts.
+    // A disk without moving parts, in this machine. It works on many reads at once.
+    Source {
+        wait_us: 250,
+        byte_ns: 2,
+        readers: 8,
+        gap: 1 << 13,
+    },
+    // Any other disk. Those in a cloud often do no more than some thousand reads in a second, however small they are.
     Source {
         wait_us: 1000,
         byte_ns: 10,
@@ -81,6 +95,14 @@ const SOURCES: [Source; 3] = [
         gap: 1 << 18,
     },
 ];
+/// The places of the first and of the last one there.
+const NEAR: usize = 0;
+const FAR_AWAY: usize = SOURCES.len() - 1;
+
+/// Whether reads that were planned for one of these need another plan, because their bytes come from the other one.
+fn needs_other_plan(planned: usize, found: usize) -> bool {
+    found > planned && (planned == NEAR || found == FAR_AWAY)
+}
 
 /// What some reads have taken together. One of them alone says little when there are many, because the system can
 /// interrupt any of them for longer than a disk needs.
@@ -94,15 +116,15 @@ struct Effort {
 }
 
 impl Effort {
-    /// Measure one read of `bytes` bytes, or anything else that takes some from the file.
-    fn of<T>(bytes: usize, read: impl FnOnce() -> T) -> (T, Effort) {
+    /// Measure so many reads of `bytes` bytes together, or anything else that takes some from the file.
+    fn of<T>(reads: usize, bytes: usize, read: impl FnOnce() -> T) -> (T, Effort) {
         let (start, before) = (Instant::now(), pool::waits());
         let result = read();
         let time = start.elapsed();
+        let (reads, bytes) = (reads as u32, bytes as u64);
         let waited = before
             .zip(pool::waits())
-            .map(|(before, after)| u32::from(after > before));
-        let (reads, bytes) = (1, bytes as u64);
+            .map(|(before, after)| u32::try_from(after - before).unwrap_or(reads).min(reads));
         let effort = Effort {
             reads,
             bytes,
@@ -110,6 +132,13 @@ impl Effort {
             waited,
         };
         (result, effort)
+    }
+
+    /// The same for reads that the system knew about before. Most of them do not wait then, and those that do tell how far
+    /// away the bytes are.
+    fn of_waits(self) -> Effort {
+        let reads = self.waited.unwrap_or(1).max(1);
+        Effort { reads, ..self }
     }
 
     fn add(&mut self, other: Effort) {
@@ -132,12 +161,12 @@ impl Effort {
         };
         let nearest = match self.waited {
             // On a busy machine, a copy can take longer than a disk.
-            Some(waited) if waited <= self.reads / FEW_WAIT => return 0,
-            Some(_) => 1,
-            None => 0,
+            Some(waited) if waited <= self.reads / FEW_WAIT => return NEAR,
+            Some(_) => NEAR + 1,
+            None => NEAR,
         };
         let place = SOURCES[nearest..].iter().position(is_near);
-        place.map_or(SOURCES.len() - 1, |place| nearest + place)
+        place.map_or(FAR_AWAY, |place| nearest + place)
     }
 }
 
@@ -187,7 +216,7 @@ pub struct Disk {
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
 #[derive(Clone)]
 pub struct Piece {
-    data: Arc<Vec<u8>>,
+    data: Arc<Buffer>,
     start: u64,
     part: Range<usize>,
 }
@@ -217,7 +246,7 @@ impl Disk {
             }
             File::open(path)
         };
-        let (file, effort) = Effort::of(0, open);
+        let (file, effort) = Effort::of(1, 0, open);
         let file = file.map_err(|error| file_error!("{error}"))?;
         let disk = Disk::from_file(Arc::new(file), reading)?;
         disk.remember(&effort);
@@ -230,7 +259,12 @@ impl Disk {
         if !about.is_file() {
             return Err(file_error!("not a file"));
         }
-        Ok(Disk::new(Origin::File(file), about.len(), reading))
+        Ok(Disk::from_known(file, about.len(), reading))
+    }
+
+    /// The same for somebody who knows that it is a file, and how many bytes it has.
+    pub fn from_known(file: Arc<File>, size: u64, reading: Reading) -> Disk {
+        Disk::new(Origin::File(file), size, reading)
     }
 
     /// Use the bytes of a file that is in memory.
@@ -302,12 +336,12 @@ impl Disk {
 
     /// The same, as far as the last reads tell.
     pub fn seems_near(&self) -> bool {
-        self.source.load(Relaxed) == 0
+        self.source.load(Relaxed) == NEAR
     }
 
     /// Whether a read is a round trip through a network.
     pub fn is_far(&self) -> bool {
-        self.source.load(Relaxed) == SOURCES.len() - 1
+        self.source.load(Relaxed) == FAR_AWAY
     }
 
     /// Read a range of a header, a table or an index. What follows it is read as well, so that the next call may not
@@ -320,17 +354,11 @@ impl Disk {
         }
         let least = SHORTEST_READ.max(SOURCES[self.source.load(Relaxed)].gap);
         let end = range.end.max(range.start.saturating_add(least).min(self.size));
-        // A small file can claim to be larger than the memory, when most of it is a hole.
-        let (mut data, size) = (Vec::new(), (end - range.start) as usize);
-        let no_memory = |_| file_error!("there is no memory for {size} bytes of the file");
-        data.try_reserve_exact(size).map_err(no_memory)?;
-        data.resize(size, 0);
-        let effort = Mutex::default();
-        self.read_exact(range.start, &mut data, &effort)?;
-        let effort = effort.into_inner().unwrap();
+        let mut data = room((end - range.start) as usize)?;
+        let effort = self.read_exact(&mut [(range.start, &mut data)])?;
         // The system reads ahead. So when it has what follows the last read, that says nothing about the rest.
         let follows = |last: &Piece| (last.start..=last.start + last.data.len() as u64).contains(&range.start);
-        if effort.source() > 0 || !window.as_ref().is_some_and(follows) {
+        if effort.source() > NEAR || !window.as_ref().is_some_and(follows) {
             self.remember(&effort);
         }
         let all = window.insert(Piece {
@@ -353,94 +381,131 @@ impl Disk {
         })
     }
 
-    /// Read these ranges, and what is between those that are close. They replace what is in `bytes`.
-    pub fn read_many(&self, mut ranges: Vec<Range<u64>>, bytes: &mut Bytes) -> Result<()> {
+    /// Read these ranges, and what is between those that are close.
+    pub fn read_many(&self, mut ranges: Vec<Range<u64>>) -> Result<Bytes> {
         let window = self.window.lock().unwrap().clone();
         loop {
-            let source = self.source.load(Relaxed);
-            ranges = merge(ranges, self.gap_of(source));
-            let jobs = self.jobs(&ranges, window.as_ref(), bytes)?;
-            if self.do_reads(source, 1, jobs, |_| ())? {
-                return Ok(());
+            ranges = merge(ranges, self.gap());
+            let mut buffer = self.room_for(&ranges)?;
+            let (mut jobs, mut rest) = (Vec::with_capacity(ranges.len()), &mut buffer[..]);
+            for range in &ranges {
+                let (part, after) = rest.split_at_mut((range.end - range.start) as usize);
+                rest = after;
+                match window.as_ref().and_then(|window| window.part(range)) {
+                    Some(piece) => part.copy_from_slice(&piece),
+                    None => jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ))),
+                }
+            }
+            loop {
+                jobs = self.do_reads(1, jobs, |_| ())?;
+                if jobs.is_empty() {
+                    let mut bytes = Bytes::default();
+                    bytes.add(buffer, &ranges);
+                    return Ok(bytes);
+                }
+                // From farther away, fewer and larger reads can be better.
+                if merge(ranges.clone(), self.gap()).len() < ranges.len() {
+                    break;
+                }
             }
         }
+    }
+
+    /// Room for these ranges, one after the other, and for the padding, which is there already.
+    fn room_for(&self, ranges: &[Range<u64>]) -> Result<Buffer> {
+        let sizes = ranges.iter().map(|range| self.check(range));
+        let size = sizes.sum::<Result<usize>>()?;
+        let mut buffer = room(size + PADDING)?;
+        buffer[size..].fill(0);
+        Ok(buffer)
     }
 
     /// Read these ranges straight to where their bytes belong, and hand them to `turn` in parts. There are at least so
     /// many `threads`, as long as they have something to do.
     pub fn read_into(
         &self,
-        mut wanted: Vec<(Range<u64>, &mut [u8])>,
+        wanted: Vec<(Range<u64>, &mut [u8])>,
         threads: usize,
         turn: impl Fn(&mut [u8]) + Sync,
     ) -> Result<()> {
-        let window = self.window.lock().unwrap().take();
-        loop {
-            let (source, mut jobs) = (self.source.load(Relaxed), Vec::new());
-            for (range, out) in &mut wanted {
-                self.check(range)?;
-                if let Some(piece) = window.as_ref().and_then(|window| window.part(range)) {
-                    out.copy_from_slice(&piece);
-                    turn(out);
-                } else {
-                    jobs.extend((range.start..).step_by(LONGEST_TURN).zip(out.chunks_mut(LONGEST_TURN)));
-                }
-            }
-            if self.do_reads(source, threads, jobs, &turn)? {
-                return Ok(());
+        let (window, mut jobs) = (self.window.lock().unwrap().take(), Vec::new());
+        for (range, out) in wanted {
+            self.check(&range)?;
+            if let Some(piece) = window.as_ref().and_then(|window| window.part(&range)) {
+                out.copy_from_slice(&piece);
+                turn(out);
+            } else {
+                jobs.extend((range.start..).step_by(LONGEST_TURN).zip(out.chunks_mut(LONGEST_TURN)));
             }
         }
+        while !jobs.is_empty() {
+            jobs = self.do_reads(threads, jobs, &turn)?;
+        }
+        Ok(())
     }
 
-    /// Do these reads, and something with the bytes of each. When they come from farther away than `source`, some reads
-    /// are left out, and the result is false. The next attempt has a new plan, with fewer or more reads. What was read
-    /// already is in the page cache then.
-    fn do_reads(
+    /// Do these reads, and something with the bytes of each. When they come from farther away than the last ones, some
+    /// are left over, because another plan can be better for them.
+    fn do_reads<'b>(
         &self,
-        source: usize,
         threads: usize,
-        jobs: Vec<(u64, &mut [u8])>,
+        jobs: Vec<Read<'b>>,
         finish: impl Fn(&mut [u8]) + Sync,
-    ) -> Result<bool> {
-        let (wanted, effort) = (jobs.len(), Mutex::<Effort>::default());
-        if wanted == 0 {
-            return Ok(true);
+    ) -> Result<Vec<Read<'b>>> {
+        if jobs.is_empty() {
+            return Ok(jobs);
         }
-        // While this thread waits for the first bytes, and copies them, a disk reads those that come next.
-        let place = |(at, bytes): &(u64, &mut [u8])| *at..*at + bytes.len() as u64;
-        let (is_disk, places) = (source == 1, jobs.iter().map(place).collect::<Vec<_>>());
-        let hinted = AtomicUsize::new(0);
-        let hint = |job: usize| {
-            let end = wanted.min(job + 1 + (KNOWN as usize / LONGEST_TURN));
-            let first = hinted.fetch_max(end, Relaxed);
-            places[first.min(end)..end].iter().for_each(|range| self.hint(range));
+        let (source, effort) = (self.source.load(Relaxed), Mutex::<Effort>::default());
+        let place = |(at, bytes): &Read| *at..*at + bytes.len() as u64;
+        let places = match source {
+            NEAR | FAR_AWAY => Vec::new(),
+            _ => jobs.iter().map(place).collect(),
         };
-        let read = |(job, (at, bytes)): (usize, (u64, &mut [u8]))| {
-            let is_farther = effort.lock().unwrap().source() > source;
-            if is_farther {
+        let hints = Hints::new(self, &places);
+        let readers = self.reading.readers.unwrap_or_else(|| match source {
+            NEAR => 1,
+            FAR_AWAY => SOURCES[source].readers,
+            // The hints do more than other threads, which would only take the processor from this one.
+            _ if places.iter().map(|place| place.end - place.start).sum::<u64>() > KNOWN => {
+                pool::cores().min(threads + 1)
+            }
+            _ => 1,
+        });
+        let (mut groups, mut end, all) = (Vec::new(), 0, jobs.len());
+        let mut jobs = jobs.into_iter();
+        while end < all {
+            let count = match source {
+                FAR_AWAY => 1,
+                // The first one shows where the bytes come from.
+                NEAR if end == 0 => 1,
+                _ => group(jobs.as_slice().iter().map(|(_, bytes)| bytes.len() as u64)),
+            };
+            end += count;
+            groups.push((end, jobs.by_ref().take(count).collect()));
+        }
+        let left = Mutex::new(Vec::new());
+        let read = |(end, mut group): (usize, Vec<Read<'b>>)| {
+            let found = effort.lock().unwrap().source();
+            if needs_other_plan(source, found) {
+                left.lock().unwrap().push((end, group));
                 return Ok(());
             }
-            if is_disk {
-                hint(job);
-            }
-            self.read_exact(at, bytes, &effort)?;
-            finish(bytes);
+            hints.give(end);
+            let this = self.read_exact(&mut group)?;
+            let this = if places.is_empty() { this } else { this.of_waits() };
+            effort.lock().unwrap().add(this);
+            group.into_iter().for_each(|(_, bytes)| finish(bytes));
             Ok(())
         };
-        let jobs = jobs.into_iter().enumerate().collect();
-        let readers = self.reading.readers.unwrap_or_else(|| match source {
-            // The hints do more than other threads, which would only take the processor from this one.
-            1 => pool::cores().min(threads + 1),
-            source => SOURCES[source].readers,
-        });
         if readers > threads {
-            with_more_threads(readers, jobs, read)?;
+            with_more_threads(readers, groups, read)?;
         } else {
-            in_parallel(threads, jobs, read)?;
+            in_parallel(threads, groups, read)?;
         }
-        let effort = effort.into_inner().unwrap();
-        self.remember(&effort);
-        Ok(effort.reads as usize == wanted)
+        self.remember(&effort.into_inner().unwrap());
+        let mut left = left.into_inner().unwrap();
+        left.sort_unstable_by_key(|(end, _)| *end);
+        Ok(left.into_iter().flat_map(|(_, group)| group).collect())
     }
 
     /// Whether the copy of this range can be used that the page cache or the caller has. That needs some bytes behind
@@ -466,46 +531,11 @@ impl Disk {
             }
             Origin::Memory(bytes) => (Memory::Shared(bytes.clone()), range.start as usize),
         };
-        let range = range.clone();
+        let (range, buffer) = (range.clone(), 0);
         Ok(Bytes {
             memory,
-            parts: vec![Part { range, at }],
+            parts: vec![Part { range, buffer, at }],
         })
-    }
-
-    /// Make room for these ranges, and list the reads that fill it, unless the window has the bytes.
-    fn jobs<'b>(
-        &self,
-        ranges: &[Range<u64>],
-        window: Option<&Piece>,
-        bytes: &'b mut Bytes,
-    ) -> Result<Vec<(u64, &'b mut [u8])>> {
-        bytes.parts.clear();
-        let mut size = 0;
-        for range in ranges {
-            let at = size;
-            size += self.check(range)?;
-            bytes.parts.push(Part {
-                range: range.clone(),
-                at,
-            });
-        }
-        if bytes.room() < size + PADDING {
-            bytes.memory = Memory::Own(vec![0; size + PADDING]);
-        }
-        let Memory::Own(data) = &mut bytes.memory else {
-            unreachable!("nobody writes into bytes of others");
-        };
-        let (mut jobs, mut rest) = (Vec::with_capacity(ranges.len()), &mut data[..size]);
-        for range in ranges {
-            let (part, after) = rest.split_at_mut((range.end - range.start) as usize);
-            rest = after;
-            match window.and_then(|window| window.part(range)) {
-                Some(piece) => part.copy_from_slice(&piece),
-                None => jobs.extend((range.start..).step_by(LONGEST_READ).zip(part.chunks_mut(LONGEST_READ))),
-            }
-        }
-        Ok(jobs)
     }
 
     /// The length of a range. It is compared with the size of the file before any memory is set aside.
@@ -529,25 +559,90 @@ impl Disk {
 
     /// Fill `bytes`, and remember where they came from.
     fn read_one(&self, at: u64, bytes: &mut [u8]) -> Result<()> {
-        let effort = Mutex::default();
-        self.read_exact(at, bytes, &effort)?;
-        self.remember(&effort.into_inner().unwrap());
+        self.remember(&self.read_exact(&mut [(at, bytes)])?);
         Ok(())
     }
 
-    /// Fill `bytes`, and count what it took.
-    fn read_exact(&self, at: u64, bytes: &mut [u8], effort: &Mutex<Effort>) -> Result<()> {
-        let (read, this) = Effort::of(bytes.len(), || match &self.origin {
-            Origin::File(file) => file.read_exact_at(bytes, at),
-            Origin::Memory(all) => {
-                bytes.copy_from_slice(&(**all).as_ref()[at as usize..][..bytes.len()]);
-                Ok(())
-            }
+    /// Do some reads one after the other, and count what they took together.
+    fn read_exact(&self, reads: &mut [Read]) -> Result<Effort> {
+        let size = reads.iter().map(|(_, bytes)| bytes.len()).sum();
+        let (done, this) = Effort::of(reads.len(), size, || {
+            reads.iter_mut().try_for_each(|(at, bytes)| {
+                let done = match &self.origin {
+                    Origin::File(file) => file.read_exact_at(bytes, *at),
+                    Origin::Memory(all) => {
+                        bytes.copy_from_slice(&(**all).as_ref()[*at as usize..][..bytes.len()]);
+                        Ok(())
+                    }
+                };
+                done.map_err(|error| file_error!("reading byte {at}: {error}"))
+            })
         });
-        read.map_err(|error| file_error!("reading byte {at}: {error}"))?;
-        effort.lock().unwrap().add(this);
-        Ok(())
+        done.map(|()| this)
     }
+}
+
+/// Where some bytes are in the file, and where they go.
+type Read<'a> = (u64, &'a mut [u8]);
+
+/// How many of these reads, which have so many bytes each, are one piece of work.
+fn group(sizes: impl Iterator<Item = u64>) -> usize {
+    let mut all = 0;
+    let fitting = sizes.take(READS_AT_ONCE).take_while(|size| {
+        all += size;
+        all <= LONGEST_TURN as u64
+    });
+    fitting.count().max(1)
+}
+
+/// What the system is told about reads that come later. While a thread waits for its first bytes, and works with them, the
+/// disk is busy with the next ones.
+struct Hints<'a> {
+    disk: &'a Disk,
+    places: &'a [Range<u64>],
+    /// The system knows about the reads before this one.
+    next: AtomicUsize,
+}
+
+impl Hints<'_> {
+    fn new<'a>(disk: &'a Disk, places: &'a [Range<u64>]) -> Hints<'a> {
+        let next = match places {
+            // It learns about a single read soon enough.
+            [only] if only.end - only.start <= AT_ONCE => 1,
+            _ => 0,
+        };
+        Hints {
+            disk,
+            places,
+            next: next.into(),
+        }
+    }
+
+    /// Say what comes for somebody who now does the reads before `end`.
+    fn give(&self, end: usize) {
+        let later = self.places.get(end..).unwrap_or_default().iter();
+        let mut known = 0;
+        let later = later.take_while(|place| {
+            let is_near = known < KNOWN;
+            known += weight(place);
+            is_near
+        });
+        let end = end.min(self.places.len()) + later.count();
+        let first = self.next.fetch_max(end, Relaxed);
+        self.places[first.min(end)..end]
+            .iter()
+            .for_each(|place| self.disk.hint(place));
+    }
+}
+
+/// What a read counts among those that the system knows about.
+fn weight(range: &Range<u64>) -> u64 {
+    (range.end - range.start).max(LEAST_KNOWN)
+}
+
+/// A small file can claim to be larger than the memory, when most of it is a hole.
+fn room(size: usize) -> Result<Buffer> {
+    Buffer::new(size).map_err(|error| Error::File(format!("{error} of the file")))
 }
 
 /// Parts of a file in memory. At least [`PADDING`] more bytes follow each of them.
@@ -558,9 +653,7 @@ pub struct Bytes {
 }
 
 enum Memory {
-    Own(Vec<u8>),
-    /// Every part has its own. In place of a position in all of the bytes, it has the number of these.
-    Each(Vec<Vec<u8>>),
+    Own(Vec<Buffer>),
     /// The page cache has the bytes.
     Map(Map),
     /// The caller has them.
@@ -573,13 +666,34 @@ impl Default for Memory {
     }
 }
 
-/// A range of the file, and where its bytes are.
+/// A range of the file, and where its bytes are: from `at` on in one of the buffers, if there are some.
 struct Part {
     range: Range<u64>,
+    buffer: usize,
     at: usize,
 }
 
 impl Bytes {
+    /// Add a buffer with these ranges of the file one after the other, and with the padding. They follow those that are
+    /// there already.
+    fn add(&mut self, buffer: Buffer, ranges: &[Range<u64>]) {
+        let Memory::Own(buffers) = &mut self.memory else {
+            unreachable!("nobody adds anything to bytes of others");
+        };
+        let mut at = 0;
+        self.parts.extend(ranges.iter().map(|range| {
+            let part = Part {
+                range: range.clone(),
+                buffer: buffers.len(),
+                at,
+            };
+            at += (range.end - range.start) as usize;
+            part
+        }));
+        debug_assert_eq!(at + PADDING, buffer.len());
+        buffers.push(buffer);
+    }
+
     /// These bytes of the file, all of which must be in memory.
     pub fn get(&self, range: Range<u64>) -> &[u8] {
         let padded = self.padded(range.start, range.end);
@@ -597,8 +711,7 @@ impl Bytes {
     pub fn part(&self, at: u64) -> (Range<u64>, &[u8]) {
         let part = &self.parts[self.parts.partition_point(|part| part.range.end <= at)];
         let data = match &self.memory {
-            Memory::Own(data) => &data[part.at..],
-            Memory::Each(data) => &data[part.at],
+            Memory::Own(buffers) => &buffers[part.buffer][part.at..],
             Memory::Map(map) => &map.bytes()[part.at..],
             Memory::Shared(data) => &(**data).as_ref()[part.at..],
         };
@@ -614,10 +727,10 @@ impl Bytes {
         }
     }
 
-    /// Room for this many bytes is set aside.
+    /// So many bytes are in memory of their own.
     pub fn room(&self) -> usize {
         match &self.memory {
-            Memory::Own(data) => data.len(),
+            Memory::Own(buffers) => buffers.iter().map(|buffer| buffer.len()).sum(),
             _ => 0,
         }
     }
@@ -736,17 +849,14 @@ impl Store {
         if self.keep == Keep::Mapped {
             return None;
         }
-        let mut all = Bytes::default();
-        self.disk.read_many(vec![self.tiles.clone()], &mut all).ok()?;
-        Some(all)
+        self.disk.read_many(vec![self.tiles.clone()]).ok()
     }
 
-    /// Read ranges, which replace what is in `bytes`.
-    pub fn read(&self, ranges: Vec<Range<u64>>, bytes: &mut Bytes) -> Result<()> {
-        self.disk.read_many(ranges, bytes)?;
+    pub fn read(&self, ranges: Vec<Range<u64>>) -> Result<Bytes> {
+        let bytes = self.disk.read_many(ranges)?;
         // Header and table are hardly ever needed again.
         self.disk.window.lock().unwrap().take();
-        Ok(())
+        Ok(bytes)
     }
 
     /// The header of the image, or anything else that is not a tile.
@@ -853,8 +963,14 @@ mod tests {
             }
             .source()
         };
-        assert_eq!([source(1, 5, 0), source(1, 80, 0), source(1, 0, 30)], [0, 1, 2]);
-        assert_eq!([source(1000, 1, 4), source(1000, 80, 0), source(10, 1, 30)], [0, 1, 2]);
+        assert_eq!(
+            [source(1, 5, 0), source(1, 80, 0), source(1, 700, 0), source(1, 0, 30)],
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            [source(1000, 1, 4), source(1000, 80, 0), source(10, 1, 30)],
+            [0, 1, 3]
+        );
     }
 
     #[test]
@@ -874,7 +990,7 @@ mod tests {
             [0, 0, 0]
         );
         // Even if they were quick.
-        assert_eq!([source(1, 1, 90), source(80, 11, 90), source(1, 1, 90_000)], [1, 1, 2]);
+        assert_eq!([source(1, 1, 90), source(80, 11, 90), source(1, 1, 90_000)], [1, 1, 3]);
     }
 
     #[test]
