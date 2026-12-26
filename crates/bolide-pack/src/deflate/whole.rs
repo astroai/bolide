@@ -20,6 +20,10 @@ use super::{DISTANCES, LENGTHS, MOST_BITS};
 /// The fewest bits of the stream that are the index into the first table, and the most.
 const NARROWEST: usize = 9;
 const WIDEST: usize = 11;
+/// There can be fewer if no code is longer. For a short block, it takes longer to fill a larger table than to use it.
+const NARROWEST_OF_ALL: usize = 4;
+/// A block of fewer bits gets the smallest table that there can be, because to choose one takes a while as well.
+const SHORT_BLOCK: usize = 1 << 10;
 const DISTANCE_WIDTH: usize = 8;
 /// The steps copy so many bytes for each match. Longer ones are rare.
 const SHORT: usize = 32;
@@ -222,18 +226,19 @@ impl Shares {
         (self.all + more) * ONE_STEP / (self.all + two).max(1)
     }
 
-    /// The width of the index with which a block of so many bits takes the least time.
-    fn best_width(&self, bits: usize) -> usize {
-        /// How many cycles it takes to fill the tables for each width, and how many each step takes. With the widest one
-        /// not everything that a step reads stays in the first cache.
-        const TIMES: [(usize, usize); WIDEST - NARROWEST + 1] = [(2500, 10), (5000, 10), (10000, 11)];
+    /// The width of the index with which a block of so many bits takes the least time. No code is longer than `longest`.
+    fn best_width(&self, bits: usize, longest: usize) -> usize {
+        /// How many cycles it takes to fill the tables for each entry of the first one.
+        const FILL: usize = 5;
         // A symbol takes about so many bits.
         let symbols = bits / 8;
         let time = |&width: &usize| {
-            let (fill, step) = TIMES[width - NARROWEST];
-            fill + symbols * step * self.steps(width) as usize / ONE_STEP as usize
+            // With the widest one, not everything that a step reads stays in the first cache.
+            let step = if width == WIDEST { 11 } else { 10 };
+            (FILL << width) + symbols * step * self.steps(width) as usize / ONE_STEP as usize
         };
-        (NARROWEST..=WIDEST).min_by_key(time).unwrap_or(WIDEST)
+        let narrowest = longest.clamp(NARROWEST_OF_ALL, NARROWEST);
+        (narrowest..=WIDEST).min_by_key(time).unwrap_or(WIDEST)
     }
 }
 
@@ -243,6 +248,8 @@ pub struct Whole {
     /// What comes after each step. The entries are half as large, but every table begins as many bytes behind the first
     /// one as it does in `steps`. So one address is enough for both.
     thens: [Then; 2 * ENTRIES],
+    /// Room for what can come after a literal, which is only of use while the tables are filled.
+    next_steps: [u64; 1 << (WIDEST - 1)],
     width: usize,
     /// Whether matches are so rare that it is worth it to look for a row of literals first.
     mostly_literals: bool,
@@ -275,15 +282,21 @@ impl Tables for Whole {
     const EMPTY: Self = Whole {
         steps: [NO_CODE; _],
         thens: [Then::new(SYMBOLS_AT, WIDEST, 0); _],
+        next_steps: [0; _],
         width: WIDEST,
         mostly_literals: false,
     };
 
     #[inline(always)]
     fn fill(&mut self, codes: &BlockCodes, bits: usize) {
-        let shares = Shares::new(codes);
-        self.mostly_literals = shares.matches < MOSTLY_LITERALS;
-        self.width = shares.best_width(bits);
+        let longest = codes.symbols.longest();
+        if bits < SHORT_BLOCK {
+            (self.mostly_literals, self.width) = (false, longest.clamp(NARROWEST_OF_ALL, NARROWEST));
+        } else {
+            let shares = Shares::new(codes);
+            self.mostly_literals = shares.matches < MOSTLY_LITERALS;
+            self.width = shares.best_width(bits, longest);
+        }
         self.fill_distances(&codes.distances);
         self.fill_symbols(&codes.symbols);
     }
@@ -370,8 +383,7 @@ impl Whole {
             }
         }
         // Behind each literal comes what fits into the bits that are left.
-        let mut next_steps = [0; 1 << (WIDEST - 1)];
-        let next_steps = &mut next_steps[..places / 2];
+        let next_steps = &mut self.next_steps[..places / 2];
         next_steps.copy_from_slice(&table[..places / 2]);
         for &(code, bits, literal) in &literals[..n_literals] {
             let left = width - usize::from(bits);
@@ -650,12 +662,20 @@ unsafe fn literal_steps(tables: &Whole, ends: &Ends, state: &mut At) {
 /// for these numbers alone, but the compiler does not know that, and it would put them behind all others. That makes a
 /// step take half as long again.
 #[inline(always)]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
 fn before_all_else(mut a: u64, mut b: u32) -> (u64, u32) {
     // SAFETY: this is a remark, which does nothing.
-    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+    #[allow(asm_sub_register, reason = "nobody reads the names of the registers")]
     unsafe {
-        std::arch::asm!("/* {0} {1:e} */", inout(reg) a, inout(reg) b, options(nostack, preserves_flags));
+        std::arch::asm!("/* {} {} */", inout(reg) a, inout(reg) b, options(nostack, preserves_flags));
     }
+    (a, b)
+}
+
+/// Return these two numbers. What comes first is left to the compiler here.
+#[inline(always)]
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
+fn before_all_else(a: u64, b: u32) -> (u64, u32) {
     (a, b)
 }
 

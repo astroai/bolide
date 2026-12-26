@@ -28,6 +28,10 @@ use crate::memory::ALIGNED;
 use crate::{Error, Result, file};
 
 #[path = "direct/pace.rs"]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "all reads go through the page cache there")
+)]
 mod pace;
 #[path = "direct/pieces.rs"]
 mod pieces;
@@ -75,6 +79,7 @@ pub struct Direct {
 
 /// The way past the page cache for a request. It takes the bytes through the page cache even so when that turns out to be
 /// better.
+#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "nobody has one there"))]
 pub struct Way<'a> {
     file: &'a File,
     direct: &'a File,

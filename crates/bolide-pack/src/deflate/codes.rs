@@ -268,6 +268,11 @@ impl<const N: usize> Codes<N> {
         &self.symbols[bits][..self.count[bits].into()]
     }
 
+    /// How many bits the longest code has.
+    pub fn longest(&self) -> usize {
+        self.count.iter().rposition(|&count| count > 0).unwrap_or(0)
+    }
+
     /// The symbol that comes next, and how many bits its code has.
     #[inline(always)]
     fn next(&self, ahead: u64) -> Option<(usize, usize)> {

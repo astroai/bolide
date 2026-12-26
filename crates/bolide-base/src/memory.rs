@@ -299,13 +299,16 @@ pub fn populate<'a>(slices: impl IntoIterator<Item = &'a mut [u8]>) {
     populate_pages(&whole);
 }
 
-/// The slices that this range is made of belong to the caller.
-fn populate_pages(range: &std::ops::Range<usize>) {
-    // No system has larger pages, apart from those that are made of many.
-    const PAGES: usize = 1 << 16;
-    let (start, end) = (range.start.next_multiple_of(PAGES), range.end / PAGES * PAGES);
+/// The slices that this range is made of belong to the caller. Only Linux can do it.
+fn populate_pages(#[cfg_attr(not(target_os = "linux"), expect(unused))] range: &std::ops::Range<usize>) {
     #[cfg(target_os = "linux")]
-    if start < end {
+    {
+        // No system has larger pages, apart from those that are made of many.
+        const PAGES: usize = 1 << 16;
+        let (start, end) = (range.start.next_multiple_of(PAGES), range.end / PAGES * PAGES);
+        if start >= end {
+            return;
+        }
         // SAFETY: the caller may write to these pages, and this does not change them. Older systems do nothing.
         unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_POPULATE_WRITE) };
     }
