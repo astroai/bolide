@@ -13,7 +13,7 @@ use bolide_map::Map;
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
 use crate::lock::Lock;
-use crate::{Error, Result, direct};
+use crate::{Error, Result, clock, direct};
 
 /// Bytes that are copied at once.
 const COPIED: usize = 256 << 10;
@@ -130,6 +130,8 @@ pub struct File {
     /// If each read is a round trip through a network, what the system knows about the next ones.
     ahead: Option<Lock<Ahead>>,
     pub(crate) version: Version,
+    /// When that was, by [`clock::now`].
+    opened: Option<i64>,
     pub(crate) known: Known,
     /// All of it, or None if the system has no place for that.
     map: OnceLock<Option<Map>>,
@@ -152,6 +154,7 @@ impl File {
 
     /// Open the file at a path where somebody has just found this.
     pub(crate) fn open_found(path: PathBuf, about: &Metadata) -> Result<File> {
+        let now = clock::now();
         let open = || {
             // Opening a pipe would wait for its other end.
             if !about.is_file() {
@@ -175,17 +178,17 @@ impl File {
             unreachable!()
         };
         let (about, file) = open().map_err(|error| Error::io(&path, &error))?;
-        Ok(File::with(file, &about, path))
+        Ok(File::with(file, &about, path, now))
     }
 
     /// Read from a file that is open already.
     pub fn new(file: std::fs::File, path: impl Into<PathBuf>) -> Result<File> {
-        let path = path.into();
+        let (path, now) = (path.into(), clock::now());
         let about = file.metadata().map_err(|error| Error::io(&path, &error))?;
-        Ok(File::with(file, &about, path))
+        Ok(File::with(file, &about, path, now))
     }
 
-    fn with(file: std::fs::File, about: &Metadata, path: PathBuf) -> File {
+    fn with(file: std::fs::File, about: &Metadata, path: PathBuf, now: Option<i64>) -> File {
         let is_far = is_far(about);
         if is_far {
             read_nothing_else(&file);
@@ -195,6 +198,7 @@ impl File {
             path,
             ahead: is_far.then(Lock::default),
             version: Version::of(about),
+            opened: now,
             known: Known::default(),
             map: OnceLock::new(),
             looks: AtomicU32::new(0),
@@ -212,6 +216,13 @@ impl File {
     /// The version that was opened.
     pub fn opened(&self) -> Version {
         self.version
+    }
+
+    /// Whether every change since then gives the file another version, so that [`Version::at`] is enough to know that
+    /// something from this file is still right. That is not so if the last change was less than some seconds before, or
+    /// on a file system whose times say too little.
+    pub fn is_settled(&self) -> bool {
+        clock::is_settled(&self.version, self.opened, &self.file)
     }
 
     /// Whether each read is a round trip through a network.

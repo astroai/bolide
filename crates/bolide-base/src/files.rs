@@ -246,13 +246,13 @@ mod tests {
 
         // It is too young.
         let young = open(path(0)).unwrap();
-        assert_eq!(first(&young), b'a');
+        assert!(first(&young) == b'a' && !young.is_settled());
         assert_eq!(count(), 0);
 
         // Nobody can set the time of the last change, so the clock of this process goes on instead.
         clock::SKEW.store(10_000_000_000, std::sync::atomic::Ordering::Relaxed);
         let one = open(path(0)).unwrap();
-        assert!(Arc::ptr_eq(&one, &open(path(0)).unwrap()));
+        assert!(one.is_settled() && Arc::ptr_eq(&one, &open(path(0)).unwrap()));
         assert!(Arc::ptr_eq(
             &one.known::<First>(),
             &open(path(0)).unwrap().known::<First>()
