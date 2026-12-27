@@ -220,16 +220,18 @@ fn picked<'py>(
     keep: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<(Bound<'py, PyAny>, Vec<usize>)>> {
     fn of_type<T: Number, R: Real>(view: &View, places: &[i64], keep: Option<&View>) -> Result<(Array, Vec<usize>)> {
-        let mut shape = view.shape().to_vec();
-        let width = shape.last_mut().map_or(1, |last| std::mem::replace(last, places.len()));
-        let mut out = Array::new(R::DTYPE, &shape)?;
-        let mut counts = Vec::new();
-        if width > 0 && !places.is_empty() {
-            let keep = keep.map(View::bytes).transpose()?;
-            let rows = Partial::new(view.numbers::<T>()?, keep).parts(width);
-            for (row, out) in rows.zip(out.numbers_mut::<R>().chunks_exact_mut(places.len())) {
-                let count = statistics::pick(row, places, out);
-                counts.push(count.ok_or_else(|| Error::Argument("a row has no such place".into()))?);
+        let (width, lead) = view
+            .shape()
+            .split_last()
+            .map_or((1, &[][..]), |(width, lead)| (*width, lead));
+        let mut out = Array::new(R::DTYPE, &[lead, &[places.len()]].concat())?;
+        let mut counts = vec![0; lead.iter().product()];
+        let numbers = Partial::new(view.numbers::<T>()?, keep.map(View::bytes).transpose()?);
+        if !places.is_empty() {
+            let rows = out.numbers_mut::<R>().chunks_exact_mut(places.len()).zip(&mut counts);
+            for (i, (out, count)) in rows.enumerate() {
+                let found = statistics::pick(numbers.part(i * width..(i + 1) * width), places, out);
+                *count = found.ok_or_else(|| Error::Argument("a row has no such place".into()))?;
             }
         }
         Ok((out, counts))
@@ -386,8 +388,8 @@ fn extremes<'py>(
 }
 
 /// The median of each row, which is the last axis, after some passes that take out what is more than `limit` deviations
-/// away from it (see [`statistics::clipped_median`]). Only numbers that are to `keep` count. The answer has one number in
-/// each row.
+/// away from it (see [`statistics::clipped_median`]). Only finite numbers that are to `keep` count. The answer has one
+/// number in each row.
 #[pyfunction]
 fn clipped_medians<'py>(
     tensor: &Bound<'py, PyAny>,
@@ -416,8 +418,9 @@ fn of_kept<T: Real>(view: &View, keep: &View, limit: f64, passes: usize) -> Resu
             .zip(keep.bytes()?.chunks_exact(width));
         let work = medians.iter_mut().zip(rows).collect();
         pool::run_each(work, usize::MAX, |(median, (row, keep))| {
-            let kept = row.iter().zip(keep).filter(|(_, keep)| **keep != 0);
-            *median = statistics::clipped_median(&mut kept.map(|(x, _)| *x).collect::<Vec<_>>(), limit, passes);
+            let row = Partial::new(row, Some(keep));
+            let mut kept: Vec<T> = (0..row.len()).filter_map(|i| row.get(i)).collect();
+            *median = statistics::clipped_median(&mut kept, limit, passes);
             Ok::<_, Error>(())
         })?;
     }
@@ -484,6 +487,8 @@ fn tile_medians<'py>(
             tensor.py().detach(|| match view.dtype() {
                 $(DType::$dtype => {
                     let mut out = Array::new(<$as>::DTYPE, &shape)?;
+                    // Nobody looks at the tiles of an image without pixels.
+                    out.numbers_mut::<$as>().fill(<$as>::NAN);
                     let images = Partial::new(view.numbers::<$type>()?, keep.as_ref().map(View::bytes).transpose()?);
                     let images = images.parts((height * width).max(1));
                     let medians = out.numbers_mut::<$as>().chunks_mut(grid.iter().product::<usize>().max(1));

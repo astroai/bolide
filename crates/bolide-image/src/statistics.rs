@@ -6,6 +6,7 @@ use bolide_base::{Array, Element, Result};
 use bolide_pack::wide::{Work, with_wide_vectors};
 
 use crate::each;
+use crate::math::not_above;
 
 /// Real numbers with an order.
 pub trait Number: Element + PartialOrd {
@@ -449,6 +450,7 @@ pub struct Quantile<T> {
 /// Numbers that a quantile can be between.
 pub trait Real: Number + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> {
     const NAN: Self;
+    const MAX: Self;
 
     fn of(number: f64) -> Self;
     /// The number of this type that is nearest to any other.
@@ -465,6 +467,7 @@ macro_rules! reals {
     ($($type:ty, $of_number:ident);*) => {$(
         impl Real for $type {
             const NAN: $type = <$type>::NAN;
+            const MAX: $type = <$type>::MAX;
 
             fn of(number: f64) -> $type {
                 number as $type
@@ -516,7 +519,7 @@ pub fn quantiles<T: Real>(numbers: Partial<'_, T>, q: &[f64]) -> Vec<Quantile<T>
         .collect()
 }
 
-/// The median, and 1.4826 times the median of the distances from it. For numbers with a normal distribution, that is their
+/// The median, and 1.4826 times the median of the distances from it, or infinity if that is too large for the type. For numbers with a normal distribution, that is their
 /// standard deviation, and outliers hardly change it. Both are NaN if there is no number. `room` is as long as the
 /// numbers, and anything can be in it afterwards.
 pub fn median_and_deviation<T: Real>(numbers: Partial<'_, T>, room: &mut [T]) -> [T; 2] {
@@ -544,8 +547,9 @@ impl<T: Real> Work for Distances<'_, T> {
     fn run(self) {
         self.piece.put(
             self.room,
+            // A distance that is too large for the type is the largest one that it has. Infinity would count as missing.
             #[inline(always)]
-            |x| (x - self.centre).abs(),
+            |x| not_above((x - self.centre).abs(), T::MAX),
         );
     }
 }
@@ -556,7 +560,12 @@ fn middle<T: Real>(below: T, above: T, exact: bool) -> T {
     if exact {
         return below;
     }
-    above - (above - below) * T::of(0.5)
+    let (distance, half) = (above - below, T::of(0.5));
+    if distance.is_finite() {
+        above - distance * half
+    } else {
+        below * half + above * half
+    }
 }
 
 /// The median of what is left after some passes that each take out all numbers which are more than `limit` deviations
@@ -717,8 +726,7 @@ pub fn summary<T: Number>(numbers: &[T]) -> Result<Option<Summary<T>>> {
         only_finite = Some(array);
     }
     let finite = only_finite.as_ref().map_or(numbers, |array| array.numbers::<T>());
-    let mean = sum(finite, T::to_f64) / count as f64;
-    let squares = sum(finite, |x| (x.to_f64() - mean) * (x.to_f64() - mean));
+    let mean = mean(finite, min, max);
     let middle = at_places(Partial::new(finite, None), |count| vec![(count - 1) / 2, count / 2]).unwrap_or_default();
     let middle: Vec<f64> = middle.into_iter().map(T::to_f64).collect();
     Ok(Some(Summary {
@@ -726,14 +734,37 @@ pub fn summary<T: Number>(numbers: &[T]) -> Result<Option<Summary<T>>> {
         min,
         max,
         mean,
-        deviation: (squares / count as f64).sqrt(),
-        // Twice the same number can be too large for its type.
-        median: if count % 2 == 1 {
-            middle[0]
-        } else {
-            (middle[0] + middle[1]) / 2.0
-        },
+        deviation: deviation(finite, mean, min, max),
+        median: f64::midpoint(middle[0], middle[1]),
     }))
+}
+
+/// The mean of some finite numbers, of which these are the least and the greatest one.
+fn mean<T: Number>(numbers: &[T], min: T, max: T) -> f64 {
+    let count = numbers.len() as f64;
+    let mut mean = sum(numbers, T::to_f64) / count;
+    if !mean.is_finite() {
+        // Their sum is too large, but no part of the mean is.
+        mean = sum(numbers, |x| x.to_f64() / count);
+    }
+    // Rounding can bring the mean of numbers that are alike out of their range.
+    mean.clamp(min.to_f64(), max.to_f64())
+}
+
+/// The square root of the mean of the squares of the distances from the mean.
+fn deviation<T: Number>(numbers: &[T], mean: f64, min: T, max: T) -> f64 {
+    /// There is room for the sum of the squares of such distances.
+    const USUAL: Range<f64> = 1e-140..1e140;
+    let count = numbers.len() as f64;
+    let (min, max) = (min.to_f64(), max.to_f64());
+    let farthest = (max - mean).max(mean - min);
+    if farthest == 0.0 || USUAL.contains(&farthest) {
+        let squares = sum(numbers, |x| (x.to_f64() - mean) * (x.to_f64() - mean));
+        return (squares / count).sqrt();
+    }
+    let unit = max.abs().max(min.abs());
+    let distance = |x: T| x.to_f64() / unit - mean / unit;
+    (sum(numbers, |x| distance(x) * distance(x)) / count).sqrt() * unit
 }
 
 /// Sums of so many numbers are added up one after the other, so that the answer does not depend on the threads.
@@ -749,7 +780,7 @@ fn sum<T: Number>(numbers: &[T], f: impl Fn(T) -> f64 + Copy + Sync) -> f64 {
 }
 
 /// The sum of the sums of both halves, and so on. That keeps rounding errors small, and is how NumPy does it, down to the
-/// last bit.
+/// last bit. For more than [`SUMMED`] numbers the last digits can differ, because there is one such sum for each piece.
 fn sum_in_pairs<T: Number>(numbers: &[T], f: impl Fn(T) -> f64 + Copy) -> f64 {
     const AT_ONCE: usize = 128;
     let n = numbers.len();
@@ -805,6 +836,48 @@ mod tests {
         assert!([-5_i16, -1, 0, 7].is_sorted_by_key(|x| x.key()) && i16::of_key((-5_i16).key()) == -5);
         assert!([-2.5_f64, -0.5, 3.0].is_sorted_by_key(|x| x.key()) && f64::of_key((-2.5_f64).key()) == -2.5);
         assert!([i64::MIN, -1, 0, i64::MAX].is_sorted_by_key(|x| x.key()));
+    }
+
+    #[test]
+    fn the_largest_numbers_have_statistics() {
+        let numbers = [-3e38_f32, 0.9e38, 1e38, 2e38, 3e38];
+        assert_eq!(
+            median_and_deviation(Partial::new(&numbers, None), &mut [0.0; 5]),
+            [1e38, 1e38 * 1.4826]
+        );
+        assert_eq!(
+            median_and_deviation(Partial::new(&[-3e38_f32, 3e38], None), &mut [0.0; 2])[0],
+            0.0
+        );
+        let of = |numbers: &[f64]| {
+            let Summary {
+                mean,
+                deviation,
+                median,
+                ..
+            } = summary(numbers).unwrap().unwrap();
+            [mean, deviation, median]
+        };
+        assert_eq!(of(&[1.7e308, 1.7e308]), [1.7e308, 0.0, 1.7e308]);
+        assert_eq!(of(&[-1.7e308, 1.7e308]), [0.0, 1.7e308, 0.0]);
+        assert_eq!(of(&[5e-324, 5e-324]), [5e-324, 0.0, 5e-324]);
+        // The same numbers in other units have the same statistics in these units.
+        for scale in [1e-300, 1e-200, 1e-140, 1e-100, 1.0, 1e100, 1e141, 1e200, 1e305] {
+            let numbers: Vec<f64> = [3.0, -5.0, 8.0, 9.0, 100.0, 0.5].iter().map(|x| x * scale).collect();
+            for (found, expected) in of(&numbers).into_iter().zip([19.25, (7955.875_f64 / 6.0).sqrt(), 5.5]) {
+                assert!((found / scale - expected).abs() < 1e-6, "{scale}: {found}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_mean_of_numbers_that_are_alike_is_one_of_them() {
+        for count in [2, 10, 1000, (1 << 20) + 3] {
+            for x in [0.1, 1.0 / 3.0, 1e10 / 3.0, 16_777_217.0 / 7.0] {
+                let Summary { mean, deviation, .. } = summary(&vec![x; count]).unwrap().unwrap();
+                assert_eq!([mean, deviation], [x, 0.0], "{count}");
+            }
+        }
     }
 
     #[test]

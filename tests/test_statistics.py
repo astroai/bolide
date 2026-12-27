@@ -89,6 +89,57 @@ def test_picked_integers_become_real_numbers(dtype):
     assert counts == [3]
 
 
+def test_rows_without_numbers_have_no_places():
+    empty, none = torch.zeros(3, 0), torch.zeros(0, dtype=torch.int64)
+    with pytest.raises(ValueError, match="no such place"):
+        _native.picked(empty, torch.tensor([0, 1]))
+    for rows in (empty, torch.zeros(3, 4)):
+        values, counts = _native.picked(rows, none)
+        assert (values.shape, counts) == ((3, 0), [0, 0, 0])
+    values, counts = _native.picked(torch.tensor(5.0), torch.tensor([0, 0]))
+    assert (values.tolist(), counts) == ([5.0, 5.0], [2])
+
+
+def test_shapes_with_nothing_in_them_have_no_old_numbers():
+    """Memory that is used again still has what was there. Nothing of that may come out."""
+    pattern = 1234.5
+    shapes = [(), (0,), (1,), (3, 0), (0, 3), (2, 0, 3), (0, 4, 4), (2, 3, 0), (2, 3, 0, 4), (2, 0, 4, 4)]
+    two = torch.tensor([0, 0])
+
+    def results(x):
+        keep, ones = torch.ones(x.shape, dtype=torch.bool), torch.ones_like(x)
+        rows, columns = ([0] * 3, [0] * 3) if x.ndim < 2 else ([0, 0, x.shape[-2]], [0, 0, x.shape[-1]])
+        yield lambda: _native.block_sums(x, (1, 1), keep)
+        yield lambda: _native.block_sums(x, (2, 2))
+        yield lambda: _native.clip_by_deviation(x, keep, 3.0, 5)
+        yield lambda: _native.clipped_medians(x, keep, 3.0, 5)
+        yield lambda: _native.extremes(x)
+        yield lambda: _native.median_and_deviation(x)
+        yield lambda: _native.picked(x, two)
+        yield lambda: _native.quantile_neighbours(x, [0.0, 0.5, 1.0])
+        yield lambda: _native.weighted_quantiles(x, ones, [0.0, 0.5, 1.0])
+        yield lambda: _native.weighted_deviations(x, ones, torch.zeros((*x.shape[:-1], 1)))
+        yield lambda: _native.weighted_clipped_medians(x, ones, 3.0, 5)
+        yield lambda: _native.zscale(x, 0.25, 1000)
+        yield lambda: _native.lupton_rgb(x, x, x, 8.0, 0.5, 0.0)
+        yield lambda: _native.windows_of(x, [(0, 1, 1)] * (x.shape[0] if x.ndim else 1), (0, 5))
+        yield lambda: _native.scaled(x, keep=keep)
+        yield lambda: _native.inverse_variances(x, True)
+        for together in (False, True):
+            yield lambda together=together: _native.tile_medians(x, rows, columns, None, 3.0, 5, 0, together=together)
+
+    for shape in shapes:
+        for work in results(torch.full(shape, 2.0)):
+            # Memory of all sizes that a small result can have, full of the pattern and free again.
+            del [torch.from_dlpack(_native.room((n,), "float32")).fill_(pattern) for n in (1, 2, 3, 6, 9, 18) * 3][:]
+            try:
+                found = work()
+            except ValueError:
+                continue
+            for one in found if isinstance(found, tuple) else (found,):
+                assert one is None or pattern not in torch.as_tensor(one).flatten().tolist(), (shape, one)
+
+
 def test_block_sums(image, keep):
     for block in ((2, 2), (7, 5), (1, 500), (700, 4)):
         shape = (3, 700 // block[0], block[0], 500 // block[1], block[1])
@@ -147,6 +198,42 @@ def test_statistics_of_an_image(image):
     assert deviation == pytest.approx(known.std(correction=0).item())
     assert median == pytest.approx(known.quantile(0.5).item())
     assert _native.image_statistics(torch.full((2, 2), NAN)) == (4, None, None, None, None, None)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_statistics_at_the_ends_of_a_type(dtype):
+    largest = torch.finfo(dtype).max
+    bad, least, most, mean, deviation, median = _native.image_statistics(torch.full((3, 7), largest, dtype=dtype))
+    assert (bad, least, most, mean, deviation, median) == (0, largest, largest, largest, 0.0, largest)
+    both = _native.image_statistics(torch.tensor([-largest, largest], dtype=dtype))
+    assert both == (0, -largest, largest, 0.0, largest, 0.0)
+    row = torch.tensor([[-1.0, 0.3, 1 / 3, 2 / 3, 1.0]], dtype=dtype) * largest
+    centre, deviation = _native.median_and_deviation(row)
+    assert centre == row[0, 2]
+    assert deviation.item() == pytest.approx(largest / 3 * 1.4826)
+    keep = torch.ones(1, 4, dtype=torch.bool)
+    mean = _native.clip_by_deviation(torch.tensor([[1.0, 2.0, 3.0, INF]], dtype=dtype), keep, 3.0, 5)
+    assert (mean.item(), keep.tolist()) == (2.0, [[True, True, True, False]])
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64", "int16"])
+def test_statistics_do_not_depend_on_the_threads(dtype):
+    generator = torch.Generator().manual_seed(3)
+    before = _native.processors()
+    try:
+        for size in ((1 << 20) - 1, (1 << 20) + 1, 3 * (1 << 20) + 77):
+            image = (torch.randn(size, generator=generator) * 1000).to(getattr(torch, dtype))
+            found = []
+            for threads in (1, 2, 3, 4):
+                _native.set_threads(threads)
+                found.append(_native.image_statistics(image))
+            assert found.count(found[0]) == 4
+            numbers = image.double().tolist()
+            mean = math.fsum(numbers) / size
+            assert found[0][3] == pytest.approx(mean, rel=1e-13, abs=1e-12)
+            assert found[0][4] == pytest.approx(image.double().std(correction=0).item(), rel=1e-12)
+    finally:
+        _native.set_threads(before)
 
 
 def test_a_clip_takes_out_what_is_far_away():
@@ -352,6 +439,32 @@ def test_statistics_with_weights(size, dtype):
     assert (clipped - found[1]).abs().max() < 0.3
     assert _native.weighted_quantiles(rows, None, parts, keep).shape == (3, size[0], 1)
     assert _native.weighted_quantiles(rows, weights[:, 1:], parts, keep) is None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("size", [0.0, 1.0, 10.0])
+def test_a_quantile_at_the_end_is_the_greatest_number(dtype, size):
+    generator = torch.Generator().manual_seed(9)
+    rows = torch.randn(300, 1024, generator=generator)
+    weights = torch.exp(size * torch.randn(rows.shape, dtype=dtype, generator=generator))
+    weights *= torch.rand(rows.shape, dtype=dtype, generator=generator)
+    low, almost, high = _native.weighted_quantiles(rows, weights, [0.0, 1 - 1e-15, 1.0])
+    assert torch.equal(low, rows.amin(-1, keepdim=True))
+    assert torch.equal(high, rows.masked_fill(weights == 0, -INF).amax(-1, keepdim=True))
+    assert (almost <= high).all()
+
+
+@pytest.mark.parametrize("scale", [1e-28, 1e-22, 1e-12, 1e19, 1e25])
+def test_statistics_with_weights_have_the_unit_of_the_image(scale):
+    generator = torch.Generator().manual_seed(10)
+    rows, weights = torch.randn(2, 5000, generator=generator) + 10, torch.rand(2, 5000, generator=generator)
+    rows[:, ::50] *= 100
+    scaled = (rows.double() * scale).float()
+    for of in (
+        lambda x, unit: _native.weighted_deviations(x, weights, torch.full((2, 1), 10 * unit)),
+        lambda x, unit: _native.weighted_clipped_medians(x, weights, 3.0, 5),
+    ):
+        torch.testing.assert_close(of(scaled, scale).double() / scale, of(rows, 1.0).double(), rtol=1e-5, atol=0.0)
 
 
 def zscale_of(row, contrast, samples):

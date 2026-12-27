@@ -7,19 +7,23 @@ use crate::statistics::{Number, Partial, Real};
 use crate::{PIECE, each};
 
 /// Take out all numbers that are more than `limit` standard deviations away from the mean, and again with those that are
-/// left, until nothing changes or so many passes are over. Only numbers that are to `keep` count. These are the ones where
-/// that is not 0, and afterwards it is 1 for those that are left. The answer is their mean, or 0 if there are none.
+/// left, until nothing changes or so many passes are over. Only finite numbers that are to `keep` count. These are the
+/// ones where that is not 0, and afterwards it is 1 for those that are left. The answer is their mean, or 0 if there are
+/// none. If the deviation is too large for 64 bits, all of them stay.
 ///
 /// # Panics
 /// If the lengths differ.
 pub fn by_deviation<T: Real>(numbers: &[T], keep: &mut [u8], limit: f64, passes: usize) -> f64 {
     assert_eq!(numbers.len(), keep.len());
-    let all = [f64::NEG_INFINITY, f64::INFINITY];
+    let all = [f64::MIN, f64::MAX];
     // The squares are those of the distances from a number close to the mean, because otherwise digits get lost.
     let mut mean = look(numbers, keep, all, 0.0).mean(0.0);
     let mut sums = look(numbers, keep, all, mean);
     for _ in 0..passes {
         let most = limit * sums.deviation();
+        if !most.is_finite() {
+            break;
+        }
         mean = sums.mean(mean);
         sums = look(numbers, keep, [mean - most, mean + most], mean);
         if !sums.has_changed {
@@ -169,6 +173,21 @@ mod tests {
         assert_eq!(keep.iter().filter(|keep| **keep != 0).count(), numbers.len() - 1);
         by_deviation(&numbers, &mut keep, 3.0, 1);
         assert_eq!(keep.iter().filter(|keep| **keep != 0).count(), numbers.len() - 2);
+    }
+
+    #[test]
+    fn what_is_not_finite_goes_and_the_rest_stays() {
+        let numbers = [1.0_f32, 2.0, 3.0, f32::INFINITY, f32::NAN, f32::NEG_INFINITY];
+        for passes in [0, 5] {
+            let mut keep = [1; 6];
+            assert_eq!(by_deviation(&numbers, &mut keep, 3.0, passes), 2.0);
+            assert_eq!(keep, [1, 1, 1, 0, 0, 0]);
+        }
+        // Without a limit nothing goes, whatever the deviation is.
+        let mut keep = [1; 3];
+        assert_eq!(by_deviation(&[5.0_f64; 3], &mut keep, f64::INFINITY, 5), 5.0);
+        by_deviation(&[1e200_f64, 2e200, 3e200], &mut keep, 3.0, 5);
+        assert_eq!(keep, [1; 3]);
     }
 
     #[test]

@@ -49,7 +49,7 @@ impl Tiles<'_> {
                 found.clear();
                 let looked_at = self.collect(image, width, [row, column], &mut found);
                 let size = self.size([row, column]);
-                let has_enough = found.len() * size >= clip.least * looked_at;
+                let has_enough = times(found.len(), size) >= times(clip.least, looked_at);
                 *median = if has_enough {
                     clipped_median(&mut found, clip.limit, clip.passes)
                 } else {
@@ -108,6 +108,11 @@ impl Tiles<'_> {
         }
         rows.len() * columns.len()
     }
+}
+
+/// A product that has room for all of its digits.
+fn times(a: usize, b: usize) -> u128 {
+    a as u128 * b as u128
 }
 
 #[cfg(test)]
@@ -176,5 +181,9 @@ mod tests {
         tiles.medians(Partial::new(&image, None), 7, clip, &mut medians);
         // The smaller ones do not have the places in the third row or column.
         assert_eq!(medians, [8.0, 11.0, 13.0, 23.0, 28.0, 30.0]);
+        for least in [10, 1 << 62, usize::MAX] {
+            tiles.medians(Partial::new(&image, None), 7, Clip { least, ..clip }, &mut medians);
+            assert!(medians.iter().all(|median| median.is_nan()), "{least}: {medians:?}");
+        }
     }
 }

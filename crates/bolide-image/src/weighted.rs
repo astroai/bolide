@@ -42,8 +42,8 @@ impl<'a, T: Real, W: Real> Weighted<'a, T, W> {
     }
 
     /// For each of these parts of the sum of all weights: the first number, in rising order, at which the sum of the
-    /// weights reaches it. For a part of 0 that is the least number, also if it has no weight. The answers are NaN if no
-    /// number counts.
+    /// weights reaches it. For a part of 0 that is the least number, also if it has no weight, and from 1 on it is the
+    /// greatest one that counts. The answers are NaN if no number counts.
     ///
     /// For numbers with the same weight, 0.5 gives the median, or the lower one of the two in the middle.
     pub fn quantiles(self, parts: &[f64]) -> Vec<T> {
@@ -95,18 +95,16 @@ impl<'a, T: Real, W: Real> Weighted<'a, T, W> {
                 return T::NAN;
             };
             let median = T::of_key(median);
-            let distance = |pair: &Pair<T>| T::of_key(pair.0) - median;
-            let squares: f64 = left
-                .iter()
-                .map(|pair| pair.1 * (distance(pair) * distance(pair)).to_f64())
-                .sum();
-            let most = T::of((squares / total).sqrt()) * T::of(limit);
-            if pass == passes || !most.is_finite() || most.to_f64() <= 0.0 {
+            // In 64 bits, because 32 have no room for the squares of numbers that are faint in ordinary units.
+            let distance = |pair: &Pair<T>| (T::of_key(pair.0).to_f64() - median.to_f64()).abs();
+            let square = |pair: &Pair<T>| pair.1 * distance(pair) * distance(pair);
+            let most = (left.iter().map(square).sum::<f64>() / total).sqrt() * limit;
+            if pass == passes || !most.is_finite() || most <= 0.0 {
                 return median;
             }
             let centre = left.partition_point(|pair| T::of_key(pair.0) < median);
-            let start = left[..centre].partition_point(|pair| distance(pair).abs() > most);
-            let end = centre + left[centre..].partition_point(|pair| distance(pair).abs() <= most);
+            let start = left[..centre].partition_point(|pair| distance(pair) > most);
+            let end = centre + left[centre..].partition_point(|pair| distance(pair) <= most);
             if end - start == left.len() {
                 return median;
             }
@@ -175,14 +173,17 @@ impl<K: Ord + Copy> Seen<K> {
     /// The first number, in rising order, at which the sum of the weights reaches this part of the total. It is None if
     /// that is not between the limits.
     fn reach(&mut self, part: f64) -> Option<K> {
-        let target = part * self.total;
+        let [least, most] = self.limits;
+        // The sum of all weights can be a little less than the total, which was added up in another order. So the greatest
+        // number is the one that is left when nothing else has reached the target, and for all of the total nothing does.
+        let target = if part < 1.0 { part * self.total } else { f64::INFINITY };
         let mut sum = self.below;
         if sum >= target {
             return None;
         }
         sum += self.at_least;
         if sum >= target {
-            return self.limits[0];
+            return least;
         }
         let mut pairs = &mut self.pairs[..];
         // Rounding can make a sum too small for the target although it was not a moment ago.
@@ -201,8 +202,10 @@ impl<K: Ord + Copy> Seen<K> {
         if next.is_some() {
             return next;
         }
-        let is_there = sum + self.at_most >= target;
-        self.limits[1].filter(|_| is_there)
+        match most {
+            Some(_) => most.filter(|_| sum + self.at_most >= target),
+            None => self.pairs.iter().map(|pair| pair.0).max().or(least),
+        }
     }
 }
 
@@ -271,12 +274,14 @@ impl<T: Real, W: Real> Work for Distances<'_, T, W> {
     #[inline(always)]
     fn run(self) -> [f64; 2] {
         let [mut squares, mut total] = [[0.0; LANES]; 2];
+        let centre = self.centre.to_f64();
         self.piece.visit(
             #[inline(always)]
             |numbers, weights| {
                 for i in 0..LANES {
-                    let distance = numbers[i] - self.centre;
-                    let square = (distance * distance).to_f64() * weights[i];
+                    // The square of a number with 32 bits often has no room in 32 bits.
+                    let distance = numbers[i].to_f64() - centre;
+                    let square = distance * distance * weights[i];
                     squares[i] += if weights[i] > 0.0 { square } else { 0.0 };
                     total[i] += weights[i];
                 }
@@ -420,6 +425,64 @@ mod tests {
             assert_eq!(with.quantiles(&[0.2, 0.5]), without.quantiles(&[0.2, 0.5]));
             assert_eq!(with.deviation(2.0), without.deviation(2.0));
             assert_eq!(with.clipped_median(1.0, 3), without.clipped_median(1.0, 3));
+        }
+    }
+
+    #[test]
+    fn all_of_the_weight_is_at_the_greatest_number_that_counts() {
+        let mut random = Random(5);
+        for round in 0..2_000 {
+            let count = [1, 2, 7, 100, 700, 5_000][round % 6] / (1 + round % 3) + 1;
+            // Weights of all sizes, and in both types.
+            let size = [0.0, 1.0, 30.0][round / 7 % 3];
+            let numbers: Vec<f32> = (0..count).map(|_| random.next() as f32 - 0.5).collect();
+            let wide: Vec<f64> = (0..count)
+                .map(|_| (size * (random.next() - 0.5)).exp() * random.next())
+                .collect();
+            let narrow: Vec<f32> = wide.iter().map(|&weight| weight as f32).collect();
+            let greatest = |counts: &dyn Fn(usize) -> bool| {
+                (0..count)
+                    .filter(|&i| counts(i))
+                    .map(|i| numbers[i])
+                    .fold(f32::NAN, f32::max)
+            };
+            let numbers = Partial::new(&numbers, None);
+            for (found, greatest) in [
+                (
+                    Weighted::new(numbers, Some(&wide)).quantiles(&[1.0, 1.0 - 1e-15]),
+                    greatest(&|i| wide[i] > 0.0),
+                ),
+                (
+                    Weighted::new(numbers, Some(&narrow)).quantiles(&[1.0, 1.0 - 1e-15]),
+                    greatest(&|i| narrow[i] > 0.0),
+                ),
+            ] {
+                assert_eq!(found[0], greatest, "{count} numbers");
+                assert!(found[1] <= greatest, "{count} numbers");
+            }
+        }
+    }
+
+    #[test]
+    fn faint_and_bright_numbers_have_their_deviation() {
+        let (numbers, weights, keep) = many(3000);
+        let of = |scale: f64| -> (f64, f64) {
+            let numbers: Vec<f32> = numbers.iter().map(|&x| (f64::from(x) * scale) as f32).collect();
+            let some = Weighted::new(Partial::new(&numbers, Some(&keep)), Some(&weights));
+            let median = f64::from(some.clipped_median(1.0, 5)) / scale;
+            (f64::from(some.deviation((3.0 * scale) as f32)) / scale, median)
+        };
+        let (deviation, median) = of(1.0);
+        for scale in [1e-34, 1e-28, 1e-25, 1e-20, 1e18, 1e25, 1e35] {
+            let (scaled, scaled_median) = of(scale);
+            assert!(
+                (scaled / deviation - 1.0).abs() < 1e-5,
+                "{scale}: {scaled}, not {deviation}"
+            );
+            assert!(
+                (scaled_median - median).abs() < 1e-4,
+                "{scale}: {scaled_median}, not {median}"
+            );
         }
     }
 
