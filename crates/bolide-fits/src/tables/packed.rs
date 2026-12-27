@@ -618,7 +618,6 @@ impl<'a> Unpacker<'a> {
                 bytes: &block.bytes()[first * width..][..run.count * width],
                 stride: width,
                 repeat: column.repeat,
-                ahead: 0,
             };
             let out = &mut out[(run.at - part.at.start) * size..][..run.count * size];
             with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
@@ -806,7 +805,6 @@ impl<'a> Unpacker<'a> {
                 bytes,
                 stride: array.size,
                 repeat: array.count,
-                ahead: 0,
             };
             with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)
         })

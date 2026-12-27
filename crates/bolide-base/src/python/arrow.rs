@@ -1,13 +1,15 @@
 //! The C data interface of Arrow: <https://arrow.apache.org/docs/format/CDataInterface.html>
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::{Mutex, PoisonError};
 use std::{ptr, slice};
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyTuple};
 use pyo3::{ffi, intern};
 
+use super::View;
 use crate::arrow::{self, Column, Lent, Starts, Texts, Values};
 use crate::{Array, DType};
 
@@ -197,10 +199,89 @@ impl Drop for OwnedData {
 
 /// The capsules that the method `__arrow_c_array__` of an object returns, for rows or any other column. They hold the
 /// column, which goes to whoever takes it out of them.
-pub fn capsules(py: Python<'_>, column: Column) -> PyResult<(Bound<'_, PyCapsule>, Bound<'_, PyCapsule>)> {
+fn capsules(py: Python<'_>, column: Column) -> PyResult<(Bound<'_, PyCapsule>, Bound<'_, PyCapsule>)> {
     let schema = PyCapsule::new_with_value(py, OwnedSchema(schema(&column)), SCHEMA)?;
     let data = PyCapsule::new_with_value(py, OwnedData(data(column)), DATA)?;
     Ok((schema, data))
+}
+
+/// Rows for any library that knows the C data interface of Arrow. It can be taken over once.
+#[pyclass(frozen, module = "bolide")]
+pub struct Batch(Mutex<Option<Column>>);
+
+impl Batch {
+    pub fn new(rows: Column) -> Batch {
+        Batch(Mutex::new(Some(rows)))
+    }
+}
+
+#[pymethods]
+impl Batch {
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_array__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
+        // Arrow lets a producer ignore what it cannot do.
+        let _ = requested_schema;
+        let rows = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let taken = || PyRuntimeError::new_err("somebody has taken these rows already");
+        capsules(py, rows.ok_or_else(taken)?)
+    }
+}
+
+/// Tensors as the columns of a table: each has one number for each row, or a list of numbers. Arrow uses them where they
+/// are, apart from truth values, which it wants as bits.
+///
+/// It is None if there is any reason to look at the tensors one by one: they do not all have the same number of rows, or
+/// Arrow has no type for the numbers, or one of them has gaps, needs its history, or is not in the memory of the CPU.
+#[pyfunction]
+pub fn tensors_to_arrow(tensors: &Bound<'_, PyDict>) -> PyResult<Option<Batch>> {
+    let (mut columns, mut rows) = (Vec::with_capacity(tensors.len()), None);
+    for (name, tensor) in tensors {
+        let Some((column, length)) = View::of(&tensor)
+            .ok()
+            .and_then(|view| column_of(name.extract().ok()?, view))
+        else {
+            return Ok(None);
+        };
+        if *rows.get_or_insert(length) != length {
+            return Ok(None);
+        }
+        columns.push(column);
+    }
+    Ok(rows.map(|rows| Batch::new(Column::rows(columns, rows))))
+}
+
+/// The numbers of a tensor as a column, and how many rows it has.
+fn column_of(name: String, view: View) -> Option<(Column, usize)> {
+    let (dtype, shape) = (view.dtype(), view.shape().to_vec());
+    let (rows, width) = match shape[..] {
+        [rows] => (rows, None),
+        [rows, width] if width > 0 => (rows, Some(width)),
+        _ => return None,
+    };
+    let format = arrow::format(dtype)?;
+    let values = if dtype == DType::Bool {
+        arrow::pack(view.bytes().ok()?).ok()?
+    } else {
+        view.into_array().ok()?
+    };
+    let column = Column {
+        name,
+        format: format.into(),
+        notes: Vec::new(),
+        length: rows * width.unwrap_or(1),
+        missing: 0,
+        buffers: vec![None, Some(values)],
+        children: Vec::new(),
+    };
+    let column = match width {
+        Some(width) => column.in_lists_of(width, rows),
+        None => column,
+    };
+    Some((column, rows))
 }
 
 /// Rows that an object of another library lends us.

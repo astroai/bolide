@@ -1,6 +1,7 @@
 //! Tensors of the caller, to read from and to write into.
 
 use std::ffi::{CStr, c_void};
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
@@ -8,7 +9,7 @@ use pyo3::types::PyDict;
 use pyo3::{ffi, intern};
 
 use super::dlpack::{self, Exchange, Managed, Tensor, Versioned};
-use crate::{DType, Element, Error, Numbers, Result};
+use crate::{Array, DType, Element, Error, Numbers, Result};
 
 /// The memory of a tensor of PyTorch, JAX or NumPy, or of any other object that has the buffer protocol or DLPack. It
 /// stays there as long as this exists.
@@ -39,8 +40,9 @@ enum Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        // Another library can have the memory until Python has ended, which frees it then.
         // SAFETY: each of these was handed to us, and is given back once.
-        Python::attach(|_| unsafe {
+        Python::try_attach(|_| unsafe {
             match self {
                 Owner::Buffer(buffer) => ffi::PyBuffer_Release(&mut **buffer),
                 Owner::Old(managed) => {
@@ -296,6 +298,21 @@ impl View {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.start, self.size()) })
     }
 
+    /// The same numbers for whoever takes an [`Array`], not copied. That is an error if there are gaps between them, or if
+    /// they have the bytes in the wrong order.
+    pub fn into_array(self) -> Result<Array> {
+        if self.is_swapped {
+            return Err(Error::Argument(
+                "the bytes of these numbers are in the other order".into(),
+            ));
+        }
+        let (dtype, shape) = (self.dtype, self.shape.clone());
+        if self.bytes()?.is_empty() {
+            return Array::new(dtype, &shape);
+        }
+        Array::shared(Arc::new(Dense(self)), 0, dtype, &shape)
+    }
+
     /// The numbers, if they are of this type, in the order of this machine, and without gaps.
     pub fn numbers<T: Element>(&self) -> Result<&[T]> {
         let bytes = self.bytes()?;
@@ -347,6 +364,15 @@ impl View {
             return Err(Error::Argument("these numbers are not aligned".into()));
         }
         Ok(())
+    }
+}
+
+/// A view without gaps between its numbers.
+struct Dense(View);
+
+impl AsRef<[u8]> for Dense {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes().unwrap_or_default()
     }
 }
 

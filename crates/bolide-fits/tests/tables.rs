@@ -127,6 +127,28 @@ fn chosen_rows_of_a_large_table() {
     }
 }
 
+/// Many rows together with any columns: a few cells of each row, or most of it.
+#[test]
+fn some_columns_of_a_large_table() {
+    const ROWS: usize = 20_000;
+    let temporary = Temporary::new("some-columns", &all_kinds_in(ROWS));
+    let on_disk = Fits::open(temporary.name()).unwrap();
+    let (in_memory, table) = open(all_kinds_in(ROWS));
+    let mut random = Random::default();
+    for threads in [1, 3] {
+        for count in (1..=table.columns.len()).flat_map(|count| [count; 3]) {
+            let indexes: Vec<_> = (0..count).map(|_| random.below(table.columns.len())).collect();
+            for choice in [Choice::Span(0, ROWS), Choice::Span(random.below(300), ROWS - 1)] {
+                let read = |fits: &Fits| fits.reader(&table, threads).read(choice, &indexes).unwrap();
+                assert!(
+                    read(&on_disk).iter().zip(&read(&in_memory)).all(|(a, b)| is_same(a, b)),
+                    "columns {indexes:?} of the rows {choice:?}"
+                );
+            }
+        }
+    }
+}
+
 /// From storage that takes long to answer, threads ask for the next pieces before they need them.
 #[test]
 fn tables_that_are_far_away() {

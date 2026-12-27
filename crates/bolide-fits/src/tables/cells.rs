@@ -1,13 +1,9 @@
 //! From the bytes of cells to values.
 
-use bolide::kernels::prefetch;
 use bolide_base::DType;
 
 use super::layout::{Column, Element, Form, Meaning, Null};
 use super::text::Field;
-
-/// The bytes that a processor takes from memory at once. Some take twice as many.
-const LINE: usize = 64;
 
 /// Cells of one column, in rows that follow each other.
 #[derive(Clone, Copy)]
@@ -18,26 +14,6 @@ pub struct Cells<'a> {
     pub stride: usize,
     /// How many values each of them has.
     pub repeat: usize,
-    /// While a cell is made into values, the one that begins so many bytes later comes to the cache. With 0, none does.
-    pub ahead: usize,
-}
-
-impl Cells<'_> {
-    /// Fetch what comes later than these rows, which begin at `at`.
-    #[inline(always)]
-    fn fetch_after(&self, at: usize, rows: usize) {
-        if self.ahead == 0 {
-            return;
-        }
-        // More than one cell can be in a line of the cache.
-        let begin = at + self.ahead;
-        for at in (begin..begin + rows * self.stride).step_by(self.stride.max(LINE)) {
-            // With an array of one byte, the compiler knows that there is nothing to count.
-            if let Some(first) = self.bytes.get(at..).and_then(<[u8]>::first_chunk::<1>) {
-                prefetch(first);
-            }
-        }
-    }
 }
 
 /// Copy `count` bytes of each row. The next row begins `step` bytes later here, and `stride` bytes there.
@@ -236,7 +212,6 @@ fn apart<const N: usize, const M: usize, const K: usize>(
     let (steps, rest) = out.as_chunks_mut().0.as_chunks_mut().0.as_chunks_mut::<ROWS>();
     let mut at = 0;
     for step in steps {
-        cells.fetch_after(at, ROWS);
         // The last row can end with its cell.
         let rows = &cells.bytes[at..at + (ROWS - 1) * stride + K * N];
         let values: [_; ROWS] = std::array::from_fn(|row| cell(&rows[row * stride..]));
@@ -267,7 +242,6 @@ fn short<const N: usize, const M: usize, const K: usize>(
     };
     let n = (from / cells.stride + 1).min(to / room + 1);
     for row in 0..n {
-        cells.fetch_after(row * cells.stride, 1);
         let from = cells.bytes[row * cells.stride..][..read]
             .as_chunks::<N>()
             .0
@@ -388,27 +362,20 @@ mod tests {
                     let bytes: Vec<u8> = (0..(rows - 1) * stride + cell)
                         .map(|i| b"T1\x01F\x02\x02\0\xFE"[i * i % 8])
                         .collect();
-                    let make = |bytes, stride, ahead, out: &mut [u8]| {
-                        let cells = Cells {
-                            bytes,
-                            stride,
-                            repeat,
-                            ahead,
-                        };
+                    let make = |bytes, stride, out: &mut [u8]| {
+                        let cells = Cells { bytes, stride, repeat };
                         how.run(cells, out).unwrap();
                     };
                     let mut one_by_one = vec![0; rows * repeat * room];
                     for (row, out) in one_by_one.chunks_exact_mut(repeat * room).enumerate() {
-                        make(&bytes[row * stride..][..cell], cell, 0, out);
+                        make(&bytes[row * stride..][..cell], cell, out);
                     }
-                    for ahead in [0, 3 * stride] {
-                        let mut out = vec![0; one_by_one.len()];
-                        make(&bytes, stride, ahead, &mut out);
-                        assert!(
-                            out == one_by_one,
-                            "{how:?}, {rows} rows of {repeat} values, {gap} bytes apart"
-                        );
-                    }
+                    let mut out = vec![0; one_by_one.len()];
+                    make(&bytes, stride, &mut out);
+                    assert!(
+                        out == one_by_one,
+                        "{how:?}, {rows} rows of {repeat} values, {gap} bytes apart"
+                    );
                 }
             }
         }

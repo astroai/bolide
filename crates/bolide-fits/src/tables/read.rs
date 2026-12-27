@@ -28,15 +28,17 @@ const APART: usize = 256;
 const GAP: usize = 4 << 10;
 /// A look at the file where the system has it is faster than reads, unless so many bytes lie between two rows on average.
 const SEEN_GAP: usize = 16 << 10;
-/// With more than this part of each row, all of it comes to the cache first, in pieces that fit into the smallest one.
-/// But every piece has a cost for each column, so there are more rows in it if they are long.
-const MOST_SEEN_PART: usize = 4;
+/// The rows that come to the cache at once, before they are made into values. Together they fit into the smallest cache.
+/// But every block of rows has a cost for each column, so there are more rows in it if they are long.
 const SMALLEST_CACHE: usize = 32 << 10;
 pub(super) const LEAST_ROWS: usize = 256;
+/// With more than this part of each row, all of it comes to the cache, and otherwise only the cells that somebody wants.
+const MOST_SEEN_PART: usize = 4;
+/// The bytes that a processor takes from memory at once. Some take twice as many.
+const LINE: usize = 64;
 /// It takes some microseconds to give the file a place in memory, so a few rows are not worth it.
 const LEAST_SEEN: usize = 256 << 10;
-/// A cell that is not in the cache is on its way there so many rows before it is needed. The processor sees by itself
-/// that it goes on in equal steps, but forgets it at the end of each page.
+/// Of the rows in a list, the cell that is needed so many rows later is on its way to the cache.
 const AHEAD_ROWS: usize = 128;
 /// The largest cells that are copied out of the rows of a list before they are made into values.
 pub(super) const MOST_PICKED: usize = 4 << 10;
@@ -180,13 +182,29 @@ pub(super) struct Near<'a> {
     part: Range<usize>,
     /// The whole file, if a look at it is better than reads.
     look: Option<Look<'a>>,
-    /// Whether most of each row is wanted, so that all of it comes to the cache first.
-    is_dense: bool,
+    /// Where a processor asks for the bytes of each row, or None if it asks for all of them, because most are wanted.
+    lines: Option<Vec<usize>>,
     /// Whether the processor has not seen the bytes yet, because it was not a read that brought them.
     are_new: bool,
     /// Whether the rows seem to be in memory although the storage was very slow a moment ago.
     is_here: bool,
     was_slow: AtomicBool,
+}
+
+/// Where to ask for the cells of a row, whose wanted part begins at `first`. That is once for all that begin in the same
+/// line, or nearly so: a processor that takes a line often brings the one next to it.
+fn lines(jobs: &[Job], first: usize) -> Vec<usize> {
+    let mut cells: Vec<_> = jobs.iter().map(|job| job.cell.clone()).collect();
+    cells.sort_unstable_by_key(|cell| cell.start);
+    let mut lines: Vec<usize> = Vec::new();
+    for cell in cells {
+        let mut at = cell.start - first;
+        if let Some(last) = lines.last() {
+            at = at.max(last + LINE);
+        }
+        lines.extend((at..cell.end - first).step_by(LINE));
+    }
+    lines
 }
 
 /// The largest piece that a thread keeps the memory for.
@@ -205,15 +223,17 @@ impl<'a> Near<'a> {
         let part = jobs
             .iter()
             .map(|job| job.cell.clone())
-            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+            .unwrap_or(0..0);
+        let wanted: usize = jobs.iter().map(|job| job.cell.len()).sum();
         let mut near = Near {
             reader,
             choice,
             jobs,
             at_once: (READ_PIECE / row).clamp(1, MOST_ROWS),
-            part: part.unwrap_or(0..0),
+            lines: (wanted * MOST_SEEN_PART <= row).then(|| lines(jobs, part.start)),
+            part,
             look: None,
-            is_dense: jobs.iter().map(|job| job.cell.len()).sum::<usize>() * MOST_SEEN_PART > row,
             are_new: false,
             is_here: false,
             was_slow: AtomicBool::new(false),
@@ -221,19 +241,13 @@ impl<'a> Near<'a> {
         if let (Some(file), Some((first, last))) = (reader.file, extent) {
             let range = near.range(first, last - first + 1);
             let span = (range.end - range.start) as usize;
-            let wanted: usize = jobs.iter().map(|job| job.cell.len()).sum();
             if span / SEEN_GAP <= choice.len()
                 && span >= LEAST_SEEN
                 && let Some(look) = file.look()
             {
                 (near.look, near.are_new) = (Some(look), true);
                 let most = (STRETCH as usize / row).clamp(1, MOST_ROWS);
-                near.at_once = if near.is_dense {
-                    (SMALLEST_CACHE / row).max(LEAST_ROWS.min(READ_PIECE / row))
-                } else {
-                    PIECE / wanted.max(1)
-                };
-                near.at_once = near.at_once.clamp(1, most);
+                near.at_once = (PIECE / wanted.max(1)).clamp(1, most);
             }
         }
         if near.look.is_none() && matches!(choice, Choice::List(_)) {
@@ -338,6 +352,33 @@ impl<'a> Near<'a> {
             rows,
         };
         with_wide_vectors(work).map_err(|(index, why)| (Some(index), Error::File(why)))
+    }
+
+    /// How many rows, or how much of them as is wanted, have room in the cache.
+    fn rows_in_cache(&self) -> usize {
+        let row = match &self.lines {
+            Some(lines) => lines.len() * LINE,
+            None => self.reader.table.row,
+        };
+        let row = row.max(1);
+        (SMALLEST_CACHE / row).max(LEAST_ROWS.min(READ_PIECE / row)).max(1)
+    }
+
+    /// Have these rows on their way to the cache, or the wanted cells in them. The processor asks for as many lines at the
+    /// same time as it can, so nobody waits for them one after the other.
+    #[inline(always)]
+    fn fetch(&self, bytes: &[u8]) {
+        let Some(lines) = &self.lines else {
+            return prefetch(bytes);
+        };
+        for start in (0..bytes.len()).step_by(self.reader.table.row.max(1)) {
+            for line in lines {
+                // With an array of one byte, the compiler knows that there is nothing to count.
+                if let Some(first) = bytes.get(start + line..).and_then(<[u8]>::first_chunk::<1>) {
+                    prefetch(first);
+                }
+            }
+        }
     }
 
     /// Whether the file is in memory, so that [`Near::pick`] works.
@@ -488,25 +529,28 @@ impl Work for Gather<'_, '_> {
     #[inline(always)]
     fn run(self) -> Self::Result {
         let stride = self.near.reader.table.row;
+        let rows = self.rows.len();
         // What a read has just copied is in the cache already.
-        let ahead = match self.near.are_new {
-            true if self.near.is_dense => {
-                prefetch(self.bytes);
-                0
-            }
-            true => AHEAD_ROWS * stride,
-            false => 0,
+        let block = match self.near.are_new {
+            true => self.near.rows_in_cache(),
+            false => rows.max(1),
         };
-        for (index, (job, out)) in self.near.jobs.iter().zip(self.out).enumerate() {
-            let size = out.len() / self.all;
-            let cells = Cells {
-                bytes: &self.bytes[job.cell.start - self.near.part.start..],
-                stride,
-                repeat: job.repeat,
-                ahead,
-            };
-            let out = &mut out[self.rows.start * size..self.rows.end * size];
-            job.how.run(cells, out).map_err(|why| (index, why))?;
+        for first in (0..rows).step_by(block) {
+            let last = rows.min(first + block);
+            let bytes = &self.bytes[first * stride..];
+            if self.near.are_new {
+                self.near.fetch(&bytes[..bytes.len().min(block * stride)]);
+            }
+            for (index, (job, out)) in self.near.jobs.iter().zip(&mut *self.out).enumerate() {
+                let size = out.len() / self.all;
+                let cells = Cells {
+                    bytes: &bytes[job.cell.start - self.near.part.start..],
+                    stride,
+                    repeat: job.repeat,
+                };
+                let out = &mut out[(self.rows.start + first) * size..(self.rows.start + last) * size];
+                job.how.run(cells, out).map_err(|why| (index, why))?;
+            }
         }
         Ok(())
     }
@@ -551,7 +595,6 @@ impl Work for Pick<'_, '_> {
                     bytes: picked,
                     stride: size,
                     repeat: job.repeat,
-                    ahead: 0,
                 };
                 job.how.run(cells, out).map_err(|why| (index, why))?;
             }
@@ -825,7 +868,6 @@ impl Reader<'_> {
                             bytes: &bytes[(start - range.start) as usize..(end - range.start) as usize],
                             stride: (end - start) as usize,
                             repeat: stretch.count,
-                            ahead: 0,
                         };
                         with_wide_vectors(Convert { how: &how, cells, out }).map_err(Error::File)?;
                     }

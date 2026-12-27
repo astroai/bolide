@@ -136,17 +136,20 @@ pub fn dtype(format: &str) -> Option<DType> {
     all.into_iter().find(|&dtype| self::format(dtype) == Some(format))
 }
 
-/// One bit for each byte, which is 0 or 1. The first byte becomes the lowest bit.
+/// One bit for each byte, which is set unless the byte is 0. The first byte becomes the lowest bit.
 pub fn pack(bytes: &[u8]) -> Result<Array> {
     let mut packed = Array::new(DType::UInt8, &[bytes.len().div_ceil(8)])?;
     let (whole, rest) = bytes.as_chunks::<8>();
     let out = packed.bytes_mut();
     for (out, bytes) in out.iter_mut().zip(whole) {
+        let bytes = u64::from_le_bytes(*bytes);
+        // The sum has the highest bit of each byte that has any of the lower ones.
+        let ones = (((bytes & 0x7f7f_7f7f_7f7f_7f7f) + 0x7f7f_7f7f_7f7f_7f7f) | bytes) >> 7 & 0x0101_0101_0101_0101;
         // The product has the lowest bit of byte `i` at bit `56 + i`.
-        *out = (u64::from_le_bytes(*bytes).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
+        *out = (ones.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
     }
     if !rest.is_empty() {
-        out[whole.len()] = rest.iter().rev().fold(0, |bits, byte| bits << 1 | byte);
+        out[whole.len()] = rest.iter().rev().fold(0, |bits, &byte| bits << 1 | u8::from(byte != 0));
     }
     Ok(packed)
 }
@@ -188,11 +191,13 @@ mod tests {
 
     #[test]
     fn bytes_become_bits() {
-        let bytes: Vec<u8> = (0..77).map(|i| u8::from(i % 3 == 0 || i == 76)).collect();
+        // Any other number than 0 stands for a true value.
+        let some = [0, 1, 0, 0, 255, 128, 2, 0, 0, 0, 64, 127];
+        let bytes: Vec<u8> = (0..77).map(|i| some[i % some.len()]).collect();
         let packed = pack(&bytes).unwrap();
         assert_eq!(packed.shape(), [10]);
         for (i, byte) in bytes.iter().enumerate() {
-            assert_eq!(packed.bytes()[i / 8] >> (i % 8) & 1, *byte, "bit {i}");
+            assert_eq!(bit(packed.bytes(), i), *byte != 0, "bit {i}");
         }
         assert!(pack(&[]).unwrap().bytes().is_empty());
     }

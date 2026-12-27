@@ -4,12 +4,13 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use bolide_base::arrow::Column;
+use bolide_base::python::View;
+use bolide_base::python::arrow::Batch;
 use bolide_base::python::gpu::{self, Gpu};
-use bolide_base::python::{View, arrow::capsules};
 use bolide_base::{Array, DType, Error, pool};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyFloat, PyInt, PyList, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyTuple};
 use pyo3::wrap_pyfunction;
 
 use super::images::give;
@@ -21,7 +22,6 @@ use crate::{Fits, Held, Which, cards};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Table>()?;
-    module.add_class::<Batch>()?;
     module.add_function(wrap_pyfunction!(decode_text, module)?)?;
     module.add_function(wrap_pyfunction!(matching_rows, module)?)
 }
@@ -124,7 +124,7 @@ fn decode_text(py: Python<'_>, cells: &Bound<'_, PyAny>, encoding: &str, strip: 
         arrow::text("", bytes, wishes, pool::available())
     })?;
     let rows = column.length;
-    Ok(Batch(std::sync::Mutex::new(Some(Column::rows(vec![column], rows)))))
+    Ok(Batch::new(Column::rows(vec![column], rows)))
 }
 
 /// The numbers of the rows for which `where` holds, as [`Table::find`] has them, for columns in memory. A tensor of
@@ -517,7 +517,7 @@ impl Table {
             let columns = columns.map(|(column, values)| arrow::column(column, values, rows, wishes, threads));
             Ok(Column::rows(columns.collect::<bolide_base::Result<_>>()?, rows))
         })?;
-        Ok(Batch(std::sync::Mutex::new(Some(batch))))
+        Ok(Batch::new(batch))
     }
 
     /// The numbers of the rows for which `where` holds.
@@ -557,27 +557,5 @@ impl Table {
     #[getter]
     fn closed(&self) -> bool {
         self.held.is_closed()
-    }
-}
-
-/// Rows for any library that knows the C data interface of Arrow. It can be taken over once.
-#[pyclass(frozen, module = "bolide")]
-struct Batch(std::sync::Mutex<Option<Column>>);
-
-#[pymethods]
-impl Batch {
-    #[pyo3(signature = (requested_schema=None))]
-    fn __arrow_c_array__<'py>(
-        &self,
-        py: Python<'py>,
-        requested_schema: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
-        // Arrow lets a producer ignore what it cannot do.
-        let _ = requested_schema;
-        let column = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        capsules(
-            py,
-            column.ok_or_else(|| PyRuntimeError::new_err("somebody has taken these rows already"))?,
-        )
     }
 }
