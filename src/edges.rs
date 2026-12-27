@@ -27,8 +27,12 @@ impl Image {
             return self.read(to, is_raw, starts, shape, threads, out);
         }
         layout.check_type(to, is_raw)?;
-        let (n, pixels) = (starts.len() / shape.len(), shape.iter().product::<usize>());
-        if (starts.len(), out.len(), fill.len()) != (n * shape.len(), n * pixels * to.size(), to.size()) {
+        let n = starts.len() / shape.len();
+        // The image has no such sides, so nobody knows yet whether a number can hold their product.
+        let room = shape
+            .iter()
+            .try_fold(n * to.size(), |room, &side| room.checked_mul(side));
+        if (starts.len(), Some(out.len()), fill.len()) != (n * shape.len(), room, to.size()) {
             let text = "the boxes, the output or the number for pixels outside do not have the size that they need";
             return Err(Error::Argument(text.to_owned()));
         }
@@ -41,7 +45,7 @@ impl Image {
         match self.read(to, is_raw, &moved, &boxes.part, threads, &mut out[..read]) {
             // A box that was moved can meet damage where it wants no pixels. Alone, it reads only what it wants.
             Err(Error::File(_)) if n > 1 => {
-                let mut each = starts.chunks(shape.len()).zip(out.chunks_mut(pixels * to.size()));
+                let mut each = starts.chunks(shape.len()).zip(out.chunks_mut(out.len() / n));
                 each.try_for_each(|(start, out)| self.read_filled(to, is_raw, start, shape, threads, fill, out))
             }
             done => {
@@ -179,5 +183,30 @@ fn copy(axes: &[Shared], from: &[u8], to: &mut [u8]) {
     } else {
         let parts = from.chunks(steps[0]).zip(to.chunks_mut(steps[1]));
         parts.for_each(|(from, to)| copy(rest, from, to));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::disk::Disk;
+    use crate::held::tests::{SEEN, row};
+
+    #[test]
+    fn boxes_that_no_memory_can_hold_are_an_error() {
+        let image = Image::from(Disk::from_memory(Arc::new(row(&[1, 2, 3]))), &SEEN).unwrap();
+        let read = |starts: &[i64], shape: [usize; 2], out: &mut [u8]| {
+            image.read_filled(Type::U8, false, starts, &shape, 1, &[7], out)
+        };
+        let mut out = [0; 4];
+        read(&[0, 1], [2, 2], &mut out).unwrap();
+        assert_eq!(out, [2, 3, 7, 7]);
+        // So many pixels are 0 modulo 2^64.
+        for starts in [&[0; 2][..], &[0; 4]] {
+            assert!(matches!(read(starts, [1 << 32; 2], &mut []), Err(Error::Argument(_))));
+        }
+        read(&[], [1 << 32; 2], &mut []).unwrap();
     }
 }

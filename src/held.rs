@@ -237,12 +237,12 @@ fn below(error: Error) -> bolide_base::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::disk::{Keep, Reading};
     use crate::numbers::Type;
 
-    const SEEN: Options = Options {
+    pub(crate) const SEEN: Options = Options {
         hdu: None,
         header: None,
         index: None,
@@ -255,7 +255,7 @@ mod tests {
     };
 
     /// A FITS file with one row of numbers.
-    fn row(numbers: &[u8]) -> Vec<u8> {
+    pub(crate) fn row(numbers: &[u8]) -> Vec<u8> {
         let sides = format!("NAXIS1  = {:>20}", numbers.len());
         let mut file = String::new();
         for card in [
