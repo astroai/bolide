@@ -10,7 +10,7 @@ mod stack;
 mod view;
 
 use std::convert::Infallible;
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, c_int, c_long, c_void};
 use std::io;
 use std::path::Path;
 
@@ -255,7 +255,10 @@ fn format(dtype: DType) -> Option<&'static CStr> {
         DType::Int16 => c"h",
         DType::UInt32 => c"I",
         DType::Int32 => c"i",
+        // NumPy has a type for each name of C, and its own int64 is the `long` of a system where that has 64 bits.
+        DType::UInt64 if size_of::<c_long>() == 8 => c"L",
         DType::UInt64 => c"Q",
+        DType::Int64 if size_of::<c_long>() == 8 => c"l",
         DType::Int64 => c"q",
         DType::Float16 => c"e",
         DType::BFloat16 => return None,

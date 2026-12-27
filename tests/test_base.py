@@ -122,6 +122,13 @@ def test_the_buffer_protocol(base):
         memoryview(base.counted((2,), "bfloat16"))
 
 
+@pytest.mark.parametrize("name", ["int64", "uint64"])
+def test_integers_with_64_bits_have_the_type_that_numpy_calls_so(base, name):
+    """It has two such types, which are equal, but `isinstance` tells them apart."""
+    numpy = pytest.importorskip("numpy")
+    assert type(numpy.asarray(base.counted((2,), name))[0]) is getattr(numpy, name)
+
+
 class Buffer(ctypes.Structure):
     """`Py_buffer`, as C has it."""
 
