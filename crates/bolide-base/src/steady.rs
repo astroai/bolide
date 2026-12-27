@@ -166,8 +166,9 @@ fn again<T>(mut made: Result<T>, work: &mut dyn FnMut() -> Result<T>, print_of: 
         // The first tries come at once, because mostly the file has changed only once.
         if tries >= FEWEST {
             if time >= PATIENCE {
+                // An error of the last try would tell of a damage that nobody would find a moment later.
                 let text = "another program changes the file all the time, so nobody can say what is in it";
-                return made.and_then(|_| Err(Error::File(text.into())));
+                return Err(Error::File(text.into()));
             }
             thread::sleep(time / PAUSE + any(time, STEP));
         }
@@ -294,7 +295,11 @@ mod tests {
         let made = steady(|| {
             tries += 1;
             note();
-            Ok(tries)
+            if tries % 2 == 0 {
+                Ok(tries)
+            } else {
+                Err(Error::File(format!("this is damaged: {tries}")))
+            }
         });
         assert!(matches!(made, Err(Error::File(text)) if text.contains("all the time")));
         assert!(start.elapsed() >= PATIENCE && (10..300).contains(&tries), "{tries}");
