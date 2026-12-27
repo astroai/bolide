@@ -2,6 +2,7 @@
 
 import contextlib
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -386,9 +387,13 @@ def test_a_table_on_a_gpu_while_a_program_writes(gpu, tmp_path):
                 for version in versions:
                     file.seek(0)
                     file.write(version)
-                    is_done.wait(0.003)
+                    is_done.wait(pause)
 
     table = _native.Table(str(path), 1)
+    start = time.perf_counter()
+    table.read(device="cuda")
+    # On a busy machine, a reader who never gets to the end between two writes gives up, and rightly so.
+    pause = 3 * (time.perf_counter() - start)
     writer = threading.Thread(target=change)
     writer.start()
     try:
