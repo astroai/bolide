@@ -16,6 +16,8 @@ use crate::{Result, dither, file_error};
 
 /// Shorter rows than this are written in the ordinary way, because the lines at their ends are not whole ones.
 const LEAST_LONG: usize = 1 << 10;
+/// How the error about numbers that are too large for the type begins. Whoever can offer another type looks for it.
+pub const DO_NOT_FIT: &str = "there are numbers that do not fit into";
 
 /// The type of a stored number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -217,11 +219,7 @@ impl Writer<'_> {
             Ok(())
         } else {
             // A lossy codec can make them, when the pixels lie at the end of what the type can hold.
-            Err(file_error!(
-                "tile {}: there are numbers that do not fit into {}. dtype=\"float32\" reads them",
-                self.tile,
-                self.request.to
-            ))
+            Err(file_error!("tile {}: {DO_NOT_FIT} {}", self.tile, self.request.to))
         }
     }
 

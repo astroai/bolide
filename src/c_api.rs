@@ -25,7 +25,7 @@ use crate::held::Held;
 use crate::image::{Cost, Image, Options};
 use crate::kernels::{HcompressBoxes, Kernels, RiceCells, ToFloat32};
 use crate::layout::{Layout, MOST_AXES};
-use crate::numbers::Type;
+use crate::numbers::{DO_NOT_FIT, Type};
 use crate::rice::State;
 use crate::{Error, Result, file_error};
 
@@ -401,6 +401,9 @@ unsafe fn read(
     done.map_err(|error| match error {
         Error::Argument(text) if !shape.contains(&0) && layout.check_boxes(starts, &shape).is_err() => {
             Error::Argument(format!("{text}. With a number for the pixels outside (`fill`), it may"))
+        }
+        Error::File(text) if !is_raw && text.contains(DO_NOT_FIT) => {
+            Error::File(format!("{text}. dtype=\"float32\" reads them"))
         }
         error => error,
     })

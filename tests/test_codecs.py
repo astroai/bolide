@@ -338,11 +338,14 @@ def test_lossy_tiles_can_leave_the_range_of_their_type(tmp_path):
             found, same = image.read(), fitsio.read(path, 1)
             assert found.dtype == dtype and (found == same).all() and (found == as_float.clip(least, most)).all()
         else:
-            text = f'image.fits, HDU 1: tile 0: there are numbers that do not fit into {pixels.dtype}. dtype="float32"'
-            with pytest.raises(OSError, match=text):
+            text = f"image.fits, HDU 1: tile 0: there are numbers that do not fit into {pixels.dtype}"
+            with pytest.raises(OSError, match=rf'{text}\. dtype="float32" reads them$'):
                 image.read()
             with pytest.raises(OSError):
                 fitsio.read(path, 1)
+            # The native module has no such argument.
+            with pytest.raises(RuntimeError, match=f"do not fit into {pixels.dtype}$"):
+                _native.read_image(str(path), 1)
 
 
 @pytest.mark.parametrize("bitpix", [16, 32])
