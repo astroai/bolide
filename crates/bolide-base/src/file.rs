@@ -947,6 +947,8 @@ mod tests {
     #[test]
     fn a_changed_file_has_another_version() {
         let path = temporary("version", b"one");
+        // Until the clock goes on, nobody can know this on some systems.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let file = File::open(&path).unwrap();
         assert!(file.is_current());
         let new = temporary("version-new", b"two");

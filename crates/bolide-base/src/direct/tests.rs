@@ -419,9 +419,14 @@ fn only_what_comes_from_a_disk_shows_how_quick_it_is() {
     let Some(direct) = system::open(&sample.file).filter(|_| can_forget(&sample)) else {
         return;
     };
-    // Another process has left this in the page cache. Short reads bring hardly more than what they want.
-    let left = (0..4 << 20).step_by(1 << 16);
-    left.for_each(|at| sample.file.read_exact_at(&mut [0; 1 << 16], at).unwrap());
+    // Another process has left this in the page cache. Some systems bring many megabytes more than somebody reads, unless
+    // they know that nobody wants them.
+    let other = File::open(&sample.path).unwrap();
+    for file in [&other, &sample.file] {
+        // SAFETY: this only gives advice about a file that is open.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    }
+    other.read_exact_at(&mut vec![0; 4 << 20], 0).unwrap();
     let mut out = Array::for_bytes_at(0, DType::UInt8, &[14 << 20]).unwrap();
     let mut way = sample.way(&direct, (None, None));
     way.is_sure = true;
