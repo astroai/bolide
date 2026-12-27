@@ -473,6 +473,40 @@ def test_other_devices_and_small_tensors_go_the_way_of_pytorch(tmp_path):
     assert _native.read_image(path, 0, device=torch.device("meta")).shape == (1500, 2000)
 
 
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_tensors_that_have_no_simple_memory_go_the_way_of_pytorch(device):
+    here = numbers("float32", 2 * MB).reshape(512, -1)
+    wants_gradients = here.clone().requires_grad_()
+    for tensor in (
+        wants_gradients,
+        wants_gradients * 2,
+        here.T,
+        here[:, ::2],
+        here.to("meta"),
+        here.to_sparse(),
+        torch.quantize_per_tensor(here, 0.1, 0, torch.qint8),
+    ):
+        # PyTorch itself has no way for these two.
+        if device == ("cpu" if tensor.is_meta else "meta" if tensor.is_quantized else None):
+            continue
+        there, expected = _native.send(tensor, device), tensor.to(device)
+        assert there.device.type == device
+        assert (there.shape, there.dtype, there.layout) == (expected.shape, expected.dtype, expected.layout)
+        assert there.requires_grad == tensor.requires_grad
+        assert device == "meta" or there is tensor
+
+
+def test_a_gradient_finds_its_way_back_from_the_gpu(gpu, monkeypatch):
+    if gpu is None:
+        here = numbers("float32", 2 * MB).requires_grad_()
+        _native.send(here, "cuda").sum().backward()
+        assert torch.equal(here.grad.cpu(), torch.ones_like(here))
+        return
+    here = numbers("float32", 2 * MB).requires_grad_()
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, device: (self, device), raising=True)
+    assert _native.send(here, "cuda") == (here, "cuda")
+
+
 def test_without_pinned_memory_pytorch_finds_a_way(gpu, monkeypatch):
     if gpu is None:
         pytest.skip("this GPU has pinned memory")

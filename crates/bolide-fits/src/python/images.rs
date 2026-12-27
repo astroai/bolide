@@ -221,12 +221,14 @@ fn bring_images<'py>(
     Ok(Some(made))
 }
 
-/// A tensor on a device, for one in the memory of the processor whose numbers have no gaps between them.
+/// A tensor on a device. This is quicker than `tensor.to(device)` if the device is a GPU and the tensor is large and
+/// has its numbers in the memory of the processor, without gaps between them. All others go the way of PyTorch, for
+/// example those that are sparse, or that want gradients.
 #[pyfunction]
 fn send<'py>(tensor: &Bound<'py, PyAny>, device: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let view = View::of(tensor)?;
-    let bytes = view.bytes().map_err(raised)?;
-    if bytes.len() >= gpu::LEAST
+    if let Ok(view) = View::of(tensor)
+        && let Ok(bytes) = view.native_bytes()
+        && bytes.len() >= gpu::LEAST
         && let Some(mut gpu) = Gpu::for_bytes(device, bytes.len())?
     {
         let made = gpu.send(view.dtype(), view.shape(), bytes)?;
