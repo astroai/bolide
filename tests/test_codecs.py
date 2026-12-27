@@ -339,9 +339,12 @@ def test_cutouts_of_cubes_have_all_planes(codec, outer, tmp_path):
     check(path, expected, rng)
 
 
-def wipe(path):
-    """Leave nothing in a file but zeros, so that no right number can come from there."""
-    path.write_bytes(bytes(path.stat().st_size))
+def wipe(content):
+    """Leave nothing but zeros in the memory with the bytes of a file, so that no right number can come from there.
+
+    In a file, this would be noticed, and nothing of what was unpacked before would stay.
+    """
+    content[:] = 0
 
 
 @pytest.mark.parametrize("codec, quantized", [("GZIP_1", False), ("GZIP_2", False), ("GZIP_2", True)])
@@ -351,11 +354,12 @@ def test_what_was_unpacked_twice_stays(codec, quantized, tmp_path):
     fitsio.write(path, pixels, compress=codec, tile_dims=(1, 400), qlevel=4 if quantized else 0)
     expected, corners = fitsio.read(path), [[20, 30], [25, 300], [400, 7]]
     wanted = np.stack([expected[y : y + 30, x : x + 40] for y, x in corners])
-    keeps, rents = open_image(path, 1), open_image(path, 1, keep=False)
+    content = np.fromfile(path, "u1")
+    keeps, rents = open_image(content, 1), open_image(content, 1, keep=False)
     for image in keeps, rents:
         for _ in range(2):
             assert same_bits(image.cutouts(corners, 30, 40), wanted).all()
-    wipe(path)
+    wipe(content)
     assert same_bits(keeps.cutouts(corners, 30, 40), wanted).all()
     assert same_bits(keeps.cutouts(corners[:1], 30, 200)[..., :40], wanted[:1]).all()
     for image, more in (keeps, [[100, 0]]), (rents, corners):
@@ -374,7 +378,8 @@ def test_rows_that_were_wanted_often_stay(codec, dtype, outer, tmp_path):
     pixels = rng.integers(0, 1000, (*outer, 800, 1500)).astype(dtype)
     tile = (32, 50) if codec == "HCOMPRESS_1" else (1, 1500)
     fitsio.write(path, pixels, compress=codec, tile_dims=(*[1] * len(outer), *tile))
-    image, other, rents = (open_image(path, 1, keep=keep) for keep in (True, True, False))
+    content = np.fromfile(path, "u1")
+    image, other, rents = (open_image(content, 1, keep=keep) for keep in (True, True, False))
     expected = {dtype: rents.read(dtype=dtype) for dtype in ("float32", "float64")}
     assert (expected["float32"] == fitsio.read(path)).all()
 
@@ -397,11 +402,11 @@ def test_rows_that_were_wanted_often_stay(codec, dtype, outer, tmp_path):
         for threads in (1, 3):
             cutout = image.cutouts([[y, x]], height, width, threads=threads)[0]
             assert (cutout == expected["float32"][..., y : y + height, x : x + width]).all()
-    wipe(path)
+    wipe(content)
     check_some(image, 50)
     check_some(other, 50)
     assert (image.cutouts([[0, 0], [20, 0]], 280, 1500, threads=2)[1] == expected["float32"][..., 20:300, :]).all()
-    # Other rows need the file, and so do numbers of another type, and whoever does not want anything to stay.
+    # Other rows need these bytes, and so do numbers of another type, and whoever does not want anything to stay.
     is_wrong = pytest.raises((OSError, AssertionError))
     with is_wrong:
         assert (other.cutouts([[500, 0]], 100, 500)[0] == expected["float32"][..., 500:600, :500]).all()
@@ -503,10 +508,11 @@ def test_whole_images_stay_from_their_third_time_on(tmp_path):
     path, pixels = tmp_path / "image.fits", np.random.default_rng(4).normal(0, 100, (200, 300)).astype("f4")
     for times in 2, 3:
         fitsio.write(path, pixels, compress="GZIP_2", qlevel=0, clobber=True)
-        image = open_image(path, 1)
+        content = np.fromfile(path, "u1")
+        image = open_image(content, 1)
         for _ in range(times):
             assert same_bits(image.read(), pixels).all()
-        wipe(path)
+        wipe(content)
         if times == 3:
             assert same_bits(image.read(), pixels).all()
         else:
