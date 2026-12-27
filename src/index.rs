@@ -290,6 +290,16 @@ impl Index {
         Ok(())
     }
 
+    /// The error when a cell ends in another state than the next one begins with. A saved index can be older than the
+    /// tiles, because it knows nothing of the file but its header and its table.
+    pub fn is_wrong_about(&self, tile: usize, cell: usize) -> Error {
+        let text = format!("tile {tile}, cell {cell}: it does not end where the index says");
+        match &self.saved {
+            Some(saved) => saved.error(&format!("{text}. It may be older than the image, so save it again")),
+            None => Error::File(text),
+        }
+    }
+
     /// The number of states of a tile with so many pixels.
     fn states_for(&self, n_px: usize) -> usize {
         n_px.div_ceil(self.cell_px) + 1

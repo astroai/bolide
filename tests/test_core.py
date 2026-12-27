@@ -521,12 +521,14 @@ for threads in None, 1, 3, 100, np.int64(1000), 2**31 - 1, 2**31, 2**40:
     for open_image, whole in zip(images, expected):
         height, width = whole.shape
         assert (open_image().read(threads=threads) == whole).all()
-        assert (open_image().cutouts([[0, 0], [1, 3]], height - 1, width - 3, threads=threads)[1] == whole[1:, 3:]).all()
+        both = open_image().cutouts([[0, 0], [1, 3]], height - 1, width - 3, threads=threads)
+        assert (both[1] == whole[1:, 3:]).all()
         image = open_image()
         image.build_index(threads=threads)
         assert (image.cutouts([[5, 6]], 7, 8, threads=threads) == whole[5:12, 6:14]).all()
 for threads in 0, -1, 1.0, "2", 1 << 63:
-    for ask in images[0]().read, images[0]().build_index, lambda threads: images[0]().cutouts([[0, 0]], 1, 1, threads=threads):
+    image = images[0]()
+    for ask in image.read, image.build_index, lambda threads: image.cutouts([[0, 0]], 1, 1, threads=threads):
         try:
             ask(threads=threads)
         except ValueError as error:
@@ -733,6 +735,40 @@ def test_a_damaged_row_of_the_table_concerns_nobody_else(row, path, tmp_path):
     (tmp_path / "bad.fits").write_bytes(data)
     with pytest.raises(OSError, match="tile 0: "):
         open_image(tmp_path / "bad.fits")
+
+
+def test_errors_name_the_image(path, tmp_path):
+    """Somebody who reads thousands of files has to know which one is damaged."""
+    data, stream = bytearray(path.read_bytes()), a_tile(open_image(path), 50)[1].tobytes()[:-PADDING]
+    at = data.find(stream) + 4
+    data[at : at + len(stream) - 4] = b"\xff" * (len(stream) - 4)
+    bad = tmp_path / "bad.fits"
+    bad.write_bytes(data)
+    with open(bad, "rb") as file:
+        for source, name in (bad, f"{bad}, HDU 1: "), (file, "HDU 1: "), (bytes(data), "HDU 1: "):
+            for ask in (
+                open_image(source).read,
+                open_image(source).build_index,
+                functools.partial(open_image(source).explain, [[40, 0]], 20, 350),
+                functools.partial(a_tile, open_image(source), 50),
+            ):
+                with pytest.raises(OSError, match=f"^{name}tile 50: the compressed data are damaged"):
+                    ask()
+
+
+def test_an_index_that_is_older_than_the_image_says_so(tmp_path):
+    """RICE_1 stores noise as it is. So the tables of two such images are the same, and only the tiles differ."""
+    path, index, rng = tmp_path / "image.fits", tmp_path / "index", np.random.default_rng(1)
+    for _ in range(2):
+        path.unlink(missing_ok=True)
+        fitsio.write(path, rng.integers(-(1 << 15), 1 << 15, (4, 512), "i2"), compress="RICE_1", tile_dims=(1, 512))
+        if not index.exists():
+            open_image(path).save_index(index)
+    text = (
+        rf"{path}, HDU 1: the index {index}: tile \d, cell \d: it does not end where the index says\. It may be older"
+    )
+    with pytest.raises(OSError, match=text):
+        open_image(path, index=index).cutouts([[0, 100]], 4, 100)
 
 
 def test_explain_counts_what_is_needed(path):

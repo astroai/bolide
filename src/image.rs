@@ -1220,9 +1220,7 @@ impl Worker<'_, '_> {
             for (&i, end) in group.iter().zip(ends) {
                 let TileCell { tile, cell, .. } = wanted[i];
                 if end != located[i].1 {
-                    return Err(file_error!(
-                        "tile {tile}, cell {cell}: it does not end where the index says"
-                    ));
+                    return Err(image.index.is_wrong_about(tile, cell));
                 }
                 starts[i] = first + used;
                 used += n_px;

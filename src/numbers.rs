@@ -216,9 +216,11 @@ impl Writer<'_> {
         if fits {
             Ok(())
         } else {
+            // A lossy codec can make them, when the pixels lie at the end of what the type can hold.
             Err(file_error!(
-                "tile {}: a number does not fit into the type of the image",
-                self.tile
+                "tile {}: there are numbers that do not fit into {}. dtype=\"float32\" reads them",
+                self.tile,
+                self.request.to
             ))
         }
     }

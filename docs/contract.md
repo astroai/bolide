@@ -141,7 +141,10 @@ torchfits 1.4.1 is the reference, which reads them with CFITSIO. `tests/test_ima
    be read as a number, such as `1.5d-3` with a small letter, does not count either.
 4. **A header that CFITSIO refuses is an error.** The first keywords have a fixed order and hold plain integers. Random
    groups are refused too.
-5. **More than torchfits 1.4.1:** it does not read compressed 64-bit integers, `NOCOMPRESS` as astropy writes it, or
+5. **Lossy `HCOMPRESS_1`** can leave the range of the type where pixels lie at its ends. Then int16 gets the nearest
+   number that it can hold, and uint8 and uint16 are an error, both as in CFITSIO. float32 and float64 keep what the
+   codec says, so the same pixel can be 32767 as int16 and 32781 as float32.
+6. **More than torchfits 1.4.1:** it does not read compressed 64-bit integers, `NOCOMPRESS` as astropy writes it, or
    compressed images with a sixth axis.
 
 ## Files that are written

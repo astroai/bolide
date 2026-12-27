@@ -21,6 +21,8 @@ pub struct Held {
     image: Latest<Image>,
     /// Whether the caller knows something that is only true for this version of the file.
     is_pinned: AtomicBool,
+    /// What the caller has called the file, for errors.
+    name: Option<PathBuf>,
     /// How to open the image once more. None if its bytes are in the memory of the caller, who does not change them.
     again: Option<Again>,
 }
@@ -35,7 +37,9 @@ struct Again {
 impl Held {
     /// Open an image in the file with this name.
     pub fn open(path: &Path, options: &Options) -> Result<Held> {
-        Held::new(options, || Image::open(path, options))
+        let mut held = Held::new(options, || Image::open(path, options))?;
+        held.name = Some(path.to_owned());
+        Ok(held)
     }
 
     /// The same for a file that is open already.
@@ -69,8 +73,18 @@ impl Held {
         Ok(Held {
             image: Latest::new(image),
             is_pinned: AtomicBool::new(false),
+            name: None,
             again,
         })
+    }
+
+    /// The same error with the image that it is about. Somebody who reads thousands of files has to know which one is
+    /// damaged. What the caller has asked for wrongly has nothing to do with the file.
+    fn about(&self, error: Error) -> Error {
+        let Error::File(text) = error else { return error };
+        let hdu = self.last().layout().hdu;
+        let name = self.name.iter().map(|name| format!("{}, ", name.display()));
+        file_error!("{}HDU {hdu}: {text}", name.collect::<String>())
     }
 
     /// The image as the last request has found it. All that `bl_describe` says is true for every version.
@@ -92,7 +106,7 @@ impl Held {
             }
             made
         };
-        Ok(steady(|| work().map_err(below))?)
+        steady(|| work().map_err(below)).map_err(|error| self.about(error.into()))
     }
 
     /// The same for somebody who learns something about the tiles of the image, or relies on that. From then on, a
@@ -104,8 +118,13 @@ impl Held {
         self.is_pinned.store(true, SeqCst);
         let image = self.last();
         let made = work(&image);
-        image.look_at_file()?;
-        if image.has_changed() { Err(is_pinned()) } else { made }
+        let looked = image.look_at_file();
+        let made = if image.has_changed() {
+            Err(is_pinned())
+        } else {
+            looked.and(made)
+        };
+        made.map_err(|error| self.about(error))
     }
 
     /// The image in the file as it is after a change.

@@ -321,6 +321,28 @@ def test_parameters_have_names_of_any_case(tmp_path):
         assert codec == "RICE_1" or not same_bits(open_image(path).read(dtype="float32"), expected).all()
 
 
+def test_lossy_tiles_can_leave_the_range_of_their_type(tmp_path):
+    """int16 then gets the nearest number, as in CFITSIO, and other types are an error that says how to read them."""
+    path, rng = tmp_path / "image.fits", np.random.default_rng(1)
+    for dtype in "i2", "u1", "u2":
+        least, most = np.iinfo(dtype).min, np.iinfo(dtype).max
+        path.unlink(missing_ok=True)
+        pixels = rng.choice([least, most], (32, 32)).astype(dtype)
+        fitsio.write(path, pixels, compress="HCOMPRESS_1", tile_dims=pixels.shape, hcomp_scale=2, qlevel=0)
+        image = open_image(path)
+        as_float = image.read(dtype="float32")
+        assert as_float.min() < least and as_float.max() > most
+        if dtype == "i2":
+            found, same = image.read(), fitsio.read(path, 1)
+            assert found.dtype == dtype and (found == same).all() and (found == as_float.clip(least, most)).all()
+        else:
+            text = f'image.fits, HDU 1: tile 0: there are numbers that do not fit into {pixels.dtype}. dtype="float32"'
+            with pytest.raises(OSError, match=text):
+                image.read()
+            with pytest.raises(OSError):
+                fitsio.read(path, 1)
+
+
 @pytest.mark.parametrize("bitpix", [16, 32])
 @pytest.mark.parametrize("mark", ["BLANK", "ZBLANK", "a column"])
 def test_missing_pixels_are_nan_whatever_marks_them(mark, bitpix, tmp_path):
