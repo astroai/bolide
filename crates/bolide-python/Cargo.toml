@@ -15,4 +15,5 @@ crate-type = ["cdylib"]
 bolide-base = { path = "../bolide-base", features = ["python"] }
 bolide-fits = { path = "../bolide-fits", features = ["python"] }
 bolide-image = { path = "../bolide-image", features = ["python"] }
+bolide-text = { path = "../bolide-text", features = ["python"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }

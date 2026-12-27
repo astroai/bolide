@@ -100,6 +100,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bolide_base::python::register(module)?;
     bolide_fits::python::register(module)?;
     bolide_image::python::register(module)?;
+    bolide_text::python::register(module)?;
     module.add_function(wrap_pyfunction!(open_files, module)?)?;
     module.add_function(wrap_pyfunction!(forget_file, module)?)?;
     module.add_function(wrap_pyfunction!(forget_all_files, module)?)?;

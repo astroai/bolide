@@ -1,15 +1,20 @@
 //! The C data interface of Arrow: <https://arrow.apache.org/docs/format/CDataInterface.html>
 
-use std::ffi::{CString, c_char, c_void};
-use std::ptr;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::{ptr, slice};
 
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyCapsule;
+use pyo3::types::{PyCapsule, PyTuple};
+use pyo3::{ffi, intern};
 
-use crate::Array;
-use crate::arrow::Column;
+use crate::arrow::{self, Column, Lent, Starts, Texts, Values};
+use crate::{Array, DType};
 
 const NULLABLE: i64 = 2;
+/// The names of capsules.
+const SCHEMA: &CStr = c"arrow_schema";
+const DATA: &CStr = c"arrow_array";
 
 #[repr(C)]
 struct Schema {
@@ -193,7 +198,158 @@ impl Drop for OwnedData {
 /// The capsules that the method `__arrow_c_array__` of an object returns, for rows or any other column. They hold the
 /// column, which goes to whoever takes it out of them.
 pub fn capsules(py: Python<'_>, column: Column) -> PyResult<(Bound<'_, PyCapsule>, Bound<'_, PyCapsule>)> {
-    let schema = PyCapsule::new_with_value(py, OwnedSchema(schema(&column)), c"arrow_schema")?;
-    let data = PyCapsule::new_with_value(py, OwnedData(data(column)), c"arrow_array")?;
+    let schema = PyCapsule::new_with_value(py, OwnedSchema(schema(&column)), SCHEMA)?;
+    let data = PyCapsule::new_with_value(py, OwnedData(data(column)), DATA)?;
     Ok((schema, data))
+}
+
+/// Rows that an object of another library lends us.
+pub struct LentRows<'py> {
+    schema: Bound<'py, PyAny>,
+    data: Bound<'py, PyAny>,
+}
+
+impl<'py> LentRows<'py> {
+    pub fn of(object: &Bound<'py, PyAny>) -> PyResult<LentRows<'py>> {
+        let Some(ask) = object.getattr_opt(intern!(object.py(), "__arrow_c_array__"))? else {
+            let text = format!("{} has no rows for Arrow", object.get_type().name()?);
+            return Err(PyTypeError::new_err(text));
+        };
+        let answer = ask.call0()?;
+        let answer = answer.cast::<PyTuple>()?;
+        Ok(LentRows {
+            schema: answer.get_item(0)?,
+            data: answer.get_item(1)?,
+        })
+    }
+
+    /// The number of rows, and their columns.
+    pub fn columns(&self) -> PyResult<(usize, Vec<Lent<'_>>)> {
+        let schema = pointer(&self.schema, SCHEMA)?.cast::<Schema>();
+        let data = pointer(&self.data, DATA)?.cast::<Data>();
+        // SAFETY: the names of the capsules say what is in them, and it stays there as long as they do. The library that
+        // has made them promises that all pointers and lengths are right.
+        unsafe {
+            let (schema, data) = (&*schema, &*data);
+            if schema.release.is_none() || data.release.is_none() {
+                return Err(PyValueError::new_err("somebody has taken these rows already"));
+            }
+            if CStr::from_ptr(schema.format) != c"+s" || data.null_count > 0 {
+                return Err(PyTypeError::new_err("this is one column, and no table"));
+            }
+            if schema.n_children != data.n_children {
+                return Err(PyValueError::new_err("the columns do not fit to their names"));
+            }
+            let (first, rows) = (data.offset as usize, data.length as usize);
+            let schemas = list(schema.children, schema.n_children as usize);
+            let columns = schemas.iter().zip(list(data.children, data.n_children as usize));
+            let lend = |(&schema, &data): (&*mut Schema, &*mut Data)| lend(&*schema, &*data, first, rows);
+            Ok((rows, columns.map(lend).collect::<PyResult<_>>()?))
+        }
+    }
+}
+
+fn pointer(capsule: &Bound<'_, PyAny>, name: &CStr) -> PyResult<*mut c_void> {
+    // SAFETY: Python checks the type and the name of the capsule.
+    let pointer = unsafe { ffi::PyCapsule_GetPointer(capsule.as_ptr(), name.as_ptr()) };
+    if pointer.is_null() {
+        return Err(PyErr::fetch(capsule.py()));
+    }
+    Ok(pointer)
+}
+
+/// # Safety
+/// If there is anything in it, `start` points to so many values, which nobody changes for as long as `'a`.
+unsafe fn list<'a, T>(start: *const T, count: usize) -> &'a [T] {
+    if count == 0 || start.is_null() {
+        return &[];
+    }
+    // SAFETY: the caller promises it.
+    unsafe { slice::from_raw_parts(start, count) }
+}
+
+/// The column for some rows of a table.
+///
+/// # Safety
+/// `schema` and `data` belong together, follow the rules of Arrow, and stay for as long as `'a`.
+unsafe fn lend<'a>(schema: &'a Schema, data: &'a Data, first: usize, rows: usize) -> PyResult<Lent<'a>> {
+    let wrong = || PyValueError::new_err("a column has not what Arrow says that it has");
+    if data.length < (first + rows) as i64 {
+        return Err(wrong());
+    }
+    let first = data.offset as usize + first;
+    let end = first + rows;
+    // SAFETY: the caller promises that there are as many buffers as the type needs, with values up to the end.
+    unsafe {
+        let name = if schema.name.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(schema.name).to_str().map_err(|_| wrong())?
+        };
+        let format = CStr::from_ptr(schema.format).to_str().map_err(|_| wrong())?;
+        let buffers = list(data.buffers, data.n_buffers as usize);
+        let bytes = |i: usize, count: usize| {
+            let start = *buffers.get(i).ok_or_else(wrong)?;
+            if start.is_null() && count > 0 {
+                return Err(wrong());
+            }
+            Ok(list::<u8>(start.cast(), count))
+        };
+        // Where texts and lists begin, and how much there is of what they consist of.
+        let starts = |is_long: bool| {
+            // A column without rows may have no starts.
+            if rows == 0 {
+                return Ok((Starts::Short(&[]), 0));
+            }
+            let starts = if is_long {
+                Starts::Long(bytes(1, (end + 1) * 8)?)
+            } else {
+                Starts::Short(bytes(1, (end + 1) * 4)?)
+            };
+            Ok::<_, PyErr>((starts, starts.get(end).ok_or_else(wrong)?))
+        };
+        // The values in lists, of which there are at least so many.
+        let items = |count: usize| {
+            let schemas = list(schema.children, schema.n_children as usize);
+            let (&[schema], &[data]) = (schemas, list(data.children, data.n_children as usize)) else {
+                return Err(wrong());
+            };
+            lend(&*schema, &*data, 0, count)
+        };
+        let valid = match buffers.first() {
+            Some(bits) if !bits.is_null() && data.null_count != 0 => Some(bytes(0, end.div_ceil(8))?),
+            _ => None,
+        };
+        let values = match (format, arrow::dtype(format)) {
+            _ if !schema.dictionary.is_null() => Values::Others,
+            (_, Some(DType::Bool)) => Values::Numbers(DType::Bool, bytes(1, end.div_ceil(8))?),
+            (_, Some(dtype)) => Values::Numbers(dtype, bytes(1, end * dtype.size())?),
+            ("u" | "z" | "U" | "Z", _) => {
+                let (starts, size) = starts(matches!(format, "U" | "Z"))?;
+                Values::Texts(Texts {
+                    starts,
+                    bytes: bytes(2, size)?,
+                    is_utf8: matches!(format, "u" | "U"),
+                })
+            }
+            ("+l" | "+L", _) => {
+                let (starts, size) = starts(format == "+L")?;
+                let items = Box::new(items(size)?);
+                Values::Lists { starts, items }
+            }
+            (_, None) if format.starts_with("+w:") => {
+                let size = format[3..].parse().map_err(|_| wrong())?;
+                let items = Box::new(items(end.checked_mul(size).ok_or_else(wrong)?)?);
+                Values::Fixed { size, items }
+            }
+            _ => Values::Others,
+        };
+        Ok(Lent {
+            name,
+            first,
+            length: rows,
+            valid,
+            values,
+        })
+    }
 }

@@ -1,6 +1,8 @@
 //! Columns in the memory layout of Apache Arrow, which pyarrow, Polars, DuckDB and pandas take over without a copy.
 
-use crate::{Array, DType, Result};
+use std::ops::Range;
+
+use crate::{Array, DType, Error, Result};
 
 /// A column, or the fields of one that has a type made of others.
 #[derive(Hash)]
@@ -16,6 +18,94 @@ pub struct Column {
     /// First the bits that say which values are there, if any is missing. What follows depends on the type.
     pub buffers: Vec<Option<Array>>,
     pub children: Vec<Column>,
+}
+
+/// A column in memory that belongs to somebody else.
+pub struct Lent<'a> {
+    pub name: &'a str,
+    /// Its first value has this number in the buffers.
+    pub first: usize,
+    pub length: usize,
+    /// One bit for each value, which says whether it is there, or None if all are.
+    pub valid: Option<&'a [u8]>,
+    pub values: Values<'a>,
+}
+
+pub enum Values<'a> {
+    /// The bytes of numbers. `Bool` has one bit for each.
+    Numbers(DType, &'a [u8]),
+    Texts(Texts<'a>),
+    /// Lists of `size` values each. List `i` begins with number `i * size` of them, counted from the first one that the
+    /// column of all values has.
+    Fixed {
+        size: usize,
+        items: Box<Lent<'a>>,
+    },
+    /// Lists that have any number of values.
+    Lists {
+        starts: Starts<'a>,
+        items: Box<Lent<'a>>,
+    },
+    /// Anything else, such as times.
+    Others,
+}
+
+impl Lent<'_> {
+    /// Whether the value with number `i` in the buffers is missing.
+    #[inline]
+    pub fn is_missing(&self, i: usize) -> bool {
+        self.valid.is_some_and(|bits| !bit(bits, i))
+    }
+}
+
+#[inline]
+pub fn bit(bits: &[u8], i: usize) -> bool {
+    bits[i / 8] >> (i % 8) & 1 == 1
+}
+
+/// Texts one behind the other. If the type says that they are UTF-8, they are. Others can be any bytes.
+pub struct Texts<'a> {
+    pub starts: Starts<'a>,
+    pub bytes: &'a [u8],
+    pub is_utf8: bool,
+}
+
+impl<'a> Texts<'a> {
+    /// The bytes of a text, which are UTF-8 in any case.
+    #[inline]
+    pub fn get(&self, i: usize) -> Result<&'a [u8]> {
+        let text = &self.bytes[self.starts.range(i, self.bytes.len())?];
+        if !self.is_utf8 && str::from_utf8(text).is_err() {
+            return Err(Error::Encoding("Invalid UTF8 payload".into()));
+        }
+        Ok(text)
+    }
+}
+
+/// Where texts or lists begin in what they consist of. Each of them ends where the next one begins.
+#[derive(Clone, Copy)]
+pub enum Starts<'a> {
+    Short(&'a [u8]),
+    Long(&'a [u8]),
+}
+
+impl Starts<'_> {
+    pub fn get(&self, i: usize) -> Option<usize> {
+        match self {
+            Starts::Short(bytes) => usize::try_from(i32::from_ne_bytes(*bytes.as_chunks().0.get(i)?)).ok(),
+            Starts::Long(bytes) => usize::try_from(i64::from_ne_bytes(*bytes.as_chunks().0.get(i)?)).ok(),
+        }
+    }
+
+    /// The parts of number `i`, of which there are `count` in total.
+    #[inline]
+    pub fn range(&self, i: usize, count: usize) -> Result<Range<usize>> {
+        self.get(i)
+            .zip(self.get(i + 1))
+            .filter(|(start, end)| start <= end && *end <= count)
+            .map(|(start, end)| start..end)
+            .ok_or_else(|| Error::Argument("a text or a list ends before it begins".into()))
+    }
 }
 
 /// The name that Arrow has for numbers of a type, or None for complex ones and `BFloat16`, which it lacks.
@@ -35,6 +125,15 @@ pub fn format(dtype: DType) -> Option<&'static str> {
         DType::Float64 => "g",
         DType::BFloat16 | DType::Complex64 | DType::Complex128 => return None,
     })
+}
+
+/// The type of numbers that has this name.
+pub fn dtype(format: &str) -> Option<DType> {
+    use DType::*;
+    let all = [
+        Bool, UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int64, Float16, Float32, Float64,
+    ];
+    all.into_iter().find(|&dtype| self::format(dtype) == Some(format))
 }
 
 /// One bit for each byte, which is 0 or 1. The first byte becomes the lowest bit.
