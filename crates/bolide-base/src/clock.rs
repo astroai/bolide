@@ -60,22 +60,48 @@ pub(crate) fn queued() -> Option<Duration> {
 /// The time in ns since 1970, or None from the moment on when the clock of the system was seen to go back. Then a
 /// second change could have an earlier time than the first one.
 pub(crate) fn now() -> Option<i64> {
-    static AHEAD: AtomicI64 = AtomicI64::new(i64::MIN);
-    static WENT_BACK: AtomicBool = AtomicBool::new(false);
+    static SEEN: Seen = Seen::new();
     // Nobody can set the second clock. On Linux, only this one goes on while a machine sleeps.
     #[cfg(target_os = "linux")]
     const STEADY: libc::clockid_t = libc::CLOCK_BOOTTIME;
     #[cfg(not(target_os = "linux"))]
     const STEADY: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    let (time, steady) = (read(libc::CLOCK_REALTIME)?, read(STEADY)?);
-    let ahead = time - steady;
-    let before = AHEAD.fetch_max(ahead, Ordering::Relaxed);
-    if before != i64::MIN && ahead < before - LOST_NS {
-        WENT_BACK.store(true, Ordering::Relaxed);
-    }
+    let time = SEEN.time(|| Some((read(libc::CLOCK_REALTIME)?, read(STEADY)?)))?;
     #[cfg(test)]
     let time = time + SKEW.load(Ordering::Relaxed);
-    (!WENT_BACK.load(Ordering::Relaxed)).then_some(time)
+    Some(time)
+}
+
+/// What the clock of the system has shown so far.
+struct Seen {
+    /// How far it was ahead of a steady one at most.
+    ahead: AtomicI64,
+    went_back: AtomicBool,
+}
+
+impl Seen {
+    const fn new() -> Seen {
+        Seen {
+            ahead: AtomicI64::new(i64::MIN),
+            went_back: AtomicBool::new(false),
+        }
+    }
+
+    /// The time, unless the clock has gone back. `look` asks for it, and then the steady clock.
+    fn time(&self, look: impl Fn() -> Option<(i64, i64)>) -> Option<i64> {
+        let (mut time, mut steady) = look()?;
+        let before = self.ahead.fetch_max(time - steady, Ordering::Relaxed);
+        let has_lost = |time: i64, steady: i64| time - steady < before.saturating_sub(LOST_NS);
+        if has_lost(time, steady) {
+            // It looks the same if this thread had to stop for a while between the two questions, and that is rare. This
+            // answer counts for as long as the process lives, so ask again.
+            (time, steady) = look()?;
+            if has_lost(time, steady) {
+                self.went_back.store(true, Ordering::Relaxed);
+            }
+        }
+        (!self.went_back.load(Ordering::Relaxed)).then_some(time)
+    }
 }
 
 /// Another number every few milliseconds on Linux, and every second elsewhere. This takes some nanoseconds.
@@ -340,6 +366,33 @@ mod tests {
         assert!(recent(0, time - SECOND_NS) && recent(0, time + 9 * SECOND_NS) && !recent(0, time + 11 * SECOND_NS));
         assert!(recent(1 << 30, time + 100 * SECOND_NS) && !recent(u64::MAX, time + 1000 * SECOND_NS));
         assert!(is_recent(&version(time, 0), None));
+    }
+
+    #[test]
+    fn a_clock_goes_back_if_it_does_so_twice() {
+        let looks = |looks: &[(i64, i64)]| {
+            let (seen, next) = (Seen::new(), std::cell::Cell::new(0));
+            let look = || {
+                Some((
+                    looks[next.replace(next.get() + 1)].0 * SECOND_NS,
+                    looks[next.get() - 1].1 * SECOND_NS,
+                ))
+            };
+            while next.get() < looks.len() {
+                if seen.time(look).is_none() {
+                    return Some(next.get());
+                }
+            }
+            None
+        };
+        assert_eq!(looks(&[(100, 0), (101, 1), (109, 9)]), None);
+        // The thread had to stop for two seconds between the two clocks, once or now and then.
+        assert_eq!(
+            looks(&[(100, 0), (101, 3), (103, 3), (104, 9), (109, 9), (110, 10)]),
+            None
+        );
+        // Somebody has set the clock, forward and back again.
+        assert_eq!(looks(&[(100, 0), (500, 1), (102, 2), (102, 2), (103, 3)]), Some(4));
     }
 
     #[test]
