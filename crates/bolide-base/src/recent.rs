@@ -16,6 +16,8 @@ use crate::lock::{Lock, process};
 const MOST: usize = 256 << 20;
 /// So many keys of one [`Recent`] can be known as seen. Then it forgets them.
 const MOST_SEEN: usize = 64 << 10;
+/// So many can be in [`ALL`] before anybody looks which ones are gone.
+const FEW: usize = 64;
 /// To find what is oldest takes a while, so this part of the limit becomes free at once.
 const PART: usize = 8;
 
@@ -155,7 +157,7 @@ where
         }
         if !is_listed {
             let us: Arc<dyn Keeper> = self.0.clone();
-            ALL.lock().push(Arc::downgrade(&us));
+            list(Arc::downgrade(&us));
         }
     }
 
@@ -230,6 +232,19 @@ pub fn limit(most: usize) {
 /// Let everything go.
 pub fn clear() {
     make_room(0, u64::MAX);
+}
+
+/// Add one to [`ALL`]. When there is no more room in it, those that are gone make some, so a program that opens a
+/// million files has only a list of those that it has at the same time.
+fn list(us: Weak<dyn Keeper>) {
+    let mut all = ALL.lock();
+    if all.len() == all.capacity() {
+        all.retain(|keeper| keeper.strong_count() > 0);
+        // As many can come before somebody has to look at all of them again.
+        let count = all.len().max(FEW);
+        all.reserve(count);
+    }
+    all.push(us);
 }
 
 // The newest Rust calls it `try_update`, which older ones do not know.
@@ -389,6 +404,18 @@ mod tests {
         assert!((20_000..=104_000).contains(&all), "{all}");
         clear();
         assert!(many.iter().all(|recent| recent.is_empty() && recent.memory() == 0));
+
+        // Those that are gone leave nothing behind.
+        for _ in 0..10 * FEW {
+            Recent::default().keep(1, 1, 1, false);
+        }
+        let all = ALL.lock();
+        assert!(all.capacity() < 4 * FEW);
+        assert_eq!(
+            all.iter().filter(|keeper| keeper.strong_count() > 0).count(),
+            many.len() + 1
+        );
+        drop(all);
         limit(MOST);
     }
 }
