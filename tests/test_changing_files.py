@@ -51,7 +51,8 @@ def swapped(numbers):
 
 
 def image_file(image):
-    cards = [("BITPIX", -32), ("NAXIS", 2), ("NAXIS1", WIDTH), ("NAXIS2", HEIGHT)]
+    height, width = image.shape
+    cards = [("BITPIX", -32), ("NAXIS", 2), ("NAXIS1", width), ("NAXIS2", height)]
     return unit(True, cards, bytes(swapped(image).flatten().tolist()))
 
 
@@ -231,3 +232,23 @@ def test_a_file_that_stays_cut_off_is_an_error(tmp_path):
             read()
     # Nobody waits for a file that does not change any more.
     assert time.monotonic() - begin < 1
+
+
+def test_an_open_image_has_the_size_that_it_has_now(tmp_path):
+    path = tmp_path / "file.fits"
+    path.write_bytes(image_file(IMAGES[0]))
+    reader = _native.ImageReader(str(path), 0)
+    version = reader.version()
+    assert (reader.height, reader.width) == (HEIGHT, WIDTH)
+    assert reader.version() == version == _native.FitsFile(str(path)).version()
+    other = IMAGES[1][:100, :150]
+    with path.open("r+b") as file:
+        file.write(image_file(other))
+        file.truncate()
+    assert (reader.height, reader.width) == (100, 150)
+    assert reader.version() != version
+    assert torch.equal(reader.read(0, 0, 150, 100), other)
+    reader.close()
+    assert (reader.height, reader.width) == (HEIGHT, WIDTH)
+    with pytest.raises(RuntimeError, match="closed"):
+        reader.version()

@@ -98,6 +98,7 @@ class ImageReader:
         threads: int = 0,
         device: Any = None,
     ) -> _Array: ...
+    def version(self) -> _Version | None: ...
 
 @final
 class ImageStream:
