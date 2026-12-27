@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -27,11 +27,13 @@ const MOST_THREADS: usize = 4;
 /// Write pieces past the page cache as long as that is the quicker way. What is left has to go through it.
 pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) -> io::Result<()> {
     let known = disk.writes();
-    // Two pieces can share a page, and then its two parts go the usual way. Where the system has larger pages than this,
+    // Two pieces can share a block, and then its two parts go the usual way. Where the system has larger pages than this,
     // it would write back the rest of such a page as well, and maybe over what the disk has got in the meantime.
     // SAFETY: this only looks up a number.
     let has_our_pages = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } == PAGE as libc::c_long;
-    if known.is_some_and(|writes| !writes.is_quick) || !has_our_pages {
+    let block = usize::try_from(pieces.file.metadata()?.blksize()).map_or(PAGE, |block| block.max(PAGE));
+    let has_place = has_our_pages && block.is_multiple_of(PAGE) && block <= pieces.size;
+    if known.is_some_and(|writes| !writes.is_quick) || !has_place {
         return Ok(());
     }
     let Some(direct) = open_to(pieces.file, true) else {
@@ -47,7 +49,7 @@ pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) 
     let writes = match known {
         Some(writes) => writes,
         None => {
-            let Some(writes) = try_both(pieces, &direct)? else {
+            let Some(writes) = try_both(pieces, &direct, block)? else {
                 return Ok(());
             };
             writes
@@ -60,7 +62,7 @@ pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) 
     let threads = threads.clamp(1, MOST_THREADS);
     let (waited, bytes, is_slow) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
     pool::run_each(vec![(); threads], threads, |()| {
-        let Some(mut way) = Way::new(pieces, &direct)? else {
+        let Some(mut way) = Way::new(pieces, &direct, block)? else {
             return Ok(());
         };
         while !is_slow.load(Relaxed) && way.send_next()? {
@@ -84,8 +86,8 @@ pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) 
 }
 
 /// Write some pieces through the page cache, and as many past it. The disk is quick if it has its pieces in the same time.
-fn try_both<F: Make>(pieces: &Pieces<'_, F>, direct: &File) -> io::Result<Option<Writes>> {
-    let Some(mut way) = Way::new(pieces, direct)? else {
+fn try_both<F: Make>(pieces: &Pieces<'_, F>, direct: &File, block: usize) -> io::Result<Option<Writes>> {
+    let Some(mut way) = Way::new(pieces, direct, block)? else {
         return Ok(None);
     };
     let (mut room, mut took, mut bytes) = (pieces.room()?, Duration::ZERO, 0);
@@ -114,7 +116,7 @@ fn try_both<F: Make>(pieces: &Pieces<'_, F>, direct: &File) -> io::Result<Option
 /// Where a piece is on its way to the disk.
 #[derive(Clone, Copy)]
 struct Place {
-    /// Where its memory begins in the file. That is a whole number of pages.
+    /// Where its memory begins in the file. That is a whole number of blocks.
     begins: u64,
     /// The bytes of the piece, counted from there.
     start: usize,
@@ -122,10 +124,21 @@ struct Place {
 }
 
 impl Place {
-    /// The whole pages of the piece. Others may write to the rest of the first and the last one.
-    fn pages(&self) -> (usize, usize) {
-        let end = self.end / PAGE * PAGE;
-        (self.start.next_multiple_of(PAGE).min(end), end)
+    fn new(at: u64, count: usize, block: usize) -> Place {
+        let start = (at % block as u64) as usize;
+        Place {
+            begins: at - start as u64,
+            start,
+            end: start + count,
+        }
+    }
+
+    /// The whole blocks of the piece. Others may write to the rest of the first and the last one. A file system takes a
+    /// block from memory to the disk as a whole, so what goes there past the page cache must not share one with what does
+    /// not.
+    fn blocks(&self, block: usize) -> (usize, usize) {
+        let end = self.end / block * block;
+        (self.start.next_multiple_of(block).min(end), end)
     }
 }
 
@@ -139,6 +152,8 @@ enum Slot {
 struct Way<'a, 'b, F> {
     pieces: &'a Pieces<'b, F>,
     direct: &'a File,
+    /// The bytes in each block of the file system.
+    block: usize,
     queue: ManuallyDrop<Queue>,
     rooms: [Room; FLYING],
     slots: [Slot; FLYING],
@@ -146,9 +161,9 @@ struct Way<'a, 'b, F> {
 }
 
 impl<'a, 'b, F: Make> Way<'a, 'b, F> {
-    fn new(pieces: &'a Pieces<'b, F>, direct: &'a File) -> io::Result<Option<Way<'a, 'b, F>>> {
-        // A piece can begin and end within a page.
-        let size = pieces.size.min(pieces.length) + 2 * PAGE;
+    fn new(pieces: &'a Pieces<'b, F>, direct: &'a File, block: usize) -> io::Result<Option<Way<'a, 'b, F>>> {
+        // A piece can begin and end within a block.
+        let size = pieces.size.min(pieces.length) + 2 * block;
         let mut rooms = Vec::with_capacity(FLYING);
         for _ in 0..FLYING {
             rooms.push(Room::new(size).map_err(io::Error::other)?);
@@ -159,6 +174,7 @@ impl<'a, 'b, F: Make> Way<'a, 'b, F> {
         Ok(Queue::take().map(|queue| Way {
             pieces,
             direct,
+            block,
             queue: ManuallyDrop::new(queue),
             rooms,
             slots: array::from_fn(|_| Slot::Free),
@@ -180,25 +196,19 @@ impl<'a, 'b, F: Make> Way<'a, 'b, F> {
         let Some((from, count)) = self.pieces.next() else {
             return Ok(false);
         };
-        let at = self.pieces.at + from as u64;
-        let start = (at % PAGE as u64) as usize;
-        let place = Place {
-            begins: at - start as u64,
-            start,
-            end: start + count,
-        };
+        let place = Place::new(self.pieces.at + from as u64, count, self.block);
         self.pieces
             .make
-            .fill(from, &mut self.rooms[slot].bytes_mut()[start..start + count])?;
+            .fill(from, &mut self.rooms[slot].bytes_mut()[place.start..place.end])?;
         self.slots[slot] = Slot::Made(place);
         Ok(true)
     }
 
-    /// Send what is made to the disk, and the first and last bytes that are not a whole page through the page cache.
+    /// Send what is made to the disk, and the first and last bytes that are not a whole block through the page cache.
     fn send(&mut self) -> io::Result<()> {
         for i in 0..FLYING {
             let Slot::Made(place) = self.slots[i] else { continue };
-            let (bytes, (start, end)) = (self.rooms[i].bytes(), place.pages());
+            let (bytes, (start, end)) = (self.rooms[i].bytes(), place.blocks(self.block));
             let usual = |part: std::ops::Range<usize>| {
                 let at = place.begins + part.start as u64;
                 self.pieces.file.write_all_at(&bytes[part], at)
@@ -243,7 +253,7 @@ impl<'a, 'b, F: Make> Way<'a, 'b, F> {
         let Slot::Sent(place) = std::mem::replace(&mut self.slots[i], Slot::Free) else {
             unreachable!("nobody has sent it")
         };
-        let (start, end) = place.pages();
+        let (start, end) = place.blocks(self.block);
         if result != (end - start) as i64 {
             // The usual way works, or it knows what is wrong.
             let bytes = &self.rooms[i].bytes()[start..end];
@@ -275,5 +285,36 @@ impl<F> Drop for Way<'_, '_, F> {
         }
         // SAFETY: nobody uses it after this.
         unsafe { ManuallyDrop::take(&mut self.queue) }.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_block_gets_bytes_in_two_ways() {
+        const PIECE: usize = 1 << 20;
+        for block in [PAGE, 4 * PAGE, 16 * PAGE] {
+            for at in [0, 2880, 5760, 65_536, 100_000] {
+                // For each block that somebody writes to, whether the bytes go past the page cache.
+                let mut ways = std::collections::HashMap::new();
+                for (from, count) in [(0, PIECE), (PIECE, PIECE), (2 * PIECE, 5), (2 * PIECE + 5, PIECE / 2)] {
+                    let place = Place::new(at + from as u64, count, block);
+                    let (start, end) = place.blocks(block);
+                    for (range, is_past) in [
+                        (place.start..start, false),
+                        (start..end, true),
+                        (end.max(place.start)..place.end, false),
+                    ] {
+                        for byte in range.step_by(512) {
+                            let number = (place.begins + byte as u64) / block as u64;
+                            assert_eq!(*ways.entry(number).or_insert(is_past), is_past, "{at} {block} {from}");
+                        }
+                    }
+                }
+                assert!(ways.values().filter(|&&is_past| is_past).count() * block > 2 * PIECE);
+            }
+        }
     }
 }
