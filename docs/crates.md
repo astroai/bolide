@@ -58,6 +58,19 @@ a loader, and otherwise in the background from the eighth file on. The last 256 
 many, a small one only stays until some others have come, unless somebody comes back to it: to sort out the oldest ones
 takes longer than to open such a file again.
 
+**Files stay open.** Until then the system does not unmount their file system, and it keeps the space of a file that
+somebody has deleted. `files::forget(path)` and `files::clear()` close them, and in Python `_native.forget_file(path)`
+and `_native.forget_all_files()`. `files::keep(0, None)`, or `_native.keep_files(0)`, lets none stay open. A file whose
+name is gone, or leads to another file, is closed when somebody asks for that name, and those on a disk of this machine
+also without that: with each use, but only once in some milliseconds, one of the open files is asked whether it has a
+name left.
+
+**A file stays open only if its times tell of every change.** A second change can have the same time as the first one if
+it comes at once. So a file has to be left alone for three seconds first, and for a minute where the times may come from
+the clock of another machine: NFS, Ceph, SMB, 9P, Lustre, and all file systems that `clock.rs` does not know. If the
+clock of a server is behind by more than a minute, a change that follows another one within some milliseconds can go
+unnoticed. Files on FAT and on FUSE never stay open.
+
 **Read or map?** `file.look()` shows the file without a copy. That is quickest for many small parts, and for some
 columns of a wide table. The first look at a page takes a quarter of a microsecond, and `look.bytes()` is plain memory
 after that. The result is None where the system cannot do it, and at first also for a file on storage that is far away.

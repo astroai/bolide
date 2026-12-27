@@ -4,6 +4,10 @@
 //! files that were used last stay open. Each use looks at the file on disk first, and after a change of any kind, also
 //! by another program, it gets the new version.
 //!
+//! The system keeps the bytes of a file that somebody deletes for as long as it is open, and it does not unmount a file
+//! system with open files. So a file leaves this list as soon as somebody finds its name gone, or leading to another file,
+//! and now and then this looks for one that has lost its last name. [`forget`] and [`clear`] close the others.
+//!
 //! Somebody who goes through thousands of small files uses each of them once. To sort out those before them takes longer
 //! than to read them. So when many files are open, the next small ones only stay for a moment, each until some others have
 //! come, unless somebody uses them again.
@@ -14,6 +18,7 @@ use std::ffi::OsStr;
 use std::hash::BuildHasher;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +46,9 @@ const LARGE: u64 = 1 << 20;
 const SLOW: Duration = Duration::from_micros(if cfg!(test) { 60_000_000 } else { 50 });
 /// One of so many small files stays open too, so that others make place that nobody uses any more.
 const SOME: u64 = 1024;
+/// In this time, no more than one of the open files is asked whether it still has a name. Each question takes a quarter of a
+/// microsecond.
+const NEXT_LOOK_NS: i64 = 4_000_000;
 /// The table for small files that did not stay has so many places.
 const PLACES: usize = 1024;
 
@@ -67,6 +75,8 @@ struct Open {
     /// The number of the use when somebody looked last how much memory they take, and what all of them took.
     looked: u64,
     memory: usize,
+    /// When somebody asked last whether a file still has a name, in units of [`NEXT_LOOK_NS`], and the place of that one.
+    asked: (i64, usize),
     most_files: usize,
     most_memory: usize,
     room: Room,
@@ -89,6 +99,7 @@ impl Open {
             passed: [(0, 0); PLACES],
             looked: 0,
             memory: 0,
+            asked: (0, 0),
             most_files: MOST_FILES,
             most_memory: MOST_MEMORY,
             room: Room::Unknown,
@@ -136,6 +147,19 @@ impl Open {
         used.for_each(|one| one.memory = one.file.known.memory());
         self.memory = self.files.values().map(|one| one.memory).sum();
         self.looked = self.uses;
+    }
+
+    /// The next one of the files, if it is time to look whether somebody has deleted it. That could take a while for those
+    /// of another machine.
+    fn next_to_ask(&mut self, now: Option<i64>) -> Option<(Arc<OsStr>, Arc<File>)> {
+        let now = now? / NEXT_LOOK_NS;
+        if now == self.asked.0 {
+            return None;
+        }
+        let place = (self.asked.1 + 1) % self.files.len().max(1);
+        self.asked = (now, place);
+        let (name, one) = self.files.iter().nth(place)?;
+        (!one.file.is_far()).then(|| (name.clone(), one.file.clone()))
     }
 
     /// Take out the files that were not used for longest, if there are too many or if they take too much memory. Whoever
@@ -220,7 +244,7 @@ pub fn open_with(
 ) -> Result<(Arc<File>, Option<Buffer>)> {
     let path = path.as_ref();
     let now = clock::now();
-    let (known, gone) = {
+    let (known, other, gone) = {
         let mut open = list();
         open.uses += 1;
         let uses = open.uses;
@@ -233,14 +257,22 @@ pub fn open_with(
             open.look(0);
             open.limit()
         });
-        (known, gone)
+        (known, open.next_to_ask(now), gone)
     };
     drop(gone);
-    let was_open = known.is_some();
-    if let Some(file) = known
-        && Version::at(path)? == file.version
+    if let Some((name, file)) = other
+        && file.file.metadata().is_ok_and(|about| about.nlink() == 0)
     {
-        return Ok((file, None));
+        let_go(&name, &file);
+    }
+    let was_open = known.is_some();
+    if let Some(file) = known {
+        let now = Version::at(path);
+        if now.as_ref().is_ok_and(|now| *now == file.version) {
+            return Ok((file, None));
+        }
+        let_go(path.as_os_str(), &file);
+        now?;
     }
     let begin = Instant::now();
     let (file, start) = File::open_with(path.into(), first, start, more)?;
@@ -268,6 +300,15 @@ pub fn open_with(
         }
     }
     Ok((file, start))
+}
+
+/// Close a file as soon as nobody uses it any more, if it is still the one with this name here.
+fn let_go(name: &OsStr, file: &Arc<File>) {
+    let mut open = list();
+    let is_it = open.files.get(name).is_some_and(|one| Arc::ptr_eq(&one.file, file));
+    let gone = is_it.then(|| open.files.remove(name));
+    drop(open);
+    drop(gone);
 }
 
 /// Close a file as soon as nobody uses it any more, under all its names. Call it before you change or replace a file,
@@ -385,6 +426,7 @@ mod tests {
     use super::*;
     use crate::{Error, Source};
     use std::fs;
+    use std::sync::Weak;
     use std::time::Duration;
 
     #[derive(Default)]
@@ -495,6 +537,44 @@ mod tests {
         clear();
         assert_eq!(count(), 0);
         keep(MOST_FILES, Some(MOST_MEMORY));
+        deleted_files_are_closed(&folder);
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// This is a part of the test above, because there is only one list of open files.
+    fn deleted_files_are_closed(folder: &Path) {
+        let is_closed = |file: &Weak<File>| file.upgrade().is_none();
+        let make = |name: &str| {
+            let path = folder.join(name);
+            fs::write(&path, name).unwrap();
+            let file = Arc::downgrade(&open(&path).unwrap());
+            assert!(!is_closed(&file), "it stays open");
+            (path, file)
+        };
+        // Somebody finds the name gone.
+        let (path, file) = make("gone");
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(open(&path), Err(Error::Missing(_))) && is_closed(&file));
+        // It leads to another file, which is too young to stay open.
+        let (path, file) = make("replaced");
+        fs::write(folder.join("new"), "new").unwrap();
+        fs::rename(folder.join("new"), &path).unwrap();
+        clock::SKEW.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(first(&open(&path).unwrap()) == b'n' && is_closed(&file) && count() == 0);
+        clock::SKEW.store(10_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        // Nobody asks for it any more, but somebody uses others. One of them still has another name.
+        let (path, file) = make("forgotten");
+        let (linked, other) = make("linked");
+        fs::hard_link(&linked, folder.join("link")).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_file(linked).unwrap();
+        let (used, start) = (make("used").0, Instant::now());
+        while !is_closed(&file) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            open(&used).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(count() == 2 && !is_closed(&other));
+        clear();
     }
 }

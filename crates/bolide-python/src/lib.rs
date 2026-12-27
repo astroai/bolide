@@ -9,19 +9,20 @@ use bolide_base::{direct, files, memory, pool, publish, recent};
 use bolide_fits::guess;
 use pyo3::prelude::*;
 
-/// Files that are open because somebody has used them not long ago.
+/// How many files are open because somebody has used them not long ago. The system keeps the space of a deleted file, and
+/// does not unmount a file system, as long as such a file is open. `forget_file` and `forget_all_files` close them.
 #[pyfunction]
 fn open_files() -> usize {
     files::count()
 }
 
-/// Forget what is known about a file, before and after it changes.
+/// Close a file, and forget what is known about it, before and after it changes.
 #[pyfunction]
 fn forget_file(path: PathBuf) {
     files::forget(path);
 }
 
-/// Forget all files, what they say about others, and what was read of them.
+/// Close all files, and forget them, what they say about others, and what was read of them.
 #[pyfunction]
 fn forget_all_files() {
     files::clear();
