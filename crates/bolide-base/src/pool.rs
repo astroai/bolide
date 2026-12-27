@@ -287,6 +287,11 @@ unsafe impl Send for Batch {}
 unsafe impl Sync for Batch {}
 
 impl Batch {
+    /// Whether all numbers are given out, so that nobody can take part any more.
+    fn is_over(&self) -> bool {
+        self.next.load(Ordering::Relaxed) >= self.n
+    }
+
     fn take_part(&self) {
         waits();
         loop {
@@ -328,8 +333,28 @@ struct Pool {
 
 #[derive(Default)]
 struct Waiting {
+    /// Each of them once for every thread that may take part.
     batches: VecDeque<Arc<Batch>>,
     asleep: usize,
+}
+
+/// So many entries fit into a new list at least.
+const FEW: usize = 2000;
+
+impl Waiting {
+    /// Take out the batches that are over, so that there is room for so many more, and return how many these were.
+    ///
+    /// Other threads usually do that when they look for work. But if all of them are busy for long, each small call
+    /// would leave something here.
+    #[cold]
+    fn make_room(&mut self, more: usize) -> usize {
+        let count = self.batches.len();
+        self.batches.retain(|batch| !batch.is_over());
+        let left = self.batches.len();
+        // As many as are left can come before somebody has to look at all of them again, and not only a few.
+        self.batches.reserve((left + more).max(FEW));
+        count - left
+    }
 }
 
 /// The pools of a process, whose threads start when somebody needs them.
@@ -485,6 +510,9 @@ impl Pool {
         }
         let sleepers = {
             let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            if waiting.batches.capacity() - waiting.batches.len() < helpers {
+                self.batches.fetch_sub(waiting.make_room(helpers), Ordering::Relaxed);
+            }
             waiting.batches.extend((0..helpers).map(|_| batch.clone()));
             self.batches.fetch_add(helpers, Ordering::Release);
             helpers
@@ -593,6 +621,23 @@ mod tests {
                 assert!(counts.iter().all(|count| count.load(Ordering::Relaxed) == 1));
             }
         }
+    }
+
+    #[test]
+    fn calls_leave_nothing_behind_when_all_threads_are_busy() {
+        // Nobody ever comes for work here.
+        let pool = Pool::default();
+        pool.workers.store(3, Ordering::Relaxed);
+        pool.run(5, 3, &|i| {
+            if i == 2 {
+                (0..50_000).for_each(|_| pool.run(2, 3, &|_| ()));
+                let waiting = pool.waiting.lock().unwrap();
+                assert!(waiting.batches.capacity() < 4 * FEW);
+                assert_eq!(waiting.batches.len(), pool.batches.load(Ordering::Relaxed));
+                // Somebody can still take part in this one.
+                assert_eq!(waiting.batches.iter().filter(|batch| batch.n == 5).count(), 3);
+            }
+        });
     }
 
     #[test]
