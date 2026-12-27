@@ -52,6 +52,11 @@ pub fn give(py: Python<'_>, array: Array) -> PyResult<Bound<'_, PyAny>> {
 
 type Objects<'py> = Vec<Bound<'py, PyAny>>;
 
+/// So many files are open at the same time on their way to a GPU.
+const OPEN: usize = 64;
+/// A GPU gets the pixels of one image in parts of so many bytes, or more.
+const LEAST_PART: usize = 2 << 20;
+
 fn give_all(py: Python<'_>, arrays: Vec<Array>) -> PyResult<Objects<'_>> {
     arrays.into_iter().map(|array| give(py, array)).collect()
 }
@@ -86,8 +91,9 @@ fn read_on<'py>(
         Ok(image) => image,
         Err(error) => return Ok(Err(error)),
     };
-    if images::bytes_of(&image, raw) >= gpu::LEAST
-        && let Some(mut gpu) = Gpu::of(device)?
+    let bytes = images::bytes_of(&image, raw);
+    if bytes >= gpu::LEAST
+        && let Some(mut gpu) = Gpu::for_bytes(device, bytes)?
     {
         let made = bring(&mut gpu, &image, raw)?;
         gpu.finish()?;
@@ -133,7 +139,7 @@ fn open_first<T: Send>(py: Python<'_>, open: impl Fn() -> bolide_base::Result<T>
 fn bring<'py>(gpu: &mut Gpu<'py>, image: &Image, raw: bool) -> PyResult<bolide_base::Result<Bound<'py, PyAny>>> {
     let py = gpu.py();
     let (dtype, shape) = images::kind_of(image, raw);
-    let most = (images::bytes_of(image, raw) / 4).clamp(gpu::LEAST, gpu::PIECE);
+    let most = (images::bytes_of(image, raw) / 4).clamp(LEAST_PART, gpu.piece());
     let parts = py.detach(|| images::parts(image, most / dtype.size()));
     let parts = match parts {
         Ok(parts) => parts,
@@ -158,29 +164,54 @@ fn bring<'py>(gpu: &mut Gpu<'py>, image: &Image, raw: bool) -> PyResult<bolide_b
 /// put many of them into one tensor first, or if the device is no GPU.
 #[pyfunction]
 fn bring_images<'py>(paths: Vec<String>, hdu: i64, device: &Bound<'py, PyAny>) -> PyResult<Option<Objects<'py>>> {
-    let py = device.py();
-    let open = |path: &str| Fits::open_image_of(path, &Which::Number(hdu), Needs::All);
+    let (py, hdu) = (device.py(), Which::Number(hdu));
+    let open = |path: &str| Fits::open_image_of(path, &hdu, Needs::All);
     let wrong = |path: &str, error: Error| raised(error.at(format_args!("Error reading {path}")));
-    let open_one = |path: &str| open_first(py, || open(path)).map_err(|error| wrong(path, error));
-    let is_small = |path: &String| Ok::<_, PyErr>(images::bytes_of(&*open_one(path)?, false) < gpu::LEAST);
-    if paths.first().map_or(Ok(true), is_small)? {
+    let Some(first) = paths.first() else {
+        return Ok(None);
+    };
+    let of_first = open_first(py, || open(first)).map_err(|error| wrong(first, error))?;
+    let of_first = images::bytes_of(&of_first, false);
+    if of_first < gpu::LEAST {
         return Ok(None);
     }
-    let Some(mut gpu) = Gpu::of(device)? else {
+    let Some(mut gpu) = Gpu::for_bytes(device, of_first.saturating_mul(paths.len()))? else {
         return Ok(None);
     };
-    let read = |path: &String| {
-        let image = open_one(path)?;
-        let made = bring(&mut gpu, &image, false)?;
-        let made = if image.has_changed() {
-            let read = |image: &Arc<Image>| images::read_whole(image, false, pool::available());
-            read_through_memory(device, || open(path), None, read)?
-        } else {
-            made
-        };
-        made.map_err(|error| wrong(path, error))
-    };
-    let made = paths.iter().map(read).collect::<PyResult<_>>()?;
+    let mut made = Vec::with_capacity(paths.len());
+    for names in paths.chunks(OPEN) {
+        let opened = py.detach(|| stacks::open_files(names, &hdu)).map_err(raised)?;
+        let mut at = 0;
+        while at < names.len() {
+            // Threads read several images side by side, if more than one of them goes into a piece.
+            let is_short = |image: &&Arc<Image>| images::bytes_of(image, false) <= gpu.piece() / 2;
+            let together = at..at + opened[at..].iter().take_while(is_short).count();
+            if together.len() > 1 {
+                let (names, opened) = (&names[together.clone()], &opened[together.clone()]);
+                let kinds: Vec<_> = opened.iter().map(|image| images::kind_of(image, false)).collect();
+                let tensors = gpu.bring_many(&kinds, |first, places| {
+                    stacks::read_opened(&names[first..], &hdu, &opened[first..], places)
+                })?;
+                if let Ok(tensors) = tensors {
+                    made.extend(tensors);
+                    at = together.end;
+                    continue;
+                }
+            }
+            // The same for the others, and to find out which one is wrong.
+            for (path, image) in names[at..].iter().zip(&opened[at..]).take(together.len().max(1)) {
+                let tensor = bring(&mut gpu, image, false)?;
+                let tensor = if image.has_changed() {
+                    let read = |image: &Arc<Image>| images::read_whole(image, false, pool::available());
+                    read_through_memory(device, || open(path), None, read)?
+                } else {
+                    tensor
+                };
+                made.push(tensor.map_err(|error| wrong(path, error))?);
+                at += 1;
+            }
+        }
+    }
     gpu.finish()?;
     Ok(Some(made))
 }
@@ -191,7 +222,7 @@ fn send<'py>(tensor: &Bound<'py, PyAny>, device: &Bound<'py, PyAny>) -> PyResult
     let view = View::of(tensor)?;
     let bytes = view.bytes().map_err(raised)?;
     if bytes.len() >= gpu::LEAST
-        && let Some(mut gpu) = Gpu::of(device)?
+        && let Some(mut gpu) = Gpu::for_bytes(device, bytes.len())?
     {
         let made = gpu.send(view.dtype(), view.shape(), bytes)?;
         gpu.finish()?;
@@ -394,11 +425,12 @@ fn bring_cutouts<'py>(
     let (to, shape) = (cutouts.values(), &cutouts.shape);
     let (dtype, count) = (images::dtype(to), shape[0]);
     let of_one = dtype.size() * shape[1..].iter().product::<usize>();
-    if of_one * count >= gpu::LEAST
+    let bytes = of_one * count;
+    if bytes >= gpu::LEAST
         && of_one <= gpu::PIECE
-        && let Some(mut gpu) = Gpu::of(device)?
+        && let Some(mut gpu) = Gpu::for_bytes(device, bytes)?
     {
-        let each = gpu::PIECE / of_one;
+        let each = (bytes / 4).clamp(gpu::PIECE, gpu.piece()) / of_one;
         let some = |i: usize| i * each..count.min((i + 1) * each);
         let lengths = (0..count.div_ceil(each)).map(|i| some(i).len() * of_one);
         let made = gpu.bring(dtype, shape, lengths, |i, out| {

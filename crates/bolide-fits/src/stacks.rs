@@ -183,19 +183,8 @@ impl<'a> Padded<'a> {
         let parts = which.into_iter().zip(&self.images).zip(pieces).collect();
         pool::run_each(parts, images, |(((name, hdu), first), out)| {
             let sides = sides_of(first);
-            let mut opened = Some(first.clone());
-            steady(|| {
-                let image = match opened.take() {
-                    Some(image) => image,
-                    None => Fits::open_image_of(name, hdu, Needs::All)?,
-                };
-                if type_of(&image, false) != self.to || sides_of(&image) != sides {
-                    return Err(is_another(name));
-                }
-                let read = |is_long: bool, out: &mut [u8]| {
-                    let done = image.read_with(self.to, false, &vec![0; sides.len()], sides, threads, is_long, out);
-                    done.map_err(|error| failed(&image, &error))
-                };
+            make_of_opened(name, hdu, first, |image| {
+                let read = |is_long: bool, out: &mut [u8]| read_all(image, threads, is_long, out);
                 if sides[1..] == self.room[1..] {
                     let (pixels, gap) = out.split_at_mut(self.to.size() * sides.iter().product::<usize>());
                     read(is_long, pixels)?;
@@ -213,7 +202,6 @@ impl<'a> Padded<'a> {
                 }
                 Ok(steady::filled(out))
             })
-            .map(drop)
         })
     }
 
@@ -248,6 +236,56 @@ pub fn read_apart(names: &[String], hdus: &Hdus, rows: Option<Rows>) -> Option<V
     };
     let arrays = pool::map_each(names.chunks(1).collect(), files, read).ok()?;
     Some(arrays.into_iter().flatten().collect())
+}
+
+/// The images in the same HDU of many files, without their pixels, or what is wrong with the first one that has none.
+pub fn open_files(names: &[String], hdu: &Which) -> Result<Vec<Arc<Image>>> {
+    pool::map_each(names.iter().collect(), pool::available(), |name| {
+        // If another program writes to the file now, whoever reads the image finds that out.
+        let open = steady::steady_by(|| Fits::open_image_of(name, hdu, Needs::All), |_| 0);
+        open.map_err(|error| error.at(format_args!("Error reading {name}")))
+    })
+}
+
+/// Read the first ones of these images, which are open already, each into a place for all of its pixels.
+pub fn read_opened(names: &[String], hdu: &Which, images: &[Arc<Image>], places: Vec<&mut [u8]>) -> Result<()> {
+    let (files, of_each) = threads_for(places.len());
+    let parts = names.iter().zip(images).zip(places).collect();
+    pool::run_each(parts, files, |((name, first), out)| {
+        make_of_opened(name, hdu, first, |image| {
+            read_all(image, of_each, false, out)?;
+            Ok(steady::filled(out))
+        })
+    })
+}
+
+/// Make something of an image that is open already. If another program writes to its file meanwhile, it is opened again. It
+/// has to have the same type and the same sides then.
+fn make_of_opened(
+    name: &str,
+    hdu: &Which,
+    first: &Arc<Image>,
+    mut work: impl FnMut(&Image) -> Result<Option<u64>>,
+) -> Result<()> {
+    let mut opened = Some(first.clone());
+    let made = steady(|| {
+        let image = match opened.take() {
+            Some(image) => image,
+            None => Fits::open_image_of(name, hdu, Needs::All)?,
+        };
+        if type_of(&image, false) != type_of(first, false) || sides_of(&image) != sides_of(first) {
+            return Err(is_another(name));
+        }
+        work(&image)
+    });
+    made.map(drop)
+}
+
+/// All pixels of an image, in the usual type for them.
+fn read_all(image: &Image, threads: usize, is_long: bool, out: &mut [u8]) -> Result<()> {
+    let (to, sides) = (type_of(image, false), sides_of(image));
+    let done = image.read_with(to, false, &vec![0; sides.len()], sides, threads, is_long, out);
+    done.map_err(|error| failed(image, &error))
 }
 
 /// The images in the same HDU of many files, or what is wrong with the first one that cannot be read.

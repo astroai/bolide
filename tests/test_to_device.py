@@ -118,7 +118,7 @@ def test_numbers_of_every_type_arrive(gpu, dtype):
     check(_native.send(numbers(dtype, 3, 5 * MB // (3 * size)), "cuda:0"), numbers(dtype, 3, 5 * MB // (3 * size)))
 
 
-@pytest.mark.parametrize("size", [MB, 4 * MB - 1, 4 * MB, 4 * MB + 1, 12 * MB, 12 * MB + 5, 21 * MB + 3])
+@pytest.mark.parametrize("size", [MB, 4 * MB - 1, 4 * MB, 4 * MB + 1, 12 * MB + 5, 16 * MB, 21 * MB + 3, 70 * MB + 1])
 def test_pieces_are_not_filled_again_before_the_gpu_has_them(gpu, size):
     here = numbers("uint8", size + 1)
     check(_native.send(here, "cuda"), here)
@@ -201,9 +201,7 @@ def test_the_images_of_many_files(gpu, tmp_path):
     for i, shape in enumerate(shapes):
         paths.append(str(tmp_path / f"{i}.fits"))
         write(paths[-1], np.random.default_rng(i).normal(size=shape).astype(">f4"))
-    there = _native.bring_images(paths, 0, "cuda")
-    if gpu is not None:  # its tensors do not know when they are complete
-        there[1] = there[1].as_subclass(type(there[0]))
+    there = as_there(gpu, _native.bring_images(paths, 0, "cuda"))
     for tensor, here in zip(there, _native.read_images(paths, 0), strict=True):
         check(tensor, here)
     assert _native.bring_images(paths[1:], 0, "cuda") is None
@@ -211,6 +209,73 @@ def test_the_images_of_many_files(gpu, tmp_path):
     assert _native.bring_images([], 0, "cuda") is None
     with pytest.raises(RuntimeError, match="missing.fits"):
         _native.bring_images([*paths, str(tmp_path / "missing.fits")], 0, "cuda")
+
+
+def as_there(gpu, tensors):
+    """The tensors of a stand-in that are too small for it do not know where they are."""
+    if gpu is not None:
+        there = next(type(tensor) for tensor in tensors if type(tensor) is not torch.Tensor)
+        tensors = [tensor.as_subclass(there) for tensor in tensors]
+    return tensors
+
+
+@pytest.mark.parametrize("compression", [None, "GZIP_2"])
+def test_images_side_by_side(gpu, tmp_path, compression):
+    """Several images go into one piece of pinned memory, and other ones into several pieces."""
+    random, kinds = np.random.default_rng(5), [">f4", ">i2", ">f8", ">u1"]
+    shapes = [(700, 500 + 10 * (i % 7)) for i in range(70)]
+    shapes[3], shapes[20], shapes[21], shapes[69] = (2100, 1100), (5, 7), (3, 300, 400), (4_000_000,)
+    paths = []
+    for i, shape in enumerate(shapes):
+        paths.append(str(tmp_path / f"{i}.fits"))
+        values = random.integers(0, 200, shape).astype(kinds[i % 4])
+        tile = (20, *shape[1:]) if len(shape) > 1 else None
+        write(
+            paths[-1], values, compression if len(shape) > 1 else None, tile, **({"BZERO": 5.0} if i % 4 == 3 else {})
+        )
+    paths = [path for path, shape in zip(paths, shapes, strict=True) if compression is None or len(shape) > 1]
+    hdu = int(compression is not None)
+    there = as_there(gpu, _native.bring_images(paths, hdu, "cuda"))
+    for tensor, here in zip(there, _native.read_images(paths, hdu), strict=True):
+        check(tensor, here)
+    # What is wrong with one of them is found even so.
+    damaged = tmp_path / "7.fits"
+    damaged.write_bytes(damaged.read_bytes()[: 8 * 2880])
+    with pytest.raises(RuntimeError, match="7.fits") as error:
+        _native.bring_images(paths, hdu, "cuda")
+    with pytest.raises(RuntimeError) as other:
+        _native.read_images(paths, hdu)
+    assert str(error.value) == str(other.value)
+
+
+def test_images_side_by_side_while_a_program_writes(gpu, tmp_path):
+    shape, path, is_done = (900, 1000), tmp_path / "image.fits", threading.Event()
+    versions = []
+    for value in (1, 2):
+        write(tmp_path / f"{value}.fits", np.full(shape, value, np.float32))
+        versions.append((tmp_path / f"{value}.fits").read_bytes())
+    path.write_bytes(versions[0])
+
+    def change():
+        with path.open("r+b", buffering=0) as file:
+            while not is_done.is_set():
+                for version in versions:
+                    file.seek(0)
+                    file.write(version)
+                    is_done.wait(0.003)
+
+    writer = threading.Thread(target=change)
+    writer.start()
+    try:
+        found = set()
+        for _ in range(40):
+            for tensor in _native.bring_images([str(path)] * 9, 0, "cuda"):
+                values = np.unique(np.frombuffer(bytes_of(tensor), np.float32))
+                found.add(tuple(values.tolist()))
+    finally:
+        is_done.set()
+        writer.join()
+    assert found == {(1.0,), (2.0,)}
 
 
 def test_several_threads_at_the_same_time(gpu, tmp_path):
