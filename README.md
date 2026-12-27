@@ -32,7 +32,7 @@ cutouts = image.cutouts(corners, 64, 64)  # a torch.Tensor of float32 [2, 64, 64
 
 `cutouts[0]` holds the pixels `data[3000:3064, 2000:2064]` of the image that astropy reads. Their last digits can
 differ, because astropy scales 16-bit integers in float32, and CFITSIO and bolide in float64. Missing pixels are NaN.
-A cutout has to lie inside the image. For positions on the sky, astropy finds the corners:
+For positions on the sky, astropy finds the corners:
 
 ```python
 import numpy as np
@@ -43,8 +43,11 @@ from astropy.wcs import WCS
 wcs = WCS(fits.getheader("stk-r.fits", image.hdu))
 rows, columns = wcs.world_to_array_index(SkyCoord([150.1, 150.2], [2.2, 2.3], unit="deg"))
 corners = np.stack([rows, columns], axis=1) - 32
-inside = ((corners >= 0) & (corners <= np.array(image.shape) - 64)).all(axis=1)
+cutouts = image.cutouts(corners, 64, 64, fill=np.nan)
 ```
+
+**Over the edge.** With `fill`, a cutout may reach out of the image, or lie beside it, and all pixels that the image
+does not have get this number. It has to fit into the type of the cutouts. Without `fill`, such a cutout is an error.
 
 **JAX, NumPy and others.** The same with `bolide.open(path, framework="jax")` or `framework="numpy"`, and any module
 that has `from_dlpack` will do as well. Nothing is copied on the way. The arrays of JAX are on its CPU device, and
@@ -91,9 +94,9 @@ class Cutouts(torch.utils.data.Dataset):
         return len(self.corners)
 
     def __getitems__(self, numbers):  # a whole batch at once
-        return self.image.cutouts(self.corners[numbers], 64, 64)
+        return self.image.cutouts(self.corners[numbers], 64, 64, fill=float("nan"))
 
-data = Cutouts("stk-r.fits", "stk-r.index", corners[inside])
+data = Cutouts("stk-r.fits", "stk-r.index", corners)
 as_it_is = torch.utils.data.default_convert
 loader = torch.utils.data.DataLoader(data, batch_size=256, shuffle=True, num_workers=4, collate_fn=as_it_is)
 ```

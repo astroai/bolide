@@ -344,6 +344,56 @@ fn describe(image: &Image) -> About {
     }
 }
 
+/// Read boxes, and give the pixels outside of the image a number if there is one.
+///
+/// # Safety
+/// `starts` and `shape` are as for `boxes`, `fill` points to a number of this type, and `out` to room for all pixels
+/// that nobody else uses.
+#[allow(clippy::too_many_arguments)]
+unsafe fn read(
+    image: Option<&Held>,
+    to: i32,
+    is_raw: bool,
+    starts: *const i64,
+    n: i64,
+    shape: *const i64,
+    threads: i32,
+    fill: Option<NonNull<u8>>,
+    out: *mut c_void,
+) -> Result<()> {
+    let to = Type::ALL.into_iter().find(|&known| known as i32 == to);
+    let to = to.ok_or_else(|| Error::Argument("there is no such type".to_string()))?;
+    let (threads, image) = (size("threads", threads.into())?, given(image, "the image")?);
+    let last = image.last();
+    let layout = last.layout();
+    layout.check_type(to, is_raw, layout.values_or_nan)?;
+    // SAFETY: the caller says so.
+    let (starts, shape) = unsafe { boxes(layout, starts, n, shape) }?;
+    let bytes = shape
+        .iter()
+        .try_fold(n as usize * to.size(), |size, &side| size.checked_mul(side))
+        .and_then(|bytes| i64::try_from(bytes).ok());
+    let bytes = bytes.ok_or_else(|| Error::Argument("no memory could hold the output".to_string()))?;
+    // SAFETY: the caller says so, and no array is larger than this.
+    let out = unsafe { room(out.cast(), bytes) }?;
+    // SAFETY: as above.
+    let fill = fill.map(|fill| unsafe { slice::from_raw_parts(fill.as_ptr(), to.size()) });
+    let read = |image: &Image| {
+        match fill {
+            Some(fill) => image.read_filled(to, is_raw, starts, &shape, threads, fill, out),
+            None => image.read(to, is_raw, starts, &shape, threads, out),
+        }?;
+        Ok(steady::filled(out))
+    };
+    let done = image.with(read).map(drop);
+    done.map_err(|error| match error {
+        Error::Argument(text) if !shape.contains(&0) && layout.check_boxes(starts, &shape).is_err() => {
+            Error::Argument(format!("{text}. With a number for the pixels outside (`fill`), it may"))
+        }
+        error => error,
+    })
+}
+
 /// # Safety
 /// `starts` and `shape` are as for `boxes`, and `out` points to room for all pixels that nobody else uses.
 #[unsafe(no_mangle)]
@@ -357,27 +407,28 @@ pub unsafe extern "C" fn bl_read(
     threads: i32,
     out: *mut c_void,
 ) -> i32 {
+    // SAFETY: the caller says so.
+    run(|| unsafe { read(image, to, is_raw != 0, starts, n, shape, threads, None, out) })
+}
+
+/// # Safety
+/// As for `bl_read`, and `fill` points to a number of the type `to`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_read_filled(
+    image: Option<&Held>,
+    to: i32,
+    is_raw: i32,
+    starts: *const i64,
+    n: i64,
+    shape: *const i64,
+    threads: i32,
+    fill: *const c_void,
+    out: *mut c_void,
+) -> i32 {
     run(|| {
-        let to = Type::ALL.into_iter().find(|&known| known as i32 == to);
-        let to = to.ok_or_else(|| Error::Argument("there is no such type".to_string()))?;
-        let (threads, image) = (size("threads", threads.into())?, given(image, "the image")?);
-        let last = image.last();
-        let layout = last.layout();
-        layout.check_type(to, is_raw != 0, layout.values_or_nan)?;
+        let fill = given(NonNull::new(fill.cast_mut().cast()), "the number for pixels outside")?;
         // SAFETY: the caller says so.
-        let (starts, shape) = unsafe { boxes(layout, starts, n, shape) }?;
-        let bytes = shape
-            .iter()
-            .try_fold(n as usize * to.size(), |size, &side| size.checked_mul(side))
-            .and_then(|bytes| i64::try_from(bytes).ok());
-        let bytes = bytes.ok_or_else(|| Error::Argument("no memory could hold the output".to_string()))?;
-        // SAFETY: the caller says so, and no array is larger than this.
-        let out = unsafe { room(out.cast(), bytes) }?;
-        image.with(|image| {
-            image.read(to, is_raw != 0, starts, &shape, threads, out)?;
-            Ok(steady::filled(out))
-        })?;
-        Ok(())
+        unsafe { read(image, to, is_raw != 0, starts, n, shape, threads, Some(fill), out) }
     })
 }
 

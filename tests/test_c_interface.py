@@ -66,8 +66,9 @@ def test_a_program_reads_cutouts(run, path):
     bl_options options = BL_OPTIONS_DEFAULT;
     bl_image *image, *other;
     bl_about about;
-    const int64_t starts[] = {0, 0, 2, 3}, shape[] = {1, 4};
+    const int64_t starts[] = {0, 0, 2, 3}, shape[] = {1, 4}, outside[] = {19, 28};
     float out[2][4];
+    const float fill = -1;
     options.readers = 4;
     CHECK(bl_open(path, NULL, &image), BL_OK, "");
     CHECK(bl_open(path, &options, &other), BL_OK, "");
@@ -75,12 +76,15 @@ def test_a_program_reads_cutouts(run, path):
     printf("%d %d %d ", (int)about.hdu, (int)about.shape[0], (int)about.shape[1]);
     CHECK(bl_read(other, BL_F32, 0, starts, 2, shape, 0, out), BL_OK, "");
     printf("%g %g", out[0][3], out[1][3]);
+    CHECK(bl_read(other, BL_F32, 0, outside, 1, shape, 0, out), BL_ARGUMENT, "box 0 at (19, 28) with 1 x 4 pixels");
+    CHECK(bl_read_filled(other, BL_F32, 0, outside, 1, shape, 0, &fill, out), BL_OK, "");
+    printf(" %g %g", out[0][1], out[0][2]);
     bl_close(image);
     bl_close(other);
     """,
             path,
         )
-        == "1 20 30 3 66"
+        == "1 20 30 3 66 599 -1"
     )
 
 
@@ -127,6 +131,9 @@ def test_null_is_an_error_and_no_crash(run, path):
     CHECK(bl_read(image, BL_F32, 0, start, 1, NULL, 1, out), BL_ARGUMENT, "the shape of the boxes is NULL");
     CHECK(bl_read(image, BL_F32, 0, start, 1, shape, 1, NULL), BL_ARGUMENT, "the output is NULL");
     CHECK(bl_read(image, BL_F32, 0, NULL, 0, shape, 1, NULL), BL_OK, "");
+    CHECK(bl_read_filled(image, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "the number for pixels");
+    CHECK(bl_read_filled(image, BL_F32, 0, start, 1, shape, 1, out, NULL), BL_ARGUMENT, "the output is NULL");
+    CHECK(bl_read_filled(NULL, BL_F32, 0, start, 1, shape, 1, out, out), BL_ARGUMENT, "the image is NULL");
     CHECK(bl_explain(image, start, 1, shape, NULL), BL_ARGUMENT, "the place for the cost is NULL");
     CHECK(bl_describe_tile(image, 0, NULL), BL_ARGUMENT, "the place for the description is NULL");
     CHECK(bl_read_tile(image, 0, NULL), BL_ARGUMENT, "the output is NULL");

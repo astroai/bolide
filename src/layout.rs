@@ -583,12 +583,16 @@ impl Layout {
             );
             return Err(Error::Argument(text));
         }
-        for start in starts.chunks(shape.len()) {
+        for (i, start) in starts.chunks(shape.len()).enumerate() {
             let mut sides = start.iter().zip(image.iter().zip(shape));
             if start.len() < shape.len() || !sides.all(|(&at, (&most, &side))| (0..=(most - side) as i64).contains(&at))
             {
+                let at: Vec<String> = start.iter().map(i64::to_string).collect();
                 return Err(Error::Argument(format!(
-                    "the box at {start:?} reaches out of the image"
+                    "box {i} at ({}) with {} pixels reaches out of the image of {}",
+                    at.join(", "),
+                    by(shape),
+                    by(image)
                 )));
             }
         }

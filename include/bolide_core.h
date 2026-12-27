@@ -139,6 +139,11 @@ int32_t bl_describe(const bl_image *image, bl_about *about);
 int32_t bl_read(const bl_image *image, int32_t type, int32_t raw, const int64_t *starts, int64_t n,
                 const int64_t *shape, int32_t threads, void *out);
 
+/* The same for boxes that may reach over the edges of the image, be larger than it, or lie beside it. `fill` points to
+ * one number of the same type, which all pixels get that the image does not have. */
+int32_t bl_read_filled(const bl_image *image, int32_t type, int32_t raw, const int64_t *starts, int64_t n,
+                       const int64_t *shape, int32_t threads, const void *fill, void *out);
+
 typedef struct {
     int64_t bytes;    /* compressed bytes that are read */
     int64_t requests; /* ranges of the file in which they are */

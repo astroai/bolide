@@ -13,7 +13,7 @@ import weakref
 from pathlib import Path
 
 from bolide import tensors
-from bolide.tensors import CODES, TYPES, bytes_of, integers, is_integer, type_name, whole
+from bolide.tensors import CODES, TYPES, bytes_of, integers, is_integer, packed, type_name, whole
 
 
 def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None, framework="torch"):
@@ -64,8 +64,9 @@ class Image:
             if number is not None and not (is_integer(number) and number >= 0):
                 raise ValueError(f"{name} should be a number counted from 0, not {number!r}")
         self._lib, self._handle, about = library(), C.c_void_p(), About()
-        path, index = in_any_folder(path), in_any_folder(index)
-        self._opened = path, hdu, index, cell_px, keep, readers, gap, header, getattr(framework, "__name__", framework)
+        path, index = in_any_folder(path), None if index is None else in_any_folder(index)
+        framework = framework if framework is None or isinstance(framework, str) else framework.__name__
+        self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
         options = Options(
             hdu=-1 if hdu is None else hdu,
             header=-1 if header is None else header,
@@ -96,8 +97,7 @@ class Image:
         self.shape, self.tile = tuple(about.shape[: about.axes]), tuple(about.tile[: about.axes])
         self._values, self._stored = TYPES[about.values], TYPES[about.stored]
         # float32 has 24 bits for whole numbers, and a mask often uses all of its 32.
-        needs_more = about.is_whole and self._stored.endswith(("32", "64"))
-        self._of_cutouts = self._values if needs_more else "float32"
+        self._of_cutouts = self._values if about.is_whole and self._stored[-2:] in ("32", "64") else "float32"
         self.bytepix, self.block, self.cell_px = about.bytepix, about.block, about.cell_px
 
     def __reduce__(self):
@@ -127,7 +127,7 @@ class Image:
     def stored(self):
         return getattr(self._framework, self._stored) if self._framework else self._stored
 
-    def read(self, start=None, shape=None, dtype=None, raw=False, out=None, threads=None):
+    def read(self, start=None, shape=None, dtype=None, raw=False, out=None, threads=None, fill=None):
         """Read the image or a part of it.
 
         start: the lowest pixel, with a number for every axis, counted from 0. None takes the first one. A list or
@@ -137,6 +137,7 @@ class Image:
         raw: read the stored numbers instead, without BSCALE and BZERO.
         out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
         threads: how many may work on it, but never more than there are cores. None takes one.
+        fill: a number for all pixels that the image does not have. Without it, a box has to lie inside the image.
         """
         start = [0] * len(self.shape) if start is None else start
         where, n, owner = integers(start, len(self.shape), "start", one=True)
@@ -147,22 +148,24 @@ class Image:
             shape = [max(side - at, 0) for side, at in zip(self.shape, first)]
         shape = tuple(whole(side, f"shape[{axis}]") for axis, side in enumerate(shape))
         dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
-        return self._read((where, n, owner), shape, dtype, raw, out, threads)
+        return self._read((where, n, owner), shape, dtype, raw, out, threads, fill)
 
-    def cutouts(self, corners, height, width, out=None, threads=None, dtype=None):
+    def cutouts(self, corners, height, width, out=None, threads=None, dtype=None, fill=None):
         """Read cutouts of height x width pixels as [n, height, width]. Missing pixels are NaN.
 
         An image with more axes gives all of its planes, as [n, ..., height, width].
 
         corners: integers [n, 2], the lowest pixel (y, x) of each cutout, counted from 0, in a list or in a tensor of
-            any library. A cutout cannot reach out of the image.
+            any library.
         out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
         threads: how many may work on it, but never more than there are cores. None takes one.
         dtype: float32, float64, or the type of this image. None takes float32, which holds whole numbers of 24 bits.
             So it takes the type of the image if that has whole numbers of 32 or 64 bits, as many masks have.
+        fill: a number for all pixels that the image does not have, such as `math.nan`. With it, a cutout may reach over
+            the edges, or lie beside the image. Without it, that is an error.
         """
         dtype = self._of_cutouts if dtype is None else type_name(dtype)
-        return self._read(*self._boxes(corners, height, width), dtype, False, out, threads)
+        return self._read(*self._boxes(corners, height, width), dtype, False, out, threads, fill)
 
     def _boxes(self, corners, height, width):
         """Cutouts as boxes on all axes."""
@@ -172,20 +175,27 @@ class Image:
         box = *outer, whole(height, "height"), whole(width, "width")
         return integers(corners, 2, "corners", zeros=len(outer)), box
 
-    def _read(self, starts, box, dtype, raw, out, threads):
+    def _read(self, starts, box, dtype, raw, out, threads, fill):
         where, n, _ = starts
         shape = box if n is None else (n, *box)
         if dtype not in CODES:
             raise ValueError(f"dtype should be one of {', '.join(CODES)}, and not {dtype}")
         if len(box) != len(self.shape):
             raise ValueError(f"boxes of {box} do not fit into an image of {self.shape}")
+        if fill is not None:
+            fill = packed(fill, dtype, "fill")
         framework = self._framework if out is None else None
         if out is None:
             out, to = tensors.new(framework, dtype, shape)
         else:
-            to = tensors.output(out, dtype, shape)
-        sides, threads = (C.c_int64 * len(box))(*box), number_of(threads)
-        self._lib.bl_read(self._handle, CODES[dtype], raw, where, 1 if n is None else n, sides, threads, to.address)
+            view = tensors.output(out, dtype, shape)  # it holds the memory
+            to = view.address
+        n, sides = 1 if n is None else n, (C.c_int64 * len(box))(*box)
+        threads = 0 if threads is None else number_of(threads)
+        if fill is None:
+            self._lib.bl_read(self._handle, CODES[dtype], raw, where, n, sides, threads, to)
+        else:
+            self._lib.bl_read_filled(self._handle, CODES[dtype], raw, where, n, sides, threads, fill, to)
         return tensors.finished(framework, out)
 
     def explain(self, corners, height, width):
@@ -209,7 +219,7 @@ class Image:
 
     def build_index(self, threads=None):
         """Complete the index at once, instead of tile by tile when they are needed. None takes one thread."""
-        self._lib.bl_build_index(self._handle, number_of(threads))
+        self._lib.bl_build_index(self._handle, 0 if threads is None else number_of(threads))
 
     def save_index(self, path):
         """Complete the index and write it to a file. With `open(..., index=path)`, no tile is ever decoded as a whole.
@@ -229,15 +239,16 @@ class Image:
 
 def in_any_folder(path):
     """The name of a file, from the root, so that it is right wherever the process goes. Whatever else it is stays."""
-    if not isinstance(path, (str, os.PathLike)):
-        return path
-    path = os.fspath(path)
-    return path if os.path.isabs(path) else os.path.abspath(path)
+    if not isinstance(path, str):
+        if not isinstance(path, os.PathLike):
+            return path
+        path = os.fspath(path)
+    return path if path.startswith("/") else os.path.abspath(path)
 
 
 def number_of(threads):
     """As the core wants it. It never starts more of them than there are cores."""
-    return 0 if threads is None else min(whole(threads, "threads", least=1), (1 << 31) - 1)
+    return min(whole(threads, "threads", least=1), (1 << 31) - 1)
 
 
 # The structs of include/bolide_core.h, and bl_cell of include/bolide.h.
@@ -301,14 +312,15 @@ def library():
         (lib.bl_build_index, image, int_),
         (lib.bl_save_index, image, C.c_char_p),
         (lib.bl_read, image, int_, int_, array, long, C.POINTER(long), int_, array),
+        (lib.bl_read_filled, image, int_, int_, array, long, C.POINTER(long), int_, C.c_char_p, array),
         (lib.bl_explain, image, array, long, C.POINTER(long), C.POINTER(Cost)),
         *((getattr(lib, f"bl_use_{operation}"), image, C.c_void_p) for operation in KERNELS),
-        (lib.bl_describe, image, C.POINTER(About)),
         (lib.bl_describe_tile, image, long, C.POINTER(Tile)),
         (lib.bl_read_tile, image, long, array),
         (lib.bl_rice_cells_scalar, array, long, int_, int_, int_, array, array),
     ):
         function.argtypes, function.errcheck = arguments, check
+    lib.bl_describe.argtypes = [image, C.POINTER(About)]  # it cannot fail for an image that is open
     for text in lib.bl_error, lib.bl_built_in_kernels:
         text.argtypes, text.restype = [], C.c_char_p
     lib.bl_close.argtypes, lib.bl_close.restype = [image], None

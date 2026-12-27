@@ -77,8 +77,8 @@ image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers
                     framework="torch")                          # a name, a file that is open, or the bytes of one
 image.shape, image.tile                                         # one number per axis, the fastest axis last
 image.dtype, image.stored                                       # the types of the values and of the stored numbers
-image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=None)  # a box, or n boxes for n starts
-image.cutouts(corners, height, width, out=None, threads=None, dtype=None)          # [n, ..., height, width]
+image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=None, fill=None)  # a box, or n for n starts
+image.cutouts(corners, height, width, out=None, threads=None, dtype=None, fill=None)  # [n, ..., height, width]
 image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
 image.build_index(threads=None)                                 # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back
@@ -115,6 +115,9 @@ and the times.
 
 Without `dtype`, `read` has the type that can hold every value, and `cutouts` have float32. Whole numbers of 32 or 64
 bits do not all fit into that, and keep the type of `read`.
+
+With `fill`, a number that the type can hold, boxes may reach over the edges of the image, be larger than it, or lie
+beside it. This number stands where the image has no pixels.
 
 Without `threads`, one thread computes. More of them are a positive whole number, and never more than there are cores.
 

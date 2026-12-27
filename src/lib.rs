@@ -6,10 +6,11 @@
 //! carries the plan out. [`kernels`] is the border to the code that decodes, and [`rice`] is the built-in decoder.
 //! [`tiles`] reads tiles that have no cells, with the codecs [`plio`] and [`hcompress`], and [`numbers`] turns stored
 //! numbers into values of any type. [`bands`] keeps the rows of a compressed image that were wanted often. [`plain`]
-//! finds the rows of boxes in images that are not compressed. [`encode`] compresses images, and [`blocks`] has the
-//! codecs of compressed tables. The crate `bolide-pack` has DEFLATE and BZIP2 for all of them. [`disk`] reads bytes from
-//! a file or from memory, [`dither`] holds the random numbers of dithered images, and `c_api` is the way in from C, with
-//! `held` for images that stay open while other programs write to their files.
+//! finds the rows of boxes in images that are not compressed, and `edges` is for boxes that reach out of an image.
+//! [`encode`] compresses images, and [`blocks`] has the codecs of compressed tables. The crate `bolide-pack` has
+//! DEFLATE and BZIP2 for all of them. [`disk`] reads bytes from a file or from memory, [`dither`] holds the random
+//! numbers of dithered images, and `c_api` is the way in from C, with `held` for images that stay open while other
+//! programs write to their files.
 //!
 //! Files and indexes are untrusted, so everything except [`kernels`] and `c_api` is safe Rust.
 #![deny(unsafe_code)]
@@ -20,6 +21,7 @@ pub mod blocks;
 mod c_api;
 pub mod disk;
 pub mod dither;
+mod edges;
 pub mod encode;
 pub mod fits;
 pub mod hcompress;

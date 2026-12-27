@@ -31,6 +31,8 @@ CODES = {name: code for code, name in TYPES.items()}
 # How the buffer protocol calls them.
 FORMATS = dict(zip("BbHhIiLlQqfd", [*list(TYPES.values())[:8], "uint64", "int64", "float32", "float64"], strict=True))
 
+LETTERS = {name: letter for letter, name in reversed(FORMATS.items())}
+
 ALIGNED = 64  # bytes. With less, JAX makes a copy
 LARGE = 4 << 20  # bytes, from which on large pages save time
 
@@ -49,18 +51,24 @@ release_buffer.restype = None
 
 
 def new(framework, dtype, shape):
-    """A new tensor of a framework, which is a module or None, and an object with the `address` of its numbers.
+    """A new tensor of a framework, which is a module or None, and the address of its numbers.
 
     The numbers have to be there before `finished` makes a tensor of what this returns.
     """
-    if framework is not None and framework.__name__ in ("torch", "numpy"):
+    name = framework.__name__ if framework is not None else None
+    if name == "torch":
         tensor = framework.empty(shape, dtype=getattr(framework, dtype))
-        view = View(tensor)
+        address, size = tensor.data_ptr(), tensor.nbytes
+    elif name == "numpy":
+        tensor = framework.empty(shape, getattr(framework, dtype))
+        size = tensor.nbytes
+        address = C.addressof(C.c_char.from_buffer(tensor)) if size else None
     else:
-        tensor = view = Numbers(dtype, shape)
-    if view.size >= LARGE and sys.platform == "linux":
-        advise(view.address & -4096, view.size, 14)  # MADV_HUGEPAGE
-    return tensor, view
+        tensor = Numbers(dtype, shape)
+        address, size = tensor.address, tensor.size
+    if size >= LARGE and sys.platform == "linux":
+        advise(address & -4096, size, 14)  # MADV_HUGEPAGE
+    return tensor, address
 
 
 def finished(framework, tensor):
@@ -153,6 +161,9 @@ class View:
                 raise BufferError(f"these numbers are on the device {tensor.device}")
             if not tensor.is_contiguous():
                 raise BufferError("there are gaps between these numbers")
+            # It can put off changing the sign of numbers, and then those in memory are not what the tensor holds.
+            if tensor.is_neg():
+                raise BufferError("these numbers have another sign than their memory, before `resolve_neg`")
             self._owner, self.address, self.size = tensor, tensor.data_ptr(), tensor.nbytes
             self.shape, self.dtype = tuple(tensor.shape), type_name(tensor.dtype)
             self.is_open = not tensor.requires_grad
@@ -168,36 +179,27 @@ class View:
                 self.address = self._owner.address
 
 
-def view_of_other(tensor):
-    """The `View` of a tensor that somebody else has made, or a BufferError that says why there is none."""
-    try:
-        # PyTorch can put off changing the sign of numbers, and then those in memory are not what the tensor holds.
-        if hasattr(tensor, "is_neg") and tensor.is_neg():
-            raise BufferError(
-                "these numbers have another sign than their memory. `resolve_neg` makes a tensor of its own"
-            )
-        return View(tensor)
-    except (RuntimeError, TypeError, ValueError) as error:  # each library has its own for tensors without memory
-        raise BufferError(str(error)) from error
+# What libraries raise for tensors whose numbers are not simply in memory.
+HAVE_NO_VIEW = BufferError, RuntimeError, TypeError, ValueError
 
 
 def view_of(tensor):
-    """The same, or None where there is none."""
+    """The `View` of a tensor, or None where there is none."""
     try:
-        return view_of_other(tensor)
-    except BufferError:
+        return View(tensor)
+    except HAVE_NO_VIEW:
         return None
 
 
 def output(tensor, dtype, shape):
     """The `View` of a tensor for so many numbers of this type, or an error that says what is wrong with it."""
     try:
-        view = view_of_other(tensor)
+        view = View(tensor)
         if (view.dtype, view.shape) != (dtype, shape):
             raise BufferError(f"it is {view.dtype} of shape {view.shape}")
         if not view.is_open:
             raise BufferError("nobody may write to it, or it is part of a graph for gradients")
-    except BufferError as error:
+    except HAVE_NO_VIEW as error:
         needed = f"out should be a contiguous, writeable {dtype} tensor of shape {shape} on the CPU"
         raise ValueError(f"{needed}, but {error}") from None
     return view
@@ -252,11 +254,31 @@ def is_integer(number):
     return True
 
 
+def packed(number, dtype, name):
+    """The bytes of a number, for an argument with this name that has to fit into the type."""
+    try:
+        if not dtype.startswith("float"):
+            exact = int(number)
+            if exact != number:
+                raise ValueError(number)
+            number = exact
+        return struct.pack(LETTERS[dtype], number)
+    except (TypeError, ValueError, OverflowError, struct.error):
+        # Whoever wants to mark pixels with NaN can have floats of any image.
+        other = "" if dtype.startswith("float") else ' With dtype="float64", it can be any number'
+        text = f"{name} should be a number that {dtype} can hold, and not {reprlib.repr(number)}.{other}"
+        raise ValueError(text) from None
+
+
 def whole(number, name, least=0):
     """The number, for an argument with this name that has to be a whole one, and no less than `least`."""
-    if not is_integer(number) or not least <= operator.index(number) < 1 << 63:
-        raise ValueError(f"{name} should be a whole number from {least} on, and not {reprlib.repr(number)}")
-    return operator.index(number)
+    try:
+        exact = operator.index(number)
+        if least <= exact < 1 << 63:
+            return exact
+    except (TypeError, ValueError, RuntimeError):
+        pass
+    raise ValueError(f"{name} should be a whole number from {least} on, and not {reprlib.repr(number)}")
 
 
 def type_name(dtype):
