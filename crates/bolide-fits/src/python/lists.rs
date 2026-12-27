@@ -17,8 +17,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(take_rows, module)?)
 }
 
-/// Copies of tensors without gaps, for PyTorch. They lie in memory that is used again, because the first use of new
-/// memory takes longer than the copy.
+/// Copies of tensors for PyTorch. It is a `ValueError` if one has gaps, or its bytes in the other order. They lie in
+/// memory that is used again, because the first use of new memory takes longer than the copy.
 #[pyfunction]
 fn copy_tensors<'py>(py: Python<'py>, tensors: Vec<Bound<'py, PyAny>>) -> PyResult<Vec<Bound<'py, PyAny>>> {
     const PART: usize = 256 << 10;
@@ -28,7 +28,7 @@ fn copy_tensors<'py>(py: Python<'py>, tensors: Vec<Bound<'py, PyAny>>) -> PyResu
         let mut copies = copies.collect::<Result<Vec<_>, _>>()?;
         let mut parts = Vec::new();
         for (copy, view) in copies.iter_mut().zip(&views) {
-            let (out, from) = (copy.bytes_mut(), view.bytes()?);
+            let (out, from) = (copy.bytes_mut(), view.native_bytes()?);
             let is_long = stores::pays(out);
             parts.extend(out.chunks_mut(PART).zip(from.chunks(PART)).map(|part| (is_long, part)));
         }

@@ -430,7 +430,7 @@ impl<'py> Request<'_, 'py> {
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = self.corners.py();
         let corners = Corners::of(self.corners)?;
-        let mut out = self.out.map(View::of).transpose()?;
+        let mut out = self.out.map(|out| View::of_argument(out, "out")).transpose()?;
         let (width, height) = (self.width, self.height);
         let threads = if self.threads > 0 {
             self.threads

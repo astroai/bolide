@@ -1,5 +1,7 @@
 //! Many tensors as one, and some rows of many tensors: what a training loader does with its samples.
 
+use std::ops::Range;
+
 use pyo3::exceptions::PyIndexError;
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -130,7 +132,7 @@ pub fn room_for<'py>(
     if made.is_none() {
         return Ok(None);
     }
-    let view = View::of(&made)?;
+    let view = View::of_argument(&made, "room")?;
     if (view.dtype(), view.shape()) != (dtype, shape) {
         let what = format!("room has to give {} of the shape {sides}", dtype.name());
         return Err(Error::Argument(what).into());
@@ -149,7 +151,7 @@ pub fn room<'py>(py: Python<'py>, shape: Vec<usize>, dtype: &str) -> PyResult<Op
     room.into_python(py, Library::PyTorch).map(Some)
 }
 
-/// The numbers of one of many tensors of the same shape.
+/// Where the numbers of a tensor are.
 struct Numbers {
     start: *const u8,
     /// Bytes from one number to the next along each axis, if there are gaps between them.
@@ -161,11 +163,30 @@ unsafe impl Send for Numbers {}
 // SAFETY: as above.
 unsafe impl Sync for Numbers {}
 
-/// What is in the memory of some tensors of PyTorch.
+impl Numbers {
+    /// The addresses that a tensor of this shape uses, with numbers of this size. There are none if it is empty.
+    fn span(&self, shape: &[usize], size: usize) -> Range<usize> {
+        let start = self.start.addr();
+        if shape.contains(&0) {
+            return start..start;
+        }
+        let Some(strides) = &self.strides else {
+            return start..start + shape.iter().product::<usize>() * size;
+        };
+        let ways = shape
+            .iter()
+            .zip(strides)
+            .map(|(&side, step)| (side - 1) as isize * step);
+        let (back, on) = ways.fold((0, 0), |(back, on), way| (back + way.min(0), on + way.max(0)));
+        start.wrapping_add_signed(back)..start.wrapping_add_signed(on) + size
+    }
+}
+
+/// Some tensors of PyTorch in the memory of the CPU, which are to be copied.
 struct Samples<'py> {
     /// They keep the numbers until these are copied, whatever happens to the list of the caller.
-    _owners: Vec<Bound<'py, PyAny>>,
-    numbers: Vec<Numbers>,
+    owners: Vec<Bound<'py, PyAny>>,
+    looks: Looks,
 }
 
 impl<'py> Samples<'py> {
@@ -175,7 +196,7 @@ impl<'py> Samples<'py> {
         let Some(looks) = Looks::of(class_of_pytorch(tensors.py())?)? else {
             return Ok(None);
         };
-        let (mut owners, mut numbers) = (Vec::with_capacity(tensors.len()), Vec::with_capacity(tensors.len()));
+        let mut owners = Vec::with_capacity(tensors.len());
         for tensor in tensors.iter() {
             if has_history(&tensor)? {
                 return Ok(None);
@@ -186,16 +207,44 @@ impl<'py> Samples<'py> {
             if !fits(dtype, shape_of(&found)) {
                 return Ok(None);
             }
-            let (shape, strides) = (sides(shape_of(&found)), strides_of(&found, dtype));
-            let has_gaps = !strides.is_empty() && !view::has_no_gaps(&shape, &strides, dtype.size());
-            numbers.push(Numbers {
-                start: found.start(),
-                strides: has_gaps.then_some(strides),
-            });
             owners.push(tensor);
         }
-        let _owners = owners;
-        Ok(Some(Samples { _owners, numbers }))
+        Ok(Some(Samples { owners, looks }))
+    }
+
+    /// Where their numbers are now that there is room for them in `out`. Whoever has made that room can have changed
+    /// the tensors, so nobody can know it before, and no other code of Python may run until they are copied.
+    ///
+    /// All tensors have this type, and `shape` gives the shape that each of them had before.
+    fn numbers<'a>(&self, dtype: DType, shape: impl Fn(usize) -> &'a [usize], out: &[u8]) -> Result<Vec<Numbers>> {
+        let out = out.as_ptr().addr()..out.as_ptr().addr() + out.len();
+        let find = |(i, tensor)| {
+            let shape = shape(i);
+            let is_same = |(found, now): &(Tensor, DType)| {
+                *now == dtype
+                    && shape_of(found)
+                        .iter()
+                        .map(|&side| side as usize)
+                        .eq(shape.iter().copied())
+            };
+            let (found, _) = self.looks.look(tensor).filter(is_same).ok_or_else(|| {
+                let text = "room: whoever made it has changed one of the tensors that go into it";
+                Error::Argument(text.into())
+            })?;
+            let strides = strides_of(&found, dtype);
+            let has_gaps = !strides.is_empty() && !view::has_no_gaps(shape, &strides, dtype.size());
+            let numbers = Numbers {
+                start: found.start(),
+                strides: has_gaps.then_some(strides),
+            };
+            let span = numbers.span(shape, dtype.size());
+            if span.start < out.end && out.start < span.end {
+                let text = "room: this is memory of one of the tensors that go into it";
+                return Err(Error::Argument(text.into()));
+            }
+            Ok(numbers)
+        };
+        self.owners.iter().enumerate().map(find).collect()
     }
 }
 
@@ -231,7 +280,8 @@ pub fn stack<'py>(
     let shape = sides(&shape);
     let of_all = [&[count], &shape[..]].concat();
     make(py, room, dtype, &of_all, |out| {
-        fill(py, &samples.numbers, &shape, dtype.size(), out)
+        let numbers = samples.numbers(dtype, |_| &shape, out)?;
+        fill(py, &numbers, &shape, dtype.size(), out)
     })
     .map(Some)
 }
@@ -252,10 +302,11 @@ pub fn pad<'py>(
     let (Some(samples), Some((dtype, _))) = (samples, first) else {
         return Ok(None);
     };
-    let gap = gap.map(View::of).transpose()?;
+    let gap = gap.map(|gap| View::of_argument(gap, "gap")).transpose()?;
+    // Whoever makes the room could change it as well.
     let gap = match &gap {
         Some(gap) if gap.dtype() != dtype || gap.shape() != [1] => return Ok(None),
-        Some(gap) => Some(gap.bytes()?),
+        Some(gap) => Some(gap.native_bytes()?.to_vec()),
         None => None,
     };
     let of_all = largest(&shapes);
@@ -273,14 +324,15 @@ pub fn pad<'py>(
             }
             done += out.len();
         };
-        let mut fill = |out: &mut [u8]| match gap {
+        let mut fill = |out: &mut [u8]| match &gap {
             Some(gap) => out.chunks_exact_mut(gap.len()).for_each(|out| out.copy_from_slice(gap)),
             None => out.fill(0),
         };
         place(out, &of_all[1..], shape, &mut put, &mut fill);
     };
-    let samples: Vec<_> = samples.numbers.iter().zip(&shapes).collect();
     make(py, room, dtype, &of_all, |out| {
+        let numbers = samples.numbers(dtype, |i| &shapes[i], out)?;
+        let samples = numbers.iter().zip(&shapes).collect();
         each(py, samples, out, |(numbers, shape), out| copy(numbers, shape, out))
     })
     .map(Some)
@@ -418,6 +470,11 @@ pub fn take<'py>(
     let Some(looks) = Looks::of(class_of_pytorch(py)?)? else {
         return Ok(None);
     };
+    // This can run code of Python, which could change the columns, so it comes before the first look at them.
+    let view = match rows.cast::<PyList>() {
+        Ok(_) => None,
+        Err(_) => View::of(rows).ok(),
+    };
     // Where each part begins, and the last one ends.
     let mut starts = vec![0];
     let mut table: Vec<Column> = Vec::with_capacity(columns);
@@ -460,7 +517,7 @@ pub fn take<'py>(
         }
         starts.push(starts.last().unwrap_or(&0) + count.unwrap_or(0));
     }
-    let Some(rows) = numbers_of(rows, *starts.last().unwrap_or(&0))? else {
+    let Some(rows) = numbers_of(rows, view.as_ref(), *starts.last().unwrap_or(&0))? else {
         return Ok(None);
     };
     // The caller has the tensors, and so their numbers.
@@ -510,8 +567,9 @@ pub fn split<'py>(tensor: &Bound<'py, PyAny>, first: usize, count: usize) -> PyR
     rows.collect::<PyResult<Vec<_>>>().map(Some)
 }
 
-/// Rows of a table with so many, or None if they are given in another way than [`take`] knows.
-fn numbers_of(rows: &Bound<'_, PyAny>, count: usize) -> PyResult<Option<Vec<usize>>> {
+/// Rows of a table with so many, or None if they are given in another way than [`take`] knows. They are in a list or in
+/// the memory of a tensor.
+fn numbers_of(rows: &Bound<'_, PyAny>, view: Option<&View>, count: usize) -> PyResult<Option<Vec<usize>>> {
     // Anything that has no room in 64 bits is out of range, too.
     let place = |row: Option<i64>| {
         let from_end = |row: i64| {
@@ -529,8 +587,8 @@ fn numbers_of(rows: &Bound<'_, PyAny>, count: usize) -> PyResult<Option<Vec<usiz
         PyIndexError::new_err(text)
     };
     let Ok(list) = rows.cast::<PyList>() else {
-        let view = View::of(rows).ok().filter(|view| view.shape().len() == 1);
-        let Some(rows) = view.as_ref().and_then(|view| view.numbers::<i64>().ok()) else {
+        let view = view.filter(|view| view.shape().len() == 1);
+        let Some(rows) = view.and_then(|view| view.numbers::<i64>().ok()) else {
             return Ok(None);
         };
         let places = rows.iter().map(|&row| place(Some(row)).ok_or_else(|| missing(&row)));

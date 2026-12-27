@@ -24,6 +24,8 @@ pub struct View {
     strides: Vec<isize>,
     is_read_only: bool,
     is_swapped: bool,
+    /// The argument that it was, for errors.
+    name: Option<&'static str>,
     _owner: Owner,
 }
 
@@ -103,6 +105,27 @@ impl View {
         Ok(view)
     }
 
+    /// The same for an object that somebody has given as the argument `name` of a function. Then all errors about it
+    /// say which one they mean.
+    pub fn of_argument(object: &Bound<'_, PyAny>, name: &'static str) -> PyResult<View> {
+        let named = |error: PyErr| {
+            let py = object.py();
+            let text = format!("{name}: {}", error.value(py));
+            if error.is_instance_of::<PyBufferError>(py) {
+                PyBufferError::new_err(text)
+            } else if error.is_instance_of::<PyTypeError>(py) {
+                PyTypeError::new_err(text)
+            } else {
+                error
+            }
+        };
+        let view = View::of(object).map_err(named)?;
+        Ok(View {
+            name: Some(name),
+            ..view
+        })
+    }
+
     fn of_buffer(object: &Bound<'_, PyAny>) -> PyResult<View> {
         let mut buffer = Box::new(ffi::Py_buffer::new());
         // SAFETY: Python fills the struct, or raises an error and leaves nothing in it.
@@ -132,6 +155,7 @@ impl View {
             strides: strides.to_vec(),
             is_read_only: buffer.readonly != 0,
             is_swapped,
+            name: None,
             _owner: owner,
         })
     }
@@ -239,6 +263,7 @@ impl View {
             strides,
             is_read_only,
             is_swapped: false,
+            name: None,
             _owner: owner,
         })
     }
@@ -275,7 +300,8 @@ impl View {
         self.shape.iter().product::<usize>() * self.dtype.size()
     }
 
-    /// The bytes, if there are no gaps between them.
+    /// The bytes, if there are no gaps between them. Whoever takes them has to ask [`View::is_swapped`], or takes those
+    /// of [`View::native_bytes`].
     pub fn bytes(&self) -> Result<&[u8]> {
         self.check_gaps()?;
         if self.size() == 0 {
@@ -285,11 +311,18 @@ impl View {
         Ok(unsafe { std::slice::from_raw_parts(self.start, self.size()) })
     }
 
-    /// The bytes to write to.
+    /// The same, which is an error if each number has its bytes in the order that this machine does not have.
+    pub fn native_bytes(&self) -> Result<&[u8]> {
+        self.check_order()?;
+        self.bytes()
+    }
+
+    /// The bytes to write to, for numbers as this machine has them.
     pub fn bytes_mut(&mut self) -> Result<&mut [u8]> {
+        self.check_order()?;
         self.check_gaps()?;
         if self.is_read_only {
-            return Err(Error::Argument("this array is read-only".into()));
+            return Err(self.wrong("this array is read-only"));
         }
         if self.size() == 0 {
             return Ok(&mut []);
@@ -301,13 +334,8 @@ impl View {
     /// The same numbers for whoever takes an [`Array`], not copied. That is an error if there are gaps between them, or if
     /// they have the bytes in the wrong order.
     pub fn into_array(self) -> Result<Array> {
-        if self.is_swapped {
-            return Err(Error::Argument(
-                "the bytes of these numbers are in the other order".into(),
-            ));
-        }
         let (dtype, shape) = (self.dtype, self.shape.clone());
-        if self.bytes()?.is_empty() {
+        if self.native_bytes()?.is_empty() {
             return Array::new(dtype, &shape);
         }
         Array::shared(Arc::new(Dense(self)), 0, dtype, &shape)
@@ -343,25 +371,31 @@ impl View {
         unsafe { collect(self.start, &self.shape, &self.strides, self.dtype.size(), first, out) }
     }
 
+    fn wrong(&self, what: &str) -> Error {
+        Error::Argument(match self.name {
+            Some(name) => format!("{name}: {what}"),
+            None => what.to_owned(),
+        })
+    }
+
     fn check_gaps(&self) -> Result<()> {
-        if self.is_contiguous() {
-            return Ok(());
-        }
-        Err(Error::Argument(
-            "there are gaps between these numbers, or they are not in C order".into(),
-        ))
+        let text = "there are gaps between these numbers, or they are not in C order";
+        self.is_contiguous().then_some(()).ok_or_else(|| self.wrong(text))
+    }
+
+    fn check_order(&self) -> Result<()> {
+        let text = "the bytes of these numbers are in the other order";
+        (!self.is_swapped).then_some(()).ok_or_else(|| self.wrong(text))
     }
 
     fn check_type<T: Element>(&self) -> Result<()> {
         if self.dtype != T::DTYPE || self.is_swapped {
             let order = if self.is_swapped { " in another byte order" } else { "" };
             let (name, wanted) = (self.dtype.name(), T::DTYPE.name());
-            return Err(Error::Argument(format!(
-                "these numbers are {name}{order}, and not {wanted}"
-            )));
+            return Err(self.wrong(&format!("these numbers are {name}{order}, and not {wanted}")));
         }
         if self.size() > 0 && !self.start.addr().is_multiple_of(align_of::<T>()) {
-            return Err(Error::Argument("these numbers are not aligned".into()));
+            return Err(self.wrong("these numbers are not aligned"));
         }
         Ok(())
     }

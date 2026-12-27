@@ -232,7 +232,8 @@ fn numbers(object: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
         Ok(_) => None,
         Err(_) => View::of(object).ok(),
     };
-    let Some(view) = view.filter(|view| view.dtype() == DType::Int64 && view.shape().len() == 1) else {
+    let is_plain = |view: &View| view.dtype() == DType::Int64 && view.shape().len() == 1 && !view.is_swapped();
+    let Some(view) = view.filter(is_plain) else {
         return object.extract::<Vec<i64>>()?.into_iter().map(check).collect();
     };
     let mut rows = Array::new(DType::Int64, view.shape()).map_err(raised)?;

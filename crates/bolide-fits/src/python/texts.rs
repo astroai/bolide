@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use bolide_base::python::{Library, View};
-use bolide_base::{Array, DType, Numbers, array};
+use bolide_base::{Array, DType, Numbers};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
 use pyo3::wrap_pyfunction;
@@ -76,11 +76,11 @@ fn pad_arrow_texts<'py>(
     };
     let texts = match offsets.dtype() {
         DType::Int32 => {
-            let offsets = array::typed::<i32>(offsets.bytes()?).unwrap_or_default();
+            let offsets = offsets.numbers::<i32>().unwrap_or_default();
             ranges(&|index| usize::try_from(*offsets.get(index)?).ok())
         }
         DType::Int64 => {
-            let offsets = array::typed::<i64>(offsets.bytes()?).unwrap_or_default();
+            let offsets = offsets.numbers::<i64>().unwrap_or_default();
             ranges(&|index| usize::try_from(*offsets.get(index)?).ok())
         }
         _ => None,
