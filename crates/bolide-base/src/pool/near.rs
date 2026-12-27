@@ -1,6 +1,8 @@
 //! Which cores of a machine share a processor and its memory. What one of them has written comes to another one there far
 //! sooner than through the connection between two processors.
 
+#[cfg(target_os = "linux")]
+use std::ffi::{CStr, c_int, c_void};
 use std::ops::RangeInclusive;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
@@ -71,7 +73,7 @@ fn numbers(list: &str) -> Vec<usize> {
 
 /// The numbers of the cores that this thread may use.
 #[cfg(target_os = "linux")]
-fn allowed() -> Option<Vec<usize>> {
+fn own() -> Option<Vec<usize>> {
     let mut cores = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
     // SAFETY: the system fills no more than the size that it gets, and all of it is 0 already.
     let cores = unsafe {
@@ -83,20 +85,88 @@ fn allowed() -> Option<Vec<usize>> {
     Some((0..libc::CPU_SETSIZE as usize).filter(is_in).collect())
 }
 
-impl Group {
-    /// Let this thread run only there.
-    pub fn stay(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: a set without cores is all zeros. Each core has a place in it, because the system has told its number
-            // in such a set. Then the system only reads it.
-            unsafe {
-                let mut cores: libc::cpu_set_t = std::mem::zeroed();
-                self.cores.iter().for_each(|&core| libc::CPU_SET(core, &mut cores));
-                // If this is not allowed, the thread runs anywhere.
-                libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &cores);
-            }
+/// The numbers of the cores that threads may use which this one starts, or None if nobody knows. A new thread gets those of
+/// the one that starts it. But if OpenMP binds threads, it does so with the one that loads it too, often the only one that
+/// there is, to a single core. That is not meant for others, so they get all cores that OpenMP has found.
+#[cfg(target_os = "linux")]
+pub fn allowed() -> Option<Vec<usize>> {
+    let own = own()?;
+    let all = of_openmp().filter(|places| places.contains(&own));
+    Some(all.map_or(own, |places| {
+        let mut cores = places.concat();
+        cores.sort_unstable();
+        cores.dedup();
+        cores
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn allowed() -> Option<Vec<usize>> {
+    None
+}
+
+/// The groups of cores to which OpenMP binds its threads, if it is there and somebody has told it to do so.
+#[cfg(target_os = "linux")]
+fn of_openmp() -> Option<Vec<Vec<usize>>> {
+    let names = ["OMP_PROC_BIND", "OMP_PLACES", "GOMP_CPU_AFFINITY", "KMP_AFFINITY"];
+    if names.iter().all(|name| std::env::var_os(name).is_none()) {
+        return None;
+    }
+    let function = |name: &CStr| {
+        // SAFETY: this only looks for a name that ends with a zero.
+        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!found.is_null()).then_some(found)
+    };
+    let count = function(c"omp_get_num_places")?;
+    let size = function(c"omp_get_place_num_procs")?;
+    let ids = function(c"omp_get_place_proc_ids")?;
+    // SAFETY: these are the types that the standard of OpenMP gives to functions of these names.
+    let (count, size, ids) = unsafe {
+        (
+            std::mem::transmute::<*mut c_void, extern "C" fn() -> c_int>(count),
+            std::mem::transmute::<*mut c_void, extern "C" fn(c_int) -> c_int>(size),
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, *mut c_int)>(ids),
+        )
+    };
+    let place = |place| {
+        let mut cores = vec![0; usize::try_from(size(place)).unwrap_or(0)];
+        // SAFETY: there is room for as many numbers as this place has.
+        unsafe { ids(place, cores.as_mut_ptr()) };
+        let mut cores: Vec<usize> = cores.into_iter().filter_map(|core| core.try_into().ok()).collect();
+        cores.sort_unstable();
+        cores
+    };
+    Some((0..count()).map(place).collect())
+}
+
+/// Let this thread run only on these cores.
+pub fn stay_on(cores: &[usize]) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a set without cores is all zeros, and only cores that have a place in it are added. Then the system only
+        // reads it.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            let has_place = |core: &&usize| **core < libc::CPU_SETSIZE as usize;
+            cores
+                .iter()
+                .filter(has_place)
+                .for_each(|&core| libc::CPU_SET(core, &mut set));
+            // If this is not allowed, the thread runs where it did before.
+            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set);
         }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cores;
+}
+
+impl Group {
+    /// Those of these cores that belong to it, and how many threads have one for themselves there.
+    pub fn with(&self, allowed: &[usize]) -> (Vec<usize>, usize) {
+        let mut cores = self.cores.clone();
+        cores.retain(|core| allowed.contains(core));
+        let threads = (cores.len() * self.threads).div_ceil(self.cores.len().max(1));
+        (cores, threads)
     }
 }
 
@@ -137,26 +207,31 @@ mod tests {
             groups(read, &allowed),
             [group(&[0, 1, 2, 3, 8, 9, 10, 11], 4), group(&[5, 6], 2), group(&[], 0)]
         );
+        // Later, the process may use fewer cores.
+        let first = group(&[0, 1, 2, 3, 8, 9, 10, 11], 4);
+        for (allowed, cores, threads) in [
+            (&[0, 2, 5, 8, 10][..], &[0, 2, 8, 10][..], 2),
+            (&[1, 2, 3], &[1, 2, 3], 2),
+            (&[5], &[], 0),
+        ] {
+            assert_eq!(first.with(allowed), (cores.to_vec(), threads));
+        }
         assert_eq!(groups(|path| (path == "node/online").then(|| "0".into()), &allowed), []);
         assert_eq!(groups(|_| None, &allowed), []);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_thread_stays_in_its_group() {
-        let all = allowed().unwrap();
-        let cores = all[..all.len().div_ceil(2)].to_vec();
-        let group = Group {
-            threads: cores.len(),
-            cores,
-        };
+    fn a_thread_stays_on_some_cores() {
+        let all = own().unwrap();
+        let some = &all[..all.len().div_ceil(2)];
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                group.stay();
-                assert_eq!(allowed().unwrap(), group.cores);
+                stay_on(some);
+                assert_eq!(own().unwrap(), some);
             });
         });
-        assert_eq!(allowed().unwrap(), all);
+        assert_eq!(own().unwrap(), all);
         // It is always the same machine.
         assert_eq!(here().is_some(), here().is_some());
     }

@@ -10,13 +10,16 @@
 //! time, four threads can take longer than one. Only a call with more threads than one processor has cores gets some that
 //! run anywhere.
 //!
+//! A call gets no more threads than there are cores for them at that moment, unless somebody has asked for a number of
+//! threads. A program can take cores from a process that runs already, and give some back.
+//!
 //! A child process that comes from `fork` has none of these threads. It gets others when it needs some.
 
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -55,10 +58,13 @@ thread_local! {
 /// If a call of `work` panics, this panics too, once no thread works on it any more.
 pub fn run(n: usize, threads: usize, work: impl Fn(usize) + Sync) {
     let helpers = threads.min(n).min(available()).saturating_sub(1);
-    if helpers == 0 {
-        return (0..n).for_each(work);
+    if helpers > 0 {
+        let (pool, helpers) = pools().here(helpers);
+        if helpers > 0 {
+            return pool.run(n, helpers, &work);
+        }
     }
-    pools().here(helpers).run(n, helpers, &work);
+    (0..n).for_each(work);
 }
 
 /// The same for `work` that can fail. After an error, nothing new begins. It returns the error of the first one that
@@ -128,7 +134,19 @@ pub fn far_apart<T>(parts: Vec<T>, threads: usize) -> Vec<T> {
 
 /// The processors that this process may use. A container or a job often gets fewer than the machine has.
 pub fn processors() -> usize {
-    thread::available_parallelism().map_or(1, |n| n.get())
+    let count = || thread::available_parallelism().map_or(1, |n| n.get());
+    match near::allowed() {
+        // The count is for the thread that asks. OpenMP has bound this one, so another one has to do it.
+        Some(all) if all.len() > cores() => {
+            let other = move || {
+                near::stay_on(&all);
+                count()
+            };
+            let other = thread::Builder::new().spawn(other).ok();
+            other.and_then(|other| other.join().ok()).unwrap_or(1)
+        }
+        _ => count(),
+    }
 }
 
 /// The processors that this thread may run on now. Unlike [`processors`], this is quick enough for every call, and it
@@ -146,7 +164,9 @@ pub fn cores() -> usize {
             return count.max(1);
         }
     }
-    processors()
+    // Other systems do not take any away.
+    static ALL: OnceLock<usize> = OnceLock::new();
+    *ALL.get_or_init(|| thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 /// The threads that a call can have now.
@@ -268,8 +288,10 @@ struct Pool {
     batches: AtomicUsize,
     looking: AtomicUsize,
     workers: AtomicUsize,
-    /// Whether somebody has started its threads, or does so now.
-    has_begun: AtomicBool,
+    /// So many threads somebody has started, or does so now. Some of them may not have come.
+    begun: AtomicUsize,
+    /// How many threads can have a core if one calls that may use so many cores. The upper half is the number of its cores.
+    room: AtomicU32,
 }
 
 #[derive(Default)]
@@ -290,17 +312,14 @@ struct Pools {
 const GROUPS: usize = 16;
 
 impl Pools {
-    /// The pool for a call from this thread that wants so many others.
-    fn here(&'static self, helpers: usize) -> &'static Pool {
+    /// The pool for a call from this thread that wants so many others, and how many of them it can have.
+    fn here(&'static self, helpers: usize) -> (&'static Pool, usize) {
         let near = near::here().filter(|(number, group)| *number < GROUPS && helpers < group.threads);
         let (pool, group) = match near {
             Some((number, group)) => (&self.near[number], Some(group)),
             None => (&self.anywhere, None),
         };
-        if !pool.has_begun.load(Ordering::Relaxed) && !pool.has_begun.swap(true, Ordering::Relaxed) {
-            pool.start(group);
-        }
-        pool
+        (pool, helpers.min(pool.room(group).saturating_sub(1)))
     }
 }
 
@@ -339,13 +358,44 @@ fn pools() -> &'static Pools {
 }
 
 impl Pool {
-    /// Start its threads, which stay with this group of cores.
-    fn start(&'static self, group: Option<&'static Group>) {
-        let count = group.map_or(usize::MAX, |group| group.threads).min(size());
-        for _ in 1..count {
+    /// How many threads can have a core now, together with this one. It starts those that are missing.
+    fn room(&'static self, group: Option<&'static Group>) -> usize {
+        // More than this many cores make no difference.
+        let cores = cores().min(usize::from(u16::MAX)) as u32;
+        let known = self.room.load(Ordering::Relaxed);
+        if known >> 16 == cores {
+            return (known & 0xffff) as usize;
+        }
+        let room = self.start(group);
+        self.room.store(cores << 16 | room as u32, Ordering::Relaxed);
+        room
+    }
+
+    /// Starts the threads that are missing, and returns how many there can be. They stay with this group of cores, or
+    /// run on any core that they may use.
+    fn start(&'static self, group: Option<&'static Group>) -> usize {
+        let (cores, room) = match (near::allowed(), group) {
+            (Some(all), Some(group)) => {
+                let (cores, threads) = group.with(&all);
+                (Some(cores), threads)
+            }
+            (Some(all), None) => {
+                let count = all.len();
+                // Without OpenMP, they get the same cores as this thread anyway.
+                ((count > self::cores()).then_some(all), count)
+            }
+            (None, _) => (None, MOST),
+        };
+        let room = match SIZE.load(Ordering::Relaxed) {
+            0 => room.min(size()),
+            size => group.map_or(size, |group| group.threads.min(size)),
+        };
+        let count = room.saturating_sub(1);
+        for _ in self.begun.fetch_max(count, Ordering::Relaxed)..count {
+            let cores = cores.clone();
             let work = move || {
-                if let Some(group) = group {
-                    group.stay();
+                if let Some(cores) = cores {
+                    near::stay_on(&cores);
                 }
                 self.work();
             };
@@ -357,6 +407,7 @@ impl Pool {
             }
             self.workers.fetch_add(1, Ordering::Relaxed);
         }
+        room
     }
 
     fn run(&self, n: usize, helpers: usize, work: &(dyn Fn(usize) + Sync)) {
