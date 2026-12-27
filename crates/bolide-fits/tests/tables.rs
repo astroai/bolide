@@ -731,6 +731,101 @@ fn ask(bytes: Vec<u8>) -> usize {
     good
 }
 
+/// Headers with formats and sizes that no program would write, but that fit to each other as far as anybody can tell.
+#[test]
+fn odd_tables_are_errors() {
+    const ODD: [&str; 12] = [
+        "0",
+        "1",
+        "2",
+        "3",
+        "8",
+        "255",
+        "2147483648",
+        "1099511627776",
+        "4611686018427387904",
+        "9223372036854775807",
+        "-1",
+        "-9223372036854775808",
+    ];
+    let mut random = Random::default();
+    let mut good = 0;
+    for _ in 0..6000 {
+        let is_packed = random.below(3) == 0;
+        let (mut row, mut cards) = (0, Vec::new());
+        let columns = random.below(4);
+        let odd = |random: &mut Random| ODD[random.below(ODD.len())];
+        for i in 1..=columns {
+            let letter = random.below(11);
+            let (letter, size) = (
+                "LXBAIJKEDCM".as_bytes()[letter],
+                [1, 0, 1, 1, 2, 4, 8, 4, 8, 8, 16][letter],
+            );
+            let repeat = random.below(4);
+            let array = ["", "", "P", "Q"][random.below(4)];
+            row += match array {
+                "P" => 8 * repeat,
+                "Q" => 16 * repeat,
+                _ if size == 0 => repeat.div_ceil(8),
+                _ => size * repeat,
+            };
+            let repeat = if random.below(20) == 0 {
+                odd(&mut random).into()
+            } else {
+                repeat.to_string()
+            };
+            let form = format!("{repeat}{array}{}", letter as char);
+            if is_packed {
+                let codec = ["GZIP_1", "GZIP_2", "RICE_1"][random.below(3)];
+                cards.extend([
+                    format!("TFORM{i}  = '1QB'"),
+                    format!("ZFORM{i}  = '{form}'"),
+                    format!("ZCTYP{i}  = '{codec}'"),
+                ]);
+            } else {
+                cards.push(format!("TFORM{i}  = '{form}'"));
+            }
+            if random.below(3) == 0 {
+                cards.push(format!("TNULL{i}  = {}", odd(&mut random)));
+            }
+        }
+        let rows = if random.below(4) == 0 {
+            odd(&mut random).into()
+        } else {
+            random.below(6).to_string()
+        };
+        let mut start = vec![
+            "XTENSION= 'BINTABLE'".into(),
+            "BITPIX  = 8".into(),
+            "NAXIS   = 2".into(),
+        ];
+        if is_packed {
+            start.extend([
+                format!("NAXIS1  = {}", 16 * columns),
+                format!("NAXIS2  = {}", random.below(6)),
+                format!("PCOUNT  = {}", random.below(3000)),
+                "ZTABLE  = T".into(),
+                format!("ZNAXIS1 = {row}"),
+                format!("ZNAXIS2 = {rows}"),
+                format!("ZPCOUNT = {}", odd(&mut random)),
+                format!("ZTILELEN= {}", odd(&mut random)),
+            ]);
+        } else {
+            start.extend([
+                format!("NAXIS1  = {row}"),
+                format!("NAXIS2  = {rows}"),
+                format!("PCOUNT  = {}", random.below(3000)),
+            ]);
+        }
+        start.extend(["GCOUNT  = 1".into(), format!("TFIELDS = {columns}")]);
+        let cards: Vec<_> = start.iter().chain(&cards).map(|card| &card[..]).collect();
+        let most = [2, 4, 256][random.below(3)];
+        let data: Vec<_> = (0..random.below(6000)).map(|_| random.below(most) as u8).collect();
+        good += ask([&all_kinds()[..common::BLOCK], &common::hdu(&cards, &data)].concat());
+    }
+    assert!(good > 1000, "only {good} columns could be read");
+}
+
 #[test]
 fn damaged_tables_are_errors() {
     let mut random = Random::default();
