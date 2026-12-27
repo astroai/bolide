@@ -17,8 +17,6 @@ use crate::memory::{self, Buffer};
 use crate::mounts::{self, Kind};
 use crate::{Error, Result, clock, direct, pool, steady};
 
-/// Bytes that are copied at once.
-const COPIED: usize = 256 << 10;
 /// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
 const AT_ONCE: usize = 512 << 10;
 /// The same for storage at the other end of a network, where each of them is a request, and for a system with larger ones.
@@ -781,42 +779,6 @@ fn hint(file: &std::fs::File, range: Range<u64>, at_once: usize) {
     }
 }
 
-/// Copy a range of one file to another place in another file. Where the system can do that alone, the bytes do not pass
-/// through this program, and some file systems share them between the two files.
-pub fn copy(from: &std::fs::File, range: Range<u64>, to: &std::fs::File, mut at: u64) -> io::Result<()> {
-    let mut range = range;
-    #[cfg(target_os = "linux")]
-    while !range.is_empty() {
-        use std::os::fd::AsRawFd;
-        let (Ok(mut start), Ok(mut place)) = (i64::try_from(range.start), i64::try_from(at)) else {
-            break;
-        };
-        let count = usize::try_from(range.end - range.start).unwrap_or(usize::MAX);
-        // SAFETY: both files are open, and the two numbers stay until the call returns.
-        let done = unsafe { libc::copy_file_range(from.as_raw_fd(), &mut start, to.as_raw_fd(), &mut place, count, 0) };
-        // The other way knows what the error is, or that the file has ended.
-        let Some(done) = u64::try_from(done).ok().filter(|&done| done > 0) else {
-            break;
-        };
-        range.start += done;
-        at += done;
-    }
-    let mut room = vec![
-        0;
-        usize::try_from(range.end.saturating_sub(range.start))
-            .unwrap_or(COPIED)
-            .min(COPIED)
-    ];
-    while !range.is_empty() {
-        let count = usize::try_from(range.end - range.start).unwrap_or(COPIED).min(COPIED);
-        from.read_exact_at(&mut room[..count], range.start)?;
-        to.write_all_at(&room[..count], at)?;
-        range.start += count as u64;
-        at += count as u64;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -925,24 +887,6 @@ mod tests {
             assert!(known.end >= wanted.end + block / 2);
             assert!(known.end <= wanted.end + 3 * MOST_AHEAD);
         }
-    }
-
-    #[test]
-    fn a_range_goes_to_another_place() {
-        let bytes: Vec<u8> = (0..=250).cycle().take(700_000).collect();
-        let (path, other) = (temporary("copy", &bytes), temporary("copied", b"start"));
-        let from = std::fs::File::open(&path).unwrap();
-        let to = std::fs::File::options().read(true).write(true).open(&other).unwrap();
-        copy(&from, 1000..699_000, &to, 5).unwrap();
-        copy(&from, 7..7, &to, 0).unwrap();
-        let copied = std::fs::read(&other).unwrap();
-        assert!(copied.starts_with(b"start") && copied[5..] == bytes[1000..699_000]);
-        assert_eq!(
-            copy(&from, 0..700_001, &to, 0).unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(other).unwrap();
     }
 
     #[test]

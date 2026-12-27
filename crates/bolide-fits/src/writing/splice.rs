@@ -5,7 +5,7 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
-use bolide_base::{Error, Result, file};
+use bolide_base::{Error, Result, copying, file, pool};
 
 use super::check_source;
 use crate::Fits;
@@ -116,7 +116,8 @@ impl Out<'_> {
             // It was packed as a whole, and is in memory now.
             return self.write(&source.read_range(range)?);
         };
-        file::copy(file.file(), range.clone(), &self.file, self.at).map_err(|error| self.failed(&error))?;
+        copying::copy(file.file(), range.clone(), &self.file, self.at, pool::available())
+            .map_err(|error| self.failed(&error))?;
         check_source(&fits, &self.file)?;
         self.at += range.end - range.start;
         Ok(self)

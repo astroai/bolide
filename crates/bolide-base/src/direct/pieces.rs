@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -18,7 +19,7 @@ const PIECE: usize = 1 << 20;
 /// Where the bytes of the pieces come from.
 pub(super) trait Make: Sync {
     /// Fill all of `out` with the bytes that begin so far behind the first one.
-    fn fill(&self, from: usize, out: &mut [u8]);
+    fn fill(&self, from: usize, out: &mut [u8]) -> io::Result<()>;
 
     /// So many of these bytes, if they are in memory already.
     fn ready(&self, _from: usize, _count: usize) -> Option<&[u8]> {
@@ -27,8 +28,9 @@ pub(super) trait Make: Sync {
 }
 
 impl<F: Fn(usize, &mut [u8]) + Sync> Make for F {
-    fn fill(&self, from: usize, out: &mut [u8]) {
+    fn fill(&self, from: usize, out: &mut [u8]) -> io::Result<()> {
         self(from, out);
+        Ok(())
     }
 }
 
@@ -36,12 +38,22 @@ impl<F: Fn(usize, &mut [u8]) + Sync> Make for F {
 pub(super) struct Ready<'a>(pub &'a [u8]);
 
 impl Make for Ready<'_> {
-    fn fill(&self, from: usize, out: &mut [u8]) {
+    fn fill(&self, from: usize, out: &mut [u8]) -> io::Result<()> {
         out.copy_from_slice(&self.0[from..from + out.len()]);
+        Ok(())
     }
 
     fn ready(&self, from: usize, count: usize) -> Option<&[u8]> {
         self.0.get(from..from + count)
+    }
+}
+
+/// Bytes that another file has from this place on.
+struct Other<'a>(&'a File, u64);
+
+impl Make for Other<'_> {
+    fn fill(&self, from: usize, out: &mut [u8]) -> io::Result<()> {
+        self.0.read_exact_at(out, self.1 + from as u64)
     }
 }
 
@@ -92,11 +104,12 @@ impl<'a, F: Make> Pieces<'a, F> {
     }
 
     /// The bytes of a piece, which are made in `room` if they are not ready.
-    pub fn bytes<'r>(&'r self, from: usize, count: usize, room: &'r mut Buffer) -> &'r [u8] {
-        self.make.ready(from, count).unwrap_or_else(|| {
-            self.make.fill(from, &mut room[..count]);
-            &room[..count]
-        })
+    pub fn bytes<'r>(&'r self, from: usize, count: usize, room: &'r mut Buffer) -> io::Result<&'r [u8]> {
+        if let Some(bytes) = self.make.ready(from, count) {
+            return Ok(bytes);
+        }
+        self.make.fill(from, &mut room[..count])?;
+        Ok(&room[..count])
     }
 
     /// Write what is left through the page cache.
@@ -111,7 +124,7 @@ impl<'a, F: Make> Pieces<'a, F> {
         pool::run_each(vec![(); threads], threads, |()| {
             let mut room = self.room()?;
             while let Some((from, count)) = self.next() {
-                let bytes = self.bytes(from, count, &mut room);
+                let bytes = self.bytes(from, count, &mut room)?;
                 self.file.write_all_at(bytes, self.at + from as u64)?;
             }
             Ok(())
@@ -139,6 +152,14 @@ pub fn write_new(
 /// The same for bytes that are in memory already. They are copied only where they go past the page cache.
 pub fn write_new_bytes(file: &File, at: u64, bytes: &[u8], threads: usize) -> io::Result<()> {
     write_pieces(Pieces::new(file, at, bytes.len(), PIECE, Ready(bytes)), threads)
+}
+
+/// The same for bytes of another file.
+pub fn write_new_from(file: &File, at: u64, from: &File, range: Range<u64>, threads: usize) -> io::Result<()> {
+    let length = usize::try_from(range.end.saturating_sub(range.start)).map_err(io::Error::other)?;
+    // Smaller pieces stay closer to the processor, and a disk is quicker with larger ones.
+    let size = if length < LEAST { PIECE / 4 } else { PIECE };
+    write_pieces(Pieces::new(file, at, length, size, Other(from, range.start)), threads)
 }
 
 fn write_pieces(pieces: Pieces<'_, impl Make>, threads: usize) -> io::Result<()> {

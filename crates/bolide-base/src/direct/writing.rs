@@ -93,13 +93,13 @@ fn try_both<F: Make>(pieces: &Pieces<'_, F>, direct: &File) -> io::Result<Option
         let Some((from, count)) = pieces.next() else {
             return Ok(None);
         };
-        let piece = pieces.bytes(from, count, &mut room);
+        let piece = pieces.bytes(from, count, &mut room)?;
         let begin = Instant::now();
         pieces.file.write_all_at(piece, pieces.at + from as u64)?;
         took += begin.elapsed();
         bytes += count;
     }
-    while way.has_room() && way.make_next() {}
+    while way.has_room() && way.make_next()? {}
     let begin = Instant::now();
     way.send()?;
     let mut is_quick = true;
@@ -175,10 +175,10 @@ impl<'a, 'b, F: Make> Way<'a, 'b, F> {
     }
 
     /// Make the next piece where there is room. The result is false when there are no more of them.
-    fn make_next(&mut self) -> bool {
-        let Some(slot) = self.free() else { return true };
+    fn make_next(&mut self) -> io::Result<bool> {
+        let Some(slot) = self.free() else { return Ok(true) };
         let Some((from, count)) = self.pieces.next() else {
-            return false;
+            return Ok(false);
         };
         let at = self.pieces.at + from as u64;
         let start = (at % PAGE as u64) as usize;
@@ -189,9 +189,9 @@ impl<'a, 'b, F: Make> Way<'a, 'b, F> {
         };
         self.pieces
             .make
-            .fill(from, &mut self.rooms[slot].bytes_mut()[start..start + count]);
+            .fill(from, &mut self.rooms[slot].bytes_mut()[start..start + count])?;
         self.slots[slot] = Slot::Made(place);
-        true
+        Ok(true)
     }
 
     /// Send what is made to the disk, and the first and last bytes that are not a whole page through the page cache.
@@ -228,7 +228,7 @@ impl<'a, 'b, F: Make> Way<'a, 'b, F> {
     }
 
     fn send_next(&mut self) -> io::Result<bool> {
-        let has_more = self.make_next();
+        let has_more = self.make_next()?;
         self.send()?;
         Ok(has_more)
     }

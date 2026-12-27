@@ -25,6 +25,8 @@ pub mod between;
 #[allow(unsafe_code)]
 mod clock;
 #[allow(unsafe_code)]
+pub mod copying;
+#[allow(unsafe_code)]
 pub mod direct;
 mod error;
 #[allow(unsafe_code)]
