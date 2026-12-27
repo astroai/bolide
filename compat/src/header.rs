@@ -3,6 +3,9 @@
 //! They are in memory, and every change goes to the file at once. The card END is not among them, because it is written
 //! only when the HDU is left, like the blanks before the data.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use crate::cards::{self, Card};
 use crate::errors::{Done, Fail, fail};
 use crate::file::{File, Insert};
@@ -87,16 +90,21 @@ fn key(name: &[u8]) -> u64 {
 }
 
 /// What [`Header::find`] looks for.
-enum Wanted {
-    Name(Vec<u8>, u64),
+enum Wanted<'a> {
+    Name(Cow<'a, [u8]>, u64),
     /// Any card that begins with HIERARCH.
     Hierarch,
     /// A name with `?`, `*` or `#`, and the length of the shortest name that can match.
     Pattern(Vec<u8>, usize),
 }
 
-impl Wanted {
-    fn new(name: &[u8]) -> Wanted {
+impl<'a> Wanted<'a> {
+    fn new(name: &'a [u8]) -> Wanted<'a> {
+        // Nearly all names are like this, and mean nothing but themselves.
+        let is_plain = |c| matches!(c, b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_');
+        if (1..8).contains(&name.len()) && name.iter().copied().all(is_plain) {
+            return Wanted::Name(name.into(), key(name));
+        }
         let blanks = name.iter().take_while(|&&c| c == b' ').count();
         let name = &name[blanks..];
         let mut name = cards::without_blanks_at_end(&name[..name.len().min(74)]).to_ascii_uppercase();
@@ -117,17 +125,25 @@ impl Wanted {
             return Wanted::Pattern(name, shortest);
         }
         let key = key(&name);
-        Wanted::Name(name, key)
+        Wanted::Name(name.into(), key)
     }
 
-    fn is(&self, header: &Header, index: usize) -> bool {
-        let name = || name(&header.cards[index]);
+    /// The first of these cards that is one.
+    fn find(&self, header: &Header, mut within: Range<usize>) -> Option<usize> {
         match self {
-            Wanted::Name(wanted, key) => header.keys[index] == *key && name().eq_ignore_ascii_case(wanted),
-            Wanted::Hierarch => header.cards[index].starts_with(b"HIERARCH"),
-            Wanted::Pattern(wanted, shortest) => {
-                name().len() >= *shortest && matches(wanted, &name().to_ascii_uppercase(), true).0
-            }
+            Wanted::Name(wanted, key) => loop {
+                let more = header.keys[within.clone()].iter().position(|there| there == key)?;
+                let index = within.start + more;
+                if name(&header.cards[index]).eq_ignore_ascii_case(wanted) {
+                    return Some(index);
+                }
+                within.start = index + 1;
+            },
+            Wanted::Hierarch => within.find(|&index| header.cards[index].starts_with(b"HIERARCH")),
+            Wanted::Pattern(wanted, shortest) => within.find(|&index| {
+                let name = name(&header.cards[index]);
+                name.len() >= *shortest && matches(wanted, &name.to_ascii_uppercase(), true).0
+            }),
         }
     }
 }
@@ -145,8 +161,8 @@ impl Header {
     /// Where the first card with this name is, from the card number `from` on. Cards are counted from 0. A name can
     /// have wildcards: `?` stands for a character, `*` for any number of them, and `#` for digits.
     pub fn find(&self, name: &[u8], from: usize) -> Option<usize> {
-        let wanted = Wanted::new(name);
-        (from..self.cards.len()).find(|&index| wanted.is(self, index))
+        let end = self.cards.len();
+        Wanted::new(name).find(self, from.min(end)..end)
     }
 
     /// Find the next card with this name, as `ffgkey` does: from the next card in line to the end, and then from the
@@ -154,12 +170,12 @@ impl Header {
     pub fn search(&mut self, name: &[u8]) -> Done<usize> {
         let wanted = Wanted::new(name);
         let (next, end) = (self.next.min(self.cards.len()), self.cards.len());
-        let mut found = (next..end).find(|&index| wanted.is(self, index));
+        let mut found = wanted.find(self, next..end);
         if found.is_none() {
             if let Wanted::Pattern(..) = wanted {
                 self.next = end;
             } else {
-                found = (0..next).find(|&index| wanted.is(self, index));
+                found = wanted.find(self, 0..next);
             }
         }
         let found = found.ok_or(Fail(status::KEY_NO_EXIST))?;
@@ -239,8 +255,12 @@ impl File {
         self.make_room()?;
         let at = at.min(self.cards().len());
         let start = self.start() + at as i64 * CARD;
-        let moved = [&[*card], &self.cards()[at..]].concat();
-        self.put(start as u64, moved.as_flattened())?;
+        if at == self.cards().len() {
+            self.put(start as u64, card)?;
+        } else {
+            let moved = [&[*card], &self.cards()[at..]].concat();
+            self.put(start as u64, moved.as_flattened())?;
+        }
         self.header.cards.insert(at, *card);
         self.header.keys.insert(at, key_of(card));
         self.layout.headend += CARD;

@@ -25,6 +25,8 @@ pub enum Value<'a> {
     Real(f64, i32),
     Complex32([f32; 2], i32),
     Complex([f64; 2], i32),
+    /// A number as it stands in a card.
+    Written(&'a [u8]),
     /// The keyword has no value.
     Undefined,
 }
@@ -46,6 +48,7 @@ impl Value<'_> {
             Value::Complex([real, imaginary], decimals) => {
                 pair(cards::from_f64(real, decimals)?, cards::from_f64(imaginary, decimals)?)
             }
+            Value::Written(number) => number.to_vec(),
             Value::Undefined => b" ".to_vec(),
         };
         if text.len() > cards::LONGEST_VALUE {
@@ -166,15 +169,15 @@ impl File {
     /// Remove the cards that went on with a value, from the next one in line. With `sees_comments`, that includes cards
     /// which have only a comment.
     fn remove_rest(&mut self, value: &[u8], sees_comments: bool) -> Done {
+        if value.is_empty() {
+            return Ok(());
+        }
         let at = self.header.next;
         errors::mark();
-        let mut text = match cards::string(value) {
-            Err(Fail(status::VALUE_UNDEFINED)) => {
-                errors::clear_to_mark();
-                return Ok(());
-            }
-            text => text?,
-        };
+        if !value.contains(&b'&') {
+            return Ok(()); // as nearly always
+        }
+        let mut text = cards::string(value)?;
         while text.ends_with(b"&") {
             let (more, comment) = self.header.continuation();
             if more.is_empty() && !(sees_comments && !comment.is_empty()) {

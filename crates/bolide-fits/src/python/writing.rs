@@ -93,8 +93,8 @@ fn value(key: &str, object: &Bound<'_, PyAny>) -> PyResult<Value<'static>> {
 fn keys(mapping: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<Entry>> {
     let Some(mapping) = mapping else { return Ok(Vec::new()) };
     let entry = |(key, object): (Bound<'_, PyAny>, Bound<'_, PyAny>)| {
-        let key: String = key.extract()?;
-        Entry::new(&key, value(&key, &object)?, "").map_err(raised)
+        let key: &str = key.extract()?;
+        Entry::new(key, value(key, &object)?, "").map_err(raised)
     };
     mapping.iter().map(entry).collect()
 }
@@ -106,31 +106,31 @@ fn cards(list: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Entry>> {
     for card in list.try_iter()? {
         let card = card?;
         let py = card.py();
-        let (key, object, comment) = if card.hasattr(intern!(py, "key"))? {
+        let (key, object, comment) = if let Ok(parts) = card.cast::<PyTuple>() {
+            if parts.len() < 2 {
+                let text = "header card tuples must be (key, value[, comment])";
+                return Err(PyRuntimeError::new_err(text));
+            }
+            (parts.get_item(0)?, parts.get_item(1)?, parts.get_item(2).ok())
+        } else {
             let comment = card.getattr_opt(intern!(py, "comment"))?;
             (
                 card.getattr(intern!(py, "key"))?,
                 card.getattr(intern!(py, "value"))?,
                 comment,
             )
-        } else {
-            let parts = card.cast::<PyTuple>()?;
-            if parts.len() < 2 {
-                let text = "header card tuples must be (key, value[, comment])";
-                return Err(PyRuntimeError::new_err(text));
-            }
-            (parts.get_item(0)?, parts.get_item(1)?, parts.get_item(2).ok())
         };
-        let (key, comment): (String, String) = (
-            key.extract()?,
-            comment.map_or(Ok(String::new()), |text| text.extract())?,
-        );
-        let is_text = matches!(key.trim().to_ascii_uppercase().as_str(), "HISTORY" | "COMMENT" | "");
+        let key: &str = key.extract()?;
+        let comment: &str = comment.as_ref().map_or(Ok(""), |text| text.extract())?;
+        let bare = key.trim();
+        let is_text = ["", "HISTORY", "COMMENT"]
+            .iter()
+            .any(|name| bare.eq_ignore_ascii_case(name));
         if is_text && !object.is_none() && !object.is_instance_of::<PyString>() {
-            let (key, kind) = (key.trim().to_ascii_uppercase(), object.get_type().name()?);
+            let (key, kind) = (bare.to_ascii_uppercase(), object.get_type().name()?);
             return Err(PyRuntimeError::new_err(format!("{key} text must be a str, got {kind}")));
         }
-        entries.push(Entry::new(&key, value(&key, &object)?, &comment).map_err(raised)?);
+        entries.push(Entry::new(key, value(key, &object)?, comment).map_err(raised)?);
     }
     Ok(entries)
 }

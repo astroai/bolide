@@ -12,6 +12,10 @@ pub use crate::cards::Value;
 /// The longest text that fits into one card.
 const LONGEST: usize = 68;
 
+/// The longest name for a text that goes on in the next card. Behind a longer one, CFITSIO has no room for the `&` that
+/// says so.
+const LONGEST_NAME_OF_MORE: usize = 58;
+
 /// A keyword that is about to be written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -33,8 +37,19 @@ impl Entry {
         }
         check_text(comment, "header comment")?;
         let is_blank = key.bytes().all(|c| c == b' ');
+        let key = if is_blank { String::new() } else { clean_key(key)? };
+        if let Value::Text(text) = &value
+            && key.len() > LONGEST_NAME_OF_MORE
+            && !fits_card(&key, text)
+        {
+            let text = format!(
+                "FITS keyword '{key}' leaves no room for a text of {} characters",
+                text.len()
+            );
+            return Err(Error::Argument(text));
+        }
         Ok(Entry {
-            key: if is_blank { String::new() } else { clean_key(key)? },
+            key,
             value,
             comment: comment.into(),
         })
@@ -44,7 +59,12 @@ impl Entry {
 /// FITS has nothing but printable ASCII. What else is in a text is refused, because without it, it would be another
 /// text.
 pub fn check_text(text: &str, what: &str) -> Result<()> {
-    match text.bytes().position(|c| !(b' '..=b'~').contains(&c)) {
+    let is_good = |c: u8| (b' '..=b'~').contains(&c);
+    // Looking at all of them is faster than to stop at the first one.
+    if text.bytes().fold(true, |good, c| good & is_good(c)) {
+        return Ok(());
+    }
+    match text.bytes().position(|c| !is_good(c)) {
         None => Ok(()),
         Some(index) => Err(Error::Argument(format!(
             "{what} must contain only printable ASCII characters (32..126); unexpected byte {} at index {index}",
@@ -55,6 +75,10 @@ pub fn check_text(text: &str, what: &str) -> Result<()> {
 
 /// A keyword without the blanks around it and without HIERARCH, in capitals.
 pub fn clean_key(key: &str) -> Result<String> {
+    let is_usual = |c: u8| matches!(c, b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-');
+    if (1..=8).contains(&key.len()) && key.bytes().all(is_usual) {
+        return Ok(key.into());
+    }
     check_text(key, "FITS keyword")?;
     let clean = key.trim_matches(' ').to_ascii_uppercase();
     let clean = match clean.strip_prefix("HIERARCH ") {
@@ -123,14 +147,21 @@ pub enum Put {
 pub fn put(file: &mut File, key: &str, value: &Value<'_>, comment: &str, how: Put) -> Result<()> {
     let comment = Some(comment.as_bytes()).filter(|comment| !comment.is_empty());
     let name = key.as_bytes();
+    let written;
     let simple = match value {
         Value::Nothing => keys::Value::Undefined,
         &Value::Logical(is_true) => keys::Value::Logical(is_true),
         &Value::Integer(number) => keys::Value::Integer(number),
-        &Value::Real(number) => keys::Value::Real(number, digits_of(&[number])),
-        &Value::Complex(real, imaginary) => keys::Value::Complex([real, imaginary], digits_of(&[real, imaginary])),
-        Value::Text(text) if text.len() <= LONGEST => keys::Value::Text(text.as_bytes()),
+        &Value::Real(number) => {
+            written = cards::exactly(number).map_err(|fail| cannot_put(key, fail))?;
+            keys::Value::Written(&written)
+        }
+        &Value::Complex(real, imaginary) => keys::Value::Complex([real, imaginary], digits_of([real, imaginary])),
+        Value::Text(text) if fits_card(key, text) => keys::Value::Text(text.as_bytes()),
         Value::Text(text) => {
+            // The text would lose characters behind a short name that needs HIERARCH without saying so, as in CFITSIO.
+            let hierarch = (key.len() <= 8 && !is_standard(key)).then(|| format!("HIERARCH {key}"));
+            let name = hierarch.as_ref().map_or(name, |name| name.as_bytes());
             let done = match how {
                 Put::Set => file.set_text(name, text.as_bytes(), comment),
                 Put::Add => file.add_text(name, text.as_bytes(), comment),
@@ -155,6 +186,22 @@ pub fn put(file: &mut File, key: &str, value: &Value<'_>, comment: &str, how: Pu
     done.map_err(|fail| cannot_put(key, fail))
 }
 
+/// Whether a card can begin with a keyword, without HIERARCH before it.
+fn is_standard(key: &str) -> bool {
+    key.len() <= 8 && key.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+}
+
+/// Whether a card has room for a keyword and all of its text. HIERARCH takes some of it, and so does a quote, which is
+/// written twice.
+fn fits_card(key: &str, text: &str) -> bool {
+    let most = if is_standard(key) {
+        LONGEST
+    } else {
+        (LONGEST - 1).saturating_sub(key.len())
+    };
+    text.len() + text.matches('\'').count() <= most
+}
+
 fn cannot_put(key: &str, fail: errors::Fail) -> Error {
     failed(format_args!("Failed to write FITS header keyword: {key}"), fail)
 }
@@ -168,8 +215,8 @@ fn announce_long_texts(file: &mut File) -> Result<()> {
     put(file, "LONGSTRN", &Value::Text("OGIP 1.0".into()), comment, Put::Set)
 }
 
-/// The digits that give a number back, as [`keys::Value`] wants them. Most numbers need no more than 15.
-fn digits_of(numbers: &[f64]) -> i32 {
+/// The digits that give both numbers back, as [`keys::Value`] wants them. Most numbers need no more than 15.
+fn digits_of(numbers: [f64; 2]) -> i32 {
     let is_exact = |&number: &f64| {
         let mut text = String::new();
         cards::printf(&mut text, number, b'G', 15);
@@ -181,36 +228,77 @@ fn digits_of(numbers: &[f64]) -> i32 {
 /// What the caller wants to have in the header of a new HDU.
 #[derive(Clone, Copy, Default)]
 pub struct Header<'a> {
-    /// Keywords with values. What follows from the data stays as it is.
+    /// Keywords with values. What follows from the data stays as it is. If there are none, these are the ones of
+    /// `cards`.
     pub keys: &'a [Entry],
-    /// Whole cards, with comments and with those that have no value. They come after the others.
+    /// Whole cards, with comments and with those that have no value, which come after the others.
     pub cards: &'a [Entry],
     /// Whether the image is compressed, or the keywords may come from one that was.
     pub was_compressed: bool,
 }
 
-pub(super) fn put_header(file: &mut File, header: Header<'_>) -> Result<()> {
-    let is_table = !header.keys.is_empty() && file.kind().is_ok_and(|kind| kind != IMAGE_HDU);
+/// Write the keywords with values of a new HDU. A card that repeats one gives it its comment, and is done with that. The
+/// others are left for [`put_all`].
+pub(super) fn put_keys<'a>(file: &mut File, header: Header<'a>) -> Result<Vec<&'a Entry>> {
+    let is_table = file.kind().is_ok_and(|kind| kind != IMAGE_HDU);
     let columns = file.columns.len();
-    for Entry { key, value, comment } in header.keys {
-        let is_fixed = is_structural(key)
-            || (header.was_compressed && is_of_compression(key))
-            || (is_table && ["TTYPE", "TBCOL"].iter().any(|name| number_in(key, name).is_some()));
-        let is_wrong = |file: &mut File, number| match value {
+    // Whether a keyword is not for the caller to say, because it follows from the data.
+    let is_fixed = |file: &mut File, Entry { key, value, .. }: &Entry| {
+        if is_structural(key) || (header.was_compressed && is_of_compression(key)) {
+            return true;
+        }
+        if !is_table || !key.starts_with('T') {
+            return false;
+        }
+        let is_wrong = |number| match value {
             Value::Text(format) if number <= columns => !fits_layout(file, number, format),
             _ => true,
         };
-        if is_fixed || (is_table && number_in(key, "TFORM").is_some_and(|number| is_wrong(file, number))) {
+        ["TTYPE", "TBCOL"].iter().any(|name| number_in(key, name).is_some())
+            || number_in(key, "TFORM").is_some_and(is_wrong)
+    };
+    let mut left = Vec::with_capacity(header.cards.len());
+    let mut cards = header.cards.iter().peekable();
+    let mut keys = header.keys.iter();
+    loop {
+        while let Some(card) = cards.next_if(|card| is_text(&card.key)) {
+            left.push(card);
+        }
+        // Both are usually made of the same header, so that the next card with a value belongs to this keyword.
+        let (entry, card) = if header.keys.is_empty() {
+            let Some(card) = cards.next() else { break };
+            (card, Some(card))
+        } else {
+            let Some(entry) = keys.next() else { break };
+            (entry, cards.next_if(|card| card.key == entry.key))
+        };
+        if is_fixed(file, entry) {
+            left.extend(card);
             continue;
         }
+        let Entry { key, value, comment } = card.unwrap_or(entry);
         put(file, key, value, comment, Put::Set)?;
+        if is_table && may_be_of_column(key) {
+            left.extend(card);
+        }
     }
-    put_all(file, header.cards)
+    left.extend(cards);
+    Ok(left)
+}
+
+/// Whether a keyword stands for text that no other text replaces.
+fn is_text(key: &str) -> bool {
+    matches!(key, "" | "HISTORY" | "COMMENT" | "CONTINUE")
+}
+
+/// Whether the schema of a table can have another value for a keyword, which the card then replaces.
+fn may_be_of_column(key: &str) -> bool {
+    key.starts_with('T') && key.ends_with(|c: char| c.is_ascii_digit())
 }
 
 /// Write a list of cards. A keyword that is there already gets the new value, except for those of comments, which come
 /// behind the others. What follows from the data stays as it is.
-pub fn put_all(file: &mut File, entries: &[Entry]) -> Result<()> {
+pub fn put_all<'a>(file: &mut File, entries: impl IntoIterator<Item = &'a Entry>) -> Result<()> {
     for Entry { key, value, comment } in entries {
         if key.is_empty() {
             let Value::Text(text) = value else {

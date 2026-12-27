@@ -538,18 +538,20 @@ pub fn numbered(root: &[u8], number: i32) -> Done<Vec<u8>> {
 pub fn legal(text: &[u8]) -> Done<Card> {
     let card = printable(text);
     let is_commentary = COMMENTARY.iter().any(|name| card[..8].eq_ignore_ascii_case(name));
-    if is_commentary {
-        with_capitals(card, 8)
-    } else {
-        legal_again(text)
-    }
+    let end = if is_commentary { 8 } else { end_of_name(&card) };
+    with_capitals(card, end)
 }
 
 /// The same for a card that takes the place of another one, as `ffmkey` does. It takes a comment with `=` in it for a
 /// keyword, and writes everything before that in capitals.
 pub fn legal_again(text: &[u8]) -> Done<Card> {
     let card = printable(text);
-    with_capitals(card, position(&card, b"=").unwrap_or(8))
+    let end = end_of_name(&card);
+    with_capitals(card, end)
+}
+
+fn end_of_name(card: &Card) -> usize {
+    position(card, b"=").unwrap_or(8)
 }
 
 fn with_capitals(mut card: Card, end: usize) -> Done<Card> {
@@ -559,8 +561,18 @@ fn with_capitals(mut card: Card, end: usize) -> Done<Card> {
 
 /// A card of printable ASCII, with blanks in place of everything else.
 fn printable(text: &[u8]) -> Card {
-    let text = &text[..position(text, b"\0").unwrap_or(text.len())];
-    std::array::from_fn(|i| *text.get(i).filter(|c| matches!(c, b' '..=b'~')).unwrap_or(&b' '))
+    let mut card = [b' '; size_of::<Card>()];
+    let text = first(text, card.len());
+    card[..text.len()].copy_from_slice(text);
+    let is_good = |c: &u8| matches!(c, b' '..=b'~');
+    // Looking at all of them is faster than to stop at the first one.
+    if !card.iter().fold(true, |good, c| good & is_good(c)) {
+        // A C string ends at a 0.
+        let end = position(&card, b"\0").unwrap_or(card.len());
+        card[end..].fill(b' ');
+        card.iter_mut().filter(|c| !is_good(c)).for_each(|c| *c = b' ');
+    }
+    card
 }
 
 /// Check the name in the first 8 characters of a card as `fftkey` does: capitals, digits, `-` and `_`, and blanks at the
@@ -632,8 +644,15 @@ pub fn quote(text: &[u8]) -> Vec<u8> {
 
 /// The same without the blanks (`ffs2c_nopad`).
 pub fn quote_tightly(text: &[u8]) -> Vec<u8> {
-    let mut value = vec![b'\''];
-    for &c in first(text, 68) {
+    let text = first(text, 68);
+    let mut value = Vec::with_capacity(LONGEST_VALUE + 1);
+    value.push(b'\'');
+    if !text.contains(&b'\'') {
+        value.extend_from_slice(text);
+        value.push(b'\'');
+        return value;
+    }
+    for &c in text {
         if value.len() >= 69 {
             break;
         }
@@ -657,7 +676,17 @@ pub fn from_f64(number: f64, decimals: i32) -> Done<Vec<u8>> {
     from_real(number, decimals, "Error in ffd2e: double value is a NaN or INDEF")
 }
 
-/// The same for a number of 4 bytes (`ffr2e`).
+/// The same with as many digits as it takes to give the number back. Most numbers need no more than 15, and none needs
+/// more than 17.
+pub fn exactly(number: f64) -> Done<Vec<u8>> {
+    let text = from_f64(number, -15)?;
+    if str::from_utf8(&text).is_ok_and(|text| text.parse() == Ok(number)) {
+        return Ok(text);
+    }
+    from_f64(number, -17)
+}
+
+/// The same as [`from_f64`] for a number of 4 bytes (`ffr2e`).
 pub fn from_f32(number: f32, decimals: i32) -> Done<Vec<u8>> {
     from_real(number.into(), decimals, "Error in ffr2e: float value is a NaN or INDEF")
 }
@@ -667,7 +696,7 @@ fn from_real(number: f64, decimals: i32, message: &str) -> Done<Vec<u8>> {
         return fail(status::BAD_F2C, message);
     }
     let digits = decimals.unsigned_abs() as usize;
-    let mut text = String::new();
+    let mut text = String::with_capacity(32);
     printf(&mut text, number, if decimals < 0 { b'G' } else { b'E' }, digits);
     if decimals < 0 && !text.contains('.') {
         // It has to look like a real number, not like an integer.

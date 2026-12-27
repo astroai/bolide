@@ -253,11 +253,11 @@ pub fn add(
     tables::create(file, kind, rows as i64, &table, b"Table").map_err(cannot)?;
 
     // The header comes before the rows, which would have to move when it gets longer later.
-    cards::put_header(file, Header { cards: &[], ..header })?;
+    let left = cards::put_keys(file, header)?;
     for (number, column) in (1..).zip(&columns) {
         put_schema(file, number, &column.schema)?;
     }
-    cards::put_all(file, header.cards)?;
+    cards::put_all(file, left)?;
     if has_checksums {
         file.reserve(2).map_err(cannot)?;
     }

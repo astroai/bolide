@@ -89,7 +89,8 @@ pub fn add(
     let axes = axes(pixels.map_or(&[], |pixels| pixels.shape()));
     images::create_plain(file, bitpix, &axes).map_err(cannot)?;
     // The cards come before the pixels, which would have to move when the header gets longer later.
-    cards::put_header(file, header)?;
+    let left = cards::put_keys(file, header)?;
+    cards::put_all(file, left)?;
     put_offset(file, offset.map(|(zero, _)| zero))?;
     if has_checksums {
         file.reserve(2).map_err(cannot)?;
@@ -218,7 +219,8 @@ fn begin_compressed(
     let done = images::create(file, compressed_kind(dtype)?, &axes(shape));
     file.request = Request::default();
     done.map_err(|fail| failed("Error creating compressed image", fail))?;
-    cards::put_header(file, header)
+    let left = cards::put_keys(file, header)?;
+    cards::put_all(file, left)
 }
 
 /// Compress pixels, from the one with the index `first` on, and add their tiles to the image that was begun last.
