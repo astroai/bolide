@@ -129,6 +129,8 @@ typedef struct {
     int64_t tile[BL_MOST_AXES];  /* tiles at the far edges can be smaller */
     int32_t is_whole; /* whether the values are whole numbers, also where BLANK makes `values` a float. BL_F32 has 24
                          bits for them, and changes larger ones */
+    int32_t unread;   /* cards without a number that anybody can read. They do not count, although the pixels depend on
+                         them: 1 for BSCALE, 2 for BZERO and 4 for BLANK or ZBLANK, added together */
     const char *compression; /* "RICE_1", "GZIP_1", "GZIP_2", "BZIP2_1", "PLIO_1", "HCOMPRESS_1", or "NOCOMPRESS" for
                                 tiles as they are, and NULL without tiles. It stays valid for ever */
 } bl_about;

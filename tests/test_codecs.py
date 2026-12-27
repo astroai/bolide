@@ -407,6 +407,38 @@ def test_a_scale_without_a_value_does_not_count(compress, tmp_path):
         assert (read(**cards)[0] == pixels * 2 + 3).all()
 
 
+def test_cards_that_nobody_can_read_do_not_count_and_are_named(tmp_path):
+    """The pixels are others than their writer meant, and only the header shows it."""
+    path, pixels, nothing = tmp_path / "image.fits", np.arange(20, dtype="i2").reshape(4, 5), (1, 0, None)
+    for compress, dtype, cards, unread, (scale, zero, blank) in (
+        (None, "i2", {"BSCALE": "1.5d-3", "BZERO": "7"}, "BSCALE", (1, 7, None)),
+        (None, "i2", {"BSCALE": "'2'", "BZERO": "T", "BLANK": "2.0"}, "BSCALE and BZERO and BLANK", nothing),
+        ("GZIP_1", "i2", {"BSCALE": "'2'", "BZERO": "T", "BLANK": "2.0"}, None, (2, 1, 2)),  # as in CFITSIO
+        ("GZIP_1", "i2", {"BZERO": "none", "BLANK": "'none'"}, "BZERO and BLANK", nothing),
+        # BLANK means nothing for floats.
+        (None, "f4", {"BLANK": "'none'"}, None, nothing),
+        ("GZIP_1", "f4", {"BLANK": "'none'"}, None, nothing),
+        # There is nothing to read in these.
+        (None, "i2", {"BSCALE": "''", "BZERO": "", "BLANK": "''"}, None, nothing),
+        ("RICE_1", "i2", {"BSCALE": "", "BZERO": "''", "BLANK": "'  '"}, None, nothing),
+    ):
+        path.unlink(missing_ok=True)
+        fitsio.write(path, pixels.astype(dtype), compress=compress, qlevel=0, header=dict.fromkeys(cards, 77))
+        content = bytearray(path.read_bytes())
+        for name, value in cards.items():
+            start = content.index(name.ljust(8).encode() + b"=")
+            content[start : start + 80] = f"{name:8}= {value}".ljust(80).encode()
+        path.write_bytes(content)
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            image = open_image(path)
+        text = f"{image}: ignoring {unread}, because no number can be read there"
+        assert [str(warning.message) for warning in said] == [text] * (unread is not None), cards
+        assert unread is None or said[0].filename == __file__
+        expected = np.where(pixels == blank, np.nan, pixels * scale + zero)
+        assert np.array_equal(image.read(), expected, equal_nan=True), cards
+
+
 def test_unsigned_integers_in_plio_tiles(tmp_path):
     """They follow a rule of CFITSIO that is not in the standard, and BLANK follows it too."""
     rng, path = np.random.default_rng(5), tmp_path / "image.fits"
@@ -415,6 +447,11 @@ def test_unsigned_integers_in_plio_tiles(tmp_path):
     check(path, pixels.astype("f4"), rng)
     with fitsio.FITS(path, "rw") as file:
         file[1].write_key("ZBLANK", int(pixels[3, 4]) - 32768)
+    check(path, np.where(pixels == pixels[3, 4], np.nan, pixels).astype("f4"), rng)
+    # A BZERO without a value in front does not count, neither for the type nor for the tiles.
+    content = path.read_bytes()
+    card = content.index(b"ZSIMPLE =")
+    path.write_bytes(content[:card] + b"BZERO   =".ljust(80) + content[card + 80 :])
     check(path, np.where(pixels == pixels[3, 4], np.nan, pixels).astype("f4"), rng)
 
 

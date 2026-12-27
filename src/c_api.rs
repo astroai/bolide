@@ -68,6 +68,7 @@ pub struct About {
     shape: [i64; MOST_AXES],
     tile: [i64; MOST_AXES],
     is_whole: i32,
+    unread: i32,
     compression: *const c_char,
 }
 
@@ -352,6 +353,7 @@ fn describe(image: &Image) -> About {
         shape: sides(&layout.grid.shape),
         tile: sides(&layout.grid.tile),
         is_whole: layout.is_whole().into(),
+        unread: layout.unread,
         compression: layout.codec.map_or(ptr::null(), CStr::as_ptr),
     }
 }

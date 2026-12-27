@@ -12,6 +12,7 @@ import math
 import os
 import reprlib
 import sys
+import warnings
 from pathlib import Path
 
 from bolide import tensors
@@ -138,6 +139,9 @@ class Image:
         # float32 has 24 bits for whole numbers, and a mask often uses all of its 32.
         self._of_cutouts = self._values if about.is_whole and self._stored[-2:] in ("32", "64") else "float32"
         self.bytepix, self.block, self.cell_px = about.bytepix, about.block, about.cell_px
+        if about.unread:
+            cards = " and ".join(name for bit, name in UNREAD.items() if about.unread & bit)
+            warnings.warn(f"{self}: ignoring {cards}, because no number can be read there", stacklevel=3)
 
     def close(self) -> None:
         """Close the files and give back the memory, as soon as no other thread is in a call.
@@ -400,8 +404,12 @@ class About(C.Structure):
         ("shape", C.c_int64 * 9),
         ("tile", C.c_int64 * 9),
         ("is_whole", C.c_int32),
+        ("unread", C.c_int32),
         ("compression", C.c_char_p),
     ]
+
+
+UNREAD = {1: "BSCALE", 2: "BZERO", 4: "BLANK"}  # the bits of `unread`
 
 
 class Cost(C.Structure):

@@ -8,7 +8,7 @@ use std::hash::Hash;
 use std::ops::Range;
 
 use crate::disk::{Disk, Piece, merge};
-use crate::fits::{Column, Header, Numbered};
+use crate::fits::{Column, Header, Numbered, loose_number, number};
 use crate::hcompress;
 use crate::hdus::{Hdu, hdus, listed};
 use crate::kernels::Scaling;
@@ -38,6 +38,9 @@ const PLAIN_TILE: usize = 1 << 18;
 /// The most axes that an image can have, and one that is compressed.
 pub const MOST_AXES: usize = 9;
 const MOST_COMPRESSED_AXES: usize = 6;
+const UNREAD_SCALE: i32 = 1;
+const UNREAD_ZERO: i32 = 2;
+const UNREAD_BLANK: i32 = 4;
 /// The values of ZCMPTYPE.
 const CODECS: [&CStr; 7] = [
     c"RICE_1",
@@ -382,6 +385,9 @@ pub struct Layout {
     /// BSCALE and BZERO, which come on top of the scaling of each tile. CFITSIO applies them twice when both together
     /// are 1 and 0.
     scale: (f64, f64),
+    /// Which of BSCALE, BZERO and BLANK hold no number that anybody can read, as a sum of `UNREAD_*`. They do not
+    /// count, so the pixels can be others than their writer meant.
+    pub unread: i32,
     /// The parameters of the tiles with `Coding::Rice`, or the standard's defaults when there are none.
     pub rice: Rice,
     pub dither: Option<Dither>,
@@ -406,7 +412,7 @@ impl Layout {
     pub(crate) fn face(&self) -> impl Hash + PartialEq {
         let shapes = (&self.grid.shape, &self.grid.tile, self.tiles.len());
         let types = (self.kind, self.values, self.is_whole());
-        (self.hdu, shapes, self.codec, types, self.rice)
+        (self.hdu, shapes, self.codec, types, self.rice, self.unread)
     }
 
     /// Read the description of one HDU, counted from 0, or of the first one that holds pixels of an image. The search
@@ -451,15 +457,11 @@ impl Layout {
         // There can be parameters before the pixels. `shape` has checked that the size of the image fits into 64 bits.
         let first = header.count("PCOUNT", 0)?.saturating_mul(size).saturating_add(start);
         check_end(disk, &grid, first.saturating_add(grid.size() as u64 * size))?;
-        let last = match rules {
-            Rules::Cfitsio => Header::last_number,
-            Rules::Standard => Header::last_filled_number,
-        };
-        let scale = (
-            last(header, "BSCALE").unwrap_or(1.0),
-            last(header, "BZERO").unwrap_or(0.0),
-        );
-        let blank = header.last_integer("BLANK").filter(|_| !kind.is_float());
+        let (scale, unread) = scale(header, false, rules);
+        // It means nothing for floats.
+        let card = header.values("BLANK").last().filter(|_| !kind.is_float());
+        let blank = card.and_then(|text| text.parse().ok());
+        let is_unread = blank.is_none() && card.is_some_and(|text| !is_empty(text));
         let tile = |i| {
             let (y, x) = (
                 i / grid.across() * grid.tile_height,
@@ -479,6 +481,7 @@ impl Layout {
             values: type_of_values(kind, scale, blank.is_some()),
             scalings: Scalings::Same(Scaling { blank, ..Scaling::NONE }),
             scale,
+            unread: unread | if is_unread { UNREAD_BLANK } else { 0 },
             rice: Rice::DEFAULT,
             dither: None,
             tiles: (0..grid.tiles()).map(tile).collect(),
@@ -526,10 +529,10 @@ impl Layout {
             .saturating_add(table_size)
             .saturating_add(header.count("PCOUNT", 0)?);
         check_end(disk, &grid, end)?;
-        let rice = rice(header)?;
+        let (rice, (scale, unread)) = (rice(header)?, scale(header, true, rules));
         let heap = start.saturating_add(header.size("THEAP", Some(table_size))?);
         let row_size = row_size as usize;
-        let columns = Columns::new(header, rice, heap, &table[..row_size])?;
+        let columns = Columns::new(header, rice, heap, &table[..row_size], scale.1, rules)?;
         let mut damaged = columns.tiles(&table, row_size, &grid, disk.size, &mut tiles);
         // When this is true for all tiles, the header is wrong, and nobody should make room for the pixels it promises.
         if damaged.len() > MOST_DAMAGED || !damaged.is_empty() && damaged.len() == tiles.len() {
@@ -540,14 +543,6 @@ impl Layout {
         if bytes > disk.size {
             return Err(file_error!("the tiles overlap"));
         }
-        let first = match rules {
-            Rules::Cfitsio => Header::first_number,
-            Rules::Standard => Header::first_filled_number,
-        };
-        let scale = (
-            first(header, "BSCALE").unwrap_or(1.0),
-            first(header, "BZERO").unwrap_or(0.0),
-        );
         let has_blank = match rules {
             Rules::Cfitsio => header.first_integer("BLANK").is_some(),
             Rules::Standard => columns.blank.is_some() || columns.blanks.is_some(),
@@ -560,6 +555,7 @@ impl Layout {
             kind: columns.kind,
             values: type_of_values(columns.kind, scale, has_blank),
             scale,
+            unread: unread | if columns.is_blank_unread { UNREAD_BLANK } else { 0 },
             rice,
             dither: Dither::new(header, columns.is_quantized)?,
             scalings: Scalings::Table {
@@ -740,6 +736,34 @@ fn shape(header: &Header, name: &str, most: usize) -> Result<Vec<usize>> {
     Ok(shape.into_iter().map(|side| side as usize).collect())
 }
 
+/// Whether a card has no value, or an empty text.
+fn is_empty(value: &str) -> bool {
+    value.trim_matches(['\'', ' ']).is_empty()
+}
+
+/// BSCALE and BZERO, and which of them [nobody can read](Layout::unread). The last card with such a name counts for a
+/// plain image, and the first one for a compressed image.
+fn scale(header: &Header, is_compressed: bool, rules: Rules) -> ((f64, f64), i32) {
+    let mut unread = 0;
+    let mut find = |name, none, bit| {
+        let mut cards = header
+            .values(name)
+            .filter(|text| rules == Rules::Cfitsio || !is_empty(text));
+        let (text, read): (_, fn(&str) -> Option<f64>) = if is_compressed {
+            (cards.next(), loose_number)
+        } else {
+            (cards.last(), number)
+        };
+        let found = text.and_then(read);
+        if found.is_none() && text.is_some_and(|text| !is_empty(text)) {
+            unread |= bit;
+        }
+        found.unwrap_or(none)
+    };
+    let scale = (find("BSCALE", 1.0, UNREAD_SCALE), find("BZERO", 0.0, UNREAD_ZERO));
+    (scale, unread)
+}
+
 /// The type that can hold the values of an image. Integers become others when BZERO only moves them into the range of
 /// that type, and floats when anything else scales them or when some can be missing.
 fn type_of_values(kind: Kind, (scale, zero): (f64, f64), has_blank: bool) -> Type {
@@ -799,6 +823,8 @@ struct Columns {
     /// The value of missing pixels, which can also be different from tile to tile.
     blank: Option<i64>,
     blanks: Option<Column>,
+    /// Whether there should be such a value, and nobody can read it.
+    is_blank_unread: bool,
     /// Bytes of a stored integer.
     int_size: usize,
     kind: Kind,
@@ -860,8 +886,8 @@ impl Number {
 }
 
 impl Columns {
-    /// All rows are like the first one.
-    fn new(header: &Header, rice: Rice, heap: u64, first: &[u8]) -> Result<Columns> {
+    /// All rows are like the first one. `zero` is BZERO.
+    fn new(header: &Header, rice: Rice, heap: u64, first: &[u8], zero: f64, rules: Rules) -> Result<Columns> {
         let columns = header.columns()?;
         let column = |name: &str| columns.get(name).copied();
         let number = |name: &str| {
@@ -885,8 +911,8 @@ impl Columns {
             },
             "BZIP2_1" => Coding::Bzip2(if is_quantized { Kind::I32 } else { kind }),
             "PLIO_1" => Coding::Plio {
-                shift: match (kind, header.first_number("BZERO")) {
-                    (Kind::I16 | Kind::I32, Some(zero)) if zero == f64::from(PLIO_SHIFT) => PLIO_SHIFT,
+                shift: match kind {
+                    Kind::I16 | Kind::I32 if zero == f64::from(PLIO_SHIFT) => PLIO_SHIFT,
                     _ => 0,
                 },
             },
@@ -918,11 +944,16 @@ impl Columns {
             floats: true,
         };
         let packed = column("GZIP_COMPRESSED_DATA").map(|column| (column, packed));
-        let blank = |name| {
-            header
-                .first_integer(name)
-                .or_else(|| Some(header.first_number(name)? as i64))
-        };
+        // What the first card says, and whether it says anything.
+        let marks = ["ZBLANK", "BLANK"].map(|name| {
+            let text = header.values(name).next().unwrap_or_default();
+            if rules == Rules::Standard && is_empty(text) {
+                return (None, false);
+            }
+            let mark = text.parse().ok().or_else(|| Some(loose_number(text)? as i64));
+            (mark, !text.is_empty())
+        });
+        let (blank, blanks) = (marks[0].0.or(marks[1].0), column("ZBLANK"));
         let columns = Columns {
             codec,
             heap,
@@ -931,8 +962,9 @@ impl Columns {
             rice,
             scale: scale.unwrap_or(Number::Same(1.0)),
             zero: number("ZZERO").unwrap_or(Number::Same(0.0)),
-            blank: blank("ZBLANK").or_else(|| blank("BLANK")),
-            blanks: column("ZBLANK"),
+            blank,
+            blanks,
+            is_blank_unread: !floats && blank.is_none() && blanks.is_none() && (marks[0].1 || marks[1].1),
             int_size,
             kind,
             is_quantized,

@@ -109,8 +109,8 @@ impl Header {
     }
 
     /// What is on the cards with this keyword, in the order of the file: numbers and words without the comment, and
-    /// text with its quotes.
-    fn values(&self, name: &str) -> impl Iterator<Item = &str> {
+    /// text with its quotes. A card without a value is empty.
+    pub fn values(&self, name: &str) -> impl Iterator<Item = &str> {
         let (wanted, mut from) = (first_bytes(name.as_bytes()), 0);
         let cards = std::iter::from_fn(move || {
             let names = &self.names[from..];
@@ -136,38 +136,15 @@ impl Header {
         Some(text.trim()).filter(|text| !text.is_empty())
     }
 
-    /// The first number with this name, as CFITSIO reads it for compressed images. It takes `T` for 1, `F` for 0, and
-    /// text that holds a number. None when there is no such card, or nothing that it can read.
+    /// The first number with this name, as CFITSIO reads it for compressed images. None when there is no such card, or
+    /// nothing that it can read.
     pub fn first_number(&self, name: &str) -> Option<f64> {
-        as_text(self.values(name).next()?)
+        self.values(name).next().and_then(loose_number)
     }
 
-    /// The same among the cards that have a value. For the standard, the value of the others is undefined.
-    pub fn first_filled_number(&self, name: &str) -> Option<f64> {
-        as_text(self.values(name).find(|value| !value.is_empty())?)
-    }
-
-    /// The last number with this name, as CFITSIO reads it for plain images. It takes nothing but a number, and 0 for a
-    /// card without a value.
-    pub fn last_number(&self, name: &str) -> Option<f64> {
-        self.values(name).last().and_then(number)
-    }
-
-    /// The same among the cards that have a value.
-    pub fn last_filled_number(&self, name: &str) -> Option<f64> {
-        self.values(name)
-            .filter(|value| !value.is_empty())
-            .last()
-            .and_then(number)
-    }
-
-    /// The first and the last integer with this name. Neither a decimal point nor quotes are allowed.
+    /// The first integer with this name. Neither a decimal point nor quotes are allowed.
     pub fn first_integer(&self, name: &str) -> Option<i64> {
         self.values(name).next()?.parse().ok()
-    }
-
-    pub fn last_integer(&self, name: &str) -> Option<i64> {
-        self.values(name).last()?.parse().ok()
     }
 
     pub fn integer(&self, name: &str) -> Result<Option<i64>> {
@@ -362,8 +339,8 @@ fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
     Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or("?"))
 }
 
-/// `T` is 1, `F` is 0, and text can hold a number.
-fn as_text(value: &str) -> Option<f64> {
+/// A number on a card of a compressed image, as CFITSIO reads it: `T` is 1, `F` is 0, and text can hold a number.
+pub fn loose_number(value: &str) -> Option<f64> {
     match value.as_bytes().first()? {
         b'T' => Some(1.0),
         b'F' => Some(0.0),
@@ -371,8 +348,8 @@ fn as_text(value: &str) -> Option<f64> {
     }
 }
 
-/// A number, which can have a D before its exponent. Nothing at all counts as 0, as in C.
-fn number(text: &str) -> Option<f64> {
+/// A number on a card of a plain image, which can have a D before its exponent. Nothing at all counts as 0, as in C.
+pub fn number(text: &str) -> Option<f64> {
     if text.is_empty() {
         return Some(0.0);
     }
