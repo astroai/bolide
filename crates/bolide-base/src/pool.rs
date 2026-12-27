@@ -32,9 +32,10 @@ use near::Group;
 
 /// More threads than this do not help any more.
 const MOST: usize = 64;
-/// How long a thread without work looks for more before it sleeps. Waking it takes far longer than a small column, on a
-/// shared machine up to a millisecond.
-const LOOKS_FOR: Duration = Duration::from_millis(2);
+/// A thread without work looks for more before it sleeps, at least for the time that it takes to wake it.
+const LOOKS_AT_LEAST: Duration = Duration::from_micros(50);
+/// On a shared machine it can take up to a millisecond to wake it, so it looks for this time if calls come that often.
+const LOOKS_AT_MOST: Duration = Duration::from_millis(2);
 /// How often the caller looks for the end of the last pieces before it sleeps.
 const LOOKS: usize = 200;
 
@@ -466,8 +467,11 @@ impl Pool {
 
     fn work(&self) {
         IS_WORKER.set(true);
+        // How long it had no work the last time.
+        let mut last = Duration::MAX;
         loop {
-            let batch = self.look().unwrap_or_else(|| {
+            let begin = Instant::now();
+            let batch = self.look(begin + patience(last)).unwrap_or_else(|| {
                 // Whoever lets memory wait from now on sees to it, and what waits already is for this thread. Both hold
                 // the same lock when they look, so one of them knows about the other.
                 if AWAKE.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -477,14 +481,14 @@ impl Pool {
                 AWAKE.fetch_add(1, Ordering::Relaxed);
                 batch
             });
+            last = begin.elapsed();
             batch.take_part();
         }
     }
 
-    /// A batch, if one comes soon.
-    fn look(&self) -> Option<Arc<Batch>> {
+    /// A batch, if one comes before the `end`.
+    fn look(&self, end: Instant) -> Option<Arc<Batch>> {
         self.looking.fetch_add(1, Ordering::AcqRel);
-        let end = Instant::now() + LOOKS_FOR;
         let mut found = None;
         for look in 1u32.. {
             if self.batches.load(Ordering::Acquire) > 0 {
@@ -518,10 +522,35 @@ impl Pool {
     }
 }
 
+/// How long a thread looks for work if it had none for so long the last time. The next call often comes after a similar
+/// time, because a table is one call for each column, and a program reads one image after the other.
+fn patience(last: Duration) -> Duration {
+    if last > LOOKS_AT_MOST {
+        return LOOKS_AT_LEAST;
+    }
+    (last * 4).clamp(LOOKS_AT_LEAST, LOOKS_AT_MOST)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn threads_look_as_long_as_it_pays() {
+        for (last, looks) in [
+            (1, 50),
+            (20, 80),
+            (300, 1200),
+            (1500, 2000),
+            (2000, 2000),
+            (2001, 50),
+            (1 << 40, 50),
+        ] {
+            assert_eq!(patience(Duration::from_micros(last)).as_micros(), looks, "after {last}");
+        }
+        assert_eq!(patience(Duration::MAX), LOOKS_AT_LEAST);
+    }
 
     #[test]
     fn every_piece_happens_once() {
@@ -579,7 +608,7 @@ mod tests {
         set_size(8);
         for call in 1..20 {
             // Longer than the threads look for work.
-            thread::sleep(LOOKS_FOR * 2);
+            thread::sleep(LOOKS_AT_MOST * 2);
             run(64, 8, |_| {
                 let before = last_waits();
                 assert!(before == waits() || LAST_CALL.get() == call);
