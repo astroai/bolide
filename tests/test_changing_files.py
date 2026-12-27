@@ -286,3 +286,48 @@ def test_an_open_image_has_the_size_that_it_has_now(tmp_path):
     assert (reader.height, reader.width) == (HEIGHT, WIDTH)
     with pytest.raises(RuntimeError, match="closed"):
         reader.version()
+
+
+def test_an_open_table_is_the_one_that_has_its_name_now(tmp_path):
+    path = tmp_path / "file.fits"
+
+    def write(content):
+        with path.open("r+b" if path.exists() else "wb") as file:
+            file.write(content)
+            file.truncate()
+
+    write(named_file(["DATA", "OTHER"], {"DATA": 5, "OTHER": 6}))
+    by_name, by_number = (_native.Table(str(path), hdu) for hdu in ("DATA", 1))
+    write(named_file(["OTHER", "DATA"], {"DATA": 7, "OTHER": 8}))
+    assert (by_name.num_rows, by_name.columns, len(by_name.read()["DATA"])) == (7, ["DATA"], 7)
+    assert "'DATA'" in by_name.header_text()
+    assert (by_number.num_rows, by_number.columns) == (8, ["OTHER"])
+    # Without a table there, everybody can still learn that the file is another one.
+    versions = [by_name.version, by_number.version]
+    write(image_file(IMAGES[0]))
+    for table, version in zip((by_name, by_number), versions):
+        assert table.version == _native.FitsFile(str(path)).version() != version
+        with pytest.raises(RuntimeError):
+            table.read()
+
+
+def test_an_open_image_is_the_one_that_has_its_name_now(tmp_path):
+    path = tmp_path / "file.fits"
+
+    def write(names):
+        shape = [("BITPIX", -32), ("NAXIS", 2), ("NAXIS1", 3), ("NAXIS2", 2)]
+        made = unit(True, [("BITPIX", 8), ("NAXIS", 0)], b"")
+        for name in names:
+            values = swapped(torch.full((6, 1), float(ord(name))))
+            made += unit(False, [*shape, ("EXTNAME", f"'{name}'")], bytes(values.flatten().tolist()))
+        path.write_bytes(made.replace(b"'BINTABLE'", b"'IMAGE   '"))
+
+    write("AB")
+    by_name, by_number = (_native.ImageReader(str(path), hdu) for hdu in ("A", 1))
+    for names in ("AB", "BA", "CBA"):
+        write(names)
+        assert by_name.read(0, 0, 3, 2).unique().tolist() == [ord("A")]
+        assert by_number.read(0, 0, 3, 2).unique().tolist() == [ord(names[0])]
+    write("BC")
+    with pytest.raises(RuntimeError):
+        by_name.read(0, 0, 3, 2)

@@ -638,6 +638,9 @@ fn read_images_and_headers<'py>(
 struct ImageReader {
     held: Held,
     path: String,
+    /// Whoever asked for a name gets the image that has this name now.
+    which: Which,
+    /// The number of its HDU when it was opened.
     #[pyo3(get)]
     hdu: i64,
     /// The height and the width when it was opened.
@@ -649,7 +652,7 @@ impl ImageReader {
     fn with<T: Hash>(&self, mut work: impl FnMut(Arc<Image>) -> bolide_base::Result<T>) -> bolide_base::Result<T> {
         // Each request looks at the file when it is done, unless that was unpacked. If nobody has written to it until
         // then, nobody had before, and one question to the system is enough.
-        let last = self.held.last().and_then(|fits| fits.image(self.hdu).ok());
+        let last = self.held.last().and_then(|fits| self.image_of(&fits).ok());
         let mut last = last.filter(|image| image.file().is_some());
         steady(|| match last.take() {
             Some(image) => work(image),
@@ -664,12 +667,16 @@ impl ImageReader {
         };
         let fits = self.held.now().map_err(changed)?;
         let fits = fits.ok_or_else(|| Error::File("SubsetReader is closed".into()))?;
-        fits.image(self.hdu).map_err(changed)
+        self.image_of(&fits).map_err(changed)
+    }
+
+    fn image_of(&self, fits: &Fits) -> bolide_base::Result<Arc<Image>> {
+        fits.image(fits.number(&self.which)?)
     }
 
     /// The height and the width that the image has now. If nobody can say that, whoever reads it learns why.
     fn size(&self, py: Python<'_>) -> [usize; 2] {
-        let size = |fits: &Fits| size_of(&*fits.image(self.hdu)?);
+        let size = |fits: &Fits| size_of(&*self.image_of(fits)?);
         away(py, || self.held.make("", size)).unwrap_or(self.first)
     }
 }
@@ -687,16 +694,17 @@ impl ImageReader {
     fn new(py: Python<'_>, filename: &str, hdu: Which, shares: bool) -> PyResult<ImageReader> {
         let open = || {
             let mut fits = Fits::open(filename)?;
-            let hdu = fits.make(|fits| fits.number(&hdu))?;
+            let number = fits.make(|fits| fits.number(&hdu))?;
             if !shares {
                 fits = fits.for_many_parts();
             }
-            let image = fits.image(hdu)?;
+            let image = fits.image(number)?;
             Ok(ImageReader {
                 first: size_of(&image)?,
                 held: Held::new(fits, filename),
                 path: filename.to_owned(),
-                hdu,
+                which: hdu.clone(),
+                hdu: number,
             })
         };
         open_first(py, open).map_err(raised)

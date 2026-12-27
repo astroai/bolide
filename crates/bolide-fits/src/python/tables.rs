@@ -1,6 +1,7 @@
 //! Tables as tensors, or as columns for Arrow.
 
 use std::hash::Hash;
+use std::sync::Arc;
 
 use bolide_base::arrow::Column;
 use bolide_base::python::gpu::{self, Gpu};
@@ -34,6 +35,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pyclass(frozen, module = "bolide")]
 pub struct Table {
     held: Held,
+    /// Whoever asked for a name gets the table that has this name now.
+    which: Which,
+    /// The number of its HDU when it was opened.
     #[pyo3(get)]
     hdu: i64,
 }
@@ -303,11 +307,16 @@ fn read_literal(object: &Bound<'_, PyAny>) -> PyResult<Literal> {
 
 impl Table {
     /// A table in a file that is open.
-    pub fn of(fits: Fits, name: &str, hdu: i64) -> Table {
+    pub fn of(fits: Fits, name: &str, which: Which, hdu: i64) -> Table {
         Table {
             held: Held::new(fits, name),
+            which,
             hdu,
         }
+    }
+
+    fn table(&self, fits: &Fits) -> bolide_base::Result<Arc<tables::Table>> {
+        fits.table(fits.number_of_table(&self.which)?)
     }
 
     /// Make something of the table as it is now, without Python.
@@ -316,7 +325,7 @@ impl Table {
         py: Python<'_>,
         mut work: impl FnMut(&Fits, &tables::Table) -> bolide_base::Result<T> + Send,
     ) -> PyResult<T> {
-        let work = |fits: &Fits| work(fits, &*fits.table(self.hdu)?);
+        let work = |fits: &Fits| work(fits, &*self.table(fits)?);
         away(py, || self.held.make("the table is closed", work))
     }
 
@@ -326,7 +335,7 @@ impl Table {
         let Some(fits) = self.held.last().filter(|_| request.test.is_none()) else {
             return Ok(None);
         };
-        let Ok(table) = fits.table(self.hdu) else {
+        let Ok(table) = self.table(&fits) else {
             return Ok(None);
         };
         let reader = fits.reader(&table, pool::available());
@@ -368,12 +377,12 @@ impl Table {
     #[new]
     #[pyo3(signature = (path, hdu=Which::Number(1)))]
     fn new(py: Python<'_>, path: &str, hdu: Which) -> PyResult<Table> {
-        let (fits, hdu) = from_file(py, path, |fits| {
-            let hdu = fits.number_of_table(&hdu)?;
-            fits.table(hdu)?;
-            Ok((fits.clone(), hdu))
+        let (fits, number) = from_file(py, path, |fits| {
+            let number = fits.number_of_table(&hdu)?;
+            fits.table(number)?;
+            Ok((fits.clone(), number))
         })?;
-        Ok(Table::of(fits, path, hdu))
+        Ok(Table::of(fits, path, hdu, number))
     }
 
     #[getter]
@@ -399,14 +408,19 @@ impl Table {
     fn header_text(&self, py: Python<'_>) -> PyResult<String> {
         self.with(py, |fits, table| match &table.packed {
             Some(packed) => Ok(cards::whole_text(packed.plain.header.cards())),
-            None => Ok(cards::whole_text(fits.hdu(self.hdu, "read_table")?.header.cards())),
+            None => {
+                let hdu = fits.hdu(fits.number_of_table(&self.which)?, "read_table")?;
+                Ok(cards::whole_text(hdu.header.cards()))
+            }
         })
     }
 
     /// `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` of the file, or None if it is in memory.
     #[getter]
     fn version(&self, py: Python<'_>) -> PyResult<Option<VersionTuple>> {
-        self.with(py, |fits, _| Ok(version_tuple(fits.version())))
+        // Also if the file has no such table any more.
+        let version = |fits: &Fits| Ok(version_tuple(fits.version()));
+        away(py, || self.held.make("the table is closed", version))
     }
 
     /// The columns with these names, or all, as a dict. An entry is a tensor, or for a column with arrays of different

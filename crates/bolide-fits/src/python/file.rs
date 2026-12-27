@@ -12,7 +12,7 @@ use super::headers::{card_texts, keywords, table_info};
 use super::images::give;
 use super::tables::Table;
 use super::{VersionTuple, away, from_files, raised, version_tuple};
-use crate::{Fits, Hdu, Held, Kind, about, cards, images};
+use crate::{Fits, Hdu, Held, Kind, Which, about, cards, images};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyFile>()
@@ -155,7 +155,7 @@ impl PyFile {
     /// A table of the file. It stays open when this file is closed.
     fn table(&self, py: Python<'_>, hdu: i64) -> PyResult<Table> {
         let fits = self.with(py, |fits| fits.table(hdu).map(|_| fits.clone()))?;
-        Ok(Table::of(fits, &self.name, hdu))
+        Ok(Table::of(fits, &self.name, Which::Number(hdu), hdu))
     }
 
     /// The values of the keywords as text. A keyword with several cards has the value of the last one.
