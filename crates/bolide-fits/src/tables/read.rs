@@ -46,9 +46,13 @@ pub(super) const MOST_PICKED: usize = 4 << 10;
 const STRETCH: u64 = 8 << 20;
 /// If a read takes longer than this, the bytes were not in memory.
 const SLOW: Duration = Duration::from_micros(50);
-/// Rows can have their arrays at the same place. Then a small file could fill all memory, so there is an end to what
-/// they may take beyond the size of the heap.
+/// A bit takes a byte in memory, and a byte with a scale becomes a number of 64 bits. Nothing else gets as much longer.
+const MOST_LONGER: usize = 8;
+/// Rows can have their arrays at the same place, or no bytes at all. Then a small file could fill all memory, so what
+/// one call gets may only have more bytes than this if the size of the table explains it.
 const MOST_SHARED: usize = 256 << 20;
+/// What a row without bytes can take for each column: the place where its array or its text ends, or its number.
+const LEAST_OF_ROW: usize = 8;
 
 /// Rows of a table, counted from 0.
 #[derive(Clone, Copy, Debug)]
@@ -682,6 +686,7 @@ impl Reader<'_> {
     pub fn read(&self, choice: Choice<'_>, indexes: &[usize]) -> Result<Vec<Values>> {
         let columns: Vec<_> = indexes.iter().map(|&index| &self.table.columns[index]).collect();
         columns.iter().try_for_each(|column| column.check())?;
+        self.check_empty(choice.len(), indexes)?;
         if let Some(packed) = &self.table.packed {
             let values = self.unpack(packed, choice, indexes)?;
             return self.check_file().map(|()| values);
@@ -698,14 +703,35 @@ impl Reader<'_> {
         let jobs: Vec<_> = columns.iter().map(|column| Job::new(column)).collect();
         self.fill(choice, &jobs, arrays.iter_mut().map(Array::bytes_mut))
             .map_err(|(index, error)| of_column(index.map(|index| columns[index]), error))?;
+        let mut most = self.most();
         let finish = |(array, column): (Array, &&Column)| {
             if column.is_ragged() {
-                self.arrays(column, array.numbers::<i64>().as_chunks().0)
+                self.arrays(column, array.numbers::<i64>().as_chunks().0, &mut most)
             } else {
                 Ok(Values::Same(array))
             }
         };
         arrays.into_iter().zip(&columns).map(finish).collect()
+    }
+
+    /// The most bytes that one call gets for something that the rows can share.
+    pub(super) fn most(&self) -> usize {
+        let Table { data, heap, packed, .. } = self.table;
+        let bytes = packed.as_ref().map_or(heap.end - data.start, |packed| packed.unpacked);
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        bytes.saturating_mul(MOST_LONGER).max(MOST_SHARED)
+    }
+
+    /// See that so many rows of the columns that have no bytes do not take all memory.
+    pub(super) fn check_empty(&self, rows: usize, indexes: &[usize]) -> Result<()> {
+        let is_empty = |&&index: &&usize| self.table.columns[index].cell.is_empty();
+        let bytes = rows.saturating_mul(LEAST_OF_ROW * indexes.iter().filter(is_empty).count());
+        if bytes > self.most() {
+            return Err(Error::File(format!(
+                "Invalid table geometry: there are no bytes for {rows} rows of a column"
+            )));
+        }
+        Ok(())
     }
 
     /// Whether the table has all of these rows.
@@ -757,8 +783,9 @@ impl Reader<'_> {
         })
     }
 
-    /// The arrays of a ragged column. `places` has the length of each and its first byte in the heap.
-    fn arrays(&self, column: &Column, places: &[[i64; 2]]) -> Result<Values> {
+    /// The arrays of a ragged column. `places` has the length of each and its first byte in the heap. All values may
+    /// have `most` bytes, and what they take is no longer there for the next column.
+    fn arrays(&self, column: &Column, places: &[[i64; 2]], most: &mut usize) -> Result<Values> {
         let element = column.element;
         let wrong = |row: usize, why: String| {
             Error::File(format!(
@@ -802,14 +829,14 @@ impl Reader<'_> {
                 _ => stretches.push(Stretch { begins, count: length }),
             }
         }
-        let bytes = element.bytes(total).filter(|&bytes| bytes <= size.max(MOST_SHARED));
-        if bytes.is_none() {
-            return Err(Error::File(format!(
+        let left = total.checked_mul(column.dtype().size());
+        *most = left.and_then(|bytes| most.checked_sub(bytes)).ok_or_else(|| {
+            Error::File(format!(
                 "Invalid VLA geometry for column {}: its rows have {total} values, which are more than there are in a \
                  heap with {size} bytes",
                 column.name
-            )));
-        }
+            ))
+        })?;
         let mut values = Array::new(column.dtype(), &[total])?;
         self.read_stretches(column, &stretches, values.bytes_mut())?;
         Ok(Values::Ragged { values, offsets })

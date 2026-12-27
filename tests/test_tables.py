@@ -1,6 +1,8 @@
 """What tables hold, compared with slow and simple decoders that are written here."""
 
 import operator
+import subprocess
+import sys
 import threading
 
 import numpy as np
@@ -154,3 +156,62 @@ def test_blanks_at_the_end_of_a_text_do_not_count(tmp_path):
         assert made.find(("cmp", "A", ">", text)).tolist() == [2]
     assert made.find(("cmp", "A", "==", "ab  "), strip=False).tolist() == [0]
     assert made.find(("cmp", "A", "==", "ab"), strip=False).tolist() == [1]
+
+
+def run_alone(lines, *paths):
+    """The lines that a process of its own prints, which has at most 3 GB of memory."""
+    start = """
+import resource, sys
+resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
+from bolide import _native
+_native.set_library("numpy")
+
+def outcome(work):
+    try:
+        return work()
+    except (ValueError, RuntimeError) as error:
+        return type(error).__name__
+"""
+    command = [sys.executable, "-c", start + lines, *map(str, paths)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.splitlines()
+
+
+def test_rows_without_any_bytes(tmp_path):
+    """A header can say that there are 2^63 - 1 of them. Nobody waits for that, and it takes no memory for each row."""
+    lines = """
+for path in sys.argv[1:]:
+    made = _native.Table(path)
+    made.read(columns=[]), made.read(stop=3)
+    test = ("cmp", "A", "!=", "x")
+    print(made.num_rows, *map(outcome, (made.read, made.read_arrow, lambda: made.find(test))))
+"""
+    tables = [(tmp_path / f"{form}{count}", form, count) for form in ("0A", "0PJ") for count in (10**10, 2**63 - 1)]
+    for path, form, count in tables:
+        table(path, [("A", form, {})], [b""], count=count)
+    expected = {"0A": "RuntimeError RuntimeError RuntimeError", "0PJ": "RuntimeError RuntimeError ValueError"}
+    paths = [path for path, _, _ in tables]
+    assert run_alone(lines, *paths) == [f"{count} {expected[form]}" for _, form, count in tables]
+    made = table(tmp_path / "a.fits", [("A", "0J", {}), ("B", "0A", {})], [b""], count=10**5)
+    assert [values.shape for values in made.read().values()] == [(10**5, 0)] * 2
+    assert len(made.find(("cmp", "B", "==", ""))) == 10**5
+
+
+def test_a_place_that_many_arrays_share(tmp_path):
+    """The bytes of the result count, and those of all columns that one call reads."""
+    lines = """
+for path in sys.argv[1:]:
+    made = _native.Table(path)
+    size = lambda names: sum(values.nbytes for values, _ in made.read(names).values())
+    print(outcome(lambda: size(["A"])), outcome(lambda: size(["A", "B", "C"])))
+print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 20, "GB")
+"""
+    size, most = 1 << 16, 120 << 20
+    kinds = {"PX(1)": (8 * size, {}), "PB(1)": (size, {"TSCAL": 0.5})}
+    for form, (count, cards) in kinds.items():
+        # Each column has 120 MB in memory, and 15 MB in the file.
+        rows = [np.array([[count, 0]] * 3, ">i4").tobytes()] * (most // (8 * size))
+        table(tmp_path / form, [(name, form, cards) for name in "ABC"], rows, bytes(size))
+    found = run_alone(lines, *(tmp_path / form for form in kinds))
+    assert found == [f"{most} RuntimeError"] * 2 + ["0 GB"]

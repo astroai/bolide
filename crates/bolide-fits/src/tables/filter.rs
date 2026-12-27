@@ -549,6 +549,7 @@ fn logical(name: &str, literal: &Literal) -> Result<bool> {
 impl Reader<'_> {
     /// The rows of `choice` for which the answer is yes, in their order.
     pub fn matches(&self, choice: Choice<'_>, plan: &Plan) -> Result<Vec<usize>> {
+        self.check_empty(choice.len(), &plan.indexes)?;
         if self.table.packed.is_some() {
             let values = self.read(choice, &plan.indexes)?;
             let cells: Vec<_> = values
@@ -577,6 +578,7 @@ impl Reader<'_> {
 
     /// The values of some columns in the rows of `choice` for which the answer is yes, and how many these are.
     pub fn read_matches(&self, choice: Choice<'_>, plan: &Plan, indexes: &[usize]) -> Result<(usize, Vec<Values>)> {
+        self.check_empty(choice.len(), indexes)?;
         if let Some(found) = self.read_in_passing(choice, plan, indexes)? {
             return Ok(found);
         }

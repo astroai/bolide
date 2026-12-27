@@ -52,8 +52,9 @@ pub struct Packed {
     heap: Range<u64>,
     /// Whether the file ends before the heap does.
     is_cut: bool,
-    /// Bytes that the file has for this table at most.
+    /// Bytes that the file has for this table at most, and those that the table had, as far as these can hold them.
     stored: u64,
+    pub(super) unpacked: u64,
     columns: Vec<Stored>,
     /// Blocks of which somebody has had a part of the rows, or all of them more than once.
     recent: Recent<Key, Arc<Array>>,
@@ -213,13 +214,19 @@ impl Packed {
 
         let begins = hdu.data.start.checked_add(heap).ok_or_else(|| corrupt(what))?;
         let heap_size = heap_size(size.checked_sub(begins), heap - bytes, more)?;
+        let stored = bytes.saturating_add(more).min(size);
+        let heap_was = plain.integer(b"PCOUNT").and_then(|more| u64::try_from(more).ok());
+        let was = (plain.rows as u64)
+            .saturating_mul(plain.row as u64)
+            .saturating_add(heap_was.unwrap_or(0));
         Ok(Packed {
             rows: tile.min(rows).max(1),
             row: packed_row,
             data: hdu.data.start,
             heap: begins..begins + heap_size,
             is_cut: heap > bytes && heap_size < more,
-            stored: bytes.saturating_add(more).min(size),
+            stored,
+            unpacked: was.min(most_unpacked(stored)),
             columns: stored_columns(hdu, packed_row)?,
             recent: Recent::default(),
             plain,
@@ -340,9 +347,13 @@ fn place(bytes: &[u8]) -> Option<(usize, usize)> {
     Some((number(length)?, number(start)?))
 }
 
-/// Whether so many compressed bytes can become `full`. Deflate ends at 1032 to 1, and RICE_1 at about 205 to 1.
+/// The most that so many compressed bytes can become. Deflate ends at 1032 to 1, and RICE_1 at about 205 to 1.
+fn most_unpacked(packed: u64) -> u64 {
+    packed.saturating_mul(1040).saturating_add(1024)
+}
+
 fn is_plausible(packed: usize, full: usize) -> bool {
-    full <= packed.saturating_mul(1040).saturating_add(1024)
+    full as u64 <= most_unpacked(packed as u64)
 }
 
 /// A compressed block, whose numbers have a size of `unit` bytes, and exactly the room that it needs.
@@ -601,9 +612,10 @@ impl<'a> Unpacker<'a> {
             let mut jobs = group.into_iter().zip(blocks);
             jobs.try_for_each(|((index, part, out), block)| self.fill(index, part, &block, out))
         })?;
+        let mut most = self.reader.most();
         let values = values.into_iter().zip(columns);
         values
-            .map(|(array, &index)| array.map_or_else(|| self.arrays(index), |array| Ok(Values::Same(array))))
+            .map(|(array, &index)| array.map_or_else(|| self.arrays(index, &mut most), |array| Ok(Values::Same(array))))
             .collect()
     }
 
@@ -726,7 +738,8 @@ impl<'a> Unpacker<'a> {
         Bytes::of(self.reader.source, range)
     }
 
-    fn arrays(&self, index: usize) -> Result<Values> {
+    /// The arrays of a column, for which the same holds as for [`Reader::arrays`].
+    fn arrays(&self, index: usize, most: &mut usize) -> Result<Values> {
         let (table, packed) = (self.reader.table, self.packed);
         let column = &table.columns[index];
         let n = self.choice.len();
@@ -750,9 +763,14 @@ impl<'a> Unpacker<'a> {
             }
         }
         let total = ends[n] as usize;
-        let heap = packed.heap.end - packed.heap.start;
-        let bytes = column.element.bytes(total).unwrap_or(usize::MAX) as u64;
-        packed.check_size("the arrays of a column", bytes, heap.min(packed.stored))?;
+        let left = total.checked_mul(column.dtype().size());
+        *most = left.and_then(|bytes| most.checked_sub(bytes)).ok_or_else(|| {
+            corrupt(format_args!(
+                "the {total} values in the arrays of column {} cannot come from {} compressed bytes",
+                index + 1,
+                packed.stored
+            ))
+        })?;
         let mut values = Array::new(column.dtype(), &[total])?;
 
         let size = column.dtype().size();

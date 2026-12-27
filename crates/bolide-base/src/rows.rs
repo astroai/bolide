@@ -11,6 +11,7 @@ pub type Piece<'a> = (Range<usize>, Vec<&'a mut [u8]>);
 
 impl<'a> Rows<'a> {
     /// The bytes of arrays that have so many rows each. A piece has `at_once` of them, and the last one what is left.
+    /// There are no pieces if there is nothing to fill, because a file can say that it has 2^63 rows without any bytes.
     ///
     /// # Panics
     /// If the bytes of an array are not a multiple of the rows.
@@ -21,6 +22,11 @@ impl<'a> Rows<'a> {
             (array, row)
         };
         let mut arrays: Vec<_> = arrays.into_iter().map(with_size).collect();
+        let rows = if arrays.iter().any(|&(_, row)| row > 0) {
+            rows
+        } else {
+            0
+        };
         let mut part = |rows: Range<usize>| {
             let of_array = |(array, row): &mut (&'a mut [u8], usize)| {
                 array
@@ -68,5 +74,6 @@ mod tests {
         assert!(bytes.iter().enumerate().all(|(i, &byte)| byte == i as u8));
         assert!(pairs.iter().enumerate().all(|(i, &piece)| piece == (i / 128) as u8));
         assert_eq!(Rows::new([&mut none[..]], 0, 10).pieces(), 0);
+        assert_eq!(Rows::new([&mut none[..]], usize::MAX, 10).pieces(), 0);
     }
 }
