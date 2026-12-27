@@ -22,9 +22,12 @@ jobs:
         with:
           python-version: "3.13"
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p bolide-base --all-targets --features python -- -D warnings
+      # The oldest Rust that we promise.
+      - run: cargo +1.89 check --workspace --all-targets
       - run: python crates/licences.py --check
       - run: cargo test --workspace --release
       - run: pip install -e '.[gate]' pytest ruff

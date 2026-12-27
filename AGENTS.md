@@ -65,7 +65,7 @@ which GCC has it. `engines/to_float32/zig` shows how.
 
 | Language | Format | Check |
 | --- | --- | --- |
-| Rust | `cargo fmt` | `cargo clippy --all-targets -- -D warnings`, `cargo test` |
+| Rust | `cargo fmt` | `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo +1.89 check --all-targets` |
 | Python 3.11+ | `ruff format` | `ruff check`, `pytest` |
 | C17 | `clang-format` | `-Wall -Wextra -Werror` |
 

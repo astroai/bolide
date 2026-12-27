@@ -227,12 +227,12 @@ impl BlockCodes {
     /// The same behind a length.
     #[inline(always)]
     pub fn distance(&self, ahead: u64) -> Found {
-        match self.distances.next(ahead) {
-            Some((distance, code)) if let Some(&(base, extra)) = super::DISTANCES.get(distance) => {
-                Found::new(What::Number, ahead, code, base, extra)
-            }
-            Some((_, code)) => Found::new(What::Nothing, ahead, code, 0, 0),
-            None => Found::NOTHING,
+        let Some((distance, code)) = self.distances.next(ahead) else {
+            return Found::NOTHING;
+        };
+        match super::DISTANCES.get(distance) {
+            Some(&(base, extra)) => Found::new(What::Number, ahead, code, base, extra),
+            None => Found::new(What::Nothing, ahead, code, 0, 0),
         }
     }
 }
