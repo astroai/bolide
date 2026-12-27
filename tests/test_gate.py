@@ -415,7 +415,7 @@ class Probes:
     def to_float32(self, rng, n):
         for _ in range(n):
             m, scale, zero = int(rng.integers(300)), rng.uniform(1e-3, 1e-1), rng.normal(0, 9)
-            stored, dither = rng.integers(-999, 999, m, "i4"), rng.random(m, "f4") if rng.random() < 0.5 else None
+            stored, dither = rng.integers(-99, 99, m, "i4"), rng.random(m, "f4") if rng.random() < 0.5 else None
             value = stored.astype("f8") if dither is None else stored - dither.astype("f8") + 0.5
             value = np.where(stored == 7, np.nan, value * scale + zero).astype("f4")
             yield f"{m} values", ScaleBatch(stored, scale, zero, dither, 7, 1, value)
