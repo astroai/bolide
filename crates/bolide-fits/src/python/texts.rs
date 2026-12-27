@@ -14,8 +14,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(pad_arrow_texts, module)?)
 }
 
-/// The rows of a column of bytes as a list of `str`. With `strip`, they end before the spaces and zeros behind them. It is
-/// None if not all bytes are ASCII, because the other ones depend on the encoding.
+/// The rows of a column of bytes as a list of `str`. With `strip`, they end before the spaces and zeros behind them. A
+/// zero among other bytes stays in the text, although it ends the text for Arrow and in conditions. It is None if not
+/// all bytes are ASCII, because the other ones depend on the encoding.
 #[pyfunction]
 #[pyo3(signature = (cells, *, strip = true))]
 fn list_texts<'py>(cells: &Bound<'py, PyAny>, strip: bool) -> PyResult<Option<Bound<'py, PyList>>> {

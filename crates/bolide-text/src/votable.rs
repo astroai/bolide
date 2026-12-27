@@ -19,15 +19,18 @@ const LARGEST: &[u8] = b"9223372036854775807";
 /// What stands for a character that XML cannot hold.
 const UNKNOWN: &str = "\u{fffd}";
 
-/// Whether a cell can hold a value of this column: one number or text, or numbers in lists.
+/// Whether a cell can hold a value of this column: one number or text, or numbers in lists. Nobody could tell where one
+/// of several texts ends.
 pub fn is_known(column: &Lent<'_>) -> bool {
-    match &column.values {
-        Values::Numbers(dtype, _) => numbers::is_known(*dtype),
-        Values::Texts { .. } => true,
-        Values::Fixed { items, .. } => is_known(items),
-        Values::Lists { items, .. } => is_known(items) && !matches!(items.values, Values::Lists { .. }),
-        Values::Others => false,
+    fn has_numbers(column: &Lent<'_>) -> bool {
+        match &column.values {
+            Values::Numbers(dtype, _) => numbers::is_known(*dtype),
+            Values::Fixed { items, .. } => has_numbers(items),
+            Values::Lists { items, .. } => has_numbers(items) && !matches!(items.values, Values::Lists { .. }),
+            Values::Texts { .. } | Values::Others => false,
+        }
     }
+    matches!(column.values, Values::Texts { .. }) || has_numbers(column)
 }
 
 /// About so many values a cell of this column has.

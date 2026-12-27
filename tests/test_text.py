@@ -115,8 +115,11 @@ def test_what_a_votable_cannot_have(tmp_path):
     with pytest.raises(ValueError, match="18446744073709551615 does not fit"):
         cells(pa.array([1, 2**64 - 1], pa.uint64()))
     assert cells(pa.array([2**63 - 1], pa.uint64())) == ["<TD>9223372036854775807</TD>"]
-    with pytest.raises(NotImplementedError, match='"A"'):
-        cells(pa.array([1], pa.timestamp("s")))
+    # Of several texts in a cell, nobody could tell where one ends.
+    texts = [pa.list_(pa.string()), pa.list_(pa.string(), 2)]
+    for unknown in (pa.array([1], pa.timestamp("s")), *(pa.array([["a b", "c"]], kind) for kind in texts)):
+        with pytest.raises(NotImplementedError, match='"A"'):
+            cells(unknown)
     with pytest.raises(ValueError, match="missing"):
         _native.votable_rows(pa.record_batch({"A": [1]}), [])
 
