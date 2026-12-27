@@ -22,7 +22,7 @@ use crate::encode::rice::Writer;
 use crate::held::Held;
 use crate::image::{Cost, Image, Options};
 use crate::kernels::{HcompressBoxes, Kernels, RiceCells, ToFloat32};
-use crate::layout::MOST_AXES;
+use crate::layout::{Layout, MOST_AXES};
 use crate::numbers::Type;
 use crate::rice::State;
 use crate::{Error, Result, file_error};
@@ -104,8 +104,8 @@ unsafe fn path<'a>(text: *const c_char) -> Option<&'a Path> {
 ///
 /// # Safety
 /// `starts` points to `n` times as many numbers as the image has axes, and `shape` to one for each axis.
-unsafe fn boxes<'a>(image: &Held, starts: *const i64, n: i64, shape: *const i64) -> Result<(&'a [i64], Vec<usize>)> {
-    let axes = image.last().layout().grid.shape.len();
+unsafe fn boxes<'a>(layout: &Layout, starts: *const i64, n: i64, shape: *const i64) -> Result<(&'a [i64], Vec<usize>)> {
+    let axes = layout.grid.shape.len();
     if shape.is_null() || (starts.is_null() && n != 0) {
         return Err(Error::Argument("the boxes are missing".to_string()));
     }
@@ -320,7 +320,7 @@ pub extern "C" fn bl_describe(image: &Held, about: &mut MaybeUninit<About>) {
         hdu: layout.hdu as i64,
         bitpix: if layout.kind.is_float() { -bits } else { bits },
         stored: layout.kind.into(),
-        values: layout.values,
+        values: layout.values_or_nan,
         is_compressed: layout.is_compressed.into(),
         bytepix: layout.rice.bytepix,
         block: layout.rice.block,
@@ -349,8 +349,11 @@ pub unsafe extern "C" fn bl_read(
         let to = Type::ALL.into_iter().find(|&known| known as i32 == to);
         let to = to.ok_or_else(|| Error::Argument("there is no such type".to_string()))?;
         let threads = size("threads", threads.into())?;
+        let last = image.last();
+        let layout = last.layout();
+        layout.check_type(to, is_raw != 0, layout.values_or_nan)?;
         // SAFETY: the caller says so.
-        let (starts, shape) = unsafe { boxes(image, starts, n, shape) }?;
+        let (starts, shape) = unsafe { boxes(layout, starts, n, shape) }?;
         let bytes = shape
             .iter()
             .try_fold(n as usize * to.size(), |size, &side| size.checked_mul(side));
@@ -386,7 +389,7 @@ pub unsafe extern "C" fn bl_explain(
 ) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
-        let (starts, shape) = unsafe { boxes(image, starts, n, shape) }?;
+        let (starts, shape) = unsafe { boxes(image.last().layout(), starts, n, shape) }?;
         cost.write(image.with(|image| {
             let cost = image.explain(starts, &shape)?;
             image.look_at_file()?;

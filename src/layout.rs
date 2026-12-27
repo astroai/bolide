@@ -353,6 +353,9 @@ pub struct Layout {
     /// The type of the stored numbers, which BITPIX or ZBITPIX names, and the one that can hold their values.
     pub kind: Kind,
     pub values: Type,
+    /// The same with room for NaN wherever something says which integers are missing pixels. `values` is as in CFITSIO,
+    /// which does not look for ZBLANK, and has numbers in its place.
+    pub values_or_nan: Type,
     scalings: Scalings,
     /// BSCALE and BZERO, which come on top of the scaling of each tile. CFITSIO applies them twice when both together
     /// are 1 and 0.
@@ -375,7 +378,8 @@ impl Layout {
     /// What a caller knows about the image and its tiles, but not where they are.
     pub(crate) fn face(&self) -> impl Hash + PartialEq {
         let shapes = (&self.grid.shape, &self.grid.tile, self.tiles.len());
-        (self.hdu, shapes, self.is_compressed, self.kind, self.values, self.rice)
+        let types = (self.kind, self.values, self.values_or_nan);
+        (self.hdu, shapes, self.is_compressed, types, self.rice)
     }
 
     /// Read the description of one HDU, counted from 0, or of the first one that holds pixels of an image. The search
@@ -436,11 +440,13 @@ impl Layout {
                 coding: Coding::Plain(kind),
             }
         };
+        let values = type_of_values(kind, scale, blank.is_some());
         Ok(Layout {
             hdu,
             is_compressed: false,
             kind,
-            values: type_of_values(kind, scale, blank.is_some()),
+            values,
+            values_or_nan: values,
             scalings: Scalings::Same(Scaling { blank, ..Scaling::NONE }),
             scale,
             rice: Rice::DEFAULT,
@@ -507,14 +513,16 @@ impl Layout {
             header.first_number("BSCALE").unwrap_or(1.0),
             header.first_number("BZERO").unwrap_or(0.0),
         );
-        // CFITSIO does not look for ZBLANK here.
+        // For the type, CFITSIO looks for nothing but a BLANK that is a plain integer.
         let has_blank = header.first_integer("BLANK").is_some();
+        let can_miss = columns.blank.is_some() || columns.blanks.is_some();
         Ok(Layout {
             hdu,
             grid,
             is_compressed: true,
             kind: columns.kind,
             values: type_of_values(columns.kind, scale, has_blank),
+            values_or_nan: type_of_values(columns.kind, scale, can_miss),
             scale,
             rice,
             dither: Dither::new(header, columns.is_quantized)?,
@@ -537,6 +545,25 @@ impl Layout {
             Ok(i) => Err(self.damaged[i].1.clone()),
             Err(_) => Ok(&self.tiles[tile]),
         }
+    }
+
+    /// Whether somebody can have the pixels as numbers of this type. Stored numbers come in their own type, and values
+    /// as floats or in the type of the image, which is `values` or `values_or_nan`.
+    pub fn check_type(&self, to: Type, is_raw: bool, values: Type) -> Result<()> {
+        let stored = self.kind.into();
+        let text = match is_raw {
+            true if to != stored => format!("the stored numbers of this image are {stored}, and not {to}"),
+            false if !to.is_float() && to != values => {
+                let other = if values.is_float() {
+                    String::new()
+                } else {
+                    format!("{values}, ")
+                };
+                format!("this image can be read as {other}float32 or float64, and not as {to}")
+            }
+            _ => return Ok(()),
+        };
+        Err(Error::Argument(text))
     }
 
     /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.
@@ -681,10 +708,10 @@ fn type_of_values(kind: Kind, (scale, zero): (f64, f64), has_blank: bool) -> Typ
     }
 }
 
-/// A parameter of the codec. The header gives it a name, or else its place counts.
+/// A parameter of the codec. The header gives it a name, in letters of any size, or else its place counts.
 fn parameter(header: &Header, wanted: &str, place: usize) -> Result<Option<i64>> {
     let name = |i: usize| header.text(&Numbered::new("ZNAME", i));
-    let named = (1..=9).find(|&i| name(i) == Some(wanted));
+    let named = (1..=9).find(|&i| name(i).is_some_and(|name| name.eq_ignore_ascii_case(wanted)));
     let place = named.or_else(|| Some(place).filter(|&place| name(place).is_none()));
     place.map_or(Ok(None), |place| header.integer(&Numbered::new("ZVAL", place)))
 }

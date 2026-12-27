@@ -136,10 +136,16 @@ impl Header {
         Some(text.trim()).filter(|text| !text.is_empty())
     }
 
+    /// What the cards with this name say. A card without a value does not count, while CFITSIO takes a BSCALE like that
+    /// for 0, and all pixels would be equal.
+    fn numbers(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.values(name).filter(|value| !value.is_empty())
+    }
+
     /// The first number with this name, as CFITSIO reads it for compressed images. It takes `T` for 1, `F` for 0, and
     /// text that holds a number. None when there is no such card, or nothing that it can read.
     pub fn first_number(&self, name: &str) -> Option<f64> {
-        let value = self.values(name).next().filter(|value| !value.is_empty())?;
+        let value = self.numbers(name).next()?;
         match value.as_bytes()[0] {
             b'T' => Some(1.0),
             b'F' => Some(0.0),
@@ -147,19 +153,18 @@ impl Header {
         }
     }
 
-    /// The last number with this name, as CFITSIO reads it for plain images. It takes nothing but a number, and 0 for
-    /// an empty card.
+    /// The last number with this name, as CFITSIO reads it for plain images. It takes nothing but a number.
     pub fn last_number(&self, name: &str) -> Option<f64> {
-        self.values(name).last().and_then(number)
+        self.numbers(name).last().and_then(number)
     }
 
     /// The first and the last integer with this name. Neither a decimal point nor quotes are allowed.
     pub fn first_integer(&self, name: &str) -> Option<i64> {
-        self.values(name).next()?.parse().ok()
+        self.numbers(name).next()?.parse().ok()
     }
 
     pub fn last_integer(&self, name: &str) -> Option<i64> {
-        self.values(name).last()?.parse().ok()
+        self.numbers(name).last()?.parse().ok()
     }
 
     pub fn integer(&self, name: &str) -> Result<Option<i64>> {
@@ -354,11 +359,8 @@ fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
     Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or("?"))
 }
 
-/// A number, which can have a D before its exponent. Nothing at all counts as 0, as in C.
+/// A number, which can have a D before its exponent.
 fn number(text: &str) -> Option<f64> {
-    if text.is_empty() {
-        return Some(0.0);
-    }
     text.replacen('D', "E", 1)
         .parse()
         .ok()

@@ -2,6 +2,8 @@
 //!
 //! The loops are simple on purpose: the compiler turns them into vector instructions.
 
+use std::fmt;
+
 use bolide_base::stores;
 use bolide_pack::wide::{Work, with_wide_vectors, with_widest_vectors};
 
@@ -82,6 +84,24 @@ impl Type {
 
     pub fn is_float(self) -> bool {
         matches!(self, Type::F32 | Type::F64)
+    }
+}
+
+/// As PyTorch, JAX and NumPy call it.
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Type::U8 => "uint8",
+            Type::I8 => "int8",
+            Type::U16 => "uint16",
+            Type::I16 => "int16",
+            Type::U32 => "uint32",
+            Type::I32 => "int32",
+            Type::U64 => "uint64",
+            Type::I64 => "int64",
+            Type::F32 => "float32",
+            Type::F64 => "float64",
+        })
     }
 }
 

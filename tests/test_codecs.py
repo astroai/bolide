@@ -20,6 +20,7 @@ import pytest
 from astropy.io import fits
 
 import bolide
+from bolide import _native
 from bolide.batches import same_bits
 from bolide.core import library
 from bolide.probes import _cfitsio_image as cfitsio
@@ -295,6 +296,77 @@ def test_integers_are_never_dithered(codec, tmp_path):
         file[1].header.update({"ZQUANTIZ": "SUBTRACTIVE_DITHER_1", "ZDITHER0": 5})
     assert same_bits(cfitsio(path, 1), pixels.astype("f4")).all()
     check(path, pixels.astype("f4"), rng)
+
+
+def test_parameters_have_names_of_any_case(tmp_path):
+    """CFITSIO reads them like that as well, and without their names it takes the defaults."""
+    path, pixels = tmp_path / "image.fits", np.random.default_rng(1).normal(1000, 50, (64, 64)).astype("i2")
+    pixels[20:40, 20:40] += 2000
+    for codec, options, names in (
+        ("HCOMPRESS_1", {"hcomp_scale": 60, "hcomp_smooth": True}, [b"SCALE", b"SMOOTH"]),
+        ("RICE_1", {}, [b"BLOCKSIZE", b"BYTEPIX"]),
+    ):
+        path.unlink(missing_ok=True)
+        fitsio.write(path, pixels, compress=codec, tile_dims=(64, 64), qlevel=0, **options)
+        content, expected = path.read_bytes(), cfitsio(path, 1)
+        assert all(content.count(b"'%-8s'" % name) == 1 for name in names)
+        for spell in bytes.lower, bytes.title, lambda name: name[:3] + name[3:].lower():
+            other = content
+            for name in names:
+                other = other.replace(b"'%-8s'" % name, b"'%-8s'" % spell(name))
+            path.write_bytes(other)
+            for found in cfitsio(path, 1), open_image(path).read(dtype="float32"):
+                assert same_bits(found, expected).all(), spell(names[1])
+        path.write_bytes(content.replace(names[1], b"X" * len(names[1])))
+        assert codec == "RICE_1" or not same_bits(open_image(path).read(dtype="float32"), expected).all()
+
+
+@pytest.mark.parametrize("bitpix", [16, 32])
+@pytest.mark.parametrize("mark", ["BLANK", "ZBLANK", "a column"])
+def test_missing_pixels_are_nan_whatever_marks_them(mark, bitpix, tmp_path):
+    """CFITSIO takes them for numbers if there is nothing but ZBLANK, and so does the native module."""
+    path, stored = tmp_path / "image.fits", np.arange(-32, 32, dtype=f">i{bitpix // 8}").reshape(8, 8)
+    columns = {"COMPRESSED_DATA": ("PB()", [np.frombuffer(gzip.compress(row.tobytes()), "u1") for row in stored])}
+    cards = {"ZCMPTYPE": "GZIP_1", "ZBITPIX": bitpix, "ZNAXIS1": 8, "ZNAXIS2": 8}
+    if mark == "a column":
+        columns["ZBLANK"] = ("J", np.full(8, -13))
+    else:
+        cards[mark] = -13
+    write_table(path, 1, columns, cards)
+    image, native = open_image(path), np.asarray(_native.read_image(str(path), 1))
+    kind, expected = {16: "f4", 32: "f8"}[bitpix], np.where(stored == -13, np.nan, stored)
+    for found in image.read(), image.read(dtype="float32"), image.cutouts([(0, 0)], 8, 8)[0]:
+        assert np.array_equal(found, expected, equal_nan=True)
+    assert image.dtype == image.read().dtype == kind and (image.read(raw=True) == stored).all()
+    with pytest.raises(ValueError, match="float32 or float64, and not as int"):
+        image.read(dtype=f"int{bitpix}")
+    if mark != "BLANK":
+        assert native.dtype == f"i{bitpix // 8}" and (native == stored).all()
+
+
+@pytest.mark.parametrize("compress", [None, "GZIP_1"])
+def test_a_scale_without_a_value_does_not_count(compress, tmp_path):
+    """The standard calls such a value undefined. For CFITSIO it is 0, which would make all pixels equal."""
+    path, pixels = tmp_path / "image.fits", np.arange(20, dtype="i2").reshape(4, 5)
+    fitsio.write(path, pixels, compress=compress, header={"BSCALE": 7, "BZERO": 7, "OTHER1": 7, "OTHER2": 7})
+    content = path.read_bytes()
+    first = content.index(b"BSCALE  =")
+
+    def scaled(**cards):
+        """The pixels when the cards of these names have such values."""
+        other = bytearray(content)
+        for name, card in cards.items():
+            start = content.index(name.ljust(8).encode() + b"=", first)
+            other[start : start + 80] = card.ljust(80).encode()
+        path.write_bytes(other)
+        return open_image(path).read()
+
+    for empty in "", "/ to be filled in":
+        found = scaled(BSCALE=f"BSCALE  = {empty}", BZERO=f"BZERO   = {empty}")
+        assert found.dtype == pixels.dtype and (found == pixels).all()
+    for full, empty in (("BSCALE", "BZERO"), ("OTHER1", "OTHER2")), (("OTHER1", "OTHER2"), ("BSCALE", "BZERO")):
+        cards = dict(zip(full, ("BSCALE  = 2", "BZERO   = 3"))) | dict(zip(empty, ("BSCALE  =", "BZERO   =")))
+        assert (scaled(**cards) == pixels * 2 + 3).all()
 
 
 def test_unsigned_integers_in_plio_tiles(tmp_path):

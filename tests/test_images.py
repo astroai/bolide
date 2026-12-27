@@ -48,6 +48,20 @@ def put_cards(path, *cards):
     path.write_bytes(file[:start] + header.encode() + file[start + (size // 2880 + 1) * 2880 :])
 
 
+def as_cfitsio_knows_it(path, codec):
+    """The same file with cards that CFITSIO understands as bolide does, as docs/contract.md says."""
+    cards = {"BSCALE  =": "COMMENT"}  # without a value, it is 0 for CFITSIO
+    if codec is not None:  # CFITSIO replaces the pixels, but for the type it only counts whether this is an integer
+        cards |= {
+            f"BLANK   = {odd:>20}": f"BLANK   = {number:>20}" for odd, number in (("T", 1), ("2.0", 2), ("'7'", 7))
+        }
+    file, other = path.read_bytes(), path.with_suffix(".same")
+    for card, same in cards.items():
+        file = file.replace(card.ljust(80).encode(), same.ljust(80).encode())
+    other.write_bytes(file)
+    return str(other)
+
+
 # ---- random files ----------------------------------------------------------------------------------------------------
 
 
@@ -126,14 +140,14 @@ def test_random_files_equal_torchfits(codec, tmp_path):
         file = path.read_bytes()
         start = last_header(file)
         hdu = int(start > 0)
-        image = open_image(path, hdu)
+        image, same = open_image(path, hdu), as_cfitsio_knows_it(path, codec)
         *outer, width = image.shape
         # It reads compressed images with more than three axes only in parts.
         if codec is None or len(outer) < 3:
-            values = torchfits.read_tensor(str(path), hdu)
-            assert equal(image.read(raw=True), torchfits.read_tensor(str(path), hdu, raw_scale=True)), seed
+            values = torchfits.read_tensor(same, hdu)
+            assert equal(image.read(raw=True), torchfits.read_tensor(same, hdu, raw_scale=True)), seed
         else:
-            values = torchfits.read_subset(str(path), hdu, 0, 0, width, outer[-1])
+            values = torchfits.read_subset(same, hdu, 0, 0, width, outer[-1])
         assert equal(image.read(threads=int(rng.integers(1, 4))), values), seed
 
         small_reads = {"keep": False, "readers": 2, "gap": int(rng.choice([0, 100]))}

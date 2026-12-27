@@ -423,17 +423,7 @@ impl Image {
         out: &mut [u8],
     ) -> Result<()> {
         let (layout, size) = (&self.layout, to.size());
-        let (stored, values) = (layout.kind.into(), layout.values);
-        if (is_raw && to != stored) || !(is_raw || to.is_float() || to == values) {
-            let types = if is_raw {
-                format!("{stored:?}")
-            } else {
-                format!("{values:?}, F32 or F64")
-            };
-            return Err(Error::Argument(format!(
-                "this image can be read as {types}, not as {to:?}"
-            )));
-        }
+        layout.check_type(to, is_raw, layout.values)?;
         self.layout.check_boxes(starts, shape)?;
         let pixels = (starts.len() / shape.len()).checked_mul(shape.iter().product());
         if Some(out.len()) != pixels.and_then(|pixels| pixels.checked_mul(size)) {

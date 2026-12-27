@@ -131,10 +131,14 @@ torchfits 1.4.1 is the reference, which reads them with CFITSIO. `tests/test_ima
 1. **The type can hold every value.** Integers keep their type when nothing scales them. When `BSCALE` is 1, there is no
    `BLANK`, and `BZERO` is -128, 32768, 2147483648 or 2^63, integers of 8, 16, 32 and 64 bits are int8, uint16, uint32
    and uint64. Other integers with `BSCALE`, `BZERO` or `BLANK` become float32 when they have 8 or 16 bits, and float64
-   when they have 32 or 64. Floats keep their type. `raw` gives the stored numbers in their own type.
+   when they have 32 or 64. Floats keep their type. `raw` gives the stored numbers in their own type. In a compressed
+   image, `ZBLANK` counts like `BLANK`, as a keyword and as a column, because missing pixels are NaN. CFITSIO, and with
+   it `_native.read_image`, does not look for it when it chooses the type, and then gives such pixels as numbers.
 2. **Rule 6 of `image_cutouts` holds for every type.**
 3. **Plain images** take the last `BSCALE`, `BZERO`, `BLANK` and `PCOUNT`, and only numbers count, for `BLANK` only
-   integers. **Compressed images** take the first ones, and there `T` is 1, `F` is 0 and text can hold a number.
+   integers. **Compressed images** take the first ones, and there `T` is 1, `F` is 0 and text can hold a number. A card
+   without a value does not count in either, as if it were not there. CFITSIO takes such a `BSCALE` for 0. What cannot
+   be read as a number, such as `1.5d-3` with a small letter, does not count either.
 4. **A header that CFITSIO refuses is an error.** The first keywords have a fixed order and hold plain integers. Random
    groups are refused too.
 5. **More than torchfits 1.4.1:** it does not read compressed 64-bit integers, `NOCOMPRESS` as astropy writes it, or
