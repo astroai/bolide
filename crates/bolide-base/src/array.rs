@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 pub use crate::memory::ALIGNED;
 use crate::memory::Block;
-use crate::{Error, Result, direct};
+use crate::{Error, Result, direct, pool};
+
+/// A thread copies so many bytes at a time.
+const PART: usize = 256 << 10;
 
 /// The types of numbers that libraries have. All have all of them, except for `BFloat16`, which NumPy lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -286,6 +289,21 @@ impl Array {
             shape: shape.to_vec(),
             is_read_only: false,
         })
+    }
+
+    /// The same numbers in memory of their own, which can be written to. Several threads copy them if there are many.
+    pub fn copied(&self) -> Result<Array> {
+        let mut copy = Array::new(self.dtype, &self.shape)?;
+        let parts = copy
+            .bytes_mut()
+            .chunks_mut(PART)
+            .zip(self.bytes().chunks(PART))
+            .collect();
+        pool::run_each(parts, pool::available(), |(out, from): (&mut [u8], &[u8])| {
+            out.copy_from_slice(from);
+            Ok::<_, Error>(())
+        })?;
+        Ok(copy)
     }
 
     pub fn dtype(&self) -> DType {

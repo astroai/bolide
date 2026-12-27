@@ -213,12 +213,19 @@ impl View {
                 Some(pointer)
             }
         };
-        // SAFETY: the name says which struct it is.
+        // SAFETY: the name says which struct it is. What comes before the flags is the same in all versions, and the
+        // rest only in those whose first number is 1.
         let (owner, tensor, is_read_only) = unsafe {
             if let Some(pointer) = pointer(dlpack::NEW, dlpack::NEW_USED) {
                 let managed = pointer.cast::<Versioned>();
+                let owner = Owner::New(managed);
+                let version = (*managed).version[0];
+                if version != 1 {
+                    let text = format!("this is a tensor of version {version} of DLPack, and only version 1 is known");
+                    return Err(PyBufferError::new_err(text));
+                }
                 let is_read_only = (*managed).flags & dlpack::READ_ONLY != 0;
-                (Owner::New(managed), &(*managed).tensor, is_read_only)
+                (owner, &(*managed).tensor, is_read_only)
             } else if let Some(pointer) = pointer(dlpack::OLD, dlpack::OLD_USED) {
                 let managed = pointer.cast::<Managed>();
                 (Owner::Old(managed), &(*managed).tensor, false)

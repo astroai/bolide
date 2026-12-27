@@ -11,7 +11,9 @@ use crate::array::Memory;
 use crate::{Array, DType, intern};
 
 pub const CPU: i32 = 1;
+/// Flags of a tensor: nobody may write to it, or nobody else has its memory, because it was copied.
 pub const READ_ONLY: u64 = 1;
+pub const IS_COPIED: u64 = 2;
 /// The structs before and since version 1.0, before and after somebody has taken them over.
 pub const OLD: &CStr = c"dltensor";
 pub const NEW: &CStr = c"dltensor_versioned";
@@ -192,14 +194,14 @@ fn shape(array: &Array) -> Vec<i64> {
     array.shape().iter().map(|&n| n as i64).collect()
 }
 
-/// The struct since version 1.0, for whoever calls its deleter.
-fn lend(array: &Array) -> *mut Versioned {
+/// The struct since version 1.0, for whoever calls its deleter. `flags` are those that the array does not know itself.
+fn lend(array: &Array, flags: u64) -> *mut Versioned {
     let lease = Box::leak(Box::new(Lease {
         managed: Versioned {
             version: [1, 0],
             context: std::ptr::null_mut(),
             deleter: Some(end_new),
-            flags: if array.is_read_only() { READ_ONLY } else { 0 },
+            flags: flags | if array.is_read_only() { READ_ONLY } else { 0 },
             tensor: Tensor::of(array),
         },
         _memory: array.memory.clone(),
@@ -226,9 +228,10 @@ fn lend_old(array: &Array) -> *mut Managed {
     &raw mut lease.managed
 }
 
-pub fn capsule<'py>(py: Python<'py>, array: &Array, is_new: bool) -> PyResult<Bound<'py, PyAny>> {
+/// The struct before version 1.0 has no place for `flags`.
+pub fn capsule<'py>(py: Python<'py>, array: &Array, is_new: bool, flags: u64) -> PyResult<Bound<'py, PyAny>> {
     let (pointer, name): (*mut c_void, _) = if is_new {
-        (lend(array).cast(), NEW)
+        (lend(array, flags).cast(), NEW)
     } else {
         (lend_old(array).cast(), OLD)
     };
@@ -243,7 +246,7 @@ impl Exchange {
         let mut made = std::ptr::null_mut();
         // SAFETY: the struct is the library's from here on, also if it fails, and what it makes is ours.
         unsafe {
-            let made = match take(lend(array), &raw mut made) {
+            let made = match take(lend(array, 0), &raw mut made) {
                 0 => made,
                 _ => std::ptr::null_mut(),
             };

@@ -197,7 +197,7 @@ impl Array {
             // A capsule needs no Python object of ours in between.
             let is_new = self.is_read_only();
             return function(py, &TORCH, "torch.utils.dlpack", "from_dlpack")?
-                .call1((dlpack::capsule(py, &self, is_new)?,));
+                .call1((dlpack::capsule(py, &self, is_new, 0)?,));
         }
         let (dtype, array) = (self.dtype(), Bound::new(py, PyArray::from(self))?);
         match library {
@@ -282,16 +282,17 @@ impl PyArray {
         if dl_device.is_some_and(|device| device.0 != dlpack::CPU) {
             return Err(PyBufferError::new_err("these numbers are in the memory of the CPU"));
         }
-        if copy == Some(true) {
-            return Err(PyBufferError::new_err("these numbers are shared, and not copied"));
-        }
         let is_new = max_version.is_some_and(|version| version.0 >= 1);
+        if copy == Some(true) {
+            let copy = py.detach(|| self.array.copied())?;
+            return dlpack::capsule(py, &copy, is_new, dlpack::IS_COPIED);
+        }
         if self.array.is_read_only() && !is_new {
             return Err(PyBufferError::new_err(
                 "this array is read-only, which needs DLPack 1.0",
             ));
         }
-        dlpack::capsule(py, &self.array, is_new)
+        dlpack::capsule(py, &self.array, is_new, 0)
     }
 
     fn __dlpack_device__(&self) -> (i32, i32) {
@@ -335,6 +336,22 @@ impl PyArray {
             return Err(PyBufferError::new_err("this array is read-only"));
         }
         let has = |flag: c_int| flags & flag == flag;
+        let is_long = |&&side: &&ffi::Py_ssize_t| side > 1;
+        // Rows and columns only have the same order if there are no numbers, or if they all lie along one axis.
+        let is_in_both_orders = this.shape.contains(&0) || this.shape.iter().filter(is_long).count() < 2;
+        if has(ffi::PyBUF_F_CONTIGUOUS) && !is_in_both_orders {
+            return Err(PyBufferError::new_err(
+                "the numbers of this array are in C order, not in that of Fortran",
+            ));
+        }
+        // An array without axes has no list of them, as the protocol says.
+        let list = |numbers: &[ffi::Py_ssize_t], flag: c_int| {
+            if has(flag) && !numbers.is_empty() {
+                numbers.as_ptr().cast_mut()
+            } else {
+                std::ptr::null_mut()
+            }
+        };
         let format = format(this.array.dtype());
         let format = format.ok_or_else(|| PyBufferError::new_err("NumPy and the buffer protocol have no bfloat16"))?;
         // SAFETY: the struct is ours to fill. What it points to belongs to the array, to which the struct holds on.
@@ -349,16 +366,8 @@ impl PyArray {
                 std::ptr::null_mut()
             };
             (*view).ndim = this.shape.len() as c_int;
-            (*view).shape = if has(ffi::PyBUF_ND) {
-                this.shape.as_ptr().cast_mut()
-            } else {
-                std::ptr::null_mut()
-            };
-            (*view).strides = if has(ffi::PyBUF_STRIDES) {
-                this.strides.as_ptr().cast_mut()
-            } else {
-                std::ptr::null_mut()
-            };
+            (*view).shape = list(&this.shape, ffi::PyBUF_ND);
+            (*view).strides = list(&this.strides, ffi::PyBUF_STRIDES);
             (*view).suboffsets = std::ptr::null_mut();
             (*view).internal = std::ptr::null_mut();
             (*view).obj = slf.into_any().into_ptr();

@@ -121,6 +121,92 @@ def test_the_buffer_protocol(base):
         memoryview(base.counted((2,), "bfloat16"))
 
 
+class Buffer(ctypes.Structure):
+    """`Py_buffer`, as C has it."""
+
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("obj", ctypes.c_void_p),
+        ("len", ctypes.c_ssize_t),
+        ("itemsize", ctypes.c_ssize_t),
+        ("readonly", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("format", ctypes.c_char_p),
+        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("suboffsets", ctypes.c_void_p),
+        ("internal", ctypes.c_void_p),
+    ]
+
+
+def buffer_of(array, flags):
+    """What somebody gets who asks with these flags, or None if that is an error."""
+    view, api = Buffer(), ctypes.pythonapi
+    try:
+        api.PyObject_GetBuffer(ctypes.py_object(array), ctypes.byref(view), flags)
+    except (BufferError, ValueError):
+        return None
+    # Who did not ask for the shape gets bytes, and `ndim` says nothing.
+    ndim = view.ndim if flags & 8 else None
+    axes = range(view.ndim)
+    shape = [view.shape[axis] for axis in axes] if view.shape else None
+    # Nobody needs the way to the next number along an axis that has only one.
+    strides = [view.strides[i] for i in axes if view.shape[i] > 1] if view.strides and 0 not in shape else None
+    found = (view.len, view.itemsize, view.readonly, ndim, view.format, shape, strides)
+    api.PyBuffer_Release(ctypes.byref(view))
+    return found
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("shape", [(), (3,), (3, 4), (1, 4), (3, 1), (0, 4), (2, 1, 3), (2, 3, 4)])
+def test_all_flags_of_the_buffer_protocol_mean_what_numpy_says(base, shape, read_only):
+    numpy = pytest.importorskip("numpy")
+    ours, theirs = base.counted(shape, "float32", None, read_only), numpy.zeros(shape, "f4")
+    theirs.flags.writeable = not read_only
+    writable, form, axes = 1, 4, 8
+    strides = 0x10 | axes
+    orders = [0, axes, strides, 0x20 | strides, 0x40 | strides, 0x80 | strides, 0x100 | strides]
+    for flags in (order | more | other for order in orders for more in (0, writable) for other in (0, form)):
+        assert buffer_of(ours, flags) == buffer_of(theirs, flags), hex(flags)
+
+
+def test_an_array_makes_a_copy_for_those_who_want_one(base, library, module):
+    if library == "torch" and "copy" not in (module.from_dlpack.__doc__ or ""):
+        pytest.skip("this PyTorch does not ask")
+    for read_only in (False, True):
+        array = base.counted((3, 5), "float32", None, read_only)
+        copy = module.from_dlpack(array, copy=True)
+        assert address(copy) != array.address and base.seen(copy) == base.seen(array)
+        if library != "jax":
+            base.count_into(copy)
+            assert base.seen(array)[3] == counted(60, "float32") and base.seen(copy)[3] != counted(60, "float32")
+    # Those from before DLPack 1.0 get one as well.
+    assert base.seen(Carrier(array.__dlpack__(copy=True))) == base.seen(array)
+
+
+class Carrier:
+    def __init__(self, capsule):
+        self.capsule = capsule
+
+    def __dlpack__(self, **options):
+        return self.capsule
+
+
+def test_tensors_of_a_later_dlpack_are_refused(base):
+    api = ctypes.pythonapi
+    api.PyCapsule_GetPointer.restype = ctypes.c_void_p
+    capsule = base.counted((3,), "float32").__dlpack__(max_version=(1, 0))
+    version = api.PyCapsule_GetPointer(ctypes.py_object(capsule), b"dltensor_versioned")
+    # A later minor version has the same struct, and a major one can have any other.
+    ctypes.c_uint32.from_address(version + 4).value = 9
+    assert base.seen(Carrier(capsule))[1] == [3]
+    capsule = base.counted((3,), "float32").__dlpack__(max_version=(1, 0))
+    version = api.PyCapsule_GetPointer(ctypes.py_object(capsule), b"dltensor_versioned")
+    ctypes.c_uint32.from_address(version).value = 2
+    with pytest.raises(BufferError, match="version 2"):
+        base.seen(Carrier(capsule))
+
+
 def test_read_only_arrays_stay_read_only(base):
     array = base.counted((3,), "int32", None, read_only=True)
     assert memoryview(array).readonly
