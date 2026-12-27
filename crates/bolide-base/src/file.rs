@@ -69,8 +69,7 @@ impl Version {
     }
 }
 
-/// The version of an open file when nobody writes to it, after a write that is under way. None if another program could change
-/// it now and leave it with the same version, or if one writes to it all the time.
+/// See [`steady::version_at_rest`].
 pub(crate) fn version_at_rest(file: &std::fs::File) -> Option<Version> {
     let about = About::now(file).ok()?;
     if is_far_away(about.block, about.version.device) {

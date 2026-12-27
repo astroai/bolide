@@ -49,12 +49,21 @@ pub fn note() {
     NOTED.set(true);
 }
 
+/// The version of an open file when nobody writes to it, after a write that is under way. None if another program could change
+/// it now and leave it with the same version, or if one writes to it all the time.
+///
+/// What somebody reads then is of this version if the file still has it afterwards. This is for whoever keeps something of a
+/// file that stays open. [`watch`] is simpler for a single answer.
+pub fn version_at_rest(file: &std::fs::File) -> Option<Version> {
+    file::version_at_rest(file)
+}
+
 /// Do something with files that stay open, and [say](note) if another program may have written to one of them meanwhile.
 /// First, this waits for writes that are under way. It belongs into the work of [`steady`], and is for whoever cannot open
 /// the files for each try.
 pub fn watch<T>(files: &[&std::fs::File], work: impl FnOnce() -> T) -> T {
     // None if the next change could go unnoticed.
-    let before: Vec<_> = files.iter().map(|file| file::version_at_rest(file)).collect();
+    let before: Vec<_> = files.iter().map(|file| version_at_rest(file)).collect();
     let made = work();
     let is_same = |(file, before): (&&std::fs::File, Option<Version>)| {
         before.is_some_and(|before| Version::now(file).is_ok_and(|now| now == before))
