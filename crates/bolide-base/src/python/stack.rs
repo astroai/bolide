@@ -137,6 +137,17 @@ pub fn room_for<'py>(
     Ok(Some((made, view)))
 }
 
+/// A tensor of PyTorch in memory of ours, which is used again. It can hold any numbers until somebody has written all of
+/// them. It is None if we do not know this type.
+#[pyfunction]
+pub fn room<'py>(py: Python<'py>, shape: Vec<usize>, dtype: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(dtype) = DType::named(dtype) else {
+        return Ok(None);
+    };
+    let room = Array::new(dtype, &shape)?;
+    room.into_python(py, Library::PyTorch).map(Some)
+}
+
 /// The numbers of one of many tensors of the same shape.
 struct Numbers {
     start: *const u8,

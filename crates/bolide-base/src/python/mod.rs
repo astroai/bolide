@@ -56,11 +56,12 @@ pub fn os_error(path: &Path, error: io::Error) -> PyErr {
     PyOSError::new_err((number, text, path.to_path_buf()))
 }
 
-/// Adds the class `Array` to a module, and what the workers of a training loader need to hand over their batches:
-/// `shared_room`, `leaving` and `arrive`.
+/// Adds the class `Array` to a module, `room` for any tensor, and what the workers of a training loader need to hand over
+/// their batches: `shared_room`, `leaving` and `arrive`.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     between::register(module)?;
-    module.add_class::<PyArray>()
+    module.add_class::<PyArray>()?;
+    module.add_function(wrap_pyfunction!(stack::room, module)?)
 }
 
 /// The library whose tensors somebody wants.

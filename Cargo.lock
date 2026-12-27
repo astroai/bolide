@@ -46,6 +46,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-image"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "bolide-pack",
+ "pyo3",
+]
+
+[[package]]
 name = "bolide-map"
 version = "0.1.0"
 dependencies = [
@@ -67,6 +76,7 @@ version = "0.1.0"
 dependencies = [
  "bolide-base",
  "bolide-fits",
+ "bolide-image",
  "pyo3",
 ]
 
