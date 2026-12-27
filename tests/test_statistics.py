@@ -202,3 +202,226 @@ def test_differences_between_types_are_counted():
     assert _native.count_differences(some, torch.tensor([1.1, NAN, NAN], dtype=torch.float64), absolute=0.2) == 1
     assert _native.count_differences(some, torch.tensor([1, 2, 4]), relative=0.5) == 1
     assert _native.count_differences(some, some.half()) is None
+
+
+INTEGERS = [torch.uint8, torch.int8, torch.uint16, torch.int16, torch.uint32, torch.int32, torch.int64]
+
+
+@pytest.mark.parametrize("dtype", INTEGERS)
+@pytest.mark.parametrize("wide", [False, True])
+def test_the_way_back_from_integers(dtype, wide):
+    numbers = torch.arange(-900, 900, 3).reshape(2, -1).to(dtype)
+    real = torch.float64 if wide or dtype == torch.int64 else torch.float32
+    expected = numbers.to(real) * 0.1 + 100.0
+    found = _native.scaled_back(numbers, 0.1, 100.0, wide=wide)
+    assert found.dtype == real
+    assert torch.equal(found, expected)
+    none = int(numbers[1, 7])
+    found = _native.scaled_back(numbers, 0.1, 100.0, none=none, wide=wide)
+    assert torch.equal(found.isnan(), numbers == none)
+    # An integer that the type does not have stands for nothing.
+    assert torch.equal(_native.scaled_back(numbers, 0.1, 100.0, none=1 << 50, wide=wide), expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_the_way_back_from_a_line(image, keep, dtype):
+    image = image.to(dtype)
+    scale, offset = torch.tensor([0.5, 1.5, -2.0], dtype=dtype).reshape(3, 1, 1), 7.5
+    found = _native.scaled_back(image, scale, offset, keep=keep)
+    expected = without(image, keep) * scale + offset
+    assert torch.equal(found.nan_to_num(99.0), expected.nan_to_num(99.0))
+    found = _native.scaled_back(image, 2.0, scale, keep=keep, is_strict=False)
+    expected = image * 2.0 + scale
+    expected = expected if keep is None else torch.where(keep, expected, NAN)
+    assert torch.equal(found.nan_to_num(99.0), expected.nan_to_num(99.0))
+    assert found[2, 0, 0] == INF or found[2, 0, 0].isnan() and keep is not None
+    assert _native.scaled_back(image, scale[:2], 0.0) is None
+    assert _native.scaled_back(image, torch.ones(3, 1, 1, dtype=torch.float16), 0.0) is None
+    assert _native.scaled_back(image, 1.0, 0.0, none=3) is None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_inverse_variances_after_a_line(image, keep, dtype):
+    ivar = torch.rand(image.shape, generator=torch.Generator().manual_seed(6)).to(dtype)
+    ivar[0, 0, :3] = torch.tensor([NAN, INF, -1.0])
+    is_there = without(image, keep).isfinite()
+    for square in (0.01, torch.tensor([1e-3, 4.0, 1e6]).reshape(3, 1, 1)):
+        found = _native.scaled_ivar(image, ivar, square, keep=keep)
+        expected = torch.where(is_there, (ivar.double() * square).to(dtype), 0.0)
+        assert found.dtype == dtype
+        assert torch.equal(found.nan_to_num(99.0), expected.nan_to_num(99.0))
+    assert _native.scaled_ivar(image, ivar[:, :5], 1.0) is None
+
+
+def test_inverse_variances_after_a_curve(image, keep):
+    ivar = torch.rand(image.shape, generator=torch.Generator().manual_seed(6))
+    x = without(image, keep).double().requires_grad_()
+    for curve, numbers, f in (
+        ("root", (), lambda x: x.clamp_min(0.0).sqrt()),
+        ("arcsinh", (10.0, 2.5), lambda x: (x * 10.0).arcsinh() / 2.5),
+        ("log", (1000.0, 3.0, 1e-10), lambda x: (1.0 + 1000.0 * x.clamp_min(0.0)).log10() / 3.0),
+        ("sinh", (3.0, 1.8), lambda x: (x * 1.8).sinh() / 3.0),
+    ):
+        (slope,) = torch.autograd.grad(f(x).nansum(), x)
+        expected = torch.where(x.isfinite() & (slope > 0), ivar.double() / slope.square(), 0.0)
+        found = _native.stretched_ivar(image, ivar, curve, *numbers, keep=keep)
+        torch.testing.assert_close(found, expected.detach().float(), rtol=3e-7, atol=0.0)
+
+
+def test_numbers_that_count(image, keep):
+    is_there = without(image, keep).isfinite()
+    for dtype in (torch.float32, torch.float64):
+        assert torch.equal(_native.valid(image.to(dtype), keep=keep), is_there)
+        assert torch.equal(_native.valid(image.to(dtype), 0.5, keep=keep), is_there & (image > 0.5))
+    assert _native.valid(image.half()) is None
+
+
+@pytest.mark.parametrize("dtype", [*INTEGERS, torch.uint64])
+def test_flags(dtype):
+    flags = torch.arange(-300, 300)
+    flags = flags.view(dtype) if dtype == torch.uint64 else flags.to(dtype)
+    bits = 8 * dtype.itemsize
+    wide = [x % (1 << bits) for x in range(-300, 300)]
+    for bad, good in ((1, 0), (6, 8), ((1 << 64) - 1, 0), (1 << (bits - 1), 0), (0, 1 << (bits - 1)), (4, 4), (0, 0)):
+        expected = [x & bad == 0 and x & good == good for x in wide]
+        assert _native.without_flags(flags, bad, good).tolist() == expected, (bad, good)
+    if bits < 64:
+        assert _native.without_flags(flags, 1 << bits, 0).all()
+        assert not _native.without_flags(flags, 0, 1 << bits).any()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_uncertainties(dtype):
+    x = torch.tensor([4.0, 0.0, -1.0, NAN, INF, -INF, 1e-30, 1e30, 0.3], dtype=dtype)
+    square = x * x
+    for found, variance, answer, nothing in (
+        (_native.inverse_variances(x, False), x, 1.0 / x, 0.0),
+        (_native.inverse_variances(x, True), square, 1.0 / square, 0.0),
+        (_native.sigmas(x, False), x, x.sqrt(), INF),
+        (_native.sigmas(x, True), x, 1.0 / x.sqrt(), INF),
+    ):
+        assert found.dtype == dtype
+        assert torch.equal(found, torch.where(variance.isfinite() & (variance > 0), answer, nothing))
+
+
+@pytest.mark.parametrize("size", [(4, 900), (3, 50_000), (1, 300_000)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_statistics_with_weights(size, dtype):
+    generator = torch.Generator().manual_seed(7)
+    rows, weights = torch.randn(size, generator=generator), torch.rand(size, generator=generator) ** 3
+    keep = torch.rand(size, generator=generator) > 0.1
+    rows[0, 5], rows[0, 6], weights[0, 7], weights[0, 8], weights[0, 9] = NAN, INF, NAN, -1.0, 0.0
+    rows[:, 100:200] = rows[:, 100:200].round()
+    weights = weights.to(dtype)
+    counts = rows.isfinite() & keep & weights.isfinite() & (weights > 0)
+    parts = (0.05, 0.5, 0.95)
+    found = _native.weighted_quantiles(rows, weights, parts, keep)
+    assert found.shape == (3, size[0], 1)
+    deviations = _native.weighted_deviations(rows, weights, found[1], keep)
+    assert deviations.shape == (size[0], 1)
+    for i, row in enumerate(rows):
+        x, order = row[counts[i]].sort()
+        w = weights[i][counts[i]][order].double()
+        sums = w.cumsum(0)
+        for part, medians in zip(parts, found, strict=True):
+            assert medians[i, 0] == x[int((sums >= part * sums[-1]).nonzero()[0])]
+        expected = ((x - found[1, i]).square() * w).sum() / sums[-1]
+        assert math.isclose(deviations[i, 0], expected.sqrt(), rel_tol=1e-6)
+    # Without passes it is the median, and with some, nothing far away counts any more.
+    assert torch.equal(_native.weighted_clipped_medians(rows, weights, 3.0, 0, keep), found[1])
+    far = torch.where(torch.arange(size[1]) % 9 == 0, 1e6, rows)
+    clipped = _native.weighted_clipped_medians(far, weights, 3.0, 10, keep)
+    assert (clipped - found[1]).abs().max() < 0.3
+    assert _native.weighted_quantiles(rows, None, parts, keep).shape == (3, size[0], 1)
+    assert _native.weighted_quantiles(rows, weights[:, 1:], parts, keep) is None
+
+
+def zscale_of(row, contrast, samples):
+    """What IRAF does, step by step."""
+    row = [x for x in row if math.isfinite(x)]
+    stride = max(1, len(row) // samples)
+    sample = sorted(row[::stride][:samples])
+    n = len(sample)
+    good, before, slope = [True] * n, n + 1, 0.0
+    least, width = max(5, int(n * 0.5)), max(1, int(n * 0.01))
+    for _ in range(5):
+        if sum(good) >= before or sum(good) < least:
+            break
+        before = sum(good)
+        x, y = [i for i in range(n) if good[i]], [sample[i] for i in range(n) if good[i]]
+        mx, my = math.fsum(x) / len(x), math.fsum(y) / len(y)
+        slope = math.fsum((a - mx) * (b - my) for a, b in zip(x, y, strict=True))
+        slope /= math.fsum((a - mx) ** 2 for a in x)
+        rest = [sample[i] - (my + slope * (i - mx)) for i in range(n)]
+        mean = math.fsum(rest[i] for i in x) / len(x)
+        limit = 2.5 * math.sqrt(math.fsum((rest[i] - mean) ** 2 for i in x) / len(x))
+        far = [not good[i] or abs(rest[i]) > limit for i in range(n)]
+        shift = (width - 1) // 2 + 1
+        good = [not any(far[max(0, i + shift - width) : i + shift]) for i in range(n)]
+    low, high = sample[0], sample[-1]
+    if sum(good) >= least:
+        slope = slope / contrast
+        centre, median = (n - 1) // 2, (sample[(n - 1) // 2] + sample[n // 2]) / 2
+        low, high = max(low, median - (centre - 1) * slope), min(high, median + (n - centre) * slope)
+    return low, high
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("samples", [1000, 100, 37])
+def test_limits_for_a_screen(image, keep, dtype, samples):
+    # A few bright sources on a sky.
+    rows = (image.to(dtype) + 100.0).reshape(3, -1)
+    rows = torch.where(rows > 101.5, rows * 50.0, rows)
+    found = _native.zscale(rows, 0.25, samples, None if keep is None else keep.reshape(3, -1))
+    there = without(rows, None if keep is None else keep.reshape(3, -1))
+    for i in range(3):
+        expected = zscale_of(there[i].tolist(), 0.25, samples)
+        assert [float(limit[i, 0]) for limit in found] == pytest.approx(expected, rel=1e-6)
+
+
+def shown(red, green, blue, q, stretch):
+    """The colours after Lupton et al., one step after the other."""
+    brightness = (red + green + blue) / 3
+    factor = (q * brightness / stretch).arcsinh() * 0.1 / math.asinh(0.1 * q) / brightness
+    colours = torch.stack([red, green, blue], -1) * torch.where(brightness > 0, factor, 0.0)[..., None]
+    colours = colours.clamp_min(0.0)
+    top = colours.amax(-1, keepdim=True)
+    return torch.where(top > 1, colours / top, colours)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_images_with_colours(image, dtype):
+    red, green, blue = image.to(dtype)
+    found = _native.lupton_rgb(red, green, blue, 8.0, 0.5, -0.25)
+    assert (found.shape, found.dtype) == ((700, 500, 3), dtype)
+    expected = shown(red.double() + 0.25, green.double() + 0.25, blue.double() + 0.25, 8.0, 0.5)
+    tolerance = 1e-7 if dtype == torch.float32 else 1e-14
+    torch.testing.assert_close(found, expected.to(dtype), rtol=0.0, atol=tolerance, equal_nan=True)
+    assert _native.lupton_rgb(red, green, blue[1:], 8.0, 0.5, 0.0) is None
+    assert _native.lupton_rgb(red, green, blue.half(), 8.0, 0.5, 0.0) is None
+
+
+@pytest.mark.parametrize("channels", [1, 3, 5])
+def test_images_out_of_several_bands(channels):
+    generator = torch.Generator().manual_seed(8)
+    bands = torch.randn((2, channels, 90, 70), generator=generator)
+    bands[0, 0, 3, 4], bands[1, 0, 5, 6] = NAN, INF
+    factors, offsets = torch.rand((2, 3, channels), generator=generator).double(), torch.tensor([[0.1, 0.2, -0.3]] * 2)
+    numbers = [factors.flatten().tolist(), offsets.flatten().tolist(), [0.4, 2.0], 8.0, 1.5]
+    found = _native.mixed_rgb([bands], *numbers)
+    assert (found.shape, found.dtype) == ((2, 90, 70, 3), torch.float32)
+    apart = [band.contiguous() for band in bands.unbind(1)]
+    assert torch.equal(_native.mixed_rgb(apart, *numbers), found)
+    for i, stretch in enumerate((0.4, 2.0)):
+        mixed = torch.einsum("rc,cij->rij", factors[i], bands[i].double()) + offsets[i][:, None, None].double()
+        is_there = bands[i].isfinite().all(0)
+        red, green, blue = torch.where(is_there, mixed, 0.0).clamp_min(0.0)
+        linear = shown(red, green, blue, 8.0, stretch)
+        grey = (linear @ torch.tensor([0.2126, 0.7152, 0.0722], dtype=torch.float64))[..., None]
+        linear = (grey + 1.5 * (linear - grey)).clamp(0.0, 1.0)
+        expected = torch.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055)
+        torch.testing.assert_close(found[i], expected.float(), rtol=0.0, atol=1e-6)
+        assert not found[i, 3 + 2 * i, 4 + 2 * i].any()
+    assert _native.mixed_rgb([bands.double()], *numbers) is None
+    with pytest.raises(ValueError, match="its own numbers"):
+        _native.mixed_rgb([bands], *numbers[:2], [1.0], 8.0, 1.5)

@@ -4,15 +4,35 @@
 //! else has to do the work.
 
 use bolide_base::python::{Library, View};
-use bolide_base::{Array, DType, Error, Numbers, Result, pool};
+use bolide_base::{Array, DType, Element, Error, Numbers, Result, pool};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::PIECE;
 use crate::clip;
 use crate::statistics::{self, Number, Partial, Quantile, Real, Summary};
-use crate::stretch::{self, Curve, Line};
 use crate::windows::{self, Window};
+
+/// `$work` with the type of real numbers that a tensor has as `$type`. The answer is `Ok(None)` if it has others.
+macro_rules! for_reals {
+    ($dtype:expr, $type:ident => $work:expr) => {
+        match $dtype {
+            DType::Float32 => {
+                type $type = f32;
+                $work
+            }
+            DType::Float64 => {
+                type $type = f64;
+                $work
+            }
+            _ => Ok(None),
+        }
+    };
+}
+
+mod colours;
+mod pixels;
+mod weighted;
 
 /// Adds the functions for images to a module.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -22,118 +42,44 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(count_differences, module)?)?;
     module.add_function(wrap_pyfunction!(extremes, module)?)?;
     module.add_function(wrap_pyfunction!(image_statistics, module)?)?;
-    module.add_function(wrap_pyfunction!(kept_or, module)?)?;
     module.add_function(wrap_pyfunction!(median_and_deviation, module)?)?;
     module.add_function(wrap_pyfunction!(picked, module)?)?;
     module.add_function(wrap_pyfunction!(quantile_neighbours, module)?)?;
-    module.add_function(wrap_pyfunction!(scaled, module)?)?;
-    module.add_function(wrap_pyfunction!(stretched, module)?)?;
-    module.add_function(wrap_pyfunction!(windows_of, module)?)
+    module.add_function(wrap_pyfunction!(windows_of, module)?)?;
+    pixels::register(module)?;
+    colours::register(module)?;
+    weighted::register(module)
 }
 
-/// A tensor of `float32` after a [`Curve`]: `arcsinh`, `log` or `root`. The numbers for the curve are those that it has.
-/// What is not finite or not to `keep` becomes NaN.
-#[pyfunction]
-#[pyo3(signature = (tensor, curve, factor=1.0, norm=1.0, least=0.0, *, keep=None))]
-fn stretched<'py>(
-    tensor: &Bound<'py, PyAny>,
-    curve: &str,
-    factor: f64,
-    norm: f64,
-    least: f64,
-    keep: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let curve = match curve {
-        "arcsinh" => Curve::Arcsinh { factor, norm },
-        "log" => Curve::Log { factor, least, norm },
-        "root" => Curve::Root,
-        other => return Err(Error::Argument(format!("there is no curve {other:?}")).into()),
-    };
-    let some = with_some(tensor, keep)?;
-    let Some((view, keep)) = some.filter(|(view, _)| view.dtype() == DType::Float32) else {
-        return Ok(None);
-    };
-    let out = tensor.py().detach(|| {
-        let mut out = Array::new(DType::Float32, view.shape())?;
-        let keep = keep.as_ref().map(View::bytes).transpose()?;
-        stretch::stretch(Partial::new(view.numbers()?, keep), out.numbers_mut(), curve);
-        Ok::<_, Error>(out)
-    })?;
-    out.into_python(tensor.py(), Library::PyTorch).map(Some)
-}
-
-/// `(tensor - offset) / scale`, after the numbers are brought between `least` and `most` (see [`stretch::Line`]). What is
-/// not finite or not to `keep` becomes NaN. Each of the four is a tensor that [`is_for_parts`].
-#[pyfunction]
-#[pyo3(signature = (tensor, *, offset=None, scale=None, least=None, most=None, keep=None))]
-fn scaled<'py>(
-    tensor: &Bound<'py, PyAny>,
-    offset: Option<&Bound<'py, PyAny>>,
-    scale: Option<&Bound<'py, PyAny>>,
-    least: Option<&Bound<'py, PyAny>>,
-    most: Option<&Bound<'py, PyAny>>,
-    keep: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    fn of_parts<T: Real>(view: &View, keep: Option<&View>, line: &[Option<View>; 4]) -> Result<Array> {
-        let mut out = Array::new(T::DTYPE, view.shape())?;
-        let keep = keep.map(View::bytes).transpose()?;
-        let mut values = Vec::new();
-        for (value, nothing) in line.iter().zip([f64::NEG_INFINITY, f64::INFINITY, 0.0, 1.0]) {
-            let some = value.as_ref().map(View::numbers::<T>).transpose()?;
-            values.push(some.map_or_else(|| vec![T::of(nothing)], <[T]>::to_vec));
-        }
-        let count = values.iter().map(Vec::len).max().unwrap_or(1);
-        let size = view.count() / count.max(1);
-        if size > 0 {
-            let line = |part: usize| {
-                let [least, most, offset, scale] = [0, 1, 2, 3].map(|n| {
-                    let values: &[T] = &values[n];
-                    *values.get(part).unwrap_or(&values[0])
-                });
-                Line {
-                    limits: [least, most],
-                    offset,
-                    scale,
-                }
-            };
-            let parts = out.numbers_mut::<T>().chunks_exact_mut(size);
-            let parts = parts.zip(view.numbers::<T>()?.chunks_exact(size)).enumerate();
-            pool::run_each(parts.collect(), threads_for(count), |(i, (out, part))| {
-                let part = Partial::new(part, keep.map(|keep| &keep[i * size..][..size]));
-                stretch::scale(part, out, line(i));
-                Ok::<_, Error>(())
-            })?;
-        }
-        Ok(out)
-    }
-    let Some((view, keep)) = with_some(tensor, keep)? else {
-        return Ok(None);
-    };
-    let mut line = [None, None, None, None];
-    for (value, given) in line.iter_mut().zip([least, most, offset, scale]) {
-        *value = given.map(View::of).transpose()?;
-    }
-    let counts = line.iter().flatten().map(Numbers::count).filter(|&count| count != 1);
-    let are_as_many = counts.clone().all(|count| Some(count) == counts.clone().next());
-    if !are_as_many || !line.iter().flatten().all(|value| is_for_parts(&view, value)) {
-        return Ok(None);
-    }
-    let out = tensor.py().detach(|| match view.dtype() {
-        DType::Float32 => of_parts::<f32>(&view, keep.as_ref(), &line).map(Some),
-        DType::Float64 => of_parts::<f64>(&view, keep.as_ref(), &line).map(Some),
-        _ => Ok(None),
-    })?;
-    out.map(|out| out.into_python(tensor.py(), Library::PyTorch))
-        .transpose()
-}
-
-/// Whether these are numbers for a tensor, one for all of it or one for each part: they have the type and as many axes,
-/// the first ones of them are as long as those of the tensor, and the others are 1.
+/// Whether these are numbers for a tensor, one for all of it or one for each part: they have as many axes, the first ones
+/// of them are as long as those of the tensor, and the others are 1.
 fn is_for_parts(view: &View, values: &View) -> bool {
     let (all, shape) = (view.shape(), values.shape());
     let same = all.iter().zip(shape).take_while(|(a, b)| a == b).count();
     let fits = values.count() == 1 || all.len() == shape.len() && shape[same..].iter().all(|&n| n == 1);
-    fits && !values.is_swapped() && values.is_contiguous() && values.dtype() == view.dtype()
+    fits && !values.is_swapped() && values.is_contiguous()
+}
+
+/// The answers of `work`, which gets each of so many parts of a tensor with its number, and the place for what becomes of
+/// it.
+fn in_parts<T: Element + Number, R: Element>(
+    view: &View,
+    keep: Option<&View>,
+    count: usize,
+    work: impl Fn(usize, Partial<'_, T>, &mut [R]) + Sync,
+) -> Result<Array> {
+    let mut out = Array::new(R::DTYPE, view.shape())?;
+    let keep = keep.map(View::bytes).transpose()?;
+    let size = view.count() / count.max(1);
+    if size > 0 {
+        let parts = out.numbers_mut::<R>().chunks_exact_mut(size);
+        let parts = parts.zip(view.numbers::<T>()?.chunks_exact(size)).enumerate();
+        pool::run_each(parts.collect(), threads_for(count), |(i, (out, part))| {
+            work(i, Partial::new(part, keep.map(|keep| &keep[i * size..][..size])), out);
+            Ok::<_, Error>(())
+        })?;
+    }
+    Ok(out)
 }
 
 /// The numbers of a tensor and the truth values that say which of them are to keep, if we can work with both.
@@ -180,57 +126,11 @@ fn clip_by_deviation<'py>(
     let Some((view, mut keep)) = with_keep(tensor, keep)? else {
         return Ok(None);
     };
-    let means = tensor.py().detach(|| match view.dtype() {
-        DType::Float32 => of_rows::<f32>(&view, &mut keep, limit, passes).map(Some),
-        DType::Float64 => of_rows::<f64>(&view, &mut keep, limit, passes).map(Some),
-        _ => Ok(None),
-    })?;
+    let means = tensor
+        .py()
+        .detach(|| for_reals!(view.dtype(), T => of_rows::<T>(&view, &mut keep, limit, passes).map(Some)))?;
     let means = means.map(|means| means.into_python(tensor.py(), Library::PyTorch));
     means.transpose()
-}
-
-/// The numbers of a tensor that are to `keep`, and those of `fill` in place of the others (see [`is_for_parts`]).
-#[pyfunction]
-fn kept_or<'py>(
-    tensor: &Bound<'py, PyAny>,
-    keep: &Bound<'py, PyAny>,
-    fill: &Bound<'py, PyAny>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    fn of_parts<T: Real>(view: &View, keep: &View, fill: &View) -> Result<Array> {
-        let mut out = Array::new(T::DTYPE, view.shape())?;
-        let fill = fill.numbers::<T>()?;
-        let size = view.count() / fill.len().max(1);
-        if size > 0 {
-            let parts = view
-                .numbers::<T>()?
-                .chunks_exact(size)
-                .zip(keep.bytes()?.chunks_exact(size));
-            let parts = out.numbers_mut::<T>().chunks_exact_mut(size).zip(parts).zip(fill);
-            pool::run_each(
-                parts.collect(),
-                threads_for(fill.len()),
-                |((out, (part, keep)), fill)| {
-                    clip::or_else(part, keep, *fill, out);
-                    Ok::<_, Error>(())
-                },
-            )?;
-        }
-        Ok(out)
-    }
-    let Some((view, keep)) = with_keep(tensor, keep)? else {
-        return Ok(None);
-    };
-    let fill = View::of(fill)?;
-    if !is_for_parts(&view, &fill) {
-        return Ok(None);
-    }
-    let out = tensor.py().detach(|| match view.dtype() {
-        DType::Float32 => of_parts::<f32>(&view, &keep, &fill).map(Some),
-        DType::Float64 => of_parts::<f64>(&view, &keep, &fill).map(Some),
-        _ => Ok(None),
-    })?;
-    out.map(|out| out.into_python(tensor.py(), Library::PyTorch))
-        .transpose()
 }
 
 /// The numbers of a tensor, and which of them are to `keep`, if we can work with both.
@@ -248,18 +148,18 @@ fn of_rows<T: Real, const N: usize>(
     view: &View,
     keep: Option<&View>,
     parts: Option<usize>,
-    of_row: impl Fn(Partial<'_, T>) -> Vec<[T; N]> + Sync,
+    of_row: impl Fn(usize, Partial<'_, T>) -> Vec<[T; N]> + Sync,
 ) -> Result<Option<Vec<Array>>> {
     let Some((&width, lead)) = view.shape().split_last().filter(|(width, _)| **width > 0) else {
         return Ok(None);
     };
     let keep = keep.map(View::bytes).transpose()?;
     let rows = view.numbers::<T>()?.chunks_exact(width).enumerate();
-    let rows = rows.map(|(i, row)| Partial::new(row, keep.map(|keep| &keep[i * width..][..width])));
+    let rows = rows.map(|(i, row)| (i, Partial::new(row, keep.map(|keep| &keep[i * width..][..width]))));
     let mut found = vec![Vec::new(); view.count() / width];
     let threads = threads_for(found.len());
-    pool::run_each(found.iter_mut().zip(rows).collect(), threads, |(found, row)| {
-        *found = of_row(row);
+    pool::run_each(found.iter_mut().zip(rows).collect(), threads, |(found, (i, row))| {
+        *found = of_row(i, row);
         Ok::<_, Error>(())
     })?;
     let shape: Vec<usize> = parts.iter().chain(lead).chain(&[1]).copied().collect();
@@ -268,6 +168,10 @@ fn of_rows<T: Real, const N: usize>(
         Array::of(&all.collect::<Vec<_>>(), &shape)
     };
     (0..N).map(array).collect::<Result<_>>().map(Some)
+}
+
+fn into_tensor(py: Python<'_>, array: Option<Array>) -> PyResult<Option<Bound<'_, PyAny>>> {
+    array.map(|array| array.into_python(py, Library::PyTorch)).transpose()
 }
 
 fn into_tuple<'py>(py: Python<'py>, arrays: Option<Vec<Array>>) -> PyResult<Option<Bound<'py, PyTuple>>> {
@@ -288,7 +192,7 @@ fn quantile_neighbours<'py>(
     keep: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyTuple>>> {
     fn of_type<T: Real>(view: &View, keep: Option<&View>, q: &[f64]) -> Result<Option<Vec<Array>>> {
-        of_rows::<T, 3>(view, keep, Some(q.len()), |row| {
+        of_rows::<T, 3>(view, keep, Some(q.len()), |_, row| {
             let all = statistics::quantiles(row, q).into_iter();
             all.map(|Quantile { below, above, weight }| [below, above, weight])
                 .collect()
@@ -297,11 +201,9 @@ fn quantile_neighbours<'py>(
     let Some((view, keep)) = with_some(tensor, keep)? else {
         return Ok(None);
     };
-    let found = tensor.py().detach(|| match view.dtype() {
-        DType::Float32 => of_type::<f32>(&view, keep.as_ref(), &q),
-        DType::Float64 => of_type::<f64>(&view, keep.as_ref(), &q),
-        _ => Ok(None),
-    })?;
+    let found = tensor
+        .py()
+        .detach(|| for_reals!(view.dtype(), T => of_type::<T>(&view, keep.as_ref(), &q)))?;
     into_tuple(tensor.py(), found)
 }
 
@@ -384,11 +286,9 @@ fn block_sums<'py>(
     let Some((view, keep)) = with_some(tensor, keep)? else {
         return Ok(None);
     };
-    let found = tensor.py().detach(|| match view.dtype() {
-        DType::Float32 => of_type::<f32>(&view, block, keep.as_ref()).map(Some),
-        DType::Float64 => of_type::<f64>(&view, block, keep.as_ref()).map(Some),
-        _ => Ok(None),
-    })?;
+    let found = tensor
+        .py()
+        .detach(|| for_reals!(view.dtype(), T => of_type::<T>(&view, block, keep.as_ref()).map(Some)))?;
     into_tuple(tensor.py(), found)
 }
 
@@ -443,18 +343,16 @@ fn median_and_deviation<'py>(
     keep: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyTuple>>> {
     fn of_type<T: Real>(view: &View, keep: Option<&View>) -> Result<Option<Vec<Array>>> {
-        of_rows::<T, 2>(view, keep, None, |row| {
+        of_rows::<T, 2>(view, keep, None, |_, row| {
             vec![statistics::median_and_deviation(row, &mut vec![T::of(0.0); row.len()])]
         })
     }
     let Some((view, keep)) = with_some(tensor, keep)? else {
         return Ok(None);
     };
-    let found = tensor.py().detach(|| match view.dtype() {
-        DType::Float32 => of_type::<f32>(&view, keep.as_ref()),
-        DType::Float64 => of_type::<f64>(&view, keep.as_ref()),
-        _ => Ok(None),
-    })?;
+    let found = tensor
+        .py()
+        .detach(|| for_reals!(view.dtype(), T => of_type::<T>(&view, keep.as_ref())))?;
     into_tuple(tensor.py(), found)
 }
 
@@ -467,7 +365,7 @@ fn extremes<'py>(
     keep: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyTuple>>> {
     fn of_type<T: Real>(view: &View, keep: Option<&View>) -> Result<Option<Vec<Array>>> {
-        of_rows::<T, 2>(view, keep, None, |row| {
+        of_rows::<T, 2>(view, keep, None, |_, row| {
             let (_, found) = row.extremes();
             vec![
                 found.map_or([T::of(f64::INFINITY), T::of(f64::NEG_INFINITY)], |(min, max)| {
@@ -479,11 +377,9 @@ fn extremes<'py>(
     let Some((view, keep)) = with_some(tensor, keep)? else {
         return Ok(None);
     };
-    let found = tensor.py().detach(|| match view.dtype() {
-        DType::Float32 => of_type::<f32>(&view, keep.as_ref()),
-        DType::Float64 => of_type::<f64>(&view, keep.as_ref()),
-        _ => Ok(None),
-    })?;
+    let found = tensor
+        .py()
+        .detach(|| for_reals!(view.dtype(), T => of_type::<T>(&view, keep.as_ref())))?;
     into_tuple(tensor.py(), found)
 }
 
@@ -500,11 +396,9 @@ fn clipped_medians<'py>(
     let Some((view, keep)) = with_keep(tensor, keep)? else {
         return Ok(None);
     };
-    let medians = tensor.py().detach(|| match view.dtype() {
-        DType::Float32 => of_kept::<f32>(&view, &keep, limit, passes).map(Some),
-        DType::Float64 => of_kept::<f64>(&view, &keep, limit, passes).map(Some),
-        _ => Ok(None),
-    })?;
+    let medians = tensor
+        .py()
+        .detach(|| for_reals!(view.dtype(), T => of_kept::<T>(&view, &keep, limit, passes).map(Some)))?;
     let medians = medians.map(|medians| medians.into_python(tensor.py(), Library::PyTorch));
     medians.transpose()
 }

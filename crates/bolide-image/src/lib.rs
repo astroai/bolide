@@ -11,10 +11,15 @@ use std::convert::Infallible;
 use bolide_base::pool;
 
 pub mod clip;
+pub mod colours;
+pub mod contrast;
+mod math;
+pub mod pixels;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod statistics;
 pub mod stretch;
+pub mod weighted;
 pub mod windows;
 
 /// Numbers that a thread takes at a time. The caches hold them, and other threads wait less long than they work.

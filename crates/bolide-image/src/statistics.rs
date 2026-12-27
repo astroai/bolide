@@ -16,6 +16,7 @@ pub trait Number: Element + PartialOrd {
     fn of_key(key: Self::Key) -> Self;
     fn is_finite(self) -> bool;
     fn is_nan(self) -> bool;
+    fn to_f32(self) -> f32;
     fn to_f64(self) -> f64;
 }
 
@@ -35,6 +36,9 @@ macro_rules! integers {
             }
             fn is_nan(self) -> bool {
                 false
+            }
+            fn to_f32(self) -> f32 {
+                self as f32
             }
             fn to_f64(self) -> f64 {
                 self as f64
@@ -73,6 +77,9 @@ macro_rules! floats {
             fn is_nan(self) -> bool {
                 <$type>::is_nan(self)
             }
+            fn to_f32(self) -> f32 {
+                self as f32
+            }
             fn to_f64(self) -> f64 {
                 self.into()
             }
@@ -87,7 +94,7 @@ pub(crate) const PIECE: usize = 1 << 17;
 const LANES: usize = 32;
 /// So many of the numbers at least, and so many at most, say where to look for a place. Of fewer numbers than four times
 /// that, all are sorted.
-const SAMPLE: [usize; 2] = [1 << 10, 1 << 14];
+pub(crate) const SAMPLE: [usize; 2] = [1 << 10, 1 << 14];
 
 /// Numbers of which some are missing: those that are not finite, and those where `keep` is there and says 0.
 #[derive(Clone, Copy)]
@@ -129,7 +136,7 @@ impl<'a, T: Number> Partial<'a, T> {
         self.numbers.is_empty()
     }
 
-    fn get(&self, i: usize) -> Option<T> {
+    pub(crate) fn get(&self, i: usize) -> Option<T> {
         let x = self.numbers[i];
         (x.is_finite() && self.keep.is_none_or(|keep| keep[i] != 0)).then_some(x)
     }
@@ -137,7 +144,7 @@ impl<'a, T: Number> Partial<'a, T> {
     /// Shows all numbers to `f`, so many at a time, and which of them are to keep. What follows after the last one is not.
     /// The numbers stay where they are, and `f` is copied into both loops, or the compiler finds no vectors for it.
     #[inline(always)]
-    fn visit(self, mut f: impl FnMut(&[T; LANES], &[u8; LANES])) {
+    pub(crate) fn visit(self, mut f: impl FnMut(&[T; LANES], &[u8; LANES])) {
         let (blocks, rest) = self.numbers.as_chunks::<LANES>();
         let (keep, rest_keep) = self.keep.unwrap_or_default().as_chunks::<LANES>();
         if self.keep.is_some() {
@@ -314,20 +321,25 @@ pub fn at_places<T: Number>(numbers: Partial<'_, T>, places: impl FnOnce(usize) 
     found.into_iter().collect()
 }
 
-/// Some keys from all over the numbers, sorted. The places have no pattern, because an image can have one.
+/// Some keys from all over the numbers, sorted.
 fn sample<T: Number>(numbers: Partial<'_, T>) -> Vec<T::Key> {
-    let size = (numbers.numbers.len() / 256).clamp(SAMPLE[0], SAMPLE[1]);
-    let step = numbers.numbers.len() / size;
+    let places = any_places(numbers.numbers.len());
+    let mut keys: Vec<T::Key> = places.filter_map(|i| numbers.get(i)).map(Number::key).collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Some places all over this many numbers. They have no pattern, because an image can have one.
+pub(crate) fn any_places(count: usize) -> impl Iterator<Item = usize> {
+    let size = (count / 256).clamp(SAMPLE[0], SAMPLE[1]);
+    let step = count / size;
     let mut state = 1_u64;
-    let any = |i: usize| {
+    (0..size).map(move |i| {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        numbers.get(i * step + (state >> 33) as usize % step)
-    };
-    let mut keys: Vec<T::Key> = (0..size).filter_map(any).map(Number::key).collect();
-    keys.sort_unstable();
-    keys
+        i * step + (state >> 33) as usize % step
+    })
 }
 
 /// How far a place can be from where it is in a sample of this size. It is four times the standard deviation, at least,
@@ -428,7 +440,10 @@ pub trait Real: Number + Add<Output = Self> + Sub<Output = Self> + Mul<Output = 
     const NAN: Self;
 
     fn of(number: f64) -> Self;
+    /// The number of this type that is nearest to any other.
+    fn of_number<T: Number>(number: T) -> Self;
     fn abs(self) -> Self;
+    fn sqrt(self) -> Self;
 
     /// The places next to a quantile among so many sorted numbers, and how far it is from the first one. The quantile is
     /// rounded to this type first, as `torch.nanquantile` does.
@@ -436,15 +451,21 @@ pub trait Real: Number + Add<Output = Self> + Sub<Output = Self> + Mul<Output = 
 }
 
 macro_rules! reals {
-    ($($type:ty),*) => {$(
+    ($($type:ty, $of_number:ident);*) => {$(
         impl Real for $type {
             const NAN: $type = <$type>::NAN;
 
             fn of(number: f64) -> $type {
                 number as $type
             }
+            fn of_number<T: Number>(number: T) -> $type {
+                number.$of_number()
+            }
             fn abs(self) -> $type {
                 self.abs()
+            }
+            fn sqrt(self) -> $type {
+                self.sqrt()
             }
             fn place(q: f64, count: usize) -> (usize, usize, $type) {
                 let place = f64::from(q as $type) * (count - 1) as f64;
@@ -454,7 +475,7 @@ macro_rules! reals {
         }
     )*};
 }
-reals!(f32, f64);
+reals!(f32, to_f32; f64, to_f64);
 
 /// Quantiles of the numbers that are there. They are NaN if there is none.
 pub fn quantiles<T: Real>(numbers: Partial<'_, T>, q: &[f64]) -> Vec<Quantile<T>> {

@@ -2,10 +2,12 @@
 //!
 //! They are computed in 64 bits, because a factor can make a number of 32 bits too large, and then rounded once.
 
-use bolide_pack::wide::{Work, with_wide_vectors, with_widest_vectors};
+use bolide_pack::wide::{Work, with_widest_vectors};
 
 use crate::each;
-use crate::statistics::{PIECE, Partial, Real};
+use crate::math::{arcsinh, ln, not_below, sinh};
+use crate::pixels::map_both;
+use crate::statistics::{PIECE, Partial};
 
 /// What becomes of a pixel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,6 +18,8 @@ pub enum Curve {
     Log { factor: f64, least: f64, norm: f64 },
     /// The square root, or 0 for a number below 0.
     Root,
+    /// `sinh(x * norm) / factor`, the way back from `Arcsinh`.
+    Sinh { factor: f64, norm: f64 },
 }
 
 /// Put what becomes of these numbers in the other slice, which has the same length, and NaN for those that are missing.
@@ -27,49 +31,6 @@ pub fn stretch(numbers: Partial<'_, f32>, out: &mut [f32], curve: Curve) {
     each(numbers.pieces().zip(out.chunks_mut(PIECE)), |(numbers, out)| {
         with_widest_vectors(Piece { numbers, out, curve });
     });
-}
-
-/// A straight line: `(x - offset) / scale`, where `x` is brought between the limits first.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Line<T> {
-    pub limits: [T; 2],
-    pub offset: T,
-    pub scale: T,
-}
-
-/// The same as [`stretch`] with a straight line, computed in the type of the numbers.
-///
-/// # Panics
-/// If the lengths differ.
-pub fn scale<T: Real>(numbers: Partial<'_, T>, out: &mut [T], line: Line<T>) {
-    assert_eq!(numbers.len(), out.len());
-    each(numbers.pieces().zip(out.chunks_mut(PIECE)), |(numbers, out)| {
-        with_wide_vectors(Scaled { numbers, out, line });
-    });
-}
-
-struct Scaled<'a, T> {
-    numbers: Partial<'a, T>,
-    out: &'a mut [T],
-    line: Line<T>,
-}
-
-impl<T: Real> Work for Scaled<'_, T> {
-    type Result = ();
-
-    #[inline(always)]
-    fn run(self) {
-        let Line { limits, offset, scale } = self.line;
-        self.numbers.put(
-            self.out,
-            #[inline(always)]
-            |x| {
-                let x = not_below(x, limits[0]);
-                let x = if x > limits[1] { limits[1] } else { x };
-                (x - offset) / scale
-            },
-        );
-    }
 }
 
 struct Piece<'a> {
@@ -93,6 +54,7 @@ impl Work for Piece<'_> {
                 });
             }
             Curve::Root => self.map(|x| not_below(x, 0.0).sqrt()),
+            Curve::Sinh { factor, norm } => self.map(|x| (sinh(f64::from(x) * norm) / factor) as f32),
         }
     }
 }
@@ -104,59 +66,61 @@ impl Piece<'_> {
     }
 }
 
-/// The larger one of both, without the care that `f64::max` takes of NaN.
-#[inline(always)]
-fn not_below<T: PartialOrd>(x: T, least: T) -> T {
-    if x < least { least } else { x }
-}
-
-/// Of a number that is not so large that there is none for its square.
-#[inline(always)]
-fn arcsinh(x: f64) -> f64 {
-    let size = x.abs();
-    let square = size * size;
-    // arcsinh(x) = ln(1 + rest), without the loss that the usual formula has near 0.
-    let rest = size + square / (1.0 + (1.0 + square).sqrt());
-    let sum = 1.0 + rest;
-    // The digits of a small number that the sum has no room for. Those of a large one do not matter for the logarithm.
-    let lost = if rest < 1.0 { rest - (sum - 1.0) } else { 0.0 };
-    let answer = ln(sum) + lost;
-    answer.copysign(x)
-}
-
-/// The natural logarithm of a number that is greater than 0, finite, and not so small that it has fewer digits than
-/// others. It is wrong by no more than one in the last place.
+/// What becomes of the inverse variances of numbers that go through a curve, in another slice of the same length. Each
+/// of them is divided by the square of the slope that the curve has there. Nothing is known about a number that is
+/// missing, or that is at a place where the curve is flat, so it gets a 0.
 ///
-/// It has no branches and no tables, so the compiler can do several at a time. The constants are those of fdlibm.
-#[inline(always)]
-fn ln(x: f64) -> f64 {
-    const LN_2: [f64; 2] = [6.931_471_803_691_238e-1, 1.908_214_929_270_587_7e-10];
-    const ODD: [f64; 7] = [
-        6.666_666_666_666_735e-1,
-        3.999_999_999_940_942e-1,
-        2.857_142_874_366_239e-1,
-        2.222_219_843_214_978_4e-1,
-        1.818_357_216_161_805e-1,
-        1.531_383_769_920_937_3e-1,
-        1.479_819_860_511_658_6e-1,
-    ];
-    // The bits of sqrt(1/2), and of an exponent that keeps the difference above 0.
-    const LEAST: u64 = 0x3fe6_a09e_667f_3bcd;
-    const ABOVE: u64 = 1024;
-    // x = 2^exponent * (1 + f), with 1 + f between sqrt(1/2) and sqrt(2)
-    let turns = x.to_bits().wrapping_sub(LEAST).wrapping_add(ABOVE << 52) >> 52;
-    let f = f64::from_bits(x.to_bits().wrapping_sub(turns.wrapping_sub(ABOVE) << 52)) - 1.0;
-    // An integer below 2^52 as a float, by its bits: there is no instruction for that before AVX-512.
-    let shifted = f64::from_bits(turns | 0x4330_0000_0000_0000);
-    let exponent = shifted - (4_503_599_627_370_496.0 + ABOVE as f64);
-
-    let s = f / (2.0 + f);
-    let z = s * s;
-    let w = z * z;
-    let one = w * (ODD[1] + w * (ODD[3] + w * ODD[5]));
-    let other = z * (ODD[0] + w * (ODD[2] + w * (ODD[4] + w * ODD[6])));
-    let half = 0.5 * f * f;
-    exponent * LN_2[0] - ((half - (s * (half + (one + other)) + exponent * LN_2[1])) - f)
+/// # Panics
+/// If the lengths differ.
+pub fn stretch_inverse_variances(numbers: Partial<'_, f32>, variances: &[f32], out: &mut [f32], curve: Curve) {
+    match curve {
+        Curve::Arcsinh { factor, norm } => map_both(
+            numbers,
+            variances,
+            out,
+            #[inline(always)]
+            move |x, variance| {
+                let size = f64::from(x) * factor;
+                let width = norm / factor;
+                let answer = f64::from(variance) * (width * width) * (1.0 + size * size);
+                // So far away, `f32` has no slope but 0.
+                let is_flat = size * size > f64::from(f32::MAX);
+                if is_flat { 0.0 } else { answer as f32 }
+            },
+        ),
+        Curve::Log { factor, norm, .. } => map_both(
+            numbers,
+            variances,
+            out,
+            #[inline(always)]
+            move |x, variance| {
+                let width = (1.0 + f64::from(x) * factor) * (norm * std::f64::consts::LN_10 / factor);
+                let answer = f64::from(variance) * (width * width);
+                if x > 0.0 { answer as f32 } else { 0.0 }
+            },
+        ),
+        Curve::Root => map_both(
+            numbers,
+            variances,
+            out,
+            #[inline(always)]
+            move |x, variance| {
+                let answer = f64::from(variance) * 4.0 * f64::from(not_below(x, f32::MIN_POSITIVE));
+                if x > 0.0 { answer as f32 } else { 0.0 }
+            },
+        ),
+        Curve::Sinh { factor, norm } => map_both(
+            numbers,
+            variances,
+            out,
+            #[inline(always)]
+            move |x, variance| {
+                let height = sinh(f64::from(x) * norm);
+                let width = factor / norm;
+                (f64::from(variance) * (width * width) / (1.0 + height * height)) as f32
+            },
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -207,35 +171,50 @@ mod tests {
             });
         }
         compare(Curve::Root, |x| x.max(0.0).sqrt());
+        let (factor, norm) = (3.0, 7.0_f64.asinh());
+        compare(Curve::Sinh { factor, norm }, |x| (x * norm).sinh() / factor);
     }
 
     #[test]
-    fn a_line_brings_numbers_between_limits() {
-        let numbers = [f64::NAN, -9.0, 1.0, 5.0, 40.0, f64::INFINITY, 2.0];
-        let line = Line {
-            limits: [0.0, 10.0],
-            offset: 1.0,
-            scale: 4.0,
-        };
-        let mut out = [7.0; 7];
-        scale(Partial::new(&numbers, Some(&[1, 1, 1, 1, 1, 1, 0])), &mut out, line);
-        assert_eq!(out[1..5], [-0.25, 0.0, 1.0, 2.25]);
-        assert!(out[0].is_nan() && out[5].is_nan() && out[6].is_nan());
-    }
-
-    #[test]
-    fn a_logarithm_is_wrong_by_one_in_the_last_place_at_most() {
-        for i in 1..200_000 {
-            for x in [
-                f64::from(i) * 1e-5,
-                1.0 + f64::from(i) * 1e-12,
-                f64::from(i) * 1e300,
-                f64::from(i) * 1e-300,
-            ] {
-                let (found, expected) = (ln(x), x.ln());
-                let places = (found.to_bits() as i64 - expected.to_bits() as i64).abs();
-                assert!(places <= 1, "{x:e}: {found:e}, not {expected:e}");
+    fn inverse_variances_follow_the_slope() {
+        let numbers = [-2.0, -1e-3, 0.0, 1e-3, 0.5, 2.0, 700.0, f32::NAN, 1.0, 1e30];
+        let keep = [1, 1, 1, 1, 1, 1, 1, 1, 0, 1];
+        let variances = [0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 1e10];
+        let (factor, norm, least) = (3.0, 2.5, 1e-9);
+        for (curve, slope) in [
+            (
+                Curve::Arcsinh { factor, norm },
+                &(|x: f64| factor / (1.0 + (x * factor).powi(2)).sqrt() / norm) as &dyn Fn(f64) -> f64,
+            ),
+            (Curve::Log { factor, least, norm }, &|x| {
+                if x > 0.0 {
+                    factor / ((1.0 + x * factor) * 10_f64.ln() * norm)
+                } else {
+                    0.0
+                }
+            }),
+            (Curve::Root, &|x| if x > 0.0 { 0.5 / x.sqrt() } else { 0.0 }),
+            (Curve::Sinh { factor, norm }, &|x| (x * norm).cosh() * norm / factor),
+        ] {
+            let mut out = [9.0_f32; 10];
+            stretch_inverse_variances(Partial::new(&numbers, Some(&keep)), &variances, &mut out, curve);
+            for i in 0..7 {
+                let slope = slope(f64::from(numbers[i]));
+                let expected = if slope > 0.0 {
+                    f64::from(variances[i]) / (slope * slope)
+                } else {
+                    0.0
+                };
+                let found = f64::from(out[i]);
+                assert!(
+                    (found - expected).abs() <= 1e-6 * expected,
+                    "{curve:?}: {found}, not {expected}"
+                );
             }
+            // One is not a number, and one is not to keep. There is no room for the last answer, or for the slope there.
+            assert_eq!(out[7..9], [0.0, 0.0], "{curve:?}");
+            let is_flat = matches!(curve, Curve::Arcsinh { .. } | Curve::Sinh { .. });
+            assert_eq!(out[9], if is_flat { 0.0 } else { f32::INFINITY }, "{curve:?}");
         }
     }
 }
