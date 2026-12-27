@@ -426,8 +426,8 @@ fn read_keys<'py>(
 
 /// BITPIX and the shape of an image, in the order of a tensor, which is the reverse of NAXISn.
 #[pyfunction]
-fn read_shape<'py>(py: Python<'py>, filename: &str, hdu_num: i64) -> PyResult<(i32, Bound<'py, PyTuple>)> {
-    let hdu = hdu_of(py, filename, hdu_num, "read_shape")?;
+fn read_shape<'py>(py: Python<'py>, filename: &str, hdu: Which) -> PyResult<(i32, Bound<'py, PyTuple>)> {
+    let hdu = from_headers(py, filename, |fits| fits.hdu(fits.number(&hdu)?, "read_shape"))?;
     let (bitpix, axes) = about::image(&hdu).map_err(raised)?;
     let shape: Vec<_> = axes.iter().rev().copied().collect();
     Ok((bitpix, PyTuple::new(py, shape)?))

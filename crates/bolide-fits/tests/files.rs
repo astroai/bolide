@@ -3,26 +3,31 @@
 use std::sync::Arc;
 
 use bolide_base::Error;
-use bolide_fits::images::{self, Cutouts, Stack};
+use bolide_fits::images::{self, Cutouts};
+use bolide_fits::stacks::{self, Hdus, Padded, Stack};
 use bolide_fits::{Fits, Held, Kind, Needs, Which, about, cards};
 use common::{BLOCK, Random, Temporary, hdu};
 
 mod common;
 
 fn image(name: &str, first: i16) -> Vec<u8> {
-    let name = format!("EXTNAME = '{name}'");
+    image_of(name, first, [4, 3])
+}
+
+/// So many columns and rows with numbers that begin with the first one.
+fn image_of(name: &str, first: i16, [columns, rows]: [i16; 2]) -> Vec<u8> {
     let cards = [
         "XTENSION= 'IMAGE   '",
         "BITPIX  =                   16",
         "NAXIS   =                    2",
-        "NAXIS1  =                    4",
-        "NAXIS2  =                    3",
+        &format!("NAXIS1  = {columns:20}"),
+        &format!("NAXIS2  = {rows:20}"),
         "PCOUNT  =                    0",
         "GCOUNT  =                    1",
-        &name,
+        &format!("EXTNAME = '{name}'"),
     ];
-    let pixels: Vec<u8> = (first..first + 12).flat_map(i16::to_be_bytes).collect();
-    hdu(&cards, &pixels)
+    let pixels = (first..first + columns * rows).flat_map(i16::to_be_bytes);
+    hdu(&cards, &pixels.collect::<Vec<u8>>())
 }
 
 /// An empty HDU, three images, a table, and one more image.
@@ -124,10 +129,10 @@ fn images_by_number_and_by_name() {
     assert_eq!(pixels(&fits, &Which::Number(1))[0], 200);
 
     let names = vec![temporary.name().to_owned(); 9];
-    let all = images::read_files(&names, 3).unwrap();
+    let all = stacks::read_files(&names, 3).unwrap();
     assert!(all.len() == 9 && all.iter().all(|array| array.numbers::<i16>()[0] == 200));
     let names = [temporary.name().to_owned(), "/no/such/file".to_owned()];
-    let error = images::read_files(&names, 1).err().unwrap();
+    let error = stacks::read_files(&names, 1).err().unwrap();
     assert!(matches!(&error, Error::Missing(text) if text.starts_with("Error reading /no/such/file: ")));
 }
 
@@ -171,17 +176,31 @@ fn windows_and_cutouts() {
 fn images_of_many_files_become_one_array() {
     let files = [Temporary::new("stack-1", &file()), Temporary::new("stack-2", &file())];
     let names = files.each_ref().map(|file| file.name().to_string());
-    let stack = |hdus: &[Which]| {
-        let stack = Stack::of(&names, hdus)?;
-        let mut bytes = vec![0; stack.dtype().size() * stack.shape().iter().product::<usize>()];
-        let read = stack.read_into(&mut bytes).map_err(|error| error.to_string());
-        let numbers = bytes.as_chunks().0.iter().map(|two| i16::from_ne_bytes(*two));
-        Some((stack.shape(), read.map(|()| numbers.collect::<Vec<_>>())))
+    let stack = |hdus: &Hdus, rows| {
+        let stack = Stack::of(&names, hdus, rows)?;
+        let read = stack.read().map_err(|error| error.to_string());
+        Some((stack.shape(), read.map(|array| array.numbers::<i16>().to_vec())))
     };
-    let (shape, numbers) = stack(&[Which::Number(3), name("one")]).unwrap();
+    let two = Hdus::Several(vec![Which::Number(3), name("one")]);
+    let (shape, numbers) = stack(&two, None).unwrap();
     assert_eq!(shape, [2, 2, 3, 4]);
-    let of_file = (200..212).chain(0..12);
-    assert_eq!(numbers.unwrap(), of_file.clone().chain(of_file).collect::<Vec<i16>>());
+    let twice = |numbers: Vec<i16>| [&numbers[..], &numbers].concat();
+    assert_eq!(numbers.unwrap(), twice((200..212).chain(0..12).collect()));
+    // Some rows, or as many as there are.
+    let (shape, numbers) = stack(&two, Some([1, 2])).unwrap();
+    assert_eq!(
+        (&shape[..], numbers.unwrap()),
+        (&[2, 2, 1, 4][..], twice((204..208).chain(4..8).collect()))
+    );
+    let (shape, numbers) = stack(&Hdus::One(name("one")), Some([1, 99])).unwrap();
+    assert_eq!(
+        (&shape[..], numbers.unwrap()),
+        (&[2, 2, 4][..], twice((4..12).collect()))
+    );
+    for rows in [[3, 4], [2, 2], [2, 1], [usize::MAX, usize::MAX]] {
+        assert!(stack(&two, Some(rows)).is_none());
+    }
+
     // An HDU without pixels, a table, one that is not there, and none at all.
     for hdus in [
         vec![Which::Number(0)],
@@ -189,17 +208,103 @@ fn images_of_many_files_become_one_array() {
         vec![Which::Number(9)],
         vec![],
     ] {
-        assert!(stack(&hdus).is_none());
+        let hdus = Hdus::Several(hdus);
+        assert!(stack(&hdus, None).is_none() && Padded::of(&names, &hdus).is_none());
+        assert!(stacks::read_apart(&names, &hdus, None).is_none());
     }
     // What comes later has to be like the first one, and to be there.
     for hdus in [
         [Which::Number(1), Which::Number(4)],
         [Which::Number(1), name("nothing")],
     ] {
-        assert!(stack(&hdus).unwrap().1.is_err());
+        let hdus = Hdus::Several(hdus.to_vec());
+        assert!(stack(&hdus, None).unwrap().1.is_err() && Padded::of(&names, &hdus).is_none());
+        assert!(stacks::read_apart(&names, &hdus, None).is_none());
     }
-    let one = Stack::of(&names, &[Which::Number(1)]);
-    assert!(matches!(one.unwrap().read_into(&mut [0; 47]), Err(Error::Argument(_))));
+    let one = Hdus::One(Which::Number(1));
+    let stack = Stack::of(&names, &one, None).unwrap();
+    assert!(matches!(stack.read_into(&mut [0; 47]), Err(Error::Argument(_))));
+}
+
+#[test]
+fn images_of_different_sizes_get_the_same_room() {
+    let empty = &file()[..BLOCK];
+    let of_size = |i: usize, size: [i16; 2]| {
+        let images = [
+            empty,
+            &image_of("A", 1, size),
+            &image_of("B", 101, size),
+            &image_of("C", 1, [2, 2]),
+        ];
+        Temporary::new(&format!("padded-{i}"), &images.concat())
+    };
+    let sizes = [[2, 3], [3, 1], [1, 2]];
+    let files: Vec<_> = sizes
+        .into_iter()
+        .enumerate()
+        .map(|(i, size)| of_size(i, size))
+        .collect();
+    let names: Vec<_> = files.iter().map(|file| file.name().to_owned()).collect();
+    let expected = |first: i16| {
+        let (a, b, c) = (first, first + 1, first + 2);
+        let (d, e, f) = (first + 3, first + 4, first + 5);
+        [
+            [a, b, 0, c, d, 0, e, f, 0],
+            [a, b, c, 0, 0, 0, 0, 0, 0],
+            [a, 0, 0, b, 0, 0, 0, 0, 0],
+        ]
+    };
+    let hdus = Hdus::One(Which::Number(1));
+    let padded = Padded::of(&names, &hdus).unwrap();
+    assert_eq!(padded.shape(), [3, 3, 3]);
+    assert_eq!(padded.shapes().collect::<Vec<_>>(), [[3, 2], [1, 3], [2, 1]]);
+    let mut out = vec![7; 54];
+    padded.read_into(&mut out).unwrap();
+    let numbers = |out: &[u8]| -> Vec<i16> { out.as_chunks().0.iter().map(|two| i16::from_ne_bytes(*two)).collect() };
+    assert_eq!(numbers(&out), expected(1).concat());
+    let mut marks = vec![7; 27];
+    padded.mark_into(&mut marks).unwrap();
+    assert!(
+        marks
+            .iter()
+            .zip(expected(1).concat())
+            .all(|(&mark, number)| mark == u8::from(number != 0))
+    );
+    assert!(padded.read_into(&mut out[1..]).is_err() && padded.mark_into(&mut out).is_err());
+    assert!(Stack::of(&names, &hdus, None).unwrap().read().is_err());
+
+    // Those of one file have to have the same size.
+    let two = Hdus::Several(vec![Which::Number(1), name("B")]);
+    let padded = Padded::of(&names, &two).unwrap();
+    assert_eq!(padded.shape(), [3, 2, 3, 3]);
+    assert_eq!(padded.shapes().nth(1).unwrap(), [2, 1, 3]);
+    let mut out = vec![7; 108];
+    padded.read_into(&mut out).unwrap();
+    let both = expected(1).into_iter().zip(expected(101));
+    assert_eq!(
+        numbers(&out),
+        both.flat_map(|(a, b)| [a, b]).collect::<Vec<_>>().concat()
+    );
+    let unlike = Hdus::Several(vec![Which::Number(1), name("C")]);
+    assert!(Padded::of(&names, &unlike).is_none());
+
+    // Each as an array of its own.
+    let arrays = stacks::read_apart(&names, &two, None).unwrap();
+    assert_eq!(
+        arrays.iter().map(|array| array.shape()).collect::<Vec<_>>(),
+        [[2, 3, 2], [2, 1, 3], [2, 2, 1]]
+    );
+    assert_eq!(arrays[1].numbers::<i16>(), [1, 2, 3, 101, 102, 103]);
+    let arrays = stacks::read_apart(&names, &hdus, Some([0, 1])).unwrap();
+    let first_rows: Vec<_> = arrays.iter().map(|array| array.numbers::<i16>().to_vec()).collect();
+    assert_eq!(first_rows, [vec![1, 2], vec![1, 2, 3], vec![1]]);
+    // One of them has no second row.
+    assert!(stacks::read_apart(&names, &hdus, Some([1, 2])).is_none());
+
+    // A file that has another size now is not what its place was made for.
+    let padded = Padded::of(&names, &hdus).unwrap();
+    std::fs::write(&names[0], [empty, &image_of("A", 1, [3, 3])].concat()).unwrap();
+    assert!(padded.read_into(&mut [0; 54]).is_err());
 }
 
 #[test]

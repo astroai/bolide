@@ -8,6 +8,7 @@ use pyo3::{ffi, intern};
 use super::dlpack::{self, Exchange, Tensor};
 use super::view::{self, View};
 use super::{Library, function};
+use crate::padding::place;
 use crate::{Array, DType, Error, Result, pool, stores};
 
 /// From so many bytes on, other threads help, and other Python code can run meanwhile.
@@ -148,6 +149,48 @@ unsafe impl Send for Numbers {}
 // SAFETY: as above.
 unsafe impl Sync for Numbers {}
 
+/// What is in the memory of some tensors of PyTorch.
+struct Samples<'py> {
+    /// They keep the numbers until these are copied, whatever happens to the list of the caller.
+    _owners: Vec<Bound<'py, PyAny>>,
+    numbers: Vec<Numbers>,
+}
+
+impl<'py> Samples<'py> {
+    /// `fits` hears of the type and the shape of each, and says whether it is of use. It is None if one is not, and also if
+    /// one of them is no tensor in the memory of the CPU, or if somebody wants its gradients.
+    fn of(tensors: &Bound<'py, PyList>, mut fits: impl FnMut(DType, &[i64]) -> bool) -> PyResult<Option<Samples<'py>>> {
+        let Some(looks) = Looks::of(class_of_pytorch(tensors.py())?)? else {
+            return Ok(None);
+        };
+        let (mut owners, mut numbers) = (Vec::with_capacity(tensors.len()), Vec::with_capacity(tensors.len()));
+        for tensor in tensors.iter() {
+            if has_history(&tensor)? {
+                return Ok(None);
+            }
+            let Some((found, dtype)) = looks.at(&tensor)? else {
+                return Ok(None);
+            };
+            if !fits(dtype, shape_of(&found)) {
+                return Ok(None);
+            }
+            let (shape, strides) = (sides(shape_of(&found)), strides_of(&found, dtype));
+            let has_gaps = !strides.is_empty() && !view::has_no_gaps(&shape, &strides, dtype.size());
+            numbers.push(Numbers {
+                start: found.start(),
+                strides: has_gaps.then_some(strides),
+            });
+            owners.push(tensor);
+        }
+        let _owners = owners;
+        Ok(Some(Samples { _owners, numbers }))
+    }
+}
+
+fn sides(shape: &[i64]) -> Vec<usize> {
+    shape.iter().map(|&side| side as usize).collect()
+}
+
 /// Tensors of PyTorch that have the same type and shape, as the rows of a new one. They can be parts of others, such as
 /// cutouts.
 ///
@@ -160,50 +203,146 @@ pub fn stack<'py>(
     tensors: &Bound<'py, PyList>,
     room: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let py = tensors.py();
-    let Some(looks) = Looks::of(class_of_pytorch(py)?)? else {
+    let (py, count) = (tensors.py(), tensors.len());
+    let mut kind: Option<(DType, Vec<i64>)> = None;
+    let samples = Samples::of(tensors, |dtype, shape| {
+        if let Some((first, of_first)) = &kind {
+            return *first == dtype && of_first == shape;
+        }
+        let of_each = sides(shape).iter().product::<usize>() * dtype.size();
+        kind = Some((dtype, shape.to_vec()));
+        of_each >= SMALL && of_each.saturating_mul(count) >= FEW
+    })?;
+    let (Some(samples), Some((dtype, shape))) = (samples, kind) else {
         return Ok(None);
     };
-    let mut kind: Option<(DType, Vec<i64>)> = None;
-    // The first list keeps the numbers of the second until they are copied, whatever happens to the list of the caller.
-    let (mut owners, mut numbers) = (Vec::with_capacity(tensors.len()), Vec::with_capacity(tensors.len()));
-    for tensor in tensors.iter() {
-        if has_history(&tensor)? {
-            return Ok(None);
-        }
-        let Some((found, dtype)) = looks.at(&tensor)? else {
-            return Ok(None);
+    let shape = sides(&shape);
+    let of_all = [&[count], &shape[..]].concat();
+    make(py, room, dtype, &of_all, |out| {
+        fill(py, &samples.numbers, &shape, dtype.size(), out)
+    })
+    .map(Some)
+}
+
+/// The same for tensors of different sizes. Each has as much room in the new one as the largest one needs, and behind its
+/// numbers comes `gap`, which is a tensor of the same type with one number, or zeros.
+pub fn pad<'py>(
+    tensors: &Bound<'py, PyList>,
+    gap: Option<&Bound<'py, PyAny>>,
+    room: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = tensors.py();
+    let (mut first, mut shapes) = (None, Vec::with_capacity(tensors.len()));
+    let samples = Samples::of(tensors, |dtype, shape| {
+        shapes.push(sides(shape));
+        *first.get_or_insert((dtype, shape.len())) == (dtype, shape.len())
+    })?;
+    let (Some(samples), Some((dtype, _))) = (samples, first) else {
+        return Ok(None);
+    };
+    let gap = gap.map(View::of).transpose()?;
+    let gap = match &gap {
+        Some(gap) if gap.dtype() != dtype || gap.shape() != [1] => return Ok(None),
+        Some(gap) => Some(gap.bytes()?),
+        None => None,
+    };
+    let of_all = largest(&shapes);
+    let copy = |numbers: &Numbers, shape: &[usize], out: &mut [u8]| {
+        let mut done = 0;
+        let mut put = |out: &mut [u8]| {
+            // SAFETY: PyTorch says that these numbers are there, and the parts end where numbers do.
+            unsafe {
+                match &numbers.strides {
+                    Some(strides) => {
+                        view::collect(numbers.start, shape, strides, dtype.size(), done / dtype.size(), out);
+                    }
+                    None => out.copy_from_slice(std::slice::from_raw_parts(numbers.start.add(done), out.len())),
+                }
+            }
+            done += out.len();
         };
-        let sides = shape_of(&found);
-        let of_each = sides.iter().map(|&side| side as usize).product::<usize>() * dtype.size();
-        if of_each < SMALL || of_each.saturating_mul(tensors.len()) < FEW {
-            return Ok(None);
-        }
-        let (first, shape) = kind.get_or_insert_with(|| (dtype, sides.to_vec()));
-        if *first != dtype || shape != sides {
-            return Ok(None);
-        }
-        let strides = strides_of(&found, dtype);
-        numbers.push(Numbers {
-            start: found.start(),
-            strides: (!strides.is_empty()).then_some(strides),
-        });
-        owners.push(tensor);
+        let mut fill = |out: &mut [u8]| match gap {
+            Some(gap) => out.chunks_exact_mut(gap.len()).for_each(|out| out.copy_from_slice(gap)),
+            None => out.fill(0),
+        };
+        place(out, &of_all[1..], shape, &mut put, &mut fill);
+    };
+    let samples: Vec<_> = samples.numbers.iter().zip(&shapes).collect();
+    make(py, room, dtype, &of_all, |out| {
+        each(py, samples, out, |(numbers, shape), out| copy(numbers, shape, out))
+    })
+    .map(Some)
+}
+
+/// A tensor of PyTorch that marks what is no padding in one of [`pad`] or of any other source: True for the first so many
+/// numbers along each axis of a room with this shape, for each of these sizes.
+pub fn mark<'py>(
+    py: Python<'py>,
+    sizes: &[Vec<usize>],
+    shape: &[usize],
+    room: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let is_inside = |size: &Vec<usize>| size.len() == shape.len() && size.iter().zip(shape).all(|(a, b)| a <= b);
+    if !sizes.iter().all(is_inside) {
+        return Err(Error::Argument(format!("not all of these sizes fit into {shape:?}")).into());
     }
-    let Some((dtype, shape)) = kind else { return Ok(None) };
-    let shape: Vec<usize> = shape.iter().map(|&side| side as usize).collect();
-    for numbers in &mut numbers {
-        let has_gaps = |strides: &mut Vec<isize>| !view::has_no_gaps(&shape, strides, dtype.size());
-        numbers.strides = numbers.strides.take_if(has_gaps);
+    let of_all = [&[sizes.len()], shape].concat();
+    make(py, room, DType::Bool, &of_all, |out| {
+        each(py, sizes.iter().collect(), out, |size, out| {
+            place(out, shape, size, &mut |out| out.fill(1), &mut |out| out.fill(0));
+        })
+    })
+}
+
+/// The number of these shapes, and the longest side along each axis. All have the same number of axes.
+fn largest(shapes: &[Vec<usize>]) -> Vec<usize> {
+    let mut of_all = vec![0; 1 + shapes.first().map_or(0, Vec::len)];
+    of_all[0] = shapes.len();
+    for shape in shapes {
+        of_all[1..]
+            .iter_mut()
+            .zip(shape)
+            .for_each(|(most, &side)| *most = side.max(*most));
     }
-    let of_all = [&[numbers.len()], &shape[..]].concat();
-    if let Some((made, mut view)) = room_for(py, room, dtype, &of_all)? {
-        fill(py, &numbers, &shape, dtype.size(), view.bytes_mut()?)?;
-        return Ok(Some(made));
+    of_all
+}
+
+/// A tensor of PyTorch that `fill` has filled, where [`room_for`] says or in memory of ours.
+fn make<'py>(
+    py: Python<'py>,
+    room: Option<&Bound<'py, PyAny>>,
+    dtype: DType,
+    shape: &[usize],
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Some((made, mut view)) = room_for(py, room, dtype, shape)? {
+        fill(view.bytes_mut()?)?;
+        return Ok(made);
     }
-    let mut array = Array::new(dtype, &of_all)?;
-    fill(py, &numbers, &shape, dtype.size(), array.bytes_mut())?;
-    array.into_python(py, Library::PyTorch).map(Some)
+    let mut array = Array::new(dtype, shape)?;
+    fill(array.bytes_mut())?;
+    array.into_python(py, Library::PyTorch)
+}
+
+/// Give each of these its part of the output. All parts have the same size.
+fn each<T: Send>(py: Python<'_>, all: Vec<T>, out: &mut [u8], work: impl Fn(T, &mut [u8]) + Sync) -> Result<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let is_large = out.len() >= LARGE;
+    let of_each = out.len() / all.len();
+    let parts = all.into_iter().zip(out.chunks_exact_mut(of_each));
+    if !is_large {
+        parts.for_each(|(one, out)| work(one, out));
+        return Ok(());
+    }
+    let parts = parts.collect();
+    py.detach(|| {
+        pool::run_each(parts, pool::available(), |(one, out)| {
+            work(one, out);
+            Ok(())
+        })
+    })
 }
 
 /// Copy these numbers, one tensor after the other. All have this shape, and numbers of this size.

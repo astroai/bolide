@@ -9,7 +9,9 @@ use pyo3::wrap_pyfunction;
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(copy_tensors, module)?)?;
     module.add_function(wrap_pyfunction!(join_tensors, module)?)?;
+    module.add_function(wrap_pyfunction!(mark_sizes, module)?)?;
     module.add_function(wrap_pyfunction!(numbers_of_list, module)?)?;
+    module.add_function(wrap_pyfunction!(pad_tensors, module)?)?;
     module.add_function(wrap_pyfunction!(split_tensor, module)?)?;
     module.add_function(wrap_pyfunction!(stack_tensors, module)?)?;
     module.add_function(wrap_pyfunction!(take_rows, module)?)
@@ -88,6 +90,31 @@ fn stack_tensors<'py>(
     room: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     python::stack(tensors, room)
+}
+
+/// The same for tensors of different sizes. Each has as much room as the largest one needs, and behind it comes the number in
+/// `gap`, a tensor of the same type and the shape (1,), or 0.
+#[pyfunction]
+#[pyo3(signature = (tensors, gap=None, room=None))]
+fn pad_tensors<'py>(
+    tensors: &Bound<'py, PyList>,
+    gap: Option<&Bound<'py, PyAny>>,
+    room: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    python::pad(tensors, gap, room)
+}
+
+/// A tensor of PyTorch with rooms of this shape, one for each of the sizes. It has True for the first so many numbers along
+/// each axis of a room, and False behind them.
+#[pyfunction]
+#[pyo3(signature = (sizes, shape, room=None))]
+fn mark_sizes<'py>(
+    py: Python<'py>,
+    sizes: Vec<Vec<usize>>,
+    shape: Vec<usize>,
+    room: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    python::mark(py, &sizes, &shape, room)
 }
 
 /// Some rows of a table, whose columns are tensors of PyTorch, in memory that is used again. `parts` has the columns of

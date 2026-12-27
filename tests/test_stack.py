@@ -133,6 +133,130 @@ def test_somebody_else_makes_the_room(tmp_path, random):
         _native.read_stack(paths, 1, lambda *_: 1 / 0)
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_only_some_rows_of_each_image(tmp_path, random, threads):
+    kinds = {
+        "a row": lambda i: fits.ImageHDU(random.normal(size=70).astype("f4")),
+        "an image": lambda i: fits.ImageHDU(random.integers(0, 99, SIDES).astype("i2")),
+        "a cube": lambda i: fits.ImageHDU(random.normal(size=(9, *SIDES)).astype("f4")),
+        "unsigned": lambda i: fits.ImageHDU(random.integers(0, 99, SIDES).astype("u2")),
+        "RICE": lambda i: fits.CompImageHDU(random.integers(0, 99, SIDES).astype("i2"), compression_type="RICE_1"),
+        "a compressed cube": lambda i: fits.CompImageHDU(
+            random.integers(0, 99, (9, *SIDES)).astype("i4"), compression_type="GZIP_2", tile_shape=(4, 16, 53)
+        ),
+    }
+    before = _native.threads()
+    _native.set_threads(threads)
+    try:
+        for name, kind in kinds.items():
+            folder = tmp_path / name
+            folder.mkdir()
+            paths = files(folder, lambda i, kind=kind: (kind(i),))
+            whole = _native.read_stack(paths, 1)
+            for first, end in [(0, 1), (3, 4), (2, 8), (0, 9), (5, 500), (0, 2**40)]:
+                rows = _native.read_stack(paths, 1, rows=(first, end))
+                assert rows.dtype == whole.dtype and torch.equal(rows, whole[:, first:end]), (name, first, end)
+                alone = _native.read_stack(paths, 1, rows=(first, end), apart=True)
+                assert all(torch.equal(one, other[first:end]) for one, other in zip(alone, whole, strict=True))
+            for first, end in [(500, 600), (4, 4), (5, 3)]:
+                assert _native.read_stack(paths, 1, rows=(first, end)) is None
+    finally:
+        _native.set_threads(before)
+
+
+def test_rows_of_several_hdus(tmp_path, random):
+    paths = files(tmp_path, lambda i: [fits.ImageHDU(random.normal(size=(6, 40)).astype("f4")) for _ in range(3)])
+    whole = _native.read_stack(paths, [1, 3])
+    rows = _native.read_stack(paths, [1, 3], rows=(2, 5))
+    assert rows.shape == (len(paths), 2, 3, 40) and torch.equal(rows, whole[:, :, 2:5])
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("dtype", ["u1", "i2", "u2", "i4", "f4", "f8"])
+def test_images_of_different_sizes_get_the_same_room(tmp_path, random, dtype, threads):
+    shapes = [(37, 53), (20, 53), (37, 9), (1, 1), (30, 40), (37, 53), (2, 50)]
+    paths = files(tmp_path, lambda i: (fits.ImageHDU(random.integers(1, 200, shapes[i]).astype(dtype)),))
+    before = _native.threads()
+    _native.set_threads(threads)
+    try:
+        images = [_native.read_image(path, 1) for path in paths]
+        for few in (slice(None), slice(1), slice(1, 4)):
+            room = [max(sides) for sides in zip(*shapes[few], strict=True)]
+            expected = torch.zeros((len(paths[few]), *room), dtype=images[0].dtype)
+            inside = torch.zeros(expected.shape, dtype=torch.bool)
+            for i, image in enumerate(images[few]):
+                expected[i, : image.shape[0], : image.shape[1]] = image
+                inside[i, : image.shape[0], : image.shape[1]] = True
+            made, marks, found = _native.read_padded(paths[few], 1, marks=True)
+            assert made.dtype == expected.dtype and torch.equal(made, expected)
+            assert marks.dtype == torch.bool and torch.equal(marks, inside)
+            assert found == shapes[few]
+            made, marks, found = _native.read_padded(paths[few], 1)
+            assert torch.equal(made, expected) and marks is None and found == shapes[few]
+    finally:
+        _native.set_threads(before)
+
+
+def test_padding_of_images_of_other_kinds(tmp_path, random):
+    def sides(i, *most):
+        return tuple(int(side - i * k) for k, side in enumerate(most, 1))
+
+    def rice(i):
+        return fits.CompImageHDU(random.integers(0, 99, sides(i, 40, 50)).astype("i2"), compression_type="RICE_1")
+
+    kinds = {
+        "rows": lambda i: fits.ImageHDU(random.normal(size=sides(i, 70)).astype("f4")),
+        "cubes": lambda i: fits.ImageHDU(random.normal(size=sides(i, 9, 30, 40)).astype("f4")),
+        "compressed": rice,
+        "some are compressed": lambda i: rice(i) if i % 2 else fits.ImageHDU(rice(i).data.astype("i2")),
+    }
+    for name, kind in kinds.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        paths = files(folder, lambda i, kind=kind: (kind(i),))
+        made, marks, shapes = _native.read_padded(paths, 1, marks=True)
+        for path, image, inside, shape in zip(paths, made, marks, shapes, strict=True):
+            alone = _native.read_image(path, 1)
+            part = tuple(slice(side) for side in shape)
+            assert shape == tuple(alone.shape) and torch.equal(image[part], alone), name
+            assert inside.sum() == inside[part].sum() == alone.numel()
+            image[part] = 0
+            assert not image.any()
+
+
+def test_padding_is_none_when_the_images_have_to_be_read_one_by_one(tmp_path, random):
+    def image(shape, dtype="f4"):
+        return fits.ImageHDU(random.integers(0, 99, shape).astype(dtype))
+
+    mixed = {
+        "types": [image((4, 5)), image((4, 5), "i2")],
+        "axes": [image((4, 5)), image((4, 5, 6))],
+        "no pixels": [image((4, 5)), fits.ImageHDU()],
+        "a table": [image((4, 5)), fits.BinTableHDU.from_columns([fits.Column("A", "E", array=np.ones(3))])],
+    }
+    for name, hdus in mixed.items():
+        folder = tmp_path / name
+        folder.mkdir()
+        assert _native.read_padded(files(folder, lambda i, hdus=hdus: (hdus[i],), len(hdus)), 1) is None, name
+    assert _native.read_padded([], 1) is None
+    assert _native.read_padded([str(tmp_path / "not there.fits")], 1) is None
+
+
+def test_somebody_else_makes_the_room_for_the_padding(tmp_path, random):
+    paths = files(tmp_path, lambda i: (fits.ImageHDU(random.normal(size=(20 + i, 30 - i)).astype("f4")),))
+    expected, inside, shapes = _native.read_padded(paths, 1, marks=True)
+    asked = []
+
+    def room(shape, dtype):
+        asked.append((shape, dtype, torch.full(shape, 7, dtype=getattr(torch, dtype)).share_memory_()))
+        return asked[-1][2]
+
+    made, marks, found = _native.read_padded(paths, 1, room, marks=True)
+    assert [one[:2] for one in asked] == [((7, 26, 30), "float32"), ((7, 26, 30), "bool")]
+    assert made is asked[0][2] and marks is asked[1][2] and found == shapes
+    assert torch.equal(made, expected) and torch.equal(marks, inside)
+
+
 def test_what_is_wrong_with_the_arguments():
     for paths, hdu in ((["a.fits"], 1.5), ("a.fits", 1), ([b"a.fits"], 1), ([None], 1), (["a.fits"], None)):
         with pytest.raises(TypeError):

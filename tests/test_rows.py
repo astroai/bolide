@@ -1,4 +1,5 @@
-"""What a training loader does with its samples: a stack of tensors, some rows of a table, and rows as tensors of their own."""
+"""What a training loader does with its samples: a stack of tensors, also of different sizes, some rows of a table, and rows
+as tensors of their own."""
 
 import pytest
 
@@ -120,6 +121,97 @@ def test_stacks_that_are_left_to_pytorch():
     }
     for name, tensors in others.items():
         assert _native.stack_tensors(tensors) is None, name
+
+
+def padded(tensors, gap=0):
+    """What PyTorch makes of them, one after the other."""
+    room = [max(sides) for sides in zip(*(one.shape for one in tensors), strict=True)]
+    out = torch.full((len(tensors), *room), gap, dtype=tensors[0].dtype)
+    for row, one in zip(out, tensors, strict=True):
+        row[tuple(slice(side) for side in one.shape)] = one
+    return out
+
+
+@pytest.mark.parametrize("dtype", KINDS)
+def test_tensors_of_different_sizes_get_the_same_room(threads, dtype):
+    whole = numbers(dtype, 9, 70, 340)
+    ways = {
+        "of one size": [one.clone() for one in whole],
+        "fewer rows": [one[: 70 - i] for i, one in enumerate(whole)],
+        "shorter rows": [one[:, : 200 + 9 * i] for i, one in enumerate(whole)],
+        "both": [one[i:, 7 * i :] for i, one in enumerate(whole)],
+        "every third": [one[3 + i : 60, i::3] for i, one in enumerate(whole)],
+        "other order": [one[: 50 + i].T for i, one in enumerate(whole)],
+        "repeated": [one[:1].expand(20 + i, 340) for i, one in enumerate(whole)],
+        "cubes": [one.reshape(7, 10, 340)[i % 5 :, i:, : 340 - i] for i, one in enumerate(whole)],
+        "rows": [one[i, 11 * i :] for i, one in enumerate(whole)],
+        "numbers": [one[i, i] for i, one in enumerate(whole)],
+        "nothing": [one[:0] for one in whole],
+        "nothing in some": [one[: i % 3, :5] for i, one in enumerate(whole)],
+        "nothing in all but one": [whole[0], *(one[:, :0] for one in whole)],
+        "one": [whole[0, 1:, 1:]],
+        "many": [one[i:, i:] for i, one in enumerate(whole)] * 30,
+    }
+    one = numbers(dtype, 1, seed=8)
+    for name, tensors in ways.items():
+        for gap in (None, one):
+            made = _native.pad_tensors(tensors, gap)
+            assert made is not None and made.is_contiguous(), name
+            check(made, padded(tensors) if gap is None else padded(tensors, gap.item()))
+
+
+def test_padding_in_the_memory_of_the_caller():
+    tensors = [torch.arange(6.0).reshape(2, 3), torch.arange(8.0).reshape(4, 2)]
+    asked = []
+
+    def shared(shape, dtype):
+        asked.append((shape, dtype, torch.full(shape, 9, dtype=getattr(torch, dtype)).share_memory_()))
+        return asked[-1][2]
+
+    made = _native.pad_tensors(tensors, None, shared)
+    assert made is asked[0][2] and asked[0][:2] == ((2, 4, 3), "float32")
+    check(made, padded(tensors))
+    marks = _native.mark_sizes([one.shape for one in tensors], (4, 3), shared)
+    assert marks is asked[1][2] and asked[1][:2] == ((2, 4, 3), "bool")
+    check(marks, padded([torch.ones_like(one, dtype=torch.bool) for one in tensors]))
+    check(_native.pad_tensors(tensors, None, lambda shape, dtype: None), padded(tensors))
+    for wrong in (torch.empty(2, 3, 4), torch.empty(2, 4, 3, dtype=torch.float64), 5):
+        with pytest.raises((ValueError, TypeError)):
+            _native.pad_tensors(tensors, None, lambda shape, dtype, wrong=wrong: wrong)
+
+
+def test_padding_that_is_left_to_pytorch():
+    one, two = torch.ones(4, 5), torch.ones(3, 6)
+    for others in (
+        [],
+        [one, two.double()],
+        [one, two[0]],
+        [one, two.numpy()],
+        [one, two.clone().requires_grad_()],
+        [one, two.to("meta")],
+        [one, two.to_sparse()],
+        [one, None],
+    ):
+        assert _native.pad_tensors(others) is None
+    for gap in (torch.zeros(1, dtype=torch.float64), torch.zeros(2), torch.zeros(1, 1)):
+        assert _native.pad_tensors([one, two], gap) is None
+    with pytest.raises(TypeError):
+        _native.pad_tensors((one, two))
+
+
+def test_marks_of_what_is_no_padding(threads):
+    for room in [(5,), (3, 4), (2, 3, 4), (900, 1000), (0, 3), ()]:
+        sizes = [tuple(max(side - i % 7, 0) for side in room) for i in range(12)]
+        made = _native.mark_sizes(sizes, room)
+        assert (made.dtype, made.shape) == (torch.bool, (12, *room))
+        for marks, size in zip(made, sizes, strict=True):
+            expected = torch.zeros(room, dtype=torch.bool)
+            expected[tuple(slice(side) for side in size)] = True
+            assert torch.equal(marks, expected)
+    assert _native.mark_sizes([], (3, 4)).shape == (0, 3, 4)
+    for sizes in ([(3, 4), (3, 5)], [(4, 4)], [(3,)], [(3, 4, 1)]):
+        with pytest.raises(ValueError, match="fit into"):
+            _native.mark_sizes(sizes, (3, 4))
 
 
 @pytest.mark.parametrize("dtype", SIZES)

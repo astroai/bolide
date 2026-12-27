@@ -25,7 +25,7 @@ use crate::{Array, DType, Error};
 use dlpack::Exchange;
 pub use gpu::Gpu;
 pub use join::join;
-pub use stack::{room_for, split, stack, take};
+pub use stack::{mark, pad, room_for, split, stack, take};
 pub use view::View;
 
 impl From<Error> for PyErr {

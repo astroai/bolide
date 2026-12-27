@@ -7,14 +7,15 @@ use std::sync::Arc;
 use bolide::Image;
 use bolide_base::python::{self, Gpu, Library, View, gpu};
 use bolide_base::steady::{self, steady, steady_by};
-use bolide_base::{Array, Error, pool};
+use bolide_base::{Array, DType, Error, pool};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{intern, wrap_pyfunction};
 
 use super::headers::Headers;
 use super::{away, from_file, from_files, raised};
-use crate::images::{self, Cutouts, Stack};
+use crate::images::{self, Cutouts};
+use crate::stacks::{self, Hdus, Padded, Rows, Stack};
 use crate::{Fits, Held, Needs, Which};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -29,6 +30,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_images, module)?)?;
     module.add_function(wrap_pyfunction!(bring_images, module)?)?;
     module.add_function(wrap_pyfunction!(read_stack, module)?)?;
+    module.add_function(wrap_pyfunction!(read_padded, module)?)?;
     module.add_function(wrap_pyfunction!(read_hdus, module)?)?;
     module.add_function(wrap_pyfunction!(read_images_and_headers, module)?)
 }
@@ -488,15 +490,8 @@ fn cut_if_there<'py>(
 /// The images in the same HDU of many files.
 #[pyfunction]
 fn read_images(py: Python<'_>, paths: Vec<String>, hdu: i64) -> PyResult<Vec<Bound<'_, PyAny>>> {
-    let arrays = away(py, || images::read_files(&paths, hdu))?;
+    let arrays = away(py, || stacks::read_files(&paths, hdu))?;
     give_all(py, arrays)
-}
-
-/// One HDU, or several.
-#[derive(FromPyObject)]
-enum Hdus {
-    One(Which),
-    Several(Vec<Which>),
 }
 
 /// The images in the same HDU of many files as one tensor, whose first axis goes through the files. With a list for `hdu`,
@@ -504,43 +499,77 @@ enum Hdus {
 /// them has no pixels or cannot be read, whatever the reason.
 ///
 /// `room` can make the tensor for them, for example in shared memory, out of the shape and the name of the type. With None
-/// it leaves that to us. With `apart`, there is no such tensor, but a list with one for each file. To PyTorch, each of
-/// them has memory of its own.
+/// it leaves that to us. With `apart`, there is no such tensor, but a list with one for each file, and these can have
+/// different types and shapes. To PyTorch, each of them has memory of its own.
+///
+/// With `rows`, a pair (start, stop), only these come of the first axis of each image, or as many of them as there are.
 #[pyfunction]
-#[pyo3(signature = (paths, hdu, room=None, *, apart=false))]
+#[pyo3(signature = (paths, hdu, room=None, *, apart=false, rows=None))]
 fn read_stack<'py>(
     py: Python<'py>,
     paths: Vec<String>,
     hdu: Hdus,
     room: Option<&Bound<'py, PyAny>>,
     apart: bool,
+    rows: Option<(usize, usize)>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let (hdus, is_one) = match hdu {
-        Hdus::One(hdu) => (vec![hdu], true),
-        Hdus::Several(hdus) => (hdus, false),
-    };
-    let Some(stack) = py.detach(|| Stack::of(&paths, &hdus)) else {
+    let rows = rows.map(|(start, stop)| -> Rows { [start, stop] });
+    if apart {
+        let Some(arrays) = py.detach(|| stacks::read_apart(&paths, &hdu, rows)) else {
+            return Ok(None);
+        };
+        return Ok(Some(give_all(py, arrays)?.into_pyobject(py)?.into_any()));
+    }
+    let Some(stack) = py.detach(|| Stack::of(&paths, &hdu, rows)) else {
         return Ok(None);
     };
-    let (dtype, mut shape) = (stack.dtype(), stack.shape());
-    if is_one {
-        shape.remove(1);
-    }
-    if let Some((made, mut view)) = python::room_for(py, room.filter(|_| !apart), dtype, &shape)? {
+    if let Some((made, mut view)) = python::room_for(py, room, stack.dtype(), &stack.shape())? {
         let out = view.bytes_mut()?;
         return Ok(py.detach(|| stack.read_into(out)).is_ok().then_some(made));
     }
-    let read = || {
-        let mut array = Array::new(dtype, &shape)?;
-        stack.read_into(array.bytes_mut()).map(|()| array)
-    };
-    let Ok(array) = py.detach(read) else { return Ok(None) };
-    if apart {
-        return give_all(py, array.into_rows())?
-            .into_pyobject(py)
-            .map(|list| Some(list.into_any()));
+    match py.detach(|| stack.read()) {
+        Ok(array) => give(py, array).map(Some),
+        Err(_) => Ok(None),
     }
-    give(py, array).map(Some)
+}
+
+/// A tensor, one that marks what is there in it, and the shape of that for each file.
+type PaddedObjects<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyAny>>, Vec<Bound<'py, PyTuple>>);
+
+/// The same for images of different sizes. Each file has as much room in the tensor as the largest one needs, and there are
+/// zeros behind the pixels of the others. With `marks`, a second tensor has True where there is a pixel. The last thing is
+/// the shape of what was read from each file.
+#[pyfunction]
+#[pyo3(signature = (paths, hdu, room=None, *, marks=false))]
+fn read_padded<'py>(
+    py: Python<'py>,
+    paths: Vec<String>,
+    hdu: Hdus,
+    room: Option<&Bound<'py, PyAny>>,
+    marks: bool,
+) -> PyResult<Option<PaddedObjects<'py>>> {
+    let Some(padded) = py.detach(|| Padded::of(&paths, &hdu)) else {
+        return Ok(None);
+    };
+    let fill = |dtype: DType, work: &(dyn Fn(&mut [u8]) -> bolide_base::Result<()> + Sync)| {
+        if let Some((made, mut view)) = python::room_for(py, room, dtype, &padded.shape())? {
+            let out = view.bytes_mut()?;
+            return Ok(py.detach(|| work(out)).is_ok().then_some(made));
+        }
+        let mut array = Array::new(dtype, &padded.shape()).map_err(raised)?;
+        let is_done = py.detach(|| work(array.bytes_mut())).is_ok();
+        is_done.then(|| give(py, array)).transpose()
+    };
+    let Some(images) = fill(padded.dtype(), &|out| padded.read_into(out))? else {
+        return Ok(None);
+    };
+    let marked = if marks {
+        fill(DType::Bool, &|out| padded.mark_into(out))?
+    } else {
+        None
+    };
+    let shapes = padded.shapes().map(|shape| PyTuple::new(py, shape));
+    Ok(Some((images, marked, shapes.collect::<PyResult<_>>()?)))
 }
 
 /// The images in some HDUs of one version of a file.

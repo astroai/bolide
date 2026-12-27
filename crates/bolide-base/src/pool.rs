@@ -82,6 +82,20 @@ pub fn try_run<E: Send>(n: usize, threads: usize, work: impl Fn(usize) -> Result
     first.map_or(Ok(()), |(_, error)| Err(error))
 }
 
+/// What `work` makes of each of these, in the same order.
+pub fn map_each<T: Send, R: Send, E: Send>(
+    parts: Vec<T>,
+    threads: usize,
+    work: impl Fn(T) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
+    let mut made: Vec<Option<R>> = parts.iter().map(|_| None).collect();
+    run_each(parts.into_iter().zip(&mut made).collect(), threads, |(part, made)| {
+        *made = Some(work(part)?);
+        Ok(())
+    })?;
+    Ok(made.into_iter().flatten().collect())
+}
+
 /// Gives each of these to one call of `work`, for example the parts of a slice that one can write to.
 pub fn run_each<T: Send, E: Send>(
     parts: Vec<T>,

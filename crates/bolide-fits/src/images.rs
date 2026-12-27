@@ -1,11 +1,10 @@
-//! Pixels of images: whole ones, parts of one, and many at once.
+//! Pixels of images: whole ones, and parts of one.
 
 use std::ops::Range;
 use std::sync::Arc;
 
 use bolide::Image;
 use bolide::numbers::Type;
-use bolide_base::steady::{self, steady};
 use bolide_base::{Array, DType, Error, Result, pool, stores};
 
 use crate::{Fits, Needs, Which, about, names};
@@ -27,12 +26,12 @@ pub fn dtype(to: Type) -> DType {
 }
 
 /// The type of the values of an image, or with `is_raw` that of the numbers in the file, without BSCALE and BZERO.
-fn type_of(image: &Image, is_raw: bool) -> Type {
+pub(crate) fn type_of(image: &Image, is_raw: bool) -> Type {
     let layout = image.layout();
     if is_raw { layout.kind.into() } else { layout.values }
 }
 
-fn failed(image: &Image, error: &bolide::Error) -> Error {
+pub(crate) fn failed(image: &Image, error: &bolide::Error) -> Error {
     let what = if image.layout().is_compressed {
         "compressed tile data is truncated or corrupt: "
     } else {
@@ -47,7 +46,7 @@ pub fn read_whole(image: &Image, is_raw: bool, threads: usize) -> Result<Array> 
 }
 
 /// The same for one of so many images that somebody reads one after the other.
-fn read_one_of(count: usize, image: &Image, is_raw: bool, threads: usize) -> Result<Array> {
+pub(crate) fn read_one_of(count: usize, image: &Image, is_raw: bool, threads: usize) -> Result<Array> {
     let (to, shape) = (type_of(image, is_raw), &image.layout().grid.shape);
     let place = image.place(to, is_raw).unwrap_or(0);
     let mut array = Array::for_bytes_at(place, dtype(to), shape)?;
@@ -229,95 +228,6 @@ pub fn cutouts_if_there(name: &str, hdu: &Which, corners: &[i64], width: i64, he
     let size = [width, height];
     let image = Fits::open_image_of(name, hdu, Needs::Boxes { corners, size }).ok()?;
     Cutouts::new(image, corners, width, height).ok()
-}
-
-/// The images in the same HDU of many files.
-pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
-    let (files, of_each) = threads_for(names.len());
-    let mut arrays: Vec<Option<Array>> = names.iter().map(|_| None).collect();
-    pool::run_each(names.iter().zip(&mut arrays).collect(), files, |(name, array)| {
-        let read = steady(|| {
-            let image = Fits::open_image_of(name, &Which::Number(hdu), Needs::All)?;
-            read_one_of(names.len(), &image, false, of_each)
-        });
-        *array = Some(read.map_err(|error| error.at(format_args!("Error reading {name}")))?);
-        Ok(())
-    })?;
-    Ok(arrays.into_iter().flatten().collect())
-}
-
-/// The images in the same HDUs of many files as one array. All of them have the type and the shape of the first one.
-pub struct Stack<'a> {
-    names: &'a [String],
-    hdus: &'a [Which],
-    to: Type,
-    /// The sides of each image.
-    sides: Vec<usize>,
-}
-
-impl<'a> Stack<'a> {
-    /// It is None if the first file has no image there, or one without pixels, or if it cannot be read.
-    pub fn of(names: &'a [String], hdus: &'a [Which]) -> Option<Stack<'a>> {
-        if !names.iter().all(|name| names::is_plain(name)) {
-            return None;
-        }
-        let first = Fits::open_image_of(names.first()?, hdus.first()?, Needs::All).ok()?;
-        let sides = first.layout().grid.shape.clone();
-        (!sides.contains(&0)).then(|| Stack {
-            names,
-            hdus,
-            to: type_of(&first, false),
-            sides,
-        })
-    }
-
-    pub fn dtype(&self) -> DType {
-        dtype(self.to)
-    }
-
-    /// The files, the HDUs of each, and the sides of an image.
-    pub fn shape(&self) -> Vec<usize> {
-        [&[self.names.len(), self.hdus.len()], &self.sides[..]].concat()
-    }
-
-    pub fn read_into(&self, out: &mut [u8]) -> Result<()> {
-        let of_each = self.to.size() * self.sides.iter().product::<usize>();
-        let count = self.names.len() * self.hdus.len();
-        if out.len() != of_each * count {
-            return Err(Error::Argument(
-                "the output does not have the size of these images".into(),
-            ));
-        }
-        let is_long = stores::pays(out);
-        let (images, threads) = threads_for(count);
-        let which = self
-            .names
-            .iter()
-            .flat_map(|name| self.hdus.iter().map(move |hdu| (name, hdu)));
-        let parts = which.zip(out.chunks_exact_mut(of_each)).collect();
-        pool::run_each(parts, images, |((name, hdu), out)| {
-            steady(|| {
-                let image = Fits::open_image_of(name, hdu, Needs::All)?;
-                if type_of(&image, false) != self.to || image.layout().grid.shape != self.sides {
-                    return Err(Error::File(format!(
-                        "{name} has an image that is not like the first one"
-                    )));
-                }
-                let start = vec![0; self.sides.len()];
-                let done = image.read_with(self.to, false, &start, &self.sides, threads, is_long, out);
-                done.map_err(|error| failed(&image, &error))
-                    .map(|()| steady::filled(out))
-            })
-            .map(drop)
-        })
-    }
-}
-
-/// How many of so many images to read at the same time, and with how many threads each. With fewer images than threads, all
-/// threads read one after the other.
-fn threads_for(images: usize) -> (usize, usize) {
-    let threads = pool::available();
-    if images < threads { (1, threads) } else { (threads, 1) }
 }
 
 /// The images in some HDUs of one version of a file.
