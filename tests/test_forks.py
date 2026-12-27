@@ -1,4 +1,5 @@
-"""Processes that fork while other threads work. A child has only the thread that forked, whatever the others were doing."""
+"""Processes that fork while other threads work. A child has only the thread that forked, whatever the others were
+doing."""
 
 import subprocess
 import sys

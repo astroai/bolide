@@ -113,7 +113,9 @@ threads read, and a child works at once, whatever these were doing. For that, ev
 a file or to an object of Python. A `Mutex` or a `OnceLock` of the standard library that another thread had during the
 `fork` stays locked in the child for ever, so they are only for what belongs to a single call. The same goes for
 `intern!` and `PyOnceLock::get_or_init` of PyO3, because they let other threads run while they hold a lock. Clippy knows
-about most of this, and `tests/test_forks.py` forks at random moments of the first call.
+about most of this, and `tests/test_forks.py` forks at random moments of the first call. What the system has to call at
+each fork is registered with `at_load!` when the library is loaded, because the first use can come when a fork has begun
+already.
 
 ## Memory
 

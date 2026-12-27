@@ -24,8 +24,8 @@ fn two_threads_meet() {
 fn a_child_knows_that_it_is_one_when_the_first_use_came_during_the_fork() {
     pool::set_size(2);
     let parent = process();
-    // SAFETY: the handler may do anything, because no other thread has a lock now. The child does its work and ends, and a
-    // signal ends it if it has to wait for ever.
+    // SAFETY: the handler may do anything, because no other thread has a lock now. The child does its work and ends,
+    // and a signal ends it if it has to wait for ever.
     let status = unsafe {
         libc::pthread_atfork(Some(meanwhile), None, None);
         let child = libc::fork();
