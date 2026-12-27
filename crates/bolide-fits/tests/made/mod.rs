@@ -75,7 +75,8 @@ pub fn all_kinds_in(rows: usize) -> Vec<u8> {
     )
 }
 
-/// Arrays with 0, 1, 2 ... numbers. Those of odd rows lie at the end of the heap.
+/// Arrays with 0, 1, 2 ... numbers. Those of odd rows lie at the end of the heap. Another column has arrays that are
+/// always empty, and no bytes in the rows for them.
 pub fn ragged() -> Vec<u8> {
     let (mut heap, mut rows) = (Vec::new(), vec![Vec::new(); 40]);
     for i in (0..40i32).step_by(2).chain((1..40).step_by(2)) {
@@ -90,6 +91,10 @@ pub fn ragged() -> Vec<u8> {
         "BINTABLE",
         &rows,
         &heap,
-        &[("ARRAYS", "1PJ(39)", &[]), ("BITS", "1QX(9)", &[])],
+        &[
+            ("ARRAYS", "1PJ(39)", &[]),
+            ("NOTHING", "0PJ(0)", &[]),
+            ("BITS", "1QX(9)", &[]),
+        ],
     )
 }

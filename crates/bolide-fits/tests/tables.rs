@@ -265,6 +265,8 @@ fn arrays_of_different_lengths() {
     );
     let (values, offsets) = numbers(Choice::Span(1, 3), "BITS");
     assert_eq!((values.bytes(), offsets), (&[1; 18][..], vec![0, 9, 18]));
+    let (values, offsets) = numbers(Choice::Span(1, 3), "NOTHING");
+    assert_eq!((values.shape(), offsets), (&[0][..], vec![0; 3]));
 }
 
 #[test]

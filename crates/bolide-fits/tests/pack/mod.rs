@@ -25,6 +25,10 @@ pub fn pack(file: &[u8], tile: usize, codec: &str) -> Vec<u8> {
     };
     for rows in rows.chunks(tile * table.row) {
         for (column, codec) in table.columns.iter().zip(&codecs) {
+            if column.cell.is_empty() {
+                places.extend([0; 16]);
+                continue;
+            }
             let mut block: Vec<_> = rows
                 .chunks(table.row)
                 .flat_map(|row| &row[column.cell.clone()])

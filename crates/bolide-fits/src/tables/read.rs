@@ -162,6 +162,7 @@ impl Job {
     pub fn new(column: &Column) -> Job {
         Job {
             how: match column.form {
+                Form::Array { .. } if column.cell.is_empty() => How::NoPlaces,
                 Form::Array { is_long } => How::Places { is_long },
                 _ => How::new(column),
             },

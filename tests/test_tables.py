@@ -47,6 +47,26 @@ def cut(array):
     return [row.tobytes() for row in array.reshape(len(array), -1)]
 
 
+@pytest.mark.parametrize("letter", ["P", "Q"])
+def test_arrays_without_any_bytes_in_the_rows_are_empty(tmp_path, letter):
+    descriptors = np.array([[1, 4], [2, 0], [1, 8]], ">i4")
+    heap = np.arange(3, dtype=">i4").tobytes()
+    columns = [("A", f"0{letter}J(0)", {}), ("B", "PJ(2)", {}), ("C", f"0{letter}E", {}), ("D", f"0{letter}X", {})]
+    for chosen in ([0, 1], [1, 2], [0, 1, 2, 3], [0], [2, 3]):
+        rows = [row.tobytes() if 1 in chosen else b"" for row in descriptors]
+        made = table(tmp_path / "a.fits", [columns[i] for i in chosen], rows, heap)
+        names = [columns[i][0] for i in chosen]
+        for how, count in (({}, 3), ({"rows": [2, 0]}, 2), ({"start": 1, "stop": 1}, 0)):
+            found = made.read(**how)
+            assert list(found) == names
+            for name in set(names) - {"B"}:
+                values, places = found[name]
+                assert (values.tolist(), places.tolist()) == ([], [0] * (count + 1))
+        arrow = pa.record_batch(made.read_arrow()).to_pydict()
+        for name in names:
+            assert arrow[name] == ([[1], [0, 1], [2]] if name == "B" else [[], [], []])
+
+
 def test_conditions_with_very_many_parts(tmp_path):
     count = 100_000
     made = table(tmp_path / "a.fits", [("A", "J", {})], cut(np.arange(50, dtype=">i4")))

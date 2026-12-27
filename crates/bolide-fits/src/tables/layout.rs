@@ -63,7 +63,8 @@ pub enum Element {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
     Binary,
-    /// They are in the heap. The row says how many they are, and where, as two numbers of 8 bytes, or else 4.
+    /// They are in the heap. The row says how many they are, and where, as two numbers of 8 bytes, or else 4. If the
+    /// cell has no bytes, there are no values.
     Array {
         is_long: bool,
     },

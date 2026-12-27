@@ -72,6 +72,8 @@ pub enum How {
     Places {
         is_long: bool,
     },
+    /// The same for arrays without a place in the row, which have no values.
+    NoPlaces,
     Scale(DType, Scale),
     Text(Field),
 }
@@ -141,6 +143,7 @@ impl How {
             How::Places { is_long: false } => {
                 each(cells, out, 2, |b| u64::from(u32::from_be_bytes(b)).to_ne_bytes());
             }
+            How::NoPlaces => out.fill(0),
             How::Bits => bits(cells, out),
             How::Scale(dtype, scale) => scaled(*dtype, *scale, cells, out),
             How::Text(field) => return field.run(cells, out),
