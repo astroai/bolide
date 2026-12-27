@@ -391,6 +391,9 @@ pub unsafe extern "C" fn bl_rice_cells_scalar(
     out: *mut i32,
     to: *mut State,
 ) -> i32 {
+    if n_cells > 0 && (cells.is_null() || out.is_null() || to.is_null()) {
+        return -1;
+    }
     let how = Rice { bytepix, block };
     for i in 0..n_cells as usize {
         // SAFETY: the caller hands over `n_cells` cells with their streams, and for each `n_px` pixels and a state.
@@ -415,6 +418,9 @@ pub unsafe extern "C" fn bl_to_float32_scalar(
     how: *const RawScaling,
     out: *mut f32,
 ) -> i32 {
+    if n <= 0 || stored.is_null() || how.is_null() || out.is_null() {
+        return if n <= 0 { 0 } else { -1 };
+    }
     // SAFETY: the caller hands over `n` pixels, room for `n` values, and `n` random numbers unless `dither` is null.
     let (how, stored, out, dither) = unsafe {
         let (how, n) = (&*how, n as usize);

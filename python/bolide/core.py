@@ -284,6 +284,7 @@ def library():
         (lib.bl_read, image, int_, int_, array, long, C.POINTER(long), int_, array),
         (lib.bl_explain, image, array, long, C.POINTER(long), C.POINTER(Cost)),
         *((getattr(lib, f"bl_use_{operation}"), image, C.c_void_p) for operation in KERNELS),
+        (lib.bl_describe, image, C.POINTER(About)),
         (lib.bl_describe_tile, image, long, C.POINTER(Tile)),
         (lib.bl_read_tile, image, long, array),
         (lib.bl_rice_cells_scalar, array, long, int_, int_, int_, array, array),
@@ -291,7 +292,6 @@ def library():
         function.argtypes, function.errcheck = arguments, check
     for text in lib.bl_error, lib.bl_built_in_kernels:
         text.argtypes, text.restype = [], C.c_char_p
-    lib.bl_describe.argtypes, lib.bl_describe.restype = [image, C.POINTER(About)], None
     lib.bl_close.argtypes, lib.bl_close.restype = [image], None
     lib.bl_keep_unpacked.argtypes, lib.bl_keep_unpacked.restype = [long], None
     return lib

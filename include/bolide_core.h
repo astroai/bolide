@@ -3,9 +3,14 @@
  *
  * Every function that returns an int32_t returns one of the codes below, and bl_error() describes the last failure in
  * the calling thread. Any number of threads may use an image at the same time, until one of them closes it.
+ *
+ * No pointer may be NULL where the text does not say what NULL means. Where one is, such as an image that could not be
+ * opened, that is an error (BL_ARGUMENT) and nothing happens. An array without any elements can be NULL everywhere.
  */
 #ifndef BOLIDE_CORE_H
 #define BOLIDE_CORE_H
+
+#include <stddef.h>
 
 #include "bolide.h"
 
@@ -23,7 +28,12 @@ typedef struct bl_image bl_image;
 /* The text of the last failure in this thread. It is valid until the next failure. */
 const char *bl_error(void);
 
-/* How to open an image. NULL stands for the values in brackets.
+/* How to open an image. NULL stands for the values in brackets, and BL_OPTIONS_DEFAULT has them:
+ *
+ *     bl_options options = BL_OPTIONS_DEFAULT;
+ *     options.readers = 4;
+ *
+ * Do not begin with zeros. They ask for the first HDU, which is empty in most files with a compressed image.
  *
  * hdu       counted from 0, or -1 for the one that the index is about, or for the first one that holds pixels of an
  *           image (-1)
@@ -50,6 +60,8 @@ typedef struct {
     int64_t gap;
 } bl_options;
 
+#define BL_OPTIONS_DEFAULT {-1, -1, NULL, 0, 1, 0, -1}
+
 /* Open an image. This reads the header and the table, and everything else is read when it is first needed.
  *
  * Other programs may write to the file meanwhile. Each request gives one version of it as a whole, and later ones give
@@ -59,16 +71,19 @@ typedef struct {
  *
  * The file is given by its name, by a descriptor, or by all of its bytes. bolide has a descriptor of its own
  * afterwards, and never moves the position in the file. The bytes stay with the caller, who must not change or free
- * them before the image is closed.
+ * them before the image is closed. After a failure, *image is NULL.
  */
 int32_t bl_open(const char *path, const bl_options *options, bl_image **image);
 int32_t bl_open_file(int file, const bl_options *options, bl_image **image);
 int32_t bl_open_memory(const void *bytes, int64_t n, const bl_options *options, bl_image **image);
+/* NULL is no image, and this does nothing then. */
 void bl_close(bl_image *image);
 
-/* The descriptor through which the image is read, to ask the system about the file, or -1 for bytes in memory. */
+/* The descriptor through which the image is read, to ask the system about the file. It is -1 for bytes in memory, and
+ * for NULL. */
 int bl_descriptor(const bl_image *image);
-/* About how many bytes of memory the image takes: its index, buffers, and a copy of the compressed image. */
+/* About how many bytes of memory the image takes: its index, buffers, and a copy of the compressed image. NULL takes
+ * none. */
 int64_t bl_memory(const bl_image *image);
 /* Keep no more bytes than this of unpacked pixels, for whoever wants others from the same place: whole tiles of codecs
  * like GZIP, and rows of any compressed image from which somebody has read as many pixels in small parts as they have.
@@ -105,7 +120,7 @@ typedef struct {
     int64_t tile[BL_MOST_AXES];  /* tiles at the far edges can be smaller */
 } bl_about;
 
-void bl_describe(const bl_image *image, bl_about *about);
+int32_t bl_describe(const bl_image *image, bl_about *about);
 
 /* Read n boxes of the same shape into out[n][shape...]. starts[n][axes] holds the lowest pixel of each one, counted
  * from 0, with the axes in the order of bl_about. Every box must lie inside the image, which itself is one box, and a
@@ -143,7 +158,7 @@ int32_t bl_use_rice_cells(bl_image *image, bl_rice_cells kernel);
 int32_t bl_use_to_float32(bl_image *image, bl_to_float32 kernel);
 int32_t bl_use_hcompress_boxes(bl_image *image, bl_hcompress_boxes kernel);
 
-/* The built-in kernels that run on every processor. */
+/* The built-in kernels that run on every processor. With NULL they return -1, and bl_error() does not know about it. */
 int32_t bl_rice_cells_scalar(const bl_cell *cells, int64_t n_cells, int32_t bytepix, int32_t block, int32_t n_px,
                              int32_t *out, bl_state *to);
 int32_t bl_to_float32_scalar(const int32_t *in, int64_t n, const bl_scaling *how, float *out);
@@ -154,8 +169,8 @@ int32_t bl_to_float32_scalar(const int32_t *in, int64_t n, const bl_scaling *how
 typedef struct {
     int64_t pixels;
     int64_t bytes;
-    int64_t cells;          /* 0 for a tile that is not compressed with RICE_1. It has no states either */
-    const bl_state *states; /* cells + 1 of them, valid until the image is closed */
+    int64_t cells;          /* 0 for a tile that is not compressed with RICE_1 */
+    const bl_state *states; /* cells + 1 of them, valid until the image is closed, or NULL for a tile without cells */
 } bl_tile;
 
 int32_t bl_describe_tile(const bl_image *image, int64_t tile, bl_tile *description);
