@@ -12,23 +12,25 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::hash::Mixer;
-use crate::{Error, Result, clock};
+use crate::{Error, Result, Version, clock, file};
 
 /// The same has to come out so often, one time after the other, to be right although the file has changed each time. Nobody
 /// waits for a moment without a change if a program writes to another part of the file all the time.
-const AFTER_CHANGE: usize = 3;
-/// The same if there may have been a change.
-const IN_DOUBT: usize = 2;
+const TIMES: usize = 3;
+/// And for so long. If a program writes over the same bytes again and again, its writes and these reads wait for each other,
+/// and then many quick tries in a row see the same half of a write.
+const SPAN: Duration = Duration::from_millis(20);
 /// How long to wait for a moment without a change or for the same result.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Before the next try, wait for this part of the time that all have taken. So a program that is about to write a file has
 /// time to do it.
 const PAUSE: u32 = 8;
+/// And wait for any time up to this, so that the tries do not keep step with the writes.
+const STEP: Duration = Duration::from_millis(2);
 
 thread_local! {
-    /// How often the same has to come out, after what this thread has found out in this try. 0 means that the first result
-    /// is right.
-    static NEEDED: Cell<usize> = const { Cell::new(0) };
+    /// Whether this thread has found out in this try that a file has changed, or may have.
+    static NOTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Wait until the call is complete with which another program writes to this file now, if there is one. The time of the file
@@ -41,19 +43,40 @@ pub fn wait_for_write(file: &std::fs::File) {
     clock::wait_for_write(file);
 }
 
-/// Say that a file is not the version any more that was opened. This counts for the thread that says it, so each request has
-/// to look at its file at its end.
+/// Say that a file is not the version any more that was opened, or that nobody can know whether it is. This counts for the
+/// thread that says it, so each request has to look at its file at its end.
 pub fn note() {
-    NEEDED.set(AFTER_CHANGE);
+    NOTED.set(true);
 }
 
-/// Say that nobody can know whether it is.
-pub fn doubt() {
-    NEEDED.set(NEEDED.get().max(IN_DOUBT));
+/// The version of an open file when nobody writes to it, after a write that is under way. None if another program could change
+/// it now and leave it with the same version, or if one writes to it all the time.
+///
+/// What somebody reads then is of this version if the file still has it afterwards. This is for whoever keeps something of a
+/// file that stays open. [`watch`] is simpler for a single answer.
+pub fn version_at_rest(file: &std::fs::File) -> Option<Version> {
+    file::version_at_rest(file)
+}
+
+/// Do something with files that stay open, and [say](note) if another program may have written to one of them meanwhile.
+/// First, this waits for writes that are under way. It belongs into the work of [`steady`], and is for whoever cannot open
+/// the files for each try.
+pub fn watch<T>(files: &[&std::fs::File], work: impl FnOnce() -> T) -> T {
+    // None if the next change could go unnoticed.
+    let before: Vec<_> = files.iter().map(|file| version_at_rest(file)).collect();
+    let made = work();
+    let is_same = |(file, before): (&&std::fs::File, Option<Version>)| {
+        before.is_some_and(|before| Version::now(file).is_ok_and(|now| now == before))
+    };
+    if !files.iter().zip(before).all(is_same) {
+        note();
+    }
+    made
 }
 
 /// Make something of files, and make it again for as long as another program writes to one of them meanwhile. The result is
-/// right if no file has changed until the end, or if the same comes out some times in a row.
+/// right if no file has changed until the end, or if the same comes out for a while. If other results come in between, that
+/// has to be twice as long after each of them.
 ///
 /// `work` has to open the files itself, because the next try needs their new versions. Without a change, there is one try,
 /// also if it fails.
@@ -63,47 +86,53 @@ pub fn steady<T: Hash>(work: impl FnMut() -> Result<T>) -> Result<T> {
 
 /// The same for something that has no [`Hash`]. `print` gives a number that two different results hardly ever share.
 pub fn steady_by<T>(mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u64) -> Result<T> {
-    let before = NEEDED.replace(0);
+    let before = NOTED.replace(false);
     let mut made = work();
-    if NEEDED.get() > 0 {
+    if NOTED.get() {
         made = again(made, &mut work, &print);
     }
     // Whoever does this as a part of something larger has a result that is right.
-    NEEDED.set(before);
+    NOTED.set(before);
     made
 }
 
 #[cold]
 fn again<T>(mut made: Result<T>, work: &mut dyn FnMut() -> Result<T>, print_of: &dyn Fn(&T) -> u64) -> Result<T> {
     let start = Instant::now();
-    let (mut last, mut same, mut tries, mut needed) = (None, 0, 0, 0);
+    let (mut last, mut same, mut since, mut span, mut tries) = (None, 0, start, SPAN, 0);
     loop {
         let now = match &made {
             Ok(made) => Ok(print_of(made)),
             Err(error) => Err(print(error.text())),
         };
-        same = if last == Some(now) { same + 1 } else { 1 };
-        (last, tries) = (Some(now), tries + 1);
-        let found = NEEDED.replace(0);
-        needed = found.max(needed);
-        if same >= needed {
+        if last == Some(now) {
+            same += 1;
+        } else {
+            // What changes here is what this is about, and not another part of the file.
+            if last.is_some() {
+                span = span.saturating_mul(2);
+            }
+            (last, same, since) = (Some(now), 1, Instant::now());
+        }
+        tries += 1;
+        if same >= TIMES && since.elapsed() >= span {
             return made;
         }
-        let time = start.elapsed();
-        if tries >= AFTER_CHANGE {
+        // The first tries come at once, because mostly the file has changed only once.
+        if tries >= TIMES {
+            let time = start.elapsed();
             if time >= PATIENCE {
                 let text = "another program changes the file all the time, so nobody can say what is in it";
                 return made.and_then(|_| Err(Error::File(text.into())));
             }
-            // If only a doubt is left, the next result tells whether this one is right, and the sooner it comes, the better.
-            if found == AFTER_CHANGE {
-                thread::sleep(time / PAUSE);
-            }
+            let any = print(&time.subsec_nanos()) % STEP.as_nanos() as u64;
+            thread::sleep(time / PAUSE + Duration::from_nanos(any));
         }
         // The next result needs the memory.
         drop(made);
+        NOTED.set(false);
         made = work();
-        if NEEDED.get() == 0 {
+        if !NOTED.get() {
             return made;
         }
     }
@@ -112,7 +141,7 @@ fn again<T>(mut made: Result<T>, work: &mut dyn FnMut() -> Result<T>, print_of: 
 /// What a try returns that has filled memory of somebody else, after its last look at the file. Then [`steady`] knows
 /// whether it was the same as before.
 pub fn filled(out: &[u8]) -> Option<u64> {
-    (NEEDED.get() > 0).then(|| print(out))
+    NOTED.get().then(|| print(out))
 }
 
 /// A number that two different things hardly ever share.
@@ -130,17 +159,15 @@ mod tests {
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-    /// Tries that give these numbers, one after the other. For negative ones, the file has changed, and for large ones, there
-    /// is a doubt.
+    /// Tries that give these numbers, one after the other, and the last one again and again. For negative ones, the file has
+    /// changed.
     fn results(numbers: &[i32]) -> (Result<i32>, usize) {
         let mut tries = 0;
         let made = steady(|| {
-            let number = numbers[tries];
+            let number = numbers[tries.min(numbers.len() - 1)];
             tries += 1;
-            match number {
-                ..0 => note(),
-                100.. => doubt(),
-                _ => {}
+            if number < 0 {
+                note();
             }
             if number == -100 {
                 return Err(Error::File("no number".into()));
@@ -155,16 +182,16 @@ mod tests {
         assert!(matches!(results(&[1, 2]), (Ok(1), 1)));
         assert!(matches!(results(&[-1, 2, 3]), (Ok(2), 2)));
         assert!(matches!(results(&[-1, -1, -2, -1, 5, 6]), (Ok(5), 5)));
-        assert!(matches!(results(&[-1, -2, -2, -2, 5]), (Ok(-2), 4)));
-        assert!(matches!(results(&[100, 100, 1]), (Ok(100), 2)));
-        assert!(matches!(results(&[100, 101, 7, 1]), (Ok(7), 3)));
-        assert!(matches!(results(&[100, -1, 100, 100, 100, 1]), (Ok(100), 5)));
         // The same with errors.
         assert!(matches!(results(&[-100, 3]), (Ok(3), 2)));
-        assert!(matches!(
-            results(&[-100, -100, -1, -100, -100, -100, 1]),
-            (Err(Error::File(_)), 6)
-        ));
+        // Without a moment of rest, the same has to come out for a while, and longer if there was something else.
+        for (numbers, least) in [(&[-1][..], SPAN), (&[-1, -2], 2 * SPAN), (&[-1, -2, -1], 4 * SPAN)] {
+            let start = Instant::now();
+            let (made, tries) = results(numbers);
+            assert_eq!(made.unwrap(), numbers[numbers.len() - 1]);
+            assert!((least..least + PATIENCE / 2).contains(&start.elapsed()) && tries >= numbers.len() + 2);
+        }
+        assert!(matches!(results(&[-100]), (Err(Error::File(_)), 3..)));
         let mut tries = 0;
         let failed: Result<()> = steady(|| {
             tries += 1;
@@ -275,7 +302,7 @@ mod tests {
             results(&[7]).0
         });
         assert!(matches!(made, Ok(7)) && tries == 2);
-        assert_eq!(NEEDED.get(), 0);
+        assert!(!NOTED.get());
     }
 
     #[test]
@@ -283,12 +310,12 @@ mod tests {
         let (mut out, mut tries) = ([0; 100], 0);
         steady(|| {
             tries += 1;
-            out[70] = [1, 2, 3, 3, 3][tries - 1];
+            out[70] = [1, 2, 3][tries.min(3) - 1];
             note();
             Ok(filled(&out))
         })
         .unwrap();
-        assert_eq!((out[70], tries), (3, 5));
+        assert!(out[70] == 3 && tries >= 5);
         assert!(filled(&out).is_none());
     }
 }

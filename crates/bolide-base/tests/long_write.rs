@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use bolide_base::steady::steady;
+use bolide_base::steady::{steady, watch};
 use bolide_base::{File, Result, Source};
 
 const SIZE: usize = 1 << 25;
@@ -21,11 +21,16 @@ fn file_of(name: &str, bytes: &[u8]) -> (PathBuf, fs::File) {
 }
 
 /// The first and the last byte.
-fn ends(file: &File) -> Result<[u8; 2]> {
+fn ends_of(file: &File) -> Result<[u8; 2]> {
     let (mut first, mut last) = ([0], [0]);
     file.read_at(&mut first, 0)?;
     file.read_at(&mut last, file.size() - 1)?;
-    file.check().map(|()| [first[0], last[0]])
+    Ok([first[0], last[0]])
+}
+
+fn ends(file: &File) -> Result<[u8; 2]> {
+    let ends = ends_of(file)?;
+    file.check().map(|()| ends)
 }
 
 /// Whoever looks at the first and the last bytes of a file twice while a long write is between them, gets the same wrong
@@ -47,8 +52,11 @@ fn a_long_write_between_two_reads_is_noticed() {
         });
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(700) {
-            // One of them opens the file each time, and the other one stays with the version that it had.
-            let made = [steady(|| ends(&File::open(&path)?)), steady(|| ends(&open))];
+            // One of them opens the file each time, and the other one has a file that stays open.
+            let made = [
+                steady(|| ends(&File::open(&path)?)),
+                steady(|| watch(&[open.file()], || ends_of(&open))),
+            ];
             for [first, last] in made.into_iter().flatten() {
                 (answers, wrong) = (answers + 1, wrong + usize::from(first != last));
             }
@@ -57,6 +65,55 @@ fn a_long_write_between_two_reads_is_noticed() {
     });
     fs::remove_file(path).unwrap();
     assert!(answers > 5 && wrong == 0, "{wrong} of {answers}");
+}
+
+/// If one write follows the other, they and the reads of somebody else wait for each other. Then many tries in a row can see
+/// the same half of a write, and nothing but a moment of rest tells what is right.
+#[test]
+fn writes_without_a_pause_give_nothing_mixed() {
+    const SMALL: usize = 400_000;
+    let (path, other) = file_of("writes-without-a-pause", &vec![0; SMALL]);
+    let open = File::open(&path).unwrap();
+    let parts_of = |file: &File| -> Result<Vec<u8>> {
+        let mut parts = vec![0; 16];
+        for (i, part) in parts.chunks_mut(1).enumerate() {
+            file.read_at(part, (i * (SMALL / 16)) as u64)?;
+        }
+        Ok(parts)
+    };
+    let (is_done, mut answers, mut mixed) = (AtomicBool::new(false), 0, 0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let versions = [vec![1; SMALL], vec![2; SMALL]];
+            while !is_done.load(Relaxed) {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(60) {
+                    versions
+                        .iter()
+                        .for_each(|version| other.write_all_at(version, 0).unwrap());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let opened = steady(|| {
+                let file = File::open(&path)?;
+                let parts = parts_of(&file)?;
+                file.check().map(|()| parts)
+            });
+            let watched = steady(|| watch(&[open.file()], || parts_of(&open)));
+            for parts in [opened, watched].into_iter().flatten() {
+                (answers, mixed) = (
+                    answers + 1,
+                    mixed + usize::from(parts.iter().any(|&part| part != parts[0])),
+                );
+            }
+        }
+        is_done.store(true, Relaxed);
+    });
+    fs::remove_file(path).unwrap();
+    assert!(answers > 5 && mixed == 0, "{mixed} of {answers}");
 }
 
 /// Memory whose last page comes when somebody says so. Until then, the system waits for it in a call that writes from there,
@@ -221,7 +278,7 @@ fn a_write_that_is_held_up_is_complete_before_somebody_reads() {
         assert_eq!(open.read_range(size as u64 - 1..size as u64).unwrap(), [4]);
         let readers = [
             scope.spawn(|| steady(|| ends(&File::open(&path)?))),
-            scope.spawn(|| steady(|| ends(&open))),
+            scope.spawn(|| steady(|| watch(&[open.file()], || ends_of(&open)))),
         ];
         thread::sleep(Duration::from_millis(100));
         let has_waited = !writer.is_finished() && readers.iter().all(|reader| !reader.is_finished());

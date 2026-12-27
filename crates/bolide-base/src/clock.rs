@@ -115,10 +115,12 @@ pub(crate) fn wait_for_write(file: &File) {
 pub(crate) fn after_write(file: &File, mut version: Version) -> (Version, bool) {
     for _ in 0..LOOKS {
         wait_for_write(file);
+        // After the look, the clock could already have gone on since a change that nobody has seen.
+        let clock = clock_of_files();
         // A write that has begun since the last look could be under way again.
         match Version::now(file) {
             Ok(now) if now != version => version = now,
-            Ok(_) => return (version, is_young(&version, file)),
+            Ok(_) => return (version, is_young(&version, clock, file)),
             Err(_) => break,
         }
     }
@@ -136,12 +138,10 @@ fn clock_of_files() -> Option<i64> {
 
 /// Whether the next change of a file could have the same time as its last one, because the clock has not gone on since then.
 /// For nearly all files, it takes no time to know this.
-fn is_young(version: &Version, file: &File) -> bool {
+fn is_young(version: &Version, clock: Option<i64>, file: &File) -> bool {
     let is_close = |now| could_be_the_same(version, now, Times::Unknown);
     let is_so = |now| could_be_the_same(version, now, mounts::times(version.device));
-    clock_of_files().is_some_and(|now| is_close(now) && is_so(now))
-        && !files::is_ours(version)
-        && !is_new(version, file)
+    clock.is_some_and(|now| is_close(now) && is_so(now)) && !files::is_ours(version) && !is_new(version, file)
 }
 
 fn could_be_the_same(version: &Version, now: i64, times: Times) -> bool {
@@ -215,21 +215,21 @@ mod tests {
         file.write_all_at(b"some", 0).unwrap();
         let version = || Version::now(&file).unwrap();
         // It is new, so nobody has changed it.
-        assert!(!is_young(&version(), &file));
+        assert!(!is_young(&version(), clock_of_files(), &file));
         std::thread::sleep(Duration::from_millis(70));
-        assert!(!is_young(&version(), &file));
+        assert!(!is_young(&version(), clock_of_files(), &file));
         // Until the clock goes on, another change could have the same time.
         let answer = (0..100).find_map(|_| {
             file.write_all_at(b"more", 0).unwrap();
-            let (more, is_young) = (version(), is_young(&version(), &file));
+            let (more, is_young) = (version(), is_young(&version(), clock_of_files(), &file));
             could_be_the_same(&more, clock_of_files().unwrap(), Times::Steps).then_some(is_young)
         });
         assert_eq!(answer, Some(mounts::times(version().device) != Times::Fine));
         files::changed(&path);
-        assert!(!is_young(&version(), &file), "it was this process");
+        assert!(!is_young(&version(), clock_of_files(), &file), "it was this process");
         file.write_all_at(b"some", 0).unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        assert!(!is_young(&version(), &file));
+        assert!(!is_young(&version(), clock_of_files(), &file));
         std::fs::remove_file(path).unwrap();
     }
 
