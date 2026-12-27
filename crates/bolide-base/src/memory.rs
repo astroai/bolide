@@ -9,7 +9,7 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::slice;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::lock::{Lock, process};
@@ -139,7 +139,8 @@ impl Block {
             }
         } else if layout.size() >= SMALLEST {
             let block = BLOCKS.lock().take(layout);
-            if let Some(block) = block.or_else(|| large::take(layout)) {
+            if let Some(mut block) = block.or_else(|| large::take(layout)) {
+                block.get_back(size);
                 return Ok(block);
             }
         }
@@ -168,6 +169,24 @@ impl Block {
         return unsafe { libc::madvise(self.start.add(next.start).as_ptr().cast(), next.len(), libc::MADV_FREE) } == 0;
         #[cfg(not(target_os = "linux"))]
         false
+    }
+
+    /// The system may not take the pages with the first so many bytes any more.
+    ///
+    /// Until somebody writes to a page that was lent, it can become zeros at any time, also between two looks at the
+    /// same byte. Rust does not allow that for anything behind a `&[u8]`, whatever the bytes are. So this writes to all
+    /// of them without a change, or has the system do so, which is a lot quicker for large pages.
+    fn get_back(&mut self, size: usize) {
+        let size = std::mem::take(&mut self.lent).min(size);
+        #[cfg(target_os = "linux")]
+        // SAFETY: these pages are ours, and this does not change them.
+        if size == 0 || unsafe { libc::madvise(self.start.as_ptr().cast(), size, libc::MADV_POPULATE_WRITE) } == 0 {
+            return;
+        }
+        for at in (0..size).step_by(SMALL_PAGE) {
+            // SAFETY: the block has this byte, and nobody else has the block.
+            unsafe { self.start.add(at).cast::<AtomicU8>().as_ref() }.fetch_or(0, Relaxed);
+        }
     }
 
     fn free(&mut self) {
@@ -561,6 +580,39 @@ pub(crate) mod tests {
         }
         settle();
         assert_eq!(lent(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bytes_stay_as_they_are_in_a_block_that_was_lent() {
+        let _alone = ALONE.lock();
+        let size = 4 * PAGE;
+        for is_large in [false, true] {
+            clear();
+            let block = Block::new(size).unwrap();
+            // SAFETY: the block has these bytes, and nobody else uses them.
+            unsafe { block.start.write_bytes(7, size) };
+            if is_large {
+                large::put(block)
+            } else {
+                drop(block)
+            }
+            settle();
+            let block = Block::new(size - 5).unwrap();
+            // SAFETY: as above, and all of them were written.
+            let bytes = unsafe { slice::from_raw_parts(block.start.as_ptr(), size - 5) };
+            let look = || {
+                std::hint::black_box(bytes)
+                    .iter()
+                    .map(|&byte| u64::from(byte))
+                    .sum::<u64>()
+            };
+            let first = look();
+            // SAFETY: the pages are ours, and this only asks the system to take what it may.
+            unsafe { libc::madvise(block.start.as_ptr().cast(), size, libc::MADV_PAGEOUT) };
+            assert_eq!(look(), first);
+        }
+        clear();
     }
 
     #[test]
