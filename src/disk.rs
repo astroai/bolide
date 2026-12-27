@@ -283,6 +283,8 @@ pub struct Disk {
     direct: Direct,
     /// See [`Disk::has_changed`].
     has_changed: AtomicBool,
+    /// Whether the file has been shorter than it was when it was opened.
+    was_cut: AtomicBool,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -383,7 +385,7 @@ impl Disk {
     }
 
     fn new(origin: Origin, size: u64, is_remote: bool, reading: Reading) -> Disk {
-        let (window, source, far, direct, has_changed) = Default::default();
+        let (window, source, far, direct, has_changed, was_cut) = Default::default();
         Disk {
             origin,
             size,
@@ -395,6 +397,7 @@ impl Disk {
             far,
             direct,
             has_changed,
+            was_cut,
         }
     }
 
@@ -406,8 +409,8 @@ impl Disk {
         }
     }
 
-    /// Ask the system about the file, which other programs can write to at any time. The result is false if a part of it is
-    /// gone since it was opened, and every other change is only remembered.
+    /// Ask the system about the file, which other programs can write to at any time. The result is false from the moment on
+    /// when a part of it was gone, and every other change is only remembered.
     fn look_at_file(&self) -> bool {
         let Origin::File(file, opened) = &self.origin else {
             return true;
@@ -415,8 +418,11 @@ impl Disk {
         let now = Version::now(file);
         if now.as_ref().ok() != Some(opened) {
             self.has_changed.store(true, Relaxed);
+            if !now.is_ok_and(|now| now.size >= opened.size) {
+                self.was_cut.store(true, Relaxed);
+            }
         }
-        now.is_ok_and(|now| now.size >= opened.size)
+        !self.was_cut.load(Relaxed)
     }
 
     /// Whether somebody has written to the file since it was opened, as far as the last request has found out.
@@ -1145,10 +1151,6 @@ impl Bytes {
         }
     }
 
-    fn is_mapped(&self) -> bool {
-        matches!(self.memory, Memory::Map(_))
-    }
-
     /// So many bytes are in memory of their own.
     pub fn room(&self) -> usize {
         match &self.memory {
@@ -1238,14 +1240,14 @@ impl Store {
     }
 
     /// Do this at the end of each request, because other programs can write to the file while it is at work. Only then it is
-    /// clear whether bytes that came `from_file` were right. The file can also end within a page now, and that gives zeros.
+    /// clear whether bytes that came `from_file` were right. If somebody cuts the file off meanwhile, the rest of its last
+    /// page is zeros, and reads can bring them without an error. Tiles in memory can come from such bytes too, because
+    /// another request has just unpacked them. So nothing is right any more once a part of the file is gone.
     pub fn check(&self, from_file: bool) -> Result<()> {
-        let is_whole = self.disk.look_at_file();
-        match self.all.get().filter(|all| from_file && all.is_mapped()) {
-            Some(all) if is_whole => all.check(),
-            Some(_) => Err(is_gone()),
-            None => Ok(()),
+        if !self.disk.look_at_file() {
+            return Err(is_gone());
         }
+        self.all.get().filter(|_| from_file).map_or(Ok(()), Bytes::check)
     }
 
     /// Pay for reading these ranges, which are merged already. When it is time to buy, this returns all tiles instead.
@@ -1452,7 +1454,10 @@ mod tests {
                 .iter()
                 .all(|&byte| byte == 0)
         );
-        assert_eq!([end(&store, true), end(&store, false)], [(false, true), (true, true)]);
+        assert_eq!([end(&store, true), end(&store, false)], [(false, true); 2]);
+        // Nobody knows what the requests have seen before it grew again.
+        file.set_len(20_000).unwrap();
+        assert_eq!([end(&store, true), end(&store, false)], [(false, true); 2]);
         std::fs::remove_file(&path).unwrap();
     }
 

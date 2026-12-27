@@ -399,6 +399,22 @@ impl File {
         Version::now(&self.file).is_ok_and(|now| now == self.version)
     }
 
+    /// Ask this when bytes have been read, before the numbers go anywhere. If another program cuts the file off at that very
+    /// moment, the system can give zeros for its last bytes, without an error. This takes a tenth of a microsecond.
+    pub fn check(&self) -> Result<()> {
+        if Version::now(&self.file).is_ok_and(|now| now.size >= self.version.size) {
+            return Ok(());
+        }
+        Err(self.is_gone())
+    }
+
+    fn is_gone(&self) -> Error {
+        Error::File(format!(
+            "{}: a part of the file is gone since it was opened, or cannot be read",
+            self.path.display()
+        ))
+    }
+
     /// Show the whole file without a copy, for one request. That pays for many small parts, or for a few bytes of each row.
     /// The first look at a page takes about a quarter of a microsecond, and the next ones take nothing, because the file
     /// stays in this place as long as it is open. That needs addresses and no memory, but some systems have none left. Then
@@ -431,13 +447,10 @@ impl<'a> Look<'a> {
 
     /// Ask this before the numbers go anywhere. What is not in the file any more, or could not be read, is 0.
     pub fn check(&self) -> Result<()> {
-        if self.map.is_whole() {
-            return Ok(());
+        if self.map.is_lost() {
+            return Err(self.file.is_gone());
         }
-        Err(Error::File(format!(
-            "{}: a part of the file is gone since it was opened, or cannot be read",
-            self.file.path.display()
-        )))
+        self.file.check()
     }
 }
 
@@ -749,6 +762,8 @@ pub fn copy(from: &std::fs::File, range: Range<u64>, to: &std::fs::File, mut at:
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     fn temporary(name: &str, bytes: &[u8]) -> PathBuf {
@@ -774,6 +789,49 @@ mod tests {
         }
         std::fs::write(&path, &bytes[..9_999]).unwrap();
         assert!(matches!(file.read_range(0..10_000), Err(Error::File(_))));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The rest of its last page is zeros then, and a read that is at work can bring them.
+    #[test]
+    fn what_is_cut_off_during_a_read_does_not_look_like_zeros() {
+        const ROUNDS: usize = if cfg!(miri) { 3 } else { 3000 };
+        const LEFT: u64 = 50_001;
+        let bytes = vec![7; 60_000];
+        let path = temporary("cut", &bytes);
+        let file = File::open(&path).unwrap();
+        let other = std::fs::File::options().write(true).open(&path).unwrap();
+        let (begun, cut) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let wait = |for_what: &AtomicUsize, round| {
+            while for_what.load(Relaxed) < round {
+                std::thread::yield_now();
+            }
+        };
+        let mut wrong = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    wait(&begun, round);
+                    // It comes a little later each time, so that it meets all parts of the read.
+                    (0..round % 300).for_each(|_| std::hint::spin_loop());
+                    other.set_len(LEFT).unwrap();
+                    cut.store(round, Relaxed);
+                }
+            });
+            let mut room = vec![0; bytes.len()];
+            for round in 1..=ROUNDS {
+                begun.store(round, Relaxed);
+                let done = file.read_at(&mut room, 0).and_then(|()| file.check());
+                let is_right = done.is_err() || room == bytes;
+                wait(&cut, round);
+                let is_noticed = file.check().is_err();
+                other.write_all_at(&bytes[LEFT as usize..], LEFT).unwrap();
+                if !(is_right && is_noticed && file.check().is_ok()) {
+                    wrong.push(round);
+                }
+            }
+        });
+        assert!(wrong.is_empty(), "{wrong:?}");
         std::fs::remove_file(path).unwrap();
     }
 

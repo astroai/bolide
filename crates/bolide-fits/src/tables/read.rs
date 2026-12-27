@@ -391,7 +391,8 @@ impl<'a> Near<'a> {
         runs.try_for_each(|run| {
             let range = self.range(run.first, run.count);
             with_bytes(self.reader.source, range, |bytes| Ok(gather(run, bytes))).map_err(outside)?
-        })
+        })?;
+        self.reader.check_file().map_err(outside)
     }
 }
 
@@ -574,7 +575,8 @@ impl Reader<'_> {
         let columns: Vec<_> = indexes.iter().map(|&index| &self.table.columns[index]).collect();
         columns.iter().try_for_each(|column| column.check())?;
         if let Some(packed) = &self.table.packed {
-            return self.unpack(packed, choice, indexes);
+            let values = self.unpack(packed, choice, indexes)?;
+            return self.check_file().map(|()| values);
         }
         let n = choice.len();
         let room = |column: &&Column| {
@@ -634,7 +636,8 @@ impl Reader<'_> {
                 _ => Ok(()),
             };
             let done = way.read_each((0..rows.pieces()).map(range).collect(), self.threads, work);
-            return done.map_err(|Failed(index, error)| (index, error));
+            done.map_err(|Failed(index, error)| (index, error))?;
+            return self.check_file().map_err(|error| (None, error));
         }
         near.with_soon(|soon| {
             pool::try_run(rows.pieces(), self.threads, |i| match rows.take(i) {
@@ -771,7 +774,13 @@ impl Reader<'_> {
                     _ => with_bytes(self.source, range.clone(), work),
                 }
             },
-        )
+        )?;
+        if look.is_some() { Ok(()) } else { self.check_file() }
+    }
+
+    /// See [`File::check`].
+    pub(super) fn check_file(&self) -> Result<()> {
+        self.file.map_or(Ok(()), File::check)
     }
 }
 

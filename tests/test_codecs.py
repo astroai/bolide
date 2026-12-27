@@ -339,9 +339,13 @@ def test_cutouts_of_cubes_have_all_planes(codec, outer, tmp_path):
     check(path, expected, rng)
 
 
+def wipe(path):
+    """Leave nothing in a file but zeros, so that no right number can come from there."""
+    path.write_bytes(bytes(path.stat().st_size))
+
+
 @pytest.mark.parametrize("codec, quantized", [("GZIP_1", False), ("GZIP_2", False), ("GZIP_2", True)])
 def test_what_was_unpacked_twice_stays(codec, quantized, tmp_path):
-    """The file is gone meanwhile, so nothing can come from there."""
     rng, path = np.random.default_rng(3), tmp_path / "image.fits"
     pixels = rng.normal(0, 100, (500, 400)).astype("f4")
     fitsio.write(path, pixels, compress=codec, tile_dims=(1, 400), qlevel=4 if quantized else 0)
@@ -351,21 +355,21 @@ def test_what_was_unpacked_twice_stays(codec, quantized, tmp_path):
     for image in keeps, rents:
         for _ in range(2):
             assert same_bits(image.cutouts(corners, 30, 40), wanted).all()
-    path.write_bytes(b"")
+    wipe(path)
     assert same_bits(keeps.cutouts(corners, 30, 40), wanted).all()
     assert same_bits(keeps.cutouts(corners[:1], 30, 200)[..., :40], wanted[:1]).all()
     for image, more in (keeps, [[100, 0]]), (rents, corners):
-        with pytest.raises(OSError, match="reading byte|has changed|is gone"):
+        with pytest.raises(OSError, match="damaged"):
             image.cutouts(more, 30, 40)
     # Without room for them, they go.
-    with room_for_unpacked(0), pytest.raises(OSError, match="reading byte|has changed|is gone"):
+    with room_for_unpacked(0), pytest.raises(OSError, match="damaged"):
         keeps.cutouts(corners, 30, 40)
 
 
 @pytest.mark.parametrize("codec", ["RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "PLIO_1"])
 @pytest.mark.parametrize("dtype, outer", [("i2", ()), ("f4", ()), ("i4", (3,))])
 def test_rows_that_were_wanted_often_stay(codec, dtype, outer, tmp_path):
-    """Those of the first 300 rows. The file is gone when they are there, so nothing can come from it."""
+    """Those of the first 300 rows."""
     rng, path = np.random.default_rng(5), tmp_path / "image.fits"
     pixels = rng.integers(0, 1000, (*outer, 800, 1500)).astype(dtype)
     tile = (32, 50) if codec == "HCOMPRESS_1" else (1, 1500)
@@ -393,19 +397,19 @@ def test_rows_that_were_wanted_often_stay(codec, dtype, outer, tmp_path):
         for threads in (1, 3):
             cutout = image.cutouts([[y, x]], height, width, threads=threads)[0]
             assert (cutout == expected["float32"][..., y : y + height, x : x + width]).all()
-    path.write_bytes(b"")
+    wipe(path)
     check_some(image, 50)
     check_some(other, 50)
     assert (image.cutouts([[0, 0], [20, 0]], 280, 1500, threads=2)[1] == expected["float32"][..., 20:300, :]).all()
     # Other rows need the file, and so do numbers of another type, and whoever does not want anything to stay.
-    gone = "reading byte|has changed|is gone"
-    with pytest.raises(OSError, match=gone):
-        other.cutouts([[0, 0], [500, 0]], 100, 10)
-    with pytest.raises(OSError, match=gone):
+    is_wrong = pytest.raises((OSError, AssertionError))
+    with is_wrong:
+        assert (other.cutouts([[500, 0]], 100, 500)[0] == expected["float32"][..., 500:600, :500]).all()
+    with is_wrong:
         check_some(other, 1, "float64")
-    with pytest.raises(OSError, match=gone):
+    with is_wrong:
         check_some(rents, 1)
-    with room_for_unpacked(0), pytest.raises(OSError, match=gone):
+    with room_for_unpacked(0), is_wrong:
         check_some(image, 1)
 
 
@@ -502,11 +506,11 @@ def test_whole_images_stay_from_their_third_time_on(tmp_path):
         image = open_image(path, 1)
         for _ in range(times):
             assert same_bits(image.read(), pixels).all()
-        path.write_bytes(b"")
+        wipe(path)
         if times == 3:
             assert same_bits(image.read(), pixels).all()
         else:
-            with pytest.raises(OSError, match="reading byte|has changed|is gone"):
+            with pytest.raises(OSError, match="damaged"):
                 image.read()
 
 
