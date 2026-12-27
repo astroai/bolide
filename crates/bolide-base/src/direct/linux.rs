@@ -17,7 +17,7 @@ use std::{io, slice, thread};
 use super::pace::{Counts, ENOUGH_TO_TELL, FIRST, Reading};
 use super::{Direct, PAGE, SHOWN_FIRST, Way, shown};
 use crate::lock::{Lock, process};
-use crate::memory::Spare;
+use crate::memory::{self, Spare};
 use crate::{Error, Result, clock, file, pool};
 
 mod writing;
@@ -58,8 +58,6 @@ const ENOUGH: usize = 8;
 const QUEUE: usize = 128;
 /// So many queues wait for the next request. To give one back can take the system 50 milliseconds.
 const MOST_QUEUES: usize = 64;
-/// Memory that waits for the next request.
-const MOST_WAITING: usize = 64 << 20;
 /// Nobody gets memory that is so many times larger than what they need, unless it is small.
 const TOO_LARGE: usize = 4;
 const SMALL: usize = 256 << 10;
@@ -230,21 +228,36 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
-        let us = Room { ..*self };
-        let old = if self.size <= MOST_WAITING {
-            ROOMS.lock().put(us, |room| room.size, MOST_WAITING)
-        } else {
-            vec![(us, std::time::Instant::now())]
-        };
-        for (room, _) in old {
-            let room = ManuallyDrop::new(room);
-            // In a child process, something else can be at this place.
-            if room.process == process() {
-                // SAFETY: it was mapped with this size, and nobody has it any more.
-                unsafe { libc::munmap(room.start.as_ptr().cast(), room.size) };
-            }
+        let (us, most) = (Room { ..*self }, memory::most_in_buffers());
+        if self.size > most {
+            return free([us]);
+        }
+        let old = ROOMS.lock().put(us, |room| room.size, most);
+        free(old.into_iter().map(|(room, _)| room));
+        pool::see_to_memory();
+    }
+}
+
+fn free(rooms: impl IntoIterator<Item = Room>) {
+    for room in rooms {
+        let room = ManuallyDrop::new(room);
+        // In a child process, something else can be at this place.
+        if room.process == process() {
+            // SAFETY: it was mapped with this size, and nobody has it any more.
+            unsafe { libc::munmap(room.start.as_ptr().cast(), room.size) };
         }
     }
+}
+
+/// Free all rooms that wait, except for the last ones that have not done so for long and take no more bytes than
+/// `most`, which becomes less.
+pub fn limit_rooms(most: &mut usize, now: Instant) {
+    let old = ROOMS.lock().limit(|room| room.size, most, now);
+    free(old.into_iter().map(|(room, _)| room));
+}
+
+pub fn has_no_rooms() -> bool {
+    ROOMS.lock().ours().is_empty()
 }
 
 /// Bytes of a range of a file. At least a page of others follows them.

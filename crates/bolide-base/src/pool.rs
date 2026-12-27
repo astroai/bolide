@@ -47,6 +47,8 @@ static LIMIT: AtomicUsize = AtomicUsize::new(0);
 static POOLS: AtomicPtr<Pools> = AtomicPtr::new(std::ptr::null_mut());
 /// How many threads of all pools do not sleep.
 static AWAKE: AtomicUsize = AtomicUsize::new(0);
+/// Whether a thread that sleeps wakes up after a while, to give back the memory that nobody has needed since.
+static IS_WATCHED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Whether this thread is one of a pool. All others may be busy as well, so if it waited for them, all of them
@@ -227,6 +229,26 @@ pub(crate) fn is_awake() -> bool {
     AWAKE.load(Ordering::Relaxed) > 0
 }
 
+/// Somebody has let memory wait. If all threads sleep, and none of them would wake up for it, one does so now.
+#[inline]
+pub(crate) fn see_to_memory() {
+    #[cold]
+    fn wake_one(pools: &Pools) {
+        let mut all = std::iter::once(&pools.anywhere).chain(&pools.near);
+        if !IS_WATCHED.swap(true, Ordering::Relaxed) && !all.any(Pool::wake_for_memory) {
+            IS_WATCHED.store(false, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: the pools stay for ever.
+    let pools = unsafe { POOLS.load(Ordering::Acquire).as_ref() };
+    if let Some(pools) = pools
+        && !is_awake()
+        && !IS_WATCHED.load(Ordering::Relaxed)
+    {
+        wake_one(pools);
+    }
+}
+
 thread_local! {
     static LAST_WAITS: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -335,7 +357,9 @@ struct Pool {
 struct Waiting {
     /// Each of them once for every thread that may take part.
     batches: VecDeque<Arc<Batch>>,
-    asleep: usize,
+    asleep: u32,
+    /// Whether the next one that wakes up has to see to the memory that waits.
+    has_memory: bool,
 }
 
 /// So many entries fit into a new list at least.
@@ -393,6 +417,7 @@ fn pools() -> &'static Pools {
         // This may be called twice.
         POOLS.store(std::ptr::null_mut(), Ordering::Release);
         AWAKE.store(0, Ordering::Relaxed);
+        IS_WATCHED.store(false, Ordering::Relaxed);
     }
     at_fork(&IS_KNOWN, None, Some(forget));
     let new: *mut Pools = Box::leak(Box::new(Pools {
@@ -517,7 +542,7 @@ impl Pool {
             self.batches.fetch_add(helpers, Ordering::Release);
             helpers
                 .saturating_sub(self.looking.load(Ordering::Acquire))
-                .min(waiting.asleep)
+                .min(waiting.asleep as usize)
         };
         (0..sleepers).for_each(|_| self.come.notify_one());
     }
@@ -531,10 +556,12 @@ impl Pool {
             let batch = self.look(begin + patience(last)).unwrap_or_else(|| {
                 // Whoever lets memory wait from now on sees to it, and what waits already is for this thread. Both hold
                 // the same lock when they look, so one of them knows about the other.
-                if AWAKE.fetch_sub(1, Ordering::Relaxed) == 1 {
+                let is_last = AWAKE.fetch_sub(1, Ordering::Relaxed) == 1;
+                let watches = is_last && !IS_WATCHED.swap(true, Ordering::Relaxed);
+                if is_last {
                     memory::settle();
                 }
-                let batch = self.sleep();
+                let batch = self.sleep(watches);
                 AWAKE.fetch_add(1, Ordering::Relaxed);
                 batch
             });
@@ -560,16 +587,48 @@ impl Pool {
         found
     }
 
-    fn sleep(&self) -> Arc<Batch> {
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Sleep until a batch comes. One thread `watches`: while there is memory that waits, it wakes up from time to time
+    /// and gives back what nobody has needed for long.
+    fn sleep(&self, mut watches: bool) -> Arc<Batch> {
+        let lock = || self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waiting = lock();
         loop {
             if let Some(batch) = self.next(&mut waiting) {
+                if watches {
+                    // It has something else to do now. The last one that sleeps after this goes on.
+                    IS_WATCHED.store(false, Ordering::Relaxed);
+                }
                 return batch;
             }
             waiting.asleep += 1;
-            waiting = self.come.wait(waiting).unwrap_or_else(PoisonError::into_inner);
+            let mut is_time = false;
+            if watches {
+                let (locked, wait) = self
+                    .come
+                    .wait_timeout(waiting, memory::LONGEST)
+                    .unwrap_or_else(PoisonError::into_inner);
+                (waiting, is_time) = (locked, wait.timed_out());
+            } else {
+                waiting = self.come.wait(waiting).unwrap_or_else(PoisonError::into_inner);
+            }
             waiting.asleep -= 1;
+            watches |= std::mem::take(&mut waiting.has_memory);
+            if is_time {
+                drop(waiting);
+                watches = goes_on();
+                waiting = lock();
+            }
         }
+    }
+
+    /// Whether a thread sleeps here. Then it wakes up, and [watches](Pool::sleep) from now on.
+    fn wake_for_memory(&self) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.has_memory = waiting.asleep > 0;
+        if waiting.has_memory {
+            self.come.notify_one();
+        }
+        waiting.has_memory
     }
 
     fn next(&self, waiting: &mut Waiting) -> Option<Arc<Batch>> {
@@ -577,6 +636,16 @@ impl Pool {
         self.batches.fetch_sub(1, Ordering::Relaxed);
         Some(batch)
     }
+}
+
+/// Give back the memory that has waited for long. Whether this thread has to see to the rest of it later.
+fn goes_on() -> bool {
+    if memory::let_old_go() {
+        return true;
+    }
+    IS_WATCHED.store(false, Ordering::Relaxed);
+    // Somebody may have let some wait just now, and seen that this one watches.
+    memory::let_old_go() && !IS_WATCHED.swap(true, Ordering::Relaxed)
 }
 
 /// How long a thread looks for work if it had none for so long the last time. The next call often comes after a similar

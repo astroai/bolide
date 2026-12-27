@@ -7,17 +7,10 @@
 
 use std::alloc::Layout;
 use std::thread;
-use std::time::Duration;
 
 use super::{Block, LONGEST, MOST, Spare, available, free, has_large_pages, roughly_available};
 use crate::lock::{Lock, Once, process};
 
-/// The tests cannot wait for that long.
-const WHILE: Duration = if cfg!(test) {
-    Duration::from_millis(500)
-} else {
-    LONGEST
-};
 /// All together take no more than one of so many parts of the memory that is left.
 const PART: u64 = 8;
 /// One that is larger than that waits alone, but only up to this part.
@@ -124,10 +117,13 @@ fn watch() {
         let (old, next) = {
             let mut all = ALL.lock();
             let waiting = &all.spare.waiting;
-            let count = waiting.iter().take_while(|(_, since)| since.elapsed() >= WHILE).count();
+            let count = waiting
+                .iter()
+                .take_while(|(_, since)| since.elapsed() >= LONGEST)
+                .count();
             let old = all.first(count);
             let next = all.spare.waiting.first();
-            let next = next.map(|(_, since)| WHILE.saturating_sub(since.elapsed()));
+            let next = next.map(|(_, since)| LONGEST.saturating_sub(since.elapsed()));
             all.is_watched = next.is_some();
             (old, next)
         };
@@ -156,6 +152,8 @@ fn is_limited() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::super::tests::{ALONE, waiting};
     use super::super::{clear, layout};
     use super::*;
@@ -196,7 +194,7 @@ mod tests {
         assert!(sizes().is_empty());
 
         free_one(size);
-        thread::sleep(WHILE + Duration::from_millis(300));
+        thread::sleep(LONGEST + Duration::from_millis(300));
         assert!(sizes().is_empty() && !ALL.lock().is_watched);
     }
 

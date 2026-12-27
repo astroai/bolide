@@ -84,6 +84,21 @@ impl Small {
         }
     }
 
+    /// Whether some of this process wait.
+    pub fn is_waiting(&self) -> bool {
+        self.bytes > 0 && self.process == process()
+    }
+
+    /// All of them.
+    pub fn take_all(&mut self) -> Vec<Block> {
+        let all = std::mem::take(self);
+        if all.process == process() {
+            return all.waiting.into_iter().flatten().collect();
+        }
+        std::mem::forget(all);
+        Vec::new()
+    }
+
     /// Those that nobody has needed for a while.
     pub fn idle(&mut self) -> Vec<Block> {
         if self.process != process() {

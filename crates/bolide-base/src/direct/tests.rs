@@ -14,7 +14,7 @@ use super::pace::{
 use super::pieces::{Pieces, Ready};
 use super::*;
 use crate::memory::tests::ALONE;
-use crate::{Array, DType, Error};
+use crate::{Array, DType, Error, memory};
 
 /// A file with other bytes in each page.
 struct Sample {
@@ -131,6 +131,29 @@ fn bytes_are_those_of_the_file() {
         way.read_each(jobs, threads, work).unwrap();
         assert_eq!(done.into_inner(), 117);
     }
+}
+
+#[test]
+fn memory_for_reads_waits_as_long_as_all_other() {
+    let _alone = ALONE.lock();
+    let sample = Sample::new("rooms", 3 << 20);
+    let Some(direct) = system::open(&sample.file) else {
+        return;
+    };
+    let read = || {
+        let mut out = vec![0; 3 << 20];
+        let way = sample.way(&direct, QUICK);
+        way.read_into(0, &mut out, 1, |_| ()).unwrap();
+        assert!(out == sample.bytes);
+    };
+    read();
+    assert!(!has_no_rooms());
+    memory::clear();
+    // Other tests can read meanwhile, but nothing waits after this.
+    memory::keep(0);
+    read();
+    assert!(has_no_rooms());
+    memory::keep(256 << 20);
 }
 
 #[test]

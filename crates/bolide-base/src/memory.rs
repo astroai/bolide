@@ -38,13 +38,17 @@ const LARGE: usize = PAGE / 4 * 3;
 const LEFT_OVER: usize = 4;
 /// So many bytes are lent at a time, because nobody can take the block meanwhile.
 const LENT_AT_ONCE: usize = 8 << 20;
-/// No more bytes than this wait for somebody who needs them, apart from [`large`] blocks, and none for longer than this.
+/// No more bytes than this wait for somebody who needs them, apart from [`large`] blocks.
 const MOST: usize = 256 << 20;
 static KEPT: AtomicUsize = AtomicUsize::new(MOST);
-const LONGEST: Duration = Duration::from_secs(10);
-/// All small blocks together take no more than one of so many parts of that.
-const PART_FOR_SMALL: usize = 4;
-/// The same for a [`Buffer`]. Nobody gets one that is so many times larger than what they need, unless it is small.
+/// All small blocks together take no more than one of so many parts of that, and so do the buffers.
+const PART: usize = 4;
+/// What has waited for so long goes with the next one that comes, or when a thread of the [`pool`] sees to it that has
+/// no work. In a process that never had such threads, the rest stays until the next call. The tests cannot wait for
+/// that long.
+pub(crate) const LONGEST: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 10_000 });
+/// Larger ones of these do not wait. Nobody gets one that is so many times larger than what they need, unless it is
+/// small.
 const LARGEST_BUFFER: usize = 8 << 20;
 const MOST_IN_BUFFERS: usize = 64 << 20;
 const TOO_LARGE: usize = 4;
@@ -103,7 +107,7 @@ impl<T> Spare<T> {
     }
 
     /// Take out all but the last ones that have not waited for long and have this room together. It becomes less.
-    fn limit(&mut self, size: impl Fn(&T) -> usize, room: &mut usize, now: Instant) -> Vec<(T, Instant)> {
+    pub fn limit(&mut self, size: impl Fn(&T) -> usize, room: &mut usize, now: Instant) -> Vec<(T, Instant)> {
         let stay = self.ours().iter().rev().take_while(|(other, since)| {
             let left = room.checked_sub(size(other));
             let stays = left.is_some() && now.duration_since(*since) < LONGEST;
@@ -190,8 +194,9 @@ impl Drop for Block {
             lent: 0,
         };
         if size < SMALLEST {
-            let old = SMALL.lock().put(us, most / PART_FOR_SMALL);
-            return free(old);
+            let old = SMALL.lock().put(us, most / PART);
+            free(old);
+            return pool::see_to_memory();
         }
         if is_larger {
             large::put(us);
@@ -216,6 +221,7 @@ impl Drop for Block {
         if is_large(&self.layout) && !pool::is_awake() {
             settle();
         }
+        pool::see_to_memory();
     }
 }
 
@@ -247,7 +253,8 @@ fn free(blocks: impl IntoIterator<Item = Block>) {
     }
 }
 
-/// Let no more bytes than this wait for the next one who needs memory.
+/// Let no more bytes than this wait for the next one who needs memory, and in small blocks and in buffers no more than
+/// a quarter of that each.
 pub fn keep(most: usize) {
     KEPT.store(most, Relaxed);
     clear();
@@ -259,15 +266,30 @@ pub(crate) fn kept() -> usize {
     KEPT.load(Relaxed)
 }
 
+/// So many bytes can wait in all buffers of one kind.
+pub(crate) fn most_in_buffers() -> usize {
+    (KEPT.load(Relaxed) / PART).min(MOST_IN_BUFFERS)
+}
+
 /// Give all memory back that nobody needs.
 pub fn clear() {
     limit(0);
+    large::clear();
 }
 
-/// Give back what waits for longer than it should, and all large blocks that have no room among the others. Otherwise the
-/// next one who frees something does that.
+/// Give back what waits for longer than it should, and all large blocks that have no room among the others. Otherwise
+/// that happens a while later.
 pub fn trim() {
     limit(KEPT.load(Relaxed));
+    large::clear();
+}
+
+/// Give back what waits for longer than it should, and say whether there is something else that a thread has to see to.
+/// The [`large`] blocks have one of their own.
+pub(crate) fn let_old_go() -> bool {
+    limit(usize::MAX);
+    let has_buffers = !BUFFERS.lock().ours().is_empty() || !direct::has_no_rooms();
+    has_buffers || !BLOCKS.lock().ours().is_empty() || SMALL.lock().is_waiting()
 }
 
 fn limit(most: usize) {
@@ -276,20 +298,16 @@ fn limit(most: usize) {
     free(blocks.into_iter().map(|(block, _)| block));
     let buffers = BUFFERS.lock().limit(Vec::len, &mut room, now);
     drop(buffers);
+    direct::limit_rooms(&mut room, now);
     let small = {
         let mut small = SMALL.lock();
         if small.bytes > room {
-            std::mem::take(&mut *small)
+            small.take_all()
         } else {
-            Small::new()
+            small.idle()
         }
     };
-    if small.process == process() {
-        free(small.waiting.into_iter().flatten());
-    } else {
-        std::mem::forget(small);
-    }
-    large::clear();
+    free(small);
 }
 
 /// The memory that this process can use, if the system tells: what the machine has left, or less in a container.
@@ -361,11 +379,11 @@ impl DerefMut for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if (1..=LARGEST_BUFFER).contains(&self.bytes.len()) {
-            let old = BUFFERS
-                .lock()
-                .put(std::mem::take(&mut self.bytes), Vec::len, MOST_IN_BUFFERS);
+        let most = most_in_buffers();
+        if (1..=LARGEST_BUFFER.min(most)).contains(&self.bytes.len()) {
+            let old = BUFFERS.lock().put(std::mem::take(&mut self.bytes), Vec::len, most);
             drop(old);
+            pool::see_to_memory();
         }
     }
 }
@@ -513,7 +531,7 @@ pub(crate) mod tests {
         // There is a limit.
         let many: Vec<_> = (0..700).map(|_| Block::new(200 << 10).unwrap()).collect();
         drop(many);
-        let most = MOST / PART_FOR_SMALL;
+        let most = MOST / PART;
         assert!((most - (200 << 10)..=most).contains(&small()));
         clear();
         assert_eq!(small(), 0);
@@ -572,6 +590,61 @@ pub(crate) mod tests {
         drop(Block::new(SMALLEST).unwrap());
         assert_eq!(small(), 0);
         clear();
+    }
+
+    /// All that waits, in blocks, small ones and buffers.
+    fn all_waiting() -> usize {
+        waiting()
+            + small()
+            + BUFFERS
+                .lock()
+                .ours()
+                .iter()
+                .map(|(bytes, _)| bytes.len())
+                .sum::<usize>()
+    }
+
+    fn free_some() {
+        for size in [SMALL_PAGE, 100_000, SMALLEST, LONG, LARGE] {
+            drop(Block::new(size).unwrap());
+        }
+        drop(Buffer::new(1 << 20).unwrap());
+    }
+
+    #[test]
+    fn nothing_waits_if_nobody_wants_that() {
+        let _alone = ALONE.lock();
+        keep(0);
+        free_some();
+        assert_eq!(all_waiting(), 0);
+        // A quarter of it is for small blocks, and one for buffers.
+        keep(4 * SMALLEST);
+        free_some();
+        drop([(); 3].map(|()| Buffer::new(SMALLEST).unwrap()));
+        assert!((1..=6 * SMALLEST).contains(&all_waiting()));
+        assert_eq!(BUFFERS.lock().ours().len(), 1);
+        keep(MOST);
+    }
+
+    #[test]
+    fn a_thread_without_work_gives_memory_back() {
+        let _alone = ALONE.lock();
+        let is_empty_in_time = || {
+            let since = Instant::now();
+            while all_waiting() > 0 && since.elapsed() < 20 * LONGEST {
+                std::thread::sleep(LONGEST / 50);
+            }
+            all_waiting() == 0
+        };
+        clear();
+        pool::set_size(4);
+        pool::run(8, 4, |_| ());
+        free_some();
+        assert!(all_waiting() > 0 && is_empty_in_time());
+        // It also does so for what is freed when all threads sleep and none of them would wake up any more.
+        std::thread::sleep(LONGEST / 10);
+        free_some();
+        assert!(all_waiting() > 0 && is_empty_in_time());
     }
 
     #[test]

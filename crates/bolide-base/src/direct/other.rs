@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::fs::File;
 use std::ops::Range;
+use std::time::Instant;
 
 use super::Way;
 use super::pace::Disk;
@@ -55,6 +56,13 @@ pub fn read_each<T, E: From<Error>>(
     _work: impl Fn(T, Vec<Loaded>) -> Result<(), E>,
 ) -> Result<(), E> {
     unreachable!("nobody can open such a file")
+}
+
+/// Nobody has memory for such reads.
+pub fn limit_rooms(_most: &mut usize, _now: Instant) {}
+
+pub fn has_no_rooms() -> bool {
+    true
 }
 
 /// Everything has to go through the page cache.
