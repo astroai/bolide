@@ -4,7 +4,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use bolide::Image;
-use bolide_base::{Array, Error, Version, pool, steady};
+use bolide_base::{Array, Version, pool, steady};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
@@ -54,10 +54,7 @@ impl PyFile {
     }
 
     fn at(&self, py: Python<'_>, hdu: i64) -> PyResult<Arc<Hdu>> {
-        self.with(py, |fits| {
-            let found = fits.hdu(hdu, "");
-            found.map_err(|_| Error::File("Could not move to HDU".into()))
-        })
+        self.with(py, |fits| fits.hdu(hdu, ""))
     }
 }
 

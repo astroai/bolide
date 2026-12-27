@@ -80,10 +80,9 @@ pub fn rows(hdu: &Hdu, reader: &str) -> Result<i64> {
 /// or the first image without pixels that says what shape it has.
 pub fn first_with_data(fits: &Fits) -> Result<Option<i64>> {
     const COMPRESSED: [&[u8]; 5] = [b"ZIMAGE", b"ZCMPTYPE", b"ZBITPIX", b"ZNAXIS", b"ZTILE1"];
-    let count = fits.count()? as i64 - fits.first() as i64;
     let (mut table, mut empty) = (None, None);
-    for number in 0..count {
-        let hdu = fits.hdu(number, "read_hdu_type")?;
+    for number in 0.. {
+        let Some(hdu) = fits.hdu_if_there(number)? else { break };
         match kind(&hdu) {
             "IMAGE" => {
                 let is_empty = hdu.axes.contains(&0) || hdu.axes.is_empty() || hdu.axes.len() > MOST_AXES;
@@ -100,6 +99,8 @@ pub fn first_with_data(fits: &Fits) -> Result<Option<i64>> {
             _ => table = table.or(Some(number)),
         }
     }
+    // The image can be in what the file lacks, and then this is an error.
+    fits.count()?;
     Ok(table.or(empty))
 }
 

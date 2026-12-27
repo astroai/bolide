@@ -127,3 +127,33 @@ def test_no_wrong_bit_is_silent(packed):
             silent += 1
     # Some bits hold a time, or who made the file.
     assert silent < 100
+
+
+def test_a_damaged_file_is_the_same_plain_and_packed(tmp_path):
+    header, card = type("Header", (dict,), {}), type("Card", (tuple,), {})
+    questions = [
+        _native.read_num_hdus,
+        _native.first_with_data,
+        _native.read_places,
+        lambda path: [kind for kind, _header in _native.read_headers(path, header, card)],
+        lambda path: _native.find_hdu(path, "nothing"),
+        *(lambda path, hdu=hdu: _native.read_image(path, hdu).tolist() for hdu in range(4)),
+    ]
+    plain, packed = str(tmp_path / "file.fits"), str(tmp_path / "file.fits.gz")
+    whole = file_of(np.zeros(0, ">i2"), *(np.arange(12 * i, dtype=">i2").reshape(3, 4 * i) for i in (1, 2, 3)))
+    random = np.random.default_rng(2)
+    changed = [whole[: random.integers(len(whole))] for _ in range(150)] + [whole[: 2880 * i] for i in range(1, 9)]
+    for _ in range(300):
+        file = bytearray(whole)
+        file[80 * random.integers(len(whole) // 80) + random.integers(30)] = random.choice(list(b" '0123456789-=TFN\0"))
+        changed.append(bytes(file))
+    errors = 0
+    for file in changed:
+        for path, bytes_of_file in [(plain, file), (packed, gzip.compress(file, 0))]:
+            with open(path, "wb") as out:
+                out.write(bytes_of_file)
+        for question in questions:
+            (ours, count), (theirs, _) = warned(question, packed), warned(question, plain)
+            assert str(ours).replace(packed, plain) == str(theirs) and count == 0
+            errors += isinstance(ours, RuntimeError)
+    assert errors > 500

@@ -41,6 +41,7 @@ const FIRST_BLOCKS: u64 = 2;
 const MOST_BLOCKS: u64 = 64;
 /// Most headers are not longer than this.
 const MOST_HEADERS: u64 = 1 << 14;
+const NO_HDU: &str = "Could not move to HDU";
 /// What comes first for somebody who opens a file. The first image is never compressed, so no table follows its header, and
 /// a part of it can be anywhere.
 fn first_reads(hdu: i64, needs: Needs) -> &'static [Range<u64>] {
@@ -430,17 +431,14 @@ impl Fits {
         // If somebody has seen the file, it can be one that was unpacked.
         let mut known = start.as_deref().filter(|_| !was_seen).unwrap_or_default();
         if !was_seen {
-            let read = || {
-                let mut first = [0; 2];
-                file.read_at(&mut first, 0).ok().map(|()| first)
-            };
+            let mut first = [0; 2];
+            if let Some(&known) = known.first_chunk() {
+                first = known;
+            } else if file.size() >= 2 {
+                file.read_at(&mut first, 0)?;
+            }
             let mut unpacked = None;
-            if known
-                .first_chunk()
-                .copied()
-                .or_else(read)
-                .is_some_and(packed::is_packed)
-            {
+            if packed::is_packed(first) {
                 known = &[];
                 let all = packed::unpack(&file.read_all()?);
                 unpacked = Some(all.map_err(|_| {
@@ -574,13 +572,25 @@ impl Fits {
         usize::try_from(number).ok()?.checked_add(self.first)
     }
 
-    /// An HDU, counted from [`Fits::first`]. `reader` is who asks, for the message.
+    /// An HDU, counted from [`Fits::first`]. `reader` is who asks, for the message, or nothing.
     pub fn hdu(&self, number: i64, reader: &str) -> Result<Arc<Hdu>> {
-        let cannot = || format!("{reader}: could not move to HDU");
+        let cannot = || match reader {
+            "" => NO_HDU.to_owned(),
+            _ => format!("{reader}: could not move to HDU"),
+        };
         let index = self.index(number).ok_or_else(|| Error::File(cannot()))?;
         errors::clear();
         let hdu = self.load(index).map_err(|fail| error(cannot(), fail))?;
         hdu.ok_or_else(|| Error::File(cannot()))
+    }
+
+    /// The same for somebody who goes through a file: None behind the last one, and also at a header that is damaged.
+    /// Then [`Fits::count`] says what is wrong.
+    pub fn hdu_if_there(&self, number: i64) -> Result<Option<Arc<Hdu>>> {
+        errors::clear();
+        let index = self.index(number);
+        let hdu = index.map_or(Ok(None), |index| self.load_if_sound(index));
+        hdu.map_err(|fail| error(NO_HDU, fail))
     }
 
     /// The HDU with this index, or None behind the last one.
@@ -588,7 +598,16 @@ impl Fits {
         self.load_with(index, &[])
     }
 
-    /// The same if the first bytes of it may be `known`.
+    /// The same for somebody who looks for one. As for CFITSIO, nothing follows a header that is damaged. But when the disk
+    /// fails, nobody knows what there is.
+    fn load_if_sound(&self, index: usize) -> Done<Option<Arc<Hdu>>> {
+        match self.load(index) {
+            Err(Fail(why)) if why != status::READ_ERROR => Ok(None),
+            hdu => hdu,
+        }
+    }
+
+    /// The same as [`Fits::load`] if the first bytes of it may be `known`.
     fn load_with(&self, index: usize, known: &[u8]) -> Done<Option<Arc<Hdu>>> {
         if let Some(hdu) = self.known_hdu(index) {
             return Ok(Some(hdu));
@@ -635,13 +654,17 @@ impl Fits {
             return Ok(image);
         }
         errors::clear();
-        let start = self.index(number).map(|index| (index, self.start(index)));
-        let no_image = |why: &str| self.make(|_| Err(Error::File(why.into())));
-        let Some((index, Ok(Some(start)))) = start else {
-            return no_image("Could not move to HDU");
+        let no_image = |why| self.make(|_| Err(why));
+        let Some(index) = self.index(number) else {
+            return no_image(Error::File(NO_HDU.into()));
+        };
+        let start = match self.start(index) {
+            Ok(Some(start)) => start,
+            Ok(None) => return no_image(Error::File(NO_HDU.into())),
+            Err(fail) => return no_image(error(NO_HDU, fail)),
         };
         if self.known_hdu(index).is_some_and(|hdu| !hdu.is_image()) {
-            return no_image("Could not read image parameters");
+            return no_image(Error::File("Could not read image parameters".into()));
         }
         match self.open_image(index, Some(start)) {
             Ok(image) => Ok(self.keep_image(index, image)),
@@ -717,8 +740,9 @@ impl Fits {
 
     /// What a user can understand about an HDU that did not open as an image.
     fn why_no_image(&self, number: i64, error: &bolide::Error) -> Error {
-        let Ok(hdu) = self.hdu(number, "") else {
-            return Error::File("Could not move to HDU".into());
+        let hdu = match self.hdu(number, "") {
+            Ok(hdu) => hdu,
+            Err(error) => return error,
         };
         if !hdu.is_image() {
             return Error::File("Could not read image parameters".into());
@@ -777,6 +801,7 @@ impl Fits {
         if known.is_empty() {
             begin_at(&*self.source, start);
         }
+        let mut is_unread = false;
         let mut more = |cards: &mut Vec<Card>| {
             let at = start + cards.len() as u64 * CARD;
             // As many as there are already.
@@ -790,6 +815,7 @@ impl Fits {
             cards.resize(known + count, [0; CARD as usize]);
             let done = self.source.read_at(cards[known..].as_flattened_mut(), at);
             done.map_err(|error| {
+                is_unread = true;
                 errors::push(error.text());
                 Fail(status::READ_ERROR)
             })
@@ -798,17 +824,24 @@ impl Fits {
             found: known.as_chunks().0.to_vec(),
             more: &mut more,
         };
-        understand(cards, index, start)
+        let hdu = understand(cards, index, start);
+        // Whatever a header looks like without some of its cards.
+        if is_unread { Err(Fail(status::READ_ERROR)) } else { hdu }
     }
 
     /// How many HDUs the file has.
     ///
-    /// The count ends at the first header that cannot be read. Anything may follow after the last HDU, but the
-    /// beginning of a header says that one was cut or damaged there.
+    /// The count ends at the first header that is damaged. Anything may follow after the last HDU, but the beginning of a
+    /// header says that one was cut or damaged there, which is an error. Only if the file was packed, and the end of that is
+    /// missing, the user [knows](cut) already that there is no more. When the disk fails, there is no count.
     pub fn count(&self) -> Result<usize> {
-        if let Some(count) = self.known.facts.lock().count {
-            return Ok(count);
-        }
+        let is_cut = {
+            let facts = self.known.facts.lock();
+            if let Some(count) = facts.count {
+                return Ok(count);
+            }
+            facts.is_cut
+        };
         errors::clear();
         let mut skim = Skim::default();
         let (count, end) = loop {
@@ -816,15 +849,20 @@ impl Fits {
                 let facts = self.known.facts.lock();
                 (facts.hdus.len(), facts.next)
             };
-            if end >= self.source.size() || self.pass(count, end, &mut skim).is_err() {
+            if end >= self.source.size() {
                 break (count, end);
+            }
+            match self.pass(count, end, &mut skim) {
+                Ok(()) => {}
+                Err(fail @ Fail(status::READ_ERROR)) => return Err(error("Could not count the HDUs", fail)),
+                Err(_) => break (count, end),
             }
         };
         let mut start = [0; 9];
-        let is_there = end.saturating_add(9) <= self.source.size() && self.source.read_at(&mut start, end).is_ok();
-        // What a packed file lacks shows when it is unpacked.
-        let is_on_disk = self.source.version().is_some();
-        if is_on_disk && is_there && (&start == b"SIMPLE  =" || &start == b"XTENSION=") {
+        if end.saturating_add(9) <= self.source.size() {
+            self.source.read_at(&mut start, end)?;
+        }
+        if !is_cut && (&start == b"SIMPLE  =" || &start == b"XTENSION=") {
             let name = self.file.as_ref().map(|file| file.path().display().to_string());
             return Err(Error::File(format!(
                 "FITS file appears truncated or corrupt: the HDU scan parsed {count} HDU(s) but another HDU header at \
@@ -838,21 +876,24 @@ impl Fits {
         Ok(count)
     }
 
-    /// The number of the first HDU with this EXTNAME or HDUNAME, counted from [`Fits::first`].
+    /// The number of the first HDU with this EXTNAME or HDUNAME, counted from [`Fits::first`]. As in the header, blanks at
+    /// its end do not matter, but those at its beginning do. The first HDU is also called PRIMARY, if no other one is.
     pub fn find(&self, name: &str) -> Result<i64> {
-        let key = name.trim_ascii().to_ascii_uppercase().into_bytes();
+        let name = name.trim_end_matches(' ');
         if name.is_empty() {
             return Err(Error::File("HDU name cannot be empty".into()));
         }
+        let key = name.to_ascii_uppercase().into_bytes();
         let known = self.known.facts.lock().numbers.get(&key).copied();
         let index = match known {
             Some(index) => index,
             None => {
                 errors::clear();
-                let index = self.search(None, name.as_bytes(), 0).map_err(|Fail(why)| {
-                    let why = status::text(why);
-                    Error::File(format!("Could not resolve HDU name '{name}': {why}"))
-                })?;
+                let index = match self.search(None, name.as_bytes(), 0) {
+                    Ok(index) => index,
+                    Err(Fail(status::BAD_HDU_NUM)) if key == b"PRIMARY" => 0,
+                    Err(fail) => return Err(self.why_no_name(name, fail)),
+                };
                 self.known.facts.lock().numbers.insert(key, index);
                 index
             }
@@ -860,14 +901,41 @@ impl Fits {
         Ok(index as i64 - self.first as i64)
     }
 
+    /// What to say about a name that nobody found, and which ones there are.
+    fn why_no_name(&self, name: &str, fail: Fail) -> Error {
+        const MOST: usize = 20;
+        let cannot = format!("Could not resolve HDU name '{name}'");
+        let Fail(status::BAD_HDU_NUM) = fail else {
+            return error(cannot, fail);
+        };
+        let facts = self.known.facts.lock();
+        let hdus = facts.hdus.iter().filter_map(|(_, hdu)| hdu.as_ref());
+        let named = hdus.filter_map(|hdu| Some((hdu.index as i64 - self.first as i64, hdu.name()?)));
+        let mut names: Vec<_> = named
+            .map(|(number, name)| format!("{number} '{name}'"))
+            .take(MOST + 1)
+            .collect();
+        if names.len() > MOST {
+            names[MOST] = "more".into();
+        }
+        let names = match &names[..] {
+            [] => "No HDU has a name".into(),
+            names => format!("The HDUs with names are {}", names.join(", ")),
+        };
+        Error::File(format!("{cannot}: {}. {names}", status::text(status::BAD_HDU_NUM)))
+    }
+
     /// The number of a table. An image can have the same name as a table, and then it does not count.
     pub fn number_of_table(&self, hdu: &Which) -> Result<i64> {
         if let Which::Name(name) = hdu {
-            let name = name.trim_ascii().as_bytes();
-            let mut hdus = (0..).map_while(|index| self.load(index).ok().flatten());
-            let is_table = |hdu: &Hdu| matches!(hdu.kind, Kind::AsciiTable | Kind::BinaryTable);
-            if let Some(hdu) = hdus.find(|hdu| is_table(hdu) && hdu.is_named(name)) {
-                return Ok(hdu.index as i64 - self.first as i64);
+            let name = name.trim_end_matches(' ');
+            errors::clear();
+            for index in 0.. {
+                let hdu = self.load_if_sound(index).map_err(|fail| self.why_no_name(name, fail))?;
+                let Some(hdu) = hdu else { break };
+                if matches!(hdu.kind, Kind::AsciiTable | Kind::BinaryTable) && hdu.is_named(name.as_bytes()) {
+                    return Ok(index as i64 - self.first as i64);
+                }
             }
         }
         self.number(hdu)
@@ -912,7 +980,7 @@ impl Fits {
             &[Kind::BinaryTable, Kind::CompressedImage],
         ];
         for index in 0.. {
-            let Ok(Some(hdu)) = self.load(index) else { break };
+            let Some(hdu) = self.load_if_sound(index)? else { break };
             let fits = kind
                 .and_then(|kind| KINDS.get(kind))
                 .is_none_or(|kinds| kinds.contains(&hdu.kind));
@@ -1123,11 +1191,212 @@ impl Hdu {
         })
     }
 
+    /// What it is called, for a message.
+    fn name(&self) -> Option<String> {
+        let name = self.string(b"EXTNAME").or_else(|| self.string(b"HDUNAME"))?;
+        Some(about::printable(&name)).filter(|name| !name.is_empty())
+    }
+
     fn is_named(&self, name: &[u8]) -> bool {
         let has = |root: &[u8]| {
             self.string(root)
                 .is_some_and(|value| bolide_compat::header::matches(name, &value, false).1)
         };
         has(b"EXTNAME") || has(b"HDUNAME")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::*;
+
+    /// A disk that cannot read what lies behind some byte.
+    struct Failing {
+        bytes: Vec<u8>,
+        from: Arc<AtomicU64>,
+    }
+
+    impl Source for Failing {
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn read_at(&self, out: &mut [u8], at: u64) -> Result<()> {
+            if at + out.len() as u64 > self.from.load(Relaxed) {
+                return Err(Error::File("Input/output error".into()));
+            }
+            out.copy_from_slice(&self.bytes[at as usize..][..out.len()]);
+            Ok(())
+        }
+    }
+
+    /// Two rows of so many bytes, and so many comments.
+    fn hdu(first: &str, name: &str, row: usize, more: usize) -> Vec<u8> {
+        let mut cards = vec![
+            first.to_owned(),
+            "BITPIX  =                    8".into(),
+            "NAXIS   =                    2".into(),
+            format!("NAXIS1  = {row:20}"),
+            "NAXIS2  =                    2".into(),
+        ];
+        if first.contains("BINTABLE") {
+            let more = ["PCOUNT  =  0", "GCOUNT  =  1", "TFIELDS =  1", "TFORM1  = '6A'"];
+            cards.extend(more.map(String::from));
+        }
+        cards.extend((0..more).map(|i| format!("COMMENT {i}")));
+        cards.extend([format!("EXTNAME = '{name}'"), "END".into()]);
+        let mut bytes: Vec<u8> = cards
+            .iter()
+            .flat_map(|card| format!("{card:80}").into_bytes())
+            .collect();
+        bytes.resize(bytes.len().next_multiple_of(BLOCK as usize), b' ');
+        bytes.resize(bytes.len() + if row > 0 { BLOCK as usize } else { 0 }, 0);
+        bytes
+    }
+
+    fn file(names: &[&str]) -> Vec<u8> {
+        let image = |(i, name): (usize, &&str)| match i {
+            0 => hdu("SIMPLE  =                    T", name, 0, 0),
+            2 => hdu("XTENSION= 'BINTABLE'", name, 6, 150),
+            _ => hdu("XTENSION= 'IMAGE   '", name, 6, if i == 3 { 300 } else { 0 }),
+        };
+        names.iter().enumerate().flat_map(image).collect()
+    }
+
+    fn name(name: &str) -> Which {
+        Which::Name(name.into())
+    }
+
+    type Question = fn(&Fits) -> Result<String>;
+
+    /// What somebody can ask, and the right answers for the file below.
+    const QUESTIONS: [(Question, &str); 8] = [
+        (|fits| fits.find("FOUR").map(|number| number.to_string()), "4"),
+        (
+            |fits| fits.number_of_table(&name("TWO")).map(|number| number.to_string()),
+            "2",
+        ),
+        (|fits| fits.count().map(|count| count.to_string()), "6"),
+        (
+            |fits| about::first_with_data(fits).map(|found| format!("{found:?}")),
+            "Some(1)",
+        ),
+        (|fits| fits.hdu(3, "").map(|hdu| format!("{:?}", hdu.axes)), "[6, 2]"),
+        (
+            |fits| {
+                let extension = compat_names::Extension::Name {
+                    kind: -1,
+                    name: b"THREE".to_vec(),
+                    version: 0,
+                };
+                let found = fits.go_to(&extension).map_err(|fail| error("no", fail));
+                found.map(|index| index.to_string())
+            },
+            "3",
+        ),
+        (
+            |fits| {
+                let all = (0..).map_while(|number| fits.hdu_if_there(number).transpose());
+                all.map(|hdu| hdu.map(|hdu| hdu.index.to_string())).collect()
+            },
+            "012345",
+        ),
+        // Nobody knows before the last header that there is none.
+        (
+            |fits| match fits.find("SIX") {
+                Err(error) if error.text().contains(". The HDUs with names are 1 'ONE', 2 'TWO', ") => {
+                    Ok("none".into())
+                }
+                found => found.map(|number| number.to_string()),
+            },
+            "none",
+        ),
+    ];
+
+    #[test]
+    fn an_answer_is_right_unless_the_disk_fails() {
+        let bytes = file(&["", "ONE", "TWO", "THREE", "FOUR", "FIVE"]);
+        for (question, right) in QUESTIONS {
+            let mut failed = 0;
+            for from in (0..=bytes.len() as u64).step_by(720) {
+                let from = Arc::new(AtomicU64::new(from));
+                let source = Arc::new(Failing {
+                    bytes: bytes.clone(),
+                    from: from.clone(),
+                });
+                let fits = Fits {
+                    source,
+                    ..Fits::in_memory(Vec::new())
+                };
+                match question(&fits) {
+                    Ok(answer) => assert_eq!(answer, right, "{from:?}"),
+                    Err(error) => {
+                        assert!(
+                            error.text().contains("Input/output error"),
+                            "{right}, {from:?}: {error}"
+                        );
+                        failed += 1;
+                    }
+                }
+                // Nothing stays of that when it works again.
+                from.store(u64::MAX, Relaxed);
+                for (question, right) in QUESTIONS {
+                    assert_eq!(question(&fits).unwrap(), right);
+                }
+            }
+            assert!(failed > 5, "{right}");
+        }
+    }
+
+    #[test]
+    fn nobody_looks_behind_the_first_image_with_pixels() {
+        let bytes = file(&["", "ONE", "TWO", "THREE"]);
+        let from = Arc::new(AtomicU64::new(3 * BLOCK));
+        let source = Arc::new(Failing { bytes, from });
+        let fits = Fits {
+            source,
+            ..Fits::in_memory(Vec::new())
+        };
+        assert_eq!(about::first_with_data(&fits).unwrap(), Some(1));
+        assert!(fits.count().is_err());
+    }
+
+    #[test]
+    fn a_name_finds_the_same_hdu_whatever_was_asked_before() {
+        let names = ["SCI", " SCI", "sci  ", "LEAD", "  LEAD", "Primary", "", "SCI ", "x"];
+        let bytes = file(&names);
+        let ask = [
+            "SCI", " SCI", "sci", "Sci  ", " sci ", "LEAD", " LEAD", "  lead ", "PRIMARY", " PRIMARY", "X", "Y",
+        ];
+        let answer = |fits: &Fits, name: &str| fits.find(name).map_err(|error| error.text().to_owned());
+        let alone = ask.map(|name| answer(&Fits::in_memory(bytes.clone()), name).ok());
+        assert_eq!(
+            alone,
+            [0, 1, 0, 0, 1, 3, -1, 4, 5, -1, 8, -1].map(|index| (index >= 0).then_some(index))
+        );
+        for start in 0..ask.len() {
+            for step in [1, 5, 7, 11] {
+                let fits = Fits::in_memory(bytes.clone());
+                for i in (0..2 * ask.len()).map(|i| (start + i * step) % ask.len()) {
+                    assert_eq!(answer(&fits, ask[i]).ok(), alone[i], "{:?}", ask[i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_hdu_is_called_primary_if_no_other_one_is() {
+        let fits = Fits::in_memory(file(&["", "ONE"]));
+        assert_eq!(fits.find("primary ").unwrap(), 0);
+        let error = fits.find("SCI").unwrap_err();
+        assert_eq!(
+            error.text(),
+            "Could not resolve HDU name 'SCI': illegal HDU number. The HDUs with names are 1 'ONE'"
+        );
+        let error = Fits::in_memory(file(&[""])).find("SCI").unwrap_err();
+        assert!(error.text().ends_with(". No HDU has a name"));
+        assert!(fits.find("  ").unwrap_err().text().contains("cannot be empty"));
     }
 }

@@ -68,6 +68,8 @@ pub struct File {
     starts: Vec<i64>,
     /// Where [`File::read`] and [`File::write`] go on.
     position: u64,
+    /// Whether the disk has failed. A file that ends too early is another matter, although CFITSIO has the same status.
+    has_failed: bool,
 }
 
 /// Where [`File::insert_blocks`] puts them.
@@ -103,6 +105,7 @@ impl File {
             storage,
             starts: vec![0, 0],
             position: 0,
+            has_failed: false,
         }
     }
 
@@ -178,6 +181,16 @@ impl File {
             })?;
         }
         Ok(())
+    }
+
+    /// Move to an HDU if there is one. Nothing follows a header that is damaged. But when the disk fails, nobody knows what
+    /// there is, and a new HDU could take the place of others.
+    fn move_if_there(&mut self, number: c_int) -> Done<bool> {
+        self.has_failed = false;
+        match self.move_to(number) {
+            Err(error) if self.has_failed => Err(error),
+            done => Ok(done.is_ok()),
+        }
     }
 
     fn step(&mut self, index: c_int) -> Done {
@@ -278,7 +291,7 @@ impl File {
             last = self.maxhdu + 1;
             self.move_to(last)?;
         }
-        while self.move_to(last + 1).is_ok() {
+        while self.move_if_there(last + 1)? {
             last += 1;
         }
         self.move_to(here)?;
@@ -303,7 +316,7 @@ impl File {
     pub fn move_to_name(&mut self, kind: c_int, name: &[u8], version: c_int) -> Done {
         let here = self.curhdu + 1;
         for number in 1.. {
-            if self.move_to(number).is_err() {
+            if !self.move_if_there(number)? {
                 break;
             }
             let its_kind = self.kind()?;
@@ -535,8 +548,11 @@ impl File {
             start -= 1;
             there = &mut room[..1];
         }
-        if self.read_at(start, there).is_ok() && (!has_fill || are_all(there, fill)) {
-            return Ok(());
+        self.has_failed = false;
+        let is_there = self.read_at(start, there);
+        // Nobody writes over a byte that could not be read.
+        if self.has_failed || is_there.is_ok() && (!has_fill || are_all(there, fill)) {
+            return is_there;
         }
         there.fill(fill);
         self.put(start, there)
@@ -584,7 +600,7 @@ impl File {
         if self.layout.headend == self.start() {
             return Ok(());
         }
-        while self.move_to(self.curhdu + 2).is_ok() {}
+        while self.move_if_there(self.curhdu + 2)? {}
         self.finish()?;
         let start = self.starts[self.maxhdu as usize + 1];
         self.begin_write(start as u64, 1)?;
@@ -759,7 +775,12 @@ impl File {
         let there = self.storage.size().saturating_sub(at).min(out.len() as u64);
         let (out, missing) = out.split_at_mut(there as usize);
         missing.fill(self.fill());
-        self.storage.read(at, out).map_err(|_| self.unreadable())
+        self.storage.read(at, out).map_err(|error| {
+            self.has_failed = true;
+            // CFITSIO does not say why.
+            push(error.to_string());
+            self.unreadable()
+        })
     }
 
     /// A read goes past the end of the file. When the file can be written, a record that is cut counts as whole, and
@@ -1088,5 +1109,54 @@ impl File {
         let done = finished.and(flushed).and_then(|()| self.load(self.curhdu));
         self.encoding = encoding;
         done.inspect_err(|_| push("ffflus could not reopen the current HDU."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    /// A new HDU goes behind the last one. When the disk fails on the way there, that is not known, and the new one would
+    /// take the place of others.
+    #[test]
+    fn a_disk_that_fails_is_not_the_end_of_the_file() {
+        const ROWS: usize = 200;
+        let hdu = |first: &str| {
+            let cards = [
+                first,
+                "BITPIX  = 8",
+                "NAXIS   = 2",
+                "NAXIS1  = 2880",
+                "NAXIS2  = 200",
+                "END",
+            ];
+            let header = cards.map(|card| format!("{card:80}")).concat();
+            [format!("{header:2880}").into_bytes(), vec![0; ROWS * 2880]].concat()
+        };
+        let extension = hdu("XTENSION= 'IMAGE   '");
+        let bytes = [hdu("SIMPLE  = T"), extension.clone(), extension.clone(), extension].concat();
+        let path = std::env::temp_dir().join(format!("bolide-failing-{}.fits", std::process::id()));
+        let begin = Instant::now();
+        std::fs::write(&path, &bytes).unwrap();
+        let disk = std::fs::File::options().read(true).write(true).open(&path).unwrap();
+        let storage = Storage::disk(disk.try_clone().unwrap(), begin).unwrap();
+        let mut file = File::new(b"failing", storage, true);
+        file.begin().unwrap();
+
+        disk.set_len(bytes.len() as u64 / 2).unwrap();
+        for _ in 0..2 {
+            assert_eq!(file.count(), Err(Fail(status::READ_ERROR)));
+            assert_eq!(file.move_to_name(ANY_HDU, b"X", 0), Err(Fail(status::READ_ERROR)));
+            assert!(file.add_hdu().is_err());
+            assert_eq!(disk.metadata().unwrap().len(), bytes.len() as u64 / 2);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(file.count(), Ok(4));
+        assert_eq!(file.move_to_name(ANY_HDU, b"X", 0), Err(Fail(status::BAD_HDU_NUM)));
+        file.add_hdu().unwrap();
+        assert_eq!((file.current(), file.start()), (4, bytes.len() as i64));
+        std::fs::remove_file(path).unwrap();
     }
 }

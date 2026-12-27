@@ -332,7 +332,8 @@ fn read_headers<'py>(
     card: &Bound<'py, PyType>,
 ) -> PyResult<Vec<(&'static str, Bound<'py, PyAny>)>> {
     let (fits, hdus) = from_headers(py, filename, |fits| {
-        let hdus: Vec<_> = (0..).map_while(|number| fits.hdu(number, "read_header").ok()).collect();
+        let hdus = (0..).map_while(|number| fits.hdu_if_there(number).transpose());
+        let hdus = hdus.collect::<bolide_base::Result<Vec<_>>>()?;
         // This says so if the file was cut.
         fits.count()?;
         Ok((fits.clone(), hdus))
