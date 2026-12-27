@@ -325,6 +325,16 @@ pub fn from_headers<T: Hash + Send>(names: &[String], work: impl Fn(&Fits) -> Re
     })
 }
 
+/// Find out where the HDUs of these files are, side by side, for somebody who opens one file after the other next. From a
+/// slow disk, that one would have to wait for each of them otherwise. What is wrong with a file has to be found out then.
+pub fn look_ahead(names: &[String]) {
+    let looked = slow::map_each(names.iter().collect(), pool::available(), |name| {
+        let count = Fits::open(name).and_then(|fits| fits.count());
+        Ok::<_, Error>(count.is_ok())
+    });
+    debug_assert!(looked.is_ok());
+}
+
 /// An image in a file, and the pixels of it from the corner `(x, y)` to the one before `(right, bottom)`.
 pub type Window = (String, Which, [i64; 4]);
 

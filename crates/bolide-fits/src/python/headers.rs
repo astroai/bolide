@@ -35,6 +35,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_table_info, module)?)?;
     module.add_function(wrap_pyfunction!(read_keys, module)?)?;
     module.add_function(wrap_pyfunction!(read_keys_of_files, module)?)?;
+    module.add_function(wrap_pyfunction!(look_ahead, module)?)?;
     module.add_function(wrap_pyfunction!(read_shape, module)?)
 }
 
@@ -484,6 +485,12 @@ fn read_keys_of_files<'py>(
         let found = hdus.iter().map(|hdu| keywords(py, hdu, &keys, false).ok());
         found.collect()
     }))
+}
+
+/// Read the headers of many files side by side, for somebody who opens one file after the other next.
+#[pyfunction]
+fn look_ahead(py: Python<'_>, filenames: Vec<String>) {
+    py.detach(|| stacks::look_ahead(&filenames));
 }
 
 /// BITPIX and the shape of an image, in the order of a tensor, which is the reverse of NAXISn.

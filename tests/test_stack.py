@@ -303,6 +303,17 @@ def test_the_keywords_of_many_files(tmp_path, random):
     assert _native.read_keys_of_files([*paths, str(tmp_path / "missing.fits")], 1, ["CLASS"]) is None
 
 
+def test_a_look_ahead_at_files_of_all_kinds(tmp_path, random):
+    paths = files(tmp_path, lambda i: [fits.PrimaryHDU(), *[fits.ImageHDU(random.random((2, 3)))] * i], 40)
+    (tmp_path / "junk.fits").write_bytes(b"SIMPLE  = what is this")
+    _native.look_ahead([*paths, str(tmp_path / "missing.fits"), str(tmp_path / "junk.fits"), str(tmp_path)])
+    # Whoever opens a file afterwards finds the same as ever, also what is wrong with it.
+    assert [_native.read_num_hdus(path) for path in paths] == list(range(1, 41))
+    with pytest.raises(RuntimeError, match="missing.fits"):
+        _native.read_num_hdus(str(tmp_path / "missing.fits"))
+    _native.look_ahead([])
+
+
 def test_what_is_wrong_with_the_arguments():
     for paths, hdu in ((["a.fits"], 1.5), ("a.fits", 1), ([b"a.fits"], 1), ([None], 1), (["a.fits"], None)):
         with pytest.raises(TypeError):
