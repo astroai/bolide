@@ -4,15 +4,21 @@ None of these libraries has to be there. Results go out with DLPack (https://dml
 of them have to take over tensors of each other without a copy.
 """
 
+from __future__ import annotations
+
 import array
 import ctypes as C
 import itertools
 import math
 import operator
-import os
 import reprlib
 import struct
 import sys
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from types import ModuleType
+    from typing import Any
 
 # bl_type. PyTorch, JAX and NumPy have the same names.
 TYPES = {
@@ -50,7 +56,7 @@ get_buffer.argtypes, release_buffer.argtypes = [C.py_object, C.c_void_p, C.c_int
 release_buffer.restype = None
 
 
-def new(framework, dtype, shape):
+def new(framework: ModuleType | None, dtype: str, shape: tuple[int, ...]) -> tuple[Any, int | None]:
     """A new tensor of a framework, which is a module or None, and the address of its numbers.
 
     The numbers have to be there before `finished` makes a tensor of what this returns.
@@ -71,7 +77,7 @@ def new(framework, dtype, shape):
     return tensor, address
 
 
-def finished(framework, tensor):
+def finished(framework: ModuleType | None, tensor: Any) -> Any:
     if framework is None or not isinstance(tensor, Numbers):
         return tensor
     made = framework.from_dlpack(tensor)
@@ -97,7 +103,7 @@ class Numbers:
 
     _block = _capsule = None
 
-    def __init__(self, dtype, shape):
+    def __init__(self, dtype: str, shape: tuple[int, ...]) -> None:
         self.dtype, self.shape = dtype, tuple(shape)
         kind = dtype.rstrip("0123456789")
         self._type = self.KINDS[kind], int(dtype[len(kind) :])
@@ -106,10 +112,17 @@ class Numbers:
             raise MemoryError(f"there is no room for {self.size:,} bytes")
         self._block, self.address = block.value, block.value + self.HEAD
 
-    def __dlpack_device__(self):
+    def __dlpack_device__(self) -> tuple[int, int]:
         return self.CPU, 0
 
-    def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any:
         if self._capsule is not None:
             raise BufferError("another tensor has these numbers now")
         if dl_device is not None and tuple(dl_device) != (self.CPU, 0):
@@ -139,7 +152,7 @@ class Numbers:
 class Buffer:
     """The memory of an object that has the buffer protocol, such as bytes and arrays of NumPy and JAX."""
 
-    def __init__(self, data):
+    def __init__(self, data: Any) -> None:
         self._view = (C.c_void_p * 10)()  # Py_buffer, which begins with the address
         get_buffer(data, self._view, 0)  # BufferError if there are gaps
         self.address = self._view[0]
@@ -155,7 +168,7 @@ class View:
     is_open: whether one may write into it
     """
 
-    def __init__(self, tensor):
+    def __init__(self, tensor: Any) -> None:
         if hasattr(tensor, "data_ptr"):  # PyTorch
             if tensor.device.type != "cpu":
                 raise BufferError(f"these numbers are on the device {tensor.device}")
@@ -183,7 +196,7 @@ class View:
 HAVE_NO_VIEW = BufferError, RuntimeError, TypeError, ValueError
 
 
-def view_of(tensor):
+def view_of(tensor: Any) -> View | None:
     """The `View` of a tensor, or None where there is none."""
     try:
         return View(tensor)
@@ -191,7 +204,7 @@ def view_of(tensor):
         return None
 
 
-def output(tensor, dtype, shape):
+def output(tensor: Any, dtype: str, shape: tuple[int, ...]) -> View:
     """The `View` of a tensor for so many numbers of this type, or an error that says what is wrong with it."""
     try:
         view = View(tensor)
@@ -205,12 +218,9 @@ def output(tensor, dtype, shape):
     return view
 
 
-def bytes_of(data):
-    """The memory of bytes or of a tensor, or None for the name of a file."""
-    return None if isinstance(data, (str, os.PathLike)) else view_of(data)
-
-
-def integers(numbers, axes, name, one=False, zeros=0):
+def integers(
+    numbers: Any, axes: int, name: str, one: bool = False, zeros: int = 0
+) -> tuple[int | None, int | None, Any]:
     """Rows of integers as int64 for the core, from a tensor of any library or from lists.
 
     Returns their address, how many rows there are, and what has to exist as long as the address is in use. If `one` is
@@ -224,18 +234,17 @@ def integers(numbers, axes, name, one=False, zeros=0):
                 return view.address, n, view
             case (_,) if one:
                 return view.address, None, view
-    error = f"{name} should be integers of shape (n, {axes})"
-    if hasattr(numbers, "dtype"):
-        error += f", not {type_name(numbers.dtype)} of shape {tuple(numbers.shape)}"
     try:
         rows = numbers.tolist() if hasattr(numbers, "tolist") else list(numbers)
         n = None if one and rows and is_integer(rows[0]) else len(rows)
         rows = [rows] if n is None else rows
         flat = array.array("q", itertools.chain.from_iterable(rows))
-        if flat and (any(len(row) != axes for row in rows) or type_name(getattr(numbers, "dtype", "")) == "bool"):
-            raise ValueError(error)
+        are_right = all(len(row) == axes for row in rows)
     except (TypeError, OverflowError):
-        raise ValueError(error) from None
+        are_right = False
+    if not are_right or rows and type_name(getattr(numbers, "dtype", "")) == "bool":
+        needed = f"{name} should be integers of shape " + (f"({axes},) or (n, {axes})" if one else f"(n, {axes})")
+        raise ValueError(needed + but(numbers, axes, name))
     if not flat:
         return None, 0, None
     if zeros:
@@ -246,7 +255,28 @@ def integers(numbers, axes, name, one=False, zeros=0):
     return flat.buffer_info()[0], n, flat
 
 
-def is_integer(number):
+def but(numbers, axes, name):
+    """What is wrong with these rows of integers, for the end of an error."""
+
+    def is_wrong(row):
+        try:
+            return len(row) != axes or not array.array("q", row)
+        except (TypeError, OverflowError):
+            return True
+
+    text, are_two = f", and not {reprlib.repr(numbers)}", False
+    if hasattr(numbers, "dtype") and hasattr(numbers, "shape"):
+        shape = tuple(numbers.shape)
+        text, are_two = f", and not {type_name(numbers.dtype)} of shape {shape}", len(shape) == 2 == shape[0]
+    elif isinstance(numbers, (list, tuple)) and any(hasattr(row, "__len__") for row in numbers):
+        first = next(filter(lambda i: is_wrong(numbers[i]), range(len(numbers))))
+        text, are_two = f", but {name}[{first}] is {reprlib.repr(numbers[first])}", len(numbers) == 2
+    if are_two and name == "corners":
+        text += ". np.stack((rows, columns), axis=1) makes corners of rows and columns"
+    return text
+
+
+def is_integer(number: Any) -> bool:
     try:
         operator.index(number)
     except (TypeError, ValueError, RuntimeError):
@@ -254,7 +284,7 @@ def is_integer(number):
     return True
 
 
-def packed(number, dtype, name):
+def packed(number: Any, dtype: str, name: str) -> bytes:
     """The bytes of a number, for an argument with this name that has to fit into the type."""
     try:
         if not dtype.startswith("float"):
@@ -270,7 +300,7 @@ def packed(number, dtype, name):
         raise ValueError(text) from None
 
 
-def whole(number, name, least=0):
+def whole(number: Any, name: str, least: int = 0) -> int:
     """The number, for an argument with this name that has to be a whole one, and no less than `least`."""
     try:
         exact = operator.index(number)
@@ -281,7 +311,7 @@ def whole(number, name, least=0):
     raise ValueError(f"{name} should be a whole number from {least} on, and not {reprlib.repr(number)}")
 
 
-def type_name(dtype):
+def type_name(dtype: Any) -> str:
     """The name that all libraries have for a type: "float32", torch.float32 and numpy.dtype("float32") are the same."""
     if isinstance(dtype, str):
         return dtype

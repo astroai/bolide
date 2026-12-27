@@ -30,6 +30,9 @@ corners = [(3000, 2000), (10, 4500)]  # the lowest pixel (y, x) of each cutout, 
 cutouts = image.cutouts(corners, 64, 64)  # a torch.Tensor of float32 [2, 64, 64]
 ```
 
+A corner is (y, x), the row and then the column, as in `image.shape` and in NumPy. Rows and columns that come as two
+arrays, `(rows, columns)`, have to become one with `np.stack((rows, columns), axis=1)`.
+
 `cutouts[0]` holds the pixels `data[3000:3064, 2000:2064]` of the image that astropy reads. Their last digits can
 differ, because astropy scales 16-bit integers in float32, and CFITSIO and bolide in float64. Missing pixels are NaN.
 For positions on the sky, astropy finds the corners:
@@ -42,12 +45,15 @@ from astropy.wcs import WCS
 
 wcs = WCS(fits.getheader("stk-r.fits", image.hdu))
 rows, columns = wcs.world_to_array_index(SkyCoord([150.1, 150.2], [2.2, 2.3], unit="deg"))
-corners = np.stack([rows, columns], axis=1) - 32
+corners = np.stack((rows, columns), axis=1) - 32
 cutouts = image.cutouts(corners, 64, 64, fill=np.nan)
 ```
 
 **Over the edge.** With `fill`, a cutout may reach out of the image, or lie beside it, and all pixels that the image
 does not have get this number. It has to fit into the type of the cutouts. Without `fill`, such a cutout is an error.
+
+**Close an image** with `image.close()`, or let `with bolide.open(path) as image:` do it. Otherwise its file stays open
+as long as `image` exists.
 
 **JAX, NumPy and others.** The same with `bolide.open(path, framework="jax")` or `framework="numpy"`, and any module
 that has `from_dlpack` will do as well. Nothing is copied on the way. The arrays of JAX are on its CPU device, and
@@ -68,7 +74,7 @@ cube.read((2, 3000, 2000), (1, 64, 64))  # uint16 [1, 64, 64]
 cube.cutouts(corners, 64, 64, dtype=cube.dtype)  # uint16 [2, 5, 64, 64]
 ```
 
-**Ask for many cutouts in one call.** Each one then takes about half the time.
+**Ask for many cutouts in one call.** Each of them then takes about a third of the time.
 
 **Save an index** when you will read many cutouts from a file again. It has at most a tenth of the size of the
 compressed image, and lets the first cutout from a tile start in the middle of it. Without one, bolide builds the

@@ -84,6 +84,7 @@ image.explain(corners, height, width)                           # dict: bytes, r
 image.build_index(threads=None)                                 # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back
 image.use(operation, path, symbol)                              # take a function of another library as the kernel
+image.close()                                                   # `with bolide.open(path) as image` does it too
 bolide.core.built_in_kernels()                                  # "avx512", "avx2", "neon" or "scalar"
 
 from bolide import probes                                       # every generator yields (label, batch)
@@ -119,6 +120,9 @@ and its EXTVER, such as `("SCI", 2)`. The first image that fits counts, also whe
 name. Whenever another program has changed the file, the name counts again. With a saved index, it only has to fit the
 HDU that the index is about.
 
+After `close`, only what describes the image is still there, and every use is a `ValueError`. A thread that is in a call
+meanwhile ends it as if nothing had happened, and then the file closes.
+
 Without `dtype`, `read` has the type that can hold every value, and `cutouts` have float32. Whole numbers of 32 or 64
 bits do not all fit into that, and keep the type of `read`.
 
@@ -132,11 +136,12 @@ this memory: from `torch.empty` and `numpy.empty`, and for any other library fro
 library then takes over with DLPack. It also finds the memory of tensors that come as `corners`, `out` or `path`. It
 imports none of these libraries, and `framework` names the only one that is needed. The gate works with NumPy.
 
-**Other libraries** call [`bolide_core.h`](../include/bolide_core.h), where one function, `bl_read`, does all of it:
-any type, any boxes, values or stored numbers. They can open an image from a descriptor or from memory, and say where
-its header is. A library with threads of its own reads parts of an image with one thread each. A request that starts
-threads has to wait for all of them, and on a busy machine that can take some milliseconds. For everything but reading
-images, there is [`fitsio.h`](../compat/include/fitsio.h), whose library has all functions of `bolide_core.h` too.
+**Other libraries** call [`bolide_core.h`](../include/bolide_core.h), where one function, `bl_read`, does all of it: any
+type, any boxes, values or stored numbers. `bl_read_filled` does it for boxes over the edges too. They can open an image
+from a descriptor or from memory, and say where its header is. A library with threads of its own reads parts of an image
+with one thread each. A request that starts threads has to wait for all of them, and on a busy machine that can take
+some milliseconds. For everything but reading images, there is [`fitsio.h`](../compat/include/fitsio.h), whose library
+has all functions of `bolide_core.h` too.
 
 **How requests read.** A request reads the ranges that it needs, `readers` of them at the same time, and ranges closer
 than `gap` bytes as one. When the caller gives no numbers, the last reads decide whether the file comes from the page

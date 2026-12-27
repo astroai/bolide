@@ -3,6 +3,8 @@
 It needs nothing but Python, and the library whose tensors it should return.
 """
 
+from __future__ import annotations
+
 import ctypes as C
 import functools
 import importlib
@@ -10,14 +12,32 @@ import math
 import os
 import reprlib
 import sys
-import weakref
 from pathlib import Path
 
 from bolide import tensors
-from bolide.tensors import CODES, TYPES, bytes_of, integers, is_integer, packed, type_name, whole
+from bolide.tensors import CODES, TYPES, integers, packed, type_name, view_of, whole
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from types import ModuleType, TracebackType
+    from typing import IO, Any, SupportsIndex
+
+CLOSED = "the image is closed"
+MOST = (1 << 31) - 1  # the largest number that fits into an int32_t
 
 
-def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None, framework="torch"):
+def open(
+    path: str | os.PathLike[str] | IO[bytes] | Any,
+    hdu: SupportsIndex | str | tuple[str, SupportsIndex] | None = None,
+    index: str | bytes | os.PathLike[str] | None = None,
+    cell_px: SupportsIndex | None = None,
+    keep: bool = True,
+    readers: SupportsIndex | None = None,
+    gap: SupportsIndex | None = None,
+    header: SupportsIndex | None = None,
+    framework: ModuleType | str | None = "torch",
+) -> Image:
     """Open an image with any number of axes. This reads its header and its table, and the rest when it is first needed.
 
     Other programs may write to the file meanwhile. Each request gives one version of it as a whole, and later ones give
@@ -47,7 +67,7 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
     return Image(path, hdu, index, cell_px, keep, readers, gap, header, framework)
 
 
-def built_in_kernels():
+def built_in_kernels() -> str:
     """What the kernels that `open` uses on this processor are made for: "avx512", "avx2", "neon" or "scalar"."""
     return library().bl_built_in_kernels().decode()
 
@@ -55,40 +75,44 @@ def built_in_kernels():
 class Image:
     """An image. Any number of threads can use it at the same time.
 
-    Its files stay open as long as it exists.
+    Its files stay open as long as it exists, or until `close`, or to the end of a `with` block.
 
+    hdu: the number of its HDU, counted from 0
     shape, tile: the sides of the image and of its tiles, the fastest axis last
     dtype: the type that can hold all values, as the framework calls it
     stored: the type of the numbers in the file, before BSCALE and BZERO are applied
     compression: the codec of its tiles, as ZCMPTYPE calls it, such as "RICE_1", or None
     """
 
+    hdu: int
+    shape: tuple[int, ...]
+    tile: tuple[int, ...]
+    compression: str | None
+    is_compressed: bool
+
     def __init__(self, path, hdu, index, cell_px, keep, readers, gap, header=None, framework="torch"):
+        self._handle, self._lib, about = None, library(), About()
         number, name, version = (-1, None, 0) if hdu is None else which(hdu)
-        if header is not None and not (is_integer(header) and header >= 0):
-            raise ValueError(f"header should be a number counted from 0, not {header!r}")
-        self._lib, self._handle, about = library(), C.c_void_p(), About()
-        path, index = in_any_folder(path), None if index is None else in_any_folder(index)
-        framework = framework if framework is None or isinstance(framework, str) else framework.__name__
-        self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
+        index = None if index is None else file_name(index, "index")
+        if keep not in (False, True, 2):
+            raise ValueError(f"keep should be True or False, and not {reprlib.repr(keep)}")
+        if framework is not None and not isinstance(framework, str):
+            framework = name_of_module(framework)
         options = Options(
-            hdu=number,
-            header=-1 if header is None else header,
-            index=None if index is None else os.fsencode(index),
-            cell_px=cell_px or 0,
-            keep=keep,
-            readers=readers or 0,
-            gap=-1 if gap is None else gap,
-            name=name,
-            version=version,
+            number,
+            -1 if header is None else whole(header, "header"),
+            None if index is None else os.fsencode(index),
+            0 if cell_px is None else whole(cell_px, "cell_px"),
+            int(keep),
+            0 if readers is None else min(whole(readers, "readers"), MOST),
+            -1 if gap is None else whole(gap, "gap"),
+            name,
+            version,
         )
-        where = C.byref(options), C.byref(self._handle)
-        self._bytes = None if hasattr(path, "fileno") else bytes_of(path)
-        if self._bytes:
-            self._lib.bl_open_memory(self._bytes.address, self._bytes.size, *where)
-        elif hasattr(path, "fileno"):
-            self._lib.bl_open_file(path.fileno(), *where)
-        else:
+        handle = Handle()
+        where = C.byref(options), C.byref(handle)
+        if isinstance(path, (str, os.PathLike)):
+            path = file_name(path, "path")
             try:
                 self._lib.bl_open(os.fsencode(path), *where)
             except OSError:
@@ -96,9 +120,17 @@ class Image:
                     if file is not None:
                         os.stat(file)  # raises FileNotFoundError or PermissionError
                 raise
-        # When the interpreter ends, the image stays open, because other threads can still be reading.
-        weakref.finalize(self, self._lib.bl_close, self._handle).atexit = False
-        self._lib.bl_describe(self._handle, C.byref(about))
+        elif hasattr(path, "fileno"):
+            self._lib.bl_open_file(path.fileno(), *where)
+        else:
+            handle.bytes = view = view_of(path)
+            if view is None:
+                needed = "path should be the name of a file, a file that is open, or the bytes of one"
+                raise TypeError(f"{needed}, and not {reprlib.repr(path)}")
+            self._lib.bl_open_memory(view.address, view.size, *where)
+        self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
+        self._handle = handle
+        self._lib.bl_describe(handle, C.byref(about))
         self.hdu, self.is_compressed = about.hdu, bool(about.is_compressed)
         self.compression = about.compression.decode() if self.is_compressed else None
         self.shape, self.tile = tuple(about.shape[: about.axes]), tuple(about.tile[: about.axes])
@@ -107,9 +139,37 @@ class Image:
         self._of_cutouts = self._values if about.is_whole and self._stored[-2:] in ("32", "64") else "float32"
         self.bytepix, self.block, self.cell_px = about.bytepix, about.block, about.cell_px
 
+    def close(self) -> None:
+        """Close the files and give back the memory, as soon as no other thread is in a call.
+
+        Closing it twice is no error. Using it afterwards is one, except for `shape` and what else describes the image.
+        """
+        self._handle = None
+
+    def __enter__(self) -> Image:
+        self._should_be_open()
+        return self
+
+    def __exit__(
+        self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None
+    ) -> None:
+        self.close()
+
+    def _should_be_open(self):
+        if self._handle is None:
+            raise ValueError(CLOSED)
+
     def __reduce__(self):
         """Another process, such as a worker of a DataLoader, opens the files again, with the built-in kernels."""
+        self._should_be_open()
         return Image, self._opened
+
+    def __repr__(self) -> str:
+        path = self._opened[0]
+        name = repr(path) if isinstance(path, str) else reprlib.repr(getattr(path, "name", path))
+        sides = " x ".join(map(str, self.shape))
+        state = "" if self._handle else ", closed"
+        return f"<bolide.Image {name}, HDU {self.hdu}: {sides} {self._values}, {self.compression or 'plain'}{state}>"
 
     @functools.cached_property
     def _framework(self):
@@ -127,14 +187,23 @@ class Image:
         return module
 
     @property
-    def dtype(self):
+    def dtype(self) -> Any:
         return getattr(self._framework, self._values) if self._framework else self._values
 
     @property
-    def stored(self):
+    def stored(self) -> Any:
         return getattr(self._framework, self._stored) if self._framework else self._stored
 
-    def read(self, start=None, shape=None, dtype=None, raw=False, out=None, threads=None, fill=None):
+    def read(
+        self,
+        start: Any = None,
+        shape: Sequence[SupportsIndex] | None = None,
+        dtype: Any = None,
+        raw: bool = False,
+        out: Any = None,
+        threads: SupportsIndex | None = None,
+        fill: float | None = None,
+    ) -> Any:
         """Read the image or a part of it.
 
         start: the lowest pixel, with a number for every axis, counted from 0. None takes the first one. A list or
@@ -150,14 +219,23 @@ class Image:
         where, n, owner = integers(start, len(self.shape), "start", one=True)
         if shape is None:
             if n is not None:
-                raise ValueError("many boxes need a shape")
+                raise ValueError("boxes with many starts need a shape")
             first = (C.c_int64 * len(self.shape)).from_address(where)
             shape = [max(side - at, 0) for side, at in zip(self.shape, first)]
-        shape = tuple(whole(side, f"shape[{axis}]") for axis, side in enumerate(shape))
+        shape = sides_of(shape, len(self.shape))
         dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
-        return self._read((where, n, owner), shape, dtype, raw, out, threads, fill)
+        return self._read((where, n, owner), shape, dtype, bool(raw), out, threads, fill)
 
-    def cutouts(self, corners, height, width, out=None, threads=None, dtype=None, fill=None):
+    def cutouts(
+        self,
+        corners: Any,
+        height: SupportsIndex,
+        width: SupportsIndex,
+        out: Any = None,
+        threads: SupportsIndex | None = None,
+        dtype: Any = None,
+        fill: float | None = None,
+    ) -> Any:
         """Read cutouts of height x width pixels as [n, height, width]. Missing pixels are NaN.
 
         An image with more axes gives all of its planes, as [n, ..., height, width].
@@ -178,7 +256,7 @@ class Image:
         """Cutouts as boxes on all axes."""
         outer = self.shape[:-2]
         if len(self.shape) < 2:
-            raise ValueError("cutouts need an image with two axes or more")
+            raise ValueError(f"cutouts need an image with two axes or more, and not one of shape {self.shape}")
         box = *outer, whole(height, "height"), whole(width, "width")
         return integers(corners, 2, "corners", zeros=len(outer)), box
 
@@ -187,8 +265,6 @@ class Image:
         shape = box if n is None else (n, *box)
         if dtype not in CODES:
             raise ValueError(f"dtype should be one of {', '.join(CODES)}, and not {dtype}")
-        if len(box) != len(self.shape):
-            raise ValueError(f"boxes of {box} do not fit into an image of {self.shape}")
         if fill is not None:
             fill = packed(fill, dtype, "fill")
         framework = self._framework if out is None else None
@@ -205,7 +281,7 @@ class Image:
             self._lib.bl_read_filled(self._handle, CODES[dtype], raw, where, n, sides, threads, fill, to)
         return tensors.finished(framework, out)
 
-    def explain(self, corners, height, width):
+    def explain(self, corners: Any, height: SupportsIndex, width: SupportsIndex) -> dict[str, int | float]:
         """What a request takes when the index is complete and the image is not in memory.
 
         To find out, tiles that the index does not know yet are added to it.
@@ -224,19 +300,19 @@ class Image:
             "decoded_per_wanted": cost.pixels / wanted,
         }
 
-    def build_index(self, threads=None):
+    def build_index(self, threads: SupportsIndex | None = None) -> None:
         """Complete the index at once, instead of tile by tile when they are needed. None takes one thread."""
         self._lib.bl_build_index(self._handle, 0 if threads is None else number_of(threads))
 
-    def save_index(self, path):
+    def save_index(self, path: str | bytes | os.PathLike[str]) -> None:
         """Complete the index and write it to a file. With `open(..., index=path)`, no tile is ever decoded as a whole.
 
         Unless `cell_px` was given to `open`, the file has larger cells where that is needed to keep it below a tenth
         of the image. It may replace another index, but no other file.
         """
-        self._lib.bl_save_index(self._handle, os.fsencode(path))
+        self._lib.bl_save_index(self._handle, os.fsencode(file_name(path, "path")))
 
-    def use(self, operation, path, symbol):
+    def use(self, operation: str, path: str | os.PathLike[str], symbol: str) -> None:
         """Take a function of another shared library as the kernel for one of KERNELS."""
         if operation not in KERNELS:
             raise ValueError(f"operation should be one of {', '.join(KERNELS)}, not {operation!r}")
@@ -256,18 +332,49 @@ def which(hdu):
         raise ValueError(f"{needed}, and not {reprlib.repr(hdu)}") from None
 
 
-def in_any_folder(path):
-    """The name of a file, from the root, so that it is right wherever the process goes. Whatever else it is stays."""
+def name_of_module(framework):
+    try:
+        return framework.__name__
+    except AttributeError:
+        raise TypeError(f"framework should be a module or its name, and not {reprlib.repr(framework)}") from None
+
+
+def file_name(path, name):
+    """The name of a file from the root, so that it is right wherever the process goes."""
     if not isinstance(path, str):
-        if not isinstance(path, os.PathLike):
-            return path
-        path = os.fspath(path)
-    return path if path.startswith("/") else os.path.abspath(path)
+        try:
+            path = os.fsdecode(path)
+        except TypeError:
+            raise TypeError(f"{name} should be the name of a file, and not {reprlib.repr(path)}") from None
+    return path if path.startswith("/") or not path else os.path.abspath(path)
+
+
+def sides_of(shape, axes):
+    """The shape of a box in an image with so many axes."""
+    try:
+        sides = tuple(shape)
+    except TypeError:
+        sides = ()
+    if len(sides) != axes:
+        needed = f"shape should have {axes} whole numbers, one for each axis of the image"
+        raise ValueError(f"{needed}, and not {reprlib.repr(shape)}")
+    return tuple(whole(side, f"shape[{axis}]") for axis, side in enumerate(sides))
 
 
 def number_of(threads):
     """As the core wants it. It never starts more of them than there are cores."""
-    return min(whole(threads, "threads", least=1), (1 << 31) - 1)
+    return min(whole(threads, "threads", least=1), MOST)
+
+
+class Handle(C.c_void_p):
+    """An open image of the core. It is closed when nobody has it any more, and so never in the middle of a call."""
+
+    bytes = None  # the memory of the file, which has to be there until then
+
+    def __del__(self, is_finalizing=sys.is_finalizing):
+        # When the interpreter ends, the image stays open, because other threads can still be reading.
+        if self and not is_finalizing():
+            library().bl_close(self)
 
 
 # The structs of include/bolide_core.h, and bl_cell of include/bolide.h.
@@ -325,7 +432,8 @@ def library():
     def check(code, function, arguments):
         if code != 0:
             error = {1: ValueError, 2: OSError}.get(code, RuntimeError)  # BL_ARGUMENT, BL_FILE, BL_INTERNAL
-            raise error(lib.bl_error().decode(errors="replace"))
+            text = lib.bl_error().decode(errors="replace")
+            raise error(CLOSED if text == "the image is NULL" else text)
 
     for function, *arguments in (
         (lib.bl_open, C.c_char_p, C.POINTER(Options), C.POINTER(image)),

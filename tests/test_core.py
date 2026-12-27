@@ -5,10 +5,12 @@ import functools
 import gzip
 import os
 import pickle
+import re
 import shutil
 import struct
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -833,16 +835,8 @@ def test_mistakes_have_clear_errors(path, tmp_path):
     for size in (0, 5), (5, 0), (101, 5), (5, 351):
         with pytest.raises(ValueError, match="do not fit"):
             image.cutouts([[0, 0]], *size)
-    for corners in [1, 2], [[1.0, 2.0]], [[1, 2, 3]]:
-        with pytest.raises(ValueError, match="corners should be"):
-            image.cutouts(corners, 5, 5)
-    with pytest.raises(ValueError, match="cell_px"):
-        open_image(path, cell_px=50)
     with pytest.raises(FileNotFoundError):
         open_image(tmp_path / "nothing.fits")
-    for hdu in -1, 1.5, (1, 2):
-        with pytest.raises(ValueError, match="hdu should be"):
-            open_image(path, hdu=hdu)
     assert open_image(path, hdu=0).read().shape == (0,)
     with pytest.raises(OSError, match="2 HDUs"):
         open_image(path, hdu=2)
@@ -852,6 +846,124 @@ def test_mistakes_have_clear_errors(path, tmp_path):
     (tmp_path / "other.fits.gz").write_bytes(gzip.compress(path.read_bytes()))
     with pytest.raises(OSError, match="unpack it"):
         open_image(tmp_path / "other.fits.gz")
+
+
+def test_errors_say_what_is_needed_and_what_came(path):
+    """Each of them says which argument is meant."""
+    number, stack = "should be a whole number from 0 on, and not", r"\. np\.stack\(\(rows, columns\), axis=1\) makes "
+    image, one = open_image(path), [(0, 0)]
+    for argument, wrong, text in (
+        ("hdu", -1, 'a name, or a name and a version as in \\("SCI", 2\\), and not -1$'),
+        ("hdu", (1, 2), r"and not \(1, 2\)$"),
+        ("hdu", ("SCI", 1.5), "^the version of an HDU should be a whole number"),
+        ("cell_px", 50, "^cell_px = 50 is not a multiple of 32"),
+        ("cell_px", 6.4, f"^cell_px {number} 6.4$"),
+        ("readers", -1, f"^readers {number} -1$"),
+        ("gap", "1", f"^gap {number} '1'$"),
+        ("header", 1 << 64, f"^header {number} {1 << 64}$"),
+        ("keep", "no", "^keep should be True or False, and not 'no'$"),
+        ("index", 5, "^index should be the name of a file, and not 5$"),
+        ("framework", 5, "^framework should be a module or its name, and not 5$"),
+    ):
+        with pytest.raises((TypeError, ValueError), match=text):
+            open_image(path, **{argument: wrong})
+    for wrong in 5, None, [1.5]:
+        with pytest.raises(TypeError, match="^path should be the name of a file, a file that is open, or the bytes of"):
+            open_image(wrong)
+    for corners, text in (
+        ([1, 2], r"and not \[1, 2\]$"),
+        ([[1.0, 2.0]], r"but corners\[0\] is \[1.0, 2.0\]$"),
+        ([(1, 2), (3, 4), (5, 6, 7)], r"but corners\[2\] is \(5, 6, 7\)$"),
+        ([[], []], r"but corners\[0\] is \[\]\."),
+        ([(0, 1 << 70)], r"but corners\[0\] is \(0, "),
+        (([1, 2, 3], [4, 5, 6]), rf"but corners\[0\] is \[1, 2, 3\]{stack}"),
+        (np.zeros((2, 3), "i8"), rf"and not int64 of shape \(2, 3\){stack}"),
+        (np.zeros((3, 2)), r"and not float64 of shape \(3, 2\)$"),
+        (np.zeros((3, 2), "?"), r"and not bool of shape \(3, 2\)$"),
+        (None, "and not None$"),
+    ):
+        with pytest.raises(ValueError, match=rf"^corners should be integers of shape \(n, 2\), {text}"):
+            image.cutouts(corners, 5, 5)
+    for call, text in (
+        (lambda: image.cutouts(one, 5.5, 5), f"^height {number} 5.5$"),
+        (lambda: image.cutouts(one, 5, "5"), f"^width {number} '5'$"),
+        (lambda: image.cutouts(one, 5, 5, dtype="i2"), "^dtype should be one of uint8, .* float64, and not i2$"),
+        (
+            lambda: image.cutouts(one, 5, 5, dtype="uint8"),
+            "^this image can be read as float32 or float64, and not as uint8$",
+        ),
+        (
+            lambda: image.read((0, 0, 0), (5, 5)),
+            r"^start should be integers of shape \(2,\) or \(n, 2\), and not \(0, 0",
+        ),
+        (lambda: image.read(one), "^boxes with many starts need a shape$"),
+        (lambda: image.read(None, 5), "^shape should have 2 whole numbers, one for each axis of the image, and not 5$"),
+        (lambda: image.read(None, (5,)), r"^shape should have 2 whole numbers, .* and not \(5,\)$"),
+        (lambda: image.read(None, (5, 0.5)), rf"^shape\[1\] {number} 0.5$"),
+        (lambda: open_image(path, hdu=0).cutouts(one, 5, 5), r"^cutouts need an image with two .* of shape \(0,\)$"),
+    ):
+        with pytest.raises(ValueError, match=text):
+            call()
+
+
+def test_an_image_can_be_closed(path, tmp_path):
+    descriptors = Path("/proc/self/fd")
+
+    def is_held():
+        return any(os.path.realpath(file) == os.path.realpath(path) for file in descriptors.iterdir())
+
+    corners, image = [(0, 0)], open_image(path)
+    with image as same:
+        assert same is image and (not descriptors.exists() or is_held())
+        assert image.cutouts(corners, 5, 5).shape == (1, 5, 5)
+    assert not (descriptors.exists() and is_held())
+    for use in (
+        lambda: image.cutouts(corners, 5, 5),
+        lambda: image.cutouts(corners, 5, 5, fill=0),
+        lambda: image.read(),
+        lambda: image.explain(corners, 5, 5),
+        lambda: image.build_index(),
+        lambda: image.save_index(tmp_path / "index"),
+        lambda: pickle.dumps(image),
+        lambda: image.__enter__(),
+    ):
+        with pytest.raises(ValueError, match="^the image is closed$"):
+            use()
+    image.close()
+    assert image.shape == (100, 350) and image.dtype == np.float32
+
+
+def test_a_call_of_another_thread_ends_before_an_image_closes(path):
+    """Nobody has to wait for the others before they call `close`."""
+    expected = open_image(path).read()
+
+    def read(image, has_begun):
+        for _ in range(10_000):
+            try:
+                pixels = image.read()
+            except ValueError as error:
+                return str(error)
+            assert (pixels == expected).all()
+            has_begun.set()
+
+    with ThreadPoolExecutor(3) as pool:
+        for _ in range(50):
+            image, begun = open_image(path, keep=False), [threading.Event() for _ in range(3)]
+            answers = [pool.submit(read, image, has_begun) for has_begun in begun]
+            assert all(has_begun.wait(60) for has_begun in begun)
+            image.close()
+            assert [answer.result() for answer in answers] == ["the image is closed"] * 3
+
+
+def test_an_image_says_what_it_is(path):
+    image, name = open_image(path), re.escape(repr(str(path)))
+    assert re.fullmatch(f"<bolide.Image {name}, HDU 1: 100 x 350 float32, RICE_1>", repr(image))
+    assert (image.compression, open_image(path, hdu=0).compression) == ("RICE_1", None)
+    image.close()
+    assert repr(image).endswith("RICE_1, closed>")
+    assert repr(open_image(path.read_bytes(), hdu=0)).startswith("<bolide.Image b'SIMPLE")
+    with path.open("rb") as file:
+        assert repr(open_image(file)).startswith(f"<bolide.Image {file.name!r:.9}")
 
 
 def test_the_scalar_kernel_goes_from_state_to_state(path):
