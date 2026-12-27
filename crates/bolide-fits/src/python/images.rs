@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use bolide::Image;
-use bolide_base::python::{Gpu, Library, View, gpu};
+use bolide_base::python::{self, Gpu, Library, View, gpu};
 use bolide_base::{Array, Error, pool};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
@@ -455,14 +455,16 @@ enum Hdus {
 /// them has no pixels or cannot be read, whatever the reason.
 ///
 /// `room` can make the tensor for them, for example in shared memory, out of the shape and the name of the type. With None
-/// it leaves that to us.
+/// it leaves that to us. With `apart`, there is no such tensor, but a list with one for each file. To PyTorch, each of
+/// them has memory of its own.
 #[pyfunction]
-#[pyo3(signature = (paths, hdu, room=None))]
+#[pyo3(signature = (paths, hdu, room=None, *, apart=false))]
 fn read_stack<'py>(
     py: Python<'py>,
     paths: Vec<String>,
     hdu: Hdus,
     room: Option<&Bound<'py, PyAny>>,
+    apart: bool,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let (hdus, is_one) = match hdu {
         Hdus::One(hdu) => (vec![hdu], true),
@@ -475,25 +477,21 @@ fn read_stack<'py>(
     if is_one {
         shape.remove(1);
     }
-    let made = match room {
-        Some(room) => Some(room.call1((PyTuple::new(py, &shape)?, dtype.name()))?),
-        None => None,
-    };
-    let Some(made) = made.filter(|made| !made.is_none()) else {
-        let read = || {
-            let mut array = Array::new(dtype, &shape)?;
-            stack.read_into(array.bytes_mut()).map(|()| array)
-        };
-        let array = py.detach(read).ok();
-        return array.map(|array| give(py, array)).transpose();
-    };
-    let mut view = View::of(&made)?;
-    if (view.dtype(), view.shape()) != (dtype, &shape[..]) {
-        let what = format!("room has to give {} of the shape {}", dtype.name(), text(&shape));
-        return Err(raised(Error::Argument(what)));
+    if let Some((made, mut view)) = python::room_for(py, room.filter(|_| !apart), dtype, &shape)? {
+        let out = view.bytes_mut()?;
+        return Ok(py.detach(|| stack.read_into(out)).is_ok().then_some(made));
     }
-    let out = view.bytes_mut().map_err(raised)?;
-    Ok(py.detach(|| stack.read_into(out)).is_ok().then_some(made))
+    let read = || {
+        let mut array = Array::new(dtype, &shape)?;
+        stack.read_into(array.bytes_mut()).map(|()| array)
+    };
+    let Ok(array) = py.detach(read) else { return Ok(None) };
+    if apart {
+        return give_all(py, array.into_rows())?
+            .into_pyobject(py)
+            .map(|list| Some(list.into_any()));
+    }
+    give(py, array).map(Some)
 }
 
 /// The images in some HDUs of one version of a file.

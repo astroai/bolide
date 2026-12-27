@@ -230,9 +230,8 @@ impl View {
                 .map(|&step| step as isize * dtype.size() as isize)
                 .collect()
         };
-        let start = tensor.data.cast::<u8>().wrapping_add(tensor.byte_offset as usize);
         Ok(View {
-            start,
+            start: tensor.start(),
             dtype,
             shape,
             strides,
@@ -267,9 +266,7 @@ impl View {
 
     /// Whether the numbers lie in C order without gaps.
     pub fn is_contiguous(&self) -> bool {
-        let steps = steps(&self.shape, self.dtype.size());
-        let mut axes = self.shape.iter().zip(&self.strides).zip(&steps);
-        self.shape.contains(&0) || axes.all(|((&n, step), expected)| n == 1 || step == expected)
+        has_no_gaps(&self.shape, &self.strides, self.dtype.size())
     }
 
     fn size(&self) -> usize {
@@ -325,35 +322,8 @@ impl View {
 
     /// Copy some of the numbers to where they lie side by side.
     fn collect(&self, first: usize, out: &mut [u8]) {
-        let size = self.dtype.size();
-        // So many numbers have no gaps between them, whatever the axes before `outer` do.
-        let (mut run, mut outer) = (1, self.shape.len());
-        while outer > 0 && (self.shape[outer - 1] == 1 || self.strides[outer - 1] == (run * size) as isize) {
-            run *= self.shape[outer - 1];
-            outer -= 1;
-        }
-        let (shape, strides) = (&self.shape[..outer], &self.strides[..outer]);
-        let mut index = vec![0; outer];
-        let (mut block, mut skip) = (first / run, first % run);
-        for (i, &n) in index.iter_mut().zip(shape).rev() {
-            (*i, block) = (block % n, block / n);
-        }
-        let steps = index.iter().zip(strides).map(|(&i, step)| i as isize * step);
-        let mut from = self.start.wrapping_offset(steps.sum());
-        let mut rest = out;
-        while !rest.is_empty() {
-            let (part, more) = rest.split_at_mut(((run - skip) * size).min(rest.len()));
-            // SAFETY: the index is inside of the shape, so the owner says that these numbers are there.
-            unsafe { copy(from.wrapping_add(skip * size), part) };
-            (rest, skip) = (more, 0);
-            for ((i, &n), &step) in index.iter_mut().zip(shape).zip(strides).rev() {
-                (*i, from) = (*i + 1, from.wrapping_offset(step));
-                if *i < n {
-                    break;
-                }
-                (*i, from) = (0, from.wrapping_offset(step.wrapping_mul(-(n as isize))));
-            }
-        }
+        // SAFETY: the owner says that these numbers are there.
+        unsafe { collect(self.start, &self.shape, &self.strides, self.dtype.size(), first, out) }
     }
 
     fn check_gaps(&self) -> Result<()> {
@@ -406,12 +376,61 @@ impl Numbers for View {
     }
 }
 
+/// Whether numbers of this size lie in C order without gaps.
+pub(super) fn has_no_gaps(shape: &[usize], strides: &[isize], size: usize) -> bool {
+    let steps = steps(shape, size);
+    let mut axes = shape.iter().zip(strides).zip(&steps);
+    shape.contains(&0) || axes.all(|((&n, step), expected)| n == 1 || step == expected)
+}
+
+/// Copy numbers of this size, from number `first` in C order on, to where they lie side by side.
+///
+/// # Safety
+/// The numbers are where the shape and the strides say, and `out` begins and ends with a whole one.
+pub(super) unsafe fn collect(
+    start: *const u8,
+    shape: &[usize],
+    strides: &[isize],
+    size: usize,
+    first: usize,
+    out: &mut [u8],
+) {
+    // So many numbers have no gaps between them, whatever the axes before `outer` do.
+    let (mut run, mut outer) = (1, shape.len());
+    while outer > 0 && (shape[outer - 1] == 1 || strides[outer - 1] == (run * size) as isize) {
+        run *= shape[outer - 1];
+        outer -= 1;
+    }
+    let (shape, strides) = (&shape[..outer], &strides[..outer]);
+    let mut index = vec![0; outer];
+    let (mut block, mut skip) = (first / run, first % run);
+    for (i, &n) in index.iter_mut().zip(shape).rev() {
+        (*i, block) = (block % n, block / n);
+    }
+    let steps = index.iter().zip(strides).map(|(&i, step)| i as isize * step);
+    let mut from = start.wrapping_offset(steps.sum());
+    let mut rest = out;
+    while !rest.is_empty() {
+        let (part, more) = rest.split_at_mut(((run - skip) * size).min(rest.len()));
+        // SAFETY: the index is inside of the shape, and the caller says that these numbers are there.
+        unsafe { copy(from.wrapping_add(skip * size), part) };
+        (rest, skip) = (more, 0);
+        for ((i, &n), &step) in index.iter_mut().zip(shape).zip(strides).rev() {
+            (*i, from) = (*i + 1, from.wrapping_offset(step));
+            if *i < n {
+                break;
+            }
+            (*i, from) = (0, from.wrapping_offset(step.wrapping_mul(-(n as isize))));
+        }
+    }
+}
+
 /// Copy a few bytes without a call for the usual sizes of one number.
 ///
 /// # Safety
 /// `from` points to as many bytes as `to` has.
 #[inline(always)]
-unsafe fn copy(from: *const u8, to: &mut [u8]) {
+pub(super) unsafe fn copy(from: *const u8, to: &mut [u8]) {
     // SAFETY: the caller says so.
     unsafe {
         match to.len() {
@@ -426,7 +445,7 @@ unsafe fn copy(from: *const u8, to: &mut [u8]) {
 
 /// # Safety
 /// `start` is null or points to `n` of them.
-unsafe fn list<'a, T>(start: *const T, n: usize) -> &'a [T] {
+pub(super) unsafe fn list<'a, T>(start: *const T, n: usize) -> &'a [T] {
     if n == 0 || start.is_null() {
         return &[];
     }

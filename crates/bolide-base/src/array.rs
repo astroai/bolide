@@ -135,6 +135,8 @@ pub type Shared = Arc<dyn AsRef<[u8]> + Send + Sync>;
 enum Owner {
     Us(#[allow(dead_code)] Block),
     Other(#[allow(dead_code)] Shared),
+    /// These are some of its bytes, and nobody else has the same ones.
+    Whole(#[allow(dead_code)] Arc<Memory>),
 }
 
 /// Bytes at one place, for as long as anybody has them.
@@ -271,6 +273,30 @@ impl Array {
         Ok(self)
     }
 
+    /// The parts along the first axis as arrays of their own. To other libraries, each of them looks as if it had been
+    /// made alone. All of them stay in memory until the last one goes.
+    ///
+    /// # Panics
+    /// If the array has no axis.
+    pub fn into_rows(self) -> Vec<Array> {
+        // Somebody else can have the numbers already, for example a tensor of Python. Then nobody may write to the rows.
+        let is_read_only = self.is_read_only || !self.is_unshared();
+        let (&count, shape) = self.shape.split_first().expect("an array with an axis has rows");
+        let size = self.memory.size / count.max(1);
+        let row = |i: usize| {
+            // SAFETY: there are so many rows of this size.
+            let start = unsafe { self.memory.start.add(i * size) };
+            let owner = Owner::Whole(self.memory.clone());
+            Array {
+                memory: Arc::new(Memory { start, size, owner }),
+                dtype: self.dtype,
+                shape: shape.to_vec(),
+                is_read_only,
+            }
+        };
+        (0..count).map(row).collect()
+    }
+
     /// The same bytes as numbers of another type of the same size, for example what was read as int16 and has got the
     /// bytes of uint16 meanwhile.
     pub fn with_dtype(mut self, dtype: DType) -> Result<Array> {
@@ -375,6 +401,32 @@ mod tests {
                 .with_dtype(DType::Int16)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rows_are_arrays_of_their_own() {
+        let array = Array::of(&[1i16, 2, 3, 4, 5, 6], &[3, 2]).unwrap();
+        let place = array.bytes().as_ptr();
+        let mut rows = array.into_rows();
+        assert_eq!(rows.len(), 3);
+        for (i, row) in rows.iter_mut().enumerate() {
+            assert_eq!(
+                (row.shape(), row.bytes().as_ptr()),
+                (&[2][..], place.wrapping_add(4 * i))
+            );
+            row.numbers_mut::<i16>()[1] *= 10;
+        }
+        // The last one keeps the memory of all.
+        let last = rows.pop().unwrap();
+        assert_eq!(rows[0].numbers::<i16>(), [1, 20]);
+        drop(rows);
+        assert_eq!(last.numbers::<i16>(), [5, 60]);
+
+        assert!(Array::new(DType::Int16, &[0, 4]).unwrap().into_rows().is_empty());
+        let empty = Array::new(DType::Int16, &[2, 0]).unwrap().into_rows();
+        assert_eq!(empty.iter().map(|row| row.bytes().len()).collect::<Vec<_>>(), [0, 0]);
+        let numbers = Array::of(&[7u8, 8], &[2]).unwrap().into_rows();
+        assert_eq!((numbers[1].shape(), numbers[1].bytes()), (&[][..], &[8][..]));
     }
 
     #[test]

@@ -112,7 +112,9 @@ pub fn copy(from: &[u8], out: &mut [u8]) {
             // lines of each page take long, and meanwhile those of the others come.
             for line in 0..PAGE {
                 for at in (line..PAGES).step_by(PAGE) {
-                    fetch(from, at + AHEAD);
+                    if let Some(line) = from.get(at + AHEAD) {
+                        prefetch_line(line.as_ptr().cast());
+                    }
                     stream(&from[at..=at], &mut to[at..=at]);
                 }
             }
@@ -127,16 +129,36 @@ const PAGE: usize = 4096 / LINE;
 const PAGES: usize = 4 * PAGE;
 const AHEAD: usize = 4;
 
-/// Tell the processor that this line will be read soon, if there is one.
+/// Ask for these bytes early, so that they are in the cache when somebody wants them.
 #[inline(always)]
-fn fetch(lines: &[[u8; LINE]], at: usize) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(line) = lines.get(at) {
-        // SAFETY: all of these processors have it, and it changes nothing.
-        unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(line.as_ptr().cast()) };
+pub fn prefetch<T>(items: &[T]) {
+    const LINE: usize = 64;
+    let bytes = items.as_ptr_range();
+    if size_of_val(items) == 1 {
+        // The compiler does not see that the loop below runs once then, and who reads a column asks for every row.
+        return prefetch_line(bytes.start.cast());
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (lines, at);
+    // Hardly anything starts where a line does, and so it ends in one more.
+    for line in (bytes.start.addr() & !(LINE - 1)..bytes.end.addr()).step_by(LINE) {
+        prefetch_line(std::ptr::without_provenance(line));
+    }
+}
+
+#[inline(always)]
+fn prefetch_line(line: *const i8) {
+    // SAFETY: a prefetch changes nothing and cannot fault.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(line);
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{}]", in(reg) line, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = line;
 }
 
 /// Nobody may look at the lines before the processor has written all of them. That is also true after a panic.

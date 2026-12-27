@@ -1,4 +1,4 @@
-//! Numbers from lists of Python.
+//! Numbers from lists of Python, and from lists of tensors.
 
 use bolide_base::python::{self, Library, View};
 use bolide_base::{Array, DType, Error, pool, stores};
@@ -9,7 +9,10 @@ use pyo3::wrap_pyfunction;
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(copy_tensors, module)?)?;
     module.add_function(wrap_pyfunction!(join_tensors, module)?)?;
-    module.add_function(wrap_pyfunction!(numbers_of_list, module)?)
+    module.add_function(wrap_pyfunction!(numbers_of_list, module)?)?;
+    module.add_function(wrap_pyfunction!(split_tensor, module)?)?;
+    module.add_function(wrap_pyfunction!(stack_tensors, module)?)?;
+    module.add_function(wrap_pyfunction!(take_rows, module)?)
 }
 
 /// Copies of tensors without gaps, for PyTorch. They lie in memory that is used again, because the first use of new
@@ -62,6 +65,40 @@ fn join_tensors<'py>(
         values.into_python(py, Library::PyTorch)?,
         starts.into_python(py, library)?,
     )))
+}
+
+/// Rows of a tensor of PyTorch, from `first` on, as tensors with memory of their own. It is None if there is any reason to
+/// ask PyTorch: see `bolide_base::python::split`.
+#[pyfunction]
+fn split_tensor<'py>(
+    tensor: &Bound<'py, PyAny>,
+    first: usize,
+    count: usize,
+) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
+    python::split(tensor, first, count)
+}
+
+/// Tensors of PyTorch with the same type and shape as the rows of a new one, in memory that is used again. `room` can make
+/// the new one, out of the shape and the name of the type. It is None if there is any reason to ask `torch.stack`: see
+/// `bolide_base::python::stack`.
+#[pyfunction]
+#[pyo3(signature = (tensors, room=None))]
+fn stack_tensors<'py>(
+    tensors: &Bound<'py, PyList>,
+    room: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    python::stack(tensors, room)
+}
+
+/// Some rows of a table, whose columns are tensors of PyTorch, in memory that is used again. `parts` has the columns of
+/// each part of the table, one after the other. It is None if there is any reason to ask PyTorch: see
+/// `bolide_base::python::take`.
+#[pyfunction]
+fn take_rows<'py>(
+    parts: Vec<Vec<Bound<'py, PyAny>>>,
+    rows: &Bound<'py, PyList>,
+) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
+    python::take(&parts, rows)
 }
 
 /// The numbers of a list, for `library`: floats, integers that have room in 64 bits, or truth values. It is None if the

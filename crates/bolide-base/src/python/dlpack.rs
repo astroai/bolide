@@ -116,6 +116,11 @@ impl Tensor {
             byte_offset: 0,
         }
     }
+
+    /// Where the first number is.
+    pub fn start(&self) -> *mut u8 {
+        self.data.cast::<u8>().wrapping_add(self.byte_offset as usize)
+    }
 }
 
 impl Type {

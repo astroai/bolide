@@ -5,6 +5,7 @@ pub mod arrow;
 mod dlpack;
 pub mod gpu;
 mod join;
+mod stack;
 mod view;
 
 use std::ffi::{CStr, c_int, c_void};
@@ -24,6 +25,7 @@ use crate::{Array, DType, Error};
 use dlpack::Exchange;
 pub use gpu::Gpu;
 pub use join::join;
+pub use stack::{room_for, split, stack, take};
 pub use view::View;
 
 impl From<Error> for PyErr {
