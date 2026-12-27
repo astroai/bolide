@@ -446,12 +446,13 @@ mod parcel {
                 .zip(steps)
                 .any(|(&step, &sent)| step as u64 != sent);
             tensors.append(if has_gaps {
-                let last = |sum: u64, (&side, step): (&usize, &u64)| {
+                // How many numbers there are up to the last one, with all that is between them.
+                let more = |count: u64, (&side, step): (&usize, &u64)| {
                     let way = (side as u64).checked_sub(1)?.checked_mul(*step)?;
-                    sum.checked_add(way)
+                    count.checked_add(way)
                 };
-                let last = shape.iter().zip(steps).try_fold(0, last).ok_or_else(is_wrong)?;
-                let all = of_shape(&[last as usize + 1])?;
+                let count = shape.iter().zip(steps).try_fold(1, more).ok_or_else(is_wrong)?;
+                let all = of_shape(&[count as usize])?;
                 all.call_method1(intern!(py, "as_strided"), (shape, steps))?
             } else {
                 of_shape(&shape)?

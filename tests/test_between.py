@@ -444,6 +444,11 @@ def test_a_message_that_is_damaged_is_an_error():
             results += 1
         assert results > 50
         same(arrive(bytes(sent(9000)), parcel), wanted)
+        # The last step is that of the 6 columns of c. Up to the last number, there would be one more than 64 bits can say.
+        wrong = sent(9001)
+        wrong[-8:] = ((2**64 - 1) // 5).to_bytes(8, "little")
+        with pytest.raises(RuntimeError, match="message of another process is damaged"):
+            arrive(bytes(wrong), parcel)
 
     in_another_process(work)
 

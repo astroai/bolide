@@ -170,7 +170,8 @@ impl Memory {
         let start = unsafe { block.start.add(skip) };
         // Whatever is there now counts as written, and stays as it is, because the system takes no page of a block that
         // somebody has. So a reader gets the memory as plain bytes, without the time that it would take to set them to
-        // 0 first. SAFETY: the empty code has access to the memory, and leaves it as it is.
+        // 0 first.
+        // SAFETY: the empty code has access to the memory, and leaves it as it is.
         unsafe { std::arch::asm!("/* {0} */", in(reg) start.as_ptr(), options(nostack, preserves_flags)) };
         Ok(Memory {
             start,
