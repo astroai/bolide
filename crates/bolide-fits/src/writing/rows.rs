@@ -13,6 +13,7 @@ use bolide_compat::{errors, heap, status, tables};
 use super::columns::{Arrays, How, Payload, Put, Ready, Target};
 use super::sums::{Moves, Sums, What};
 use super::{change, failed, finish};
+use crate::about;
 use crate::checksums::Sum;
 
 /// The largest number in a descriptor of 8 bytes, which has two of them.
@@ -55,24 +56,10 @@ pub(super) struct Rows {
     pub are_new: bool,
 }
 
-/// The names that readers give to the columns: TTYPE, or COL and the number where there is none, or where another column
-/// has the name already.
+/// The names that readers give to the columns.
 pub fn names(columns: &[Column]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let name = |(number, column): (usize, &Column)| {
-        let mut name = String::from_utf8_lossy(column.name()).into_owned();
-        if name.is_empty() || seen.contains(&name) {
-            let made = format!("COL{number}");
-            let more = (1..).map(|k| format!("{made}_{k}"));
-            name = std::iter::once(made.clone())
-                .chain(more)
-                .find(|name| !seen.contains(name))
-                .expect("one is free");
-        }
-        seen.insert(name.clone());
-        name
-    };
-    (1..).zip(columns).map(name).collect()
+    let name = |column: &Column| String::from_utf8_lossy(column.name()).into_owned();
+    about::complete(columns.iter().map(name).collect())
 }
 
 /// The index of a column: the one that readers call so, or else the one that CFITSIO finds, for which `a` is `A`.

@@ -129,15 +129,8 @@ fn find_columns(hdu: &Hdu) -> Columns {
             *place = Some(text_of(card));
         }
     }
-    let mut names: Vec<_> = names.into_iter().map(Option::unwrap_or_default).collect();
-    let mut seen = HashSet::with_capacity(count);
-    if !names.iter().all(|name| !name.is_empty() && seen.insert(&name[..])) {
-        let mut seen = HashSet::new();
-        let free = |(i, name)| free_name(name, i + 1, &mut seen);
-        names = names.into_iter().enumerate().map(free).collect();
-    }
     Columns {
-        names,
+        names: complete(names.into_iter().map(Option::unwrap_or_default).collect()),
         formats: formats.into_iter().map(Option::unwrap_or_default).collect(),
     }
 }
@@ -174,19 +167,25 @@ pub fn printable(text: &[u8]) -> String {
         .collect()
 }
 
-/// The name of a column, which is COL and its number if it has none, or if another column has it already.
-fn free_name(name: String, number: usize, seen: &mut HashSet<String>) -> String {
-    let mut free = name;
-    if free.is_empty() || seen.contains(&free) {
-        let base = format!("COL{number}");
-        let more = (1..).map(|more| format!("{base}_{more}"));
-        free = std::iter::once(base.clone())
-            .chain(more)
-            .find(|name| !seen.contains(name))
-            .unwrap_or_default();
+/// The names of all columns, if these are the ones in the file. Such a name belongs to the first column that has it.
+/// Any other column is called COL and its number, or if that is the name of another one, COL7_1, COL7_2 and so on.
+pub(crate) fn complete(mut names: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(names.len());
+    if names.iter().all(|name| !name.is_empty() && seen.insert(&name[..])) {
+        return names;
     }
-    seen.insert(free.clone());
-    free
+    let mut taken: HashSet<String> = names.iter().cloned().collect();
+    let mut seen = HashSet::new();
+    for (name, number) in names.iter_mut().zip(1..) {
+        if name.is_empty() || !seen.insert(name.clone()) {
+            let made = format!("COL{number}");
+            let more = (1..).map(|more| format!("{made}_{more}"));
+            let mut all = std::iter::once(made.clone()).chain(more);
+            *name = all.find(|name| !taken.contains(name)).unwrap_or_default();
+            taken.insert(name.clone());
+        }
+    }
+    names
 }
 
 /// How the numbers of an image become its values.

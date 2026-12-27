@@ -107,6 +107,26 @@ def test_integers_with_64_bits_keep_all_digits(tmp_path):
         assert same(table(tmp_path / "a.fits", [("A", letter, cards)], rows).read()["A"], np.array([5, np.nan]))
 
 
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        (["A", None, "B"], ["A", "COL2", "B"]),
+        ([None, "COL1"], ["COL1_1", "COL1"]),
+        (["", "COL1", "COL1_1"], ["COL1_2", "COL1", "COL1_1"]),
+        (["COL2", None], ["COL2", "COL2_1"]),
+        (["A", "A", "COL2"], ["A", "COL2_1", "COL2"]),
+        (["COL3", "COL3", "COL3", "a"], ["COL3", "COL2", "COL3_1", "a"]),
+    ],
+)
+def test_a_name_in_the_file_leads_to_its_own_column(tmp_path, written, read):
+    row = np.arange(len(written), dtype=">i2").tobytes()
+    made = table(tmp_path / "a.fits", [(name, "I", {}) for name in written], [row])
+    assert made.columns == read
+    assert {name: values.tolist() for name, values in made.read().items()} == {name: [i] for i, name in enumerate(read)}
+    for i, name in enumerate(read):
+        assert made.find(("cmp", name, "==", i)).tolist() == [0]
+
+
 def test_conditions_with_very_many_parts(tmp_path):
     count = 100_000
     made = table(tmp_path / "a.fits", [("A", "J", {})], cut(np.arange(50, dtype=">i4")))
