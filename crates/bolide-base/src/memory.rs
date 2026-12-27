@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::lock::{Lock, process};
 use crate::{Error, Result, direct, pool};
 
-mod largest;
+mod large;
 #[cfg(target_os = "linux")]
 mod pages;
 mod small;
@@ -38,7 +38,7 @@ const LARGE: usize = PAGE / 4 * 3;
 const LEFT_OVER: usize = 4;
 /// So many bytes are lent at a time, because nobody can take the block meanwhile.
 const LENT_AT_ONCE: usize = 8 << 20;
-/// No more bytes than this wait for somebody who needs them, and none for longer than this.
+/// No more bytes than this wait for somebody who needs them, apart from [`large`] blocks, and none for longer than this.
 const MOST: usize = 256 << 20;
 static KEPT: AtomicUsize = AtomicUsize::new(MOST);
 const LONGEST: Duration = Duration::from_secs(10);
@@ -117,6 +117,14 @@ impl<T> Spare<T> {
     }
 }
 
+impl Spare<Block> {
+    /// The block with this layout that was freed last.
+    fn take(&mut self, layout: Layout) -> Option<Block> {
+        let place = self.ours().iter().rposition(|(block, _)| block.layout == layout)?;
+        Some(self.waiting.remove(place).0)
+    }
+}
+
 impl Block {
     pub fn new(size: usize) -> Result<Block> {
         let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
@@ -125,14 +133,10 @@ impl Block {
             if let Some(block) = SMALL.lock().take(layout.size()) {
                 return Ok(block);
             }
-        } else if layout.size() > MOST {
-            if let Some(block) = largest::take(layout) {
-                return Ok(block);
-            }
         } else if layout.size() >= SMALLEST {
-            let mut spare = BLOCKS.lock();
-            if let Some(place) = spare.ours().iter().rposition(|(block, _)| block.layout == layout) {
-                return Ok(spare.waiting.remove(place).0);
+            let block = BLOCKS.lock().take(layout);
+            if let Some(block) = block.or_else(|| large::take(layout)) {
+                return Ok(block);
             }
         }
         #[cfg(target_os = "linux")]
@@ -176,8 +180,8 @@ impl Block {
 impl Drop for Block {
     fn drop(&mut self) {
         let (size, most) = (self.layout.size(), KEPT.load(Relaxed));
-        let is_largest = size > MOST && most == MOST;
-        if !is_largest && !(SMALL_PAGE..=most).contains(&size) {
+        let is_larger = size > MOST && most == MOST;
+        if !is_larger && !(SMALL_PAGE..=most).contains(&size) {
             return self.free();
         }
         let us = Block {
@@ -189,11 +193,23 @@ impl Drop for Block {
             let old = SMALL.lock().put(us, most / PART_FOR_SMALL);
             return free(old);
         }
-        if is_largest {
-            largest::put(us);
+        if is_larger {
+            large::put(us);
         } else {
-            let old = BLOCKS.lock().put(us, |block| block.layout.size(), most);
-            free(old.into_iter().map(|(block, _)| block));
+            let (old, are_ours) = {
+                let mut spare = BLOCKS.lock();
+                let are_ours = spare.process == process();
+                (spare.put(us, |block| block.layout.size(), most), are_ours)
+            };
+            for (block, since) in old {
+                // If it only has no room here, and the system can take it back, it waits with others like that.
+                let can_wait = are_ours && most == MOST && is_large(&block.layout) && since.elapsed() < LONGEST;
+                if can_wait {
+                    large::put(block);
+                } else {
+                    free([block]);
+                }
+            }
             let idle = SMALL.lock().idle();
             free(idle);
         }
@@ -222,7 +238,7 @@ pub(crate) fn settle() {
         };
         block.lend();
     }
-    largest::settle();
+    large::settle();
 }
 
 fn free(blocks: impl IntoIterator<Item = Block>) {
@@ -242,8 +258,8 @@ pub fn clear() {
     limit(0);
 }
 
-/// Give back what waits for longer than it should, and the largest block. Otherwise the next one who frees something does
-/// that.
+/// Give back what waits for longer than it should, and all large blocks that have no room among the others. Otherwise the
+/// next one who frees something does that.
 pub fn trim() {
     limit(KEPT.load(Relaxed));
 }
@@ -267,7 +283,7 @@ fn limit(most: usize) {
     } else {
         std::mem::forget(small);
     }
-    largest::clear();
+    large::clear();
 }
 
 /// The memory that this process can use, if the system tells: what the machine has left, or less in a container.
@@ -454,7 +470,7 @@ pub(crate) mod tests {
     /// The tests share the list, and so do others that have large arrays.
     pub static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn waiting() -> usize {
+    pub fn waiting() -> usize {
         let blocks = BLOCKS.lock();
         blocks.waiting.iter().map(|(block, _)| block.layout.size()).sum()
     }
