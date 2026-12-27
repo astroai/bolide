@@ -1,5 +1,8 @@
 """The images of many files, read straight into one tensor."""
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -222,6 +225,21 @@ def test_padding_of_images_of_other_kinds(tmp_path, random):
             assert inside.sum() == inside[part].sum() == alone.numel()
             image[part] = 0
             assert not image.any()
+
+
+def test_more_files_than_a_process_may_have_open(tmp_path, random):
+    """macOS lets a process have 256, and Linux often 1024."""
+    paths = files(tmp_path, lambda i: (fits.ImageHDU(random.normal(size=(3, 4)).astype("f4")),), 150)
+    code = """
+import resource, sys, torch
+from bolide import _native
+paths = sys.argv[1:]
+resource.setrlimit(resource.RLIMIT_NOFILE, (100, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+images = _native.read_images(paths, 1)
+assert torch.equal(_native.read_stack(paths, 1), torch.stack(images))
+assert torch.equal(_native.read_padded(paths, 1)[0], torch.stack(images))
+"""
+    subprocess.run([sys.executable, "-c", code, *paths], check=True, timeout=120)
 
 
 def test_padding_is_none_when_the_images_have_to_be_read_one_by_one(tmp_path, random):

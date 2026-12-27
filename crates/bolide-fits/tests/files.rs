@@ -301,10 +301,21 @@ fn images_of_different_sizes_get_the_same_room() {
     // One of them has no second row.
     assert!(stacks::read_apart(&names, &hdus, Some([1, 2])).is_none());
 
+    // So many do not all stay open.
+    let many: Vec<_> = names.iter().cycle().take(90).cloned().collect();
+    let padded_many = Padded::of(&many, &hdus).unwrap();
+    assert_eq!(
+        (padded_many.shape(), padded_many.shapes().count()),
+        (vec![90, 3, 3], 90)
+    );
+    let mut out = vec![7; 54 * 30];
+    padded_many.read_into(&mut out).unwrap();
+    assert!(numbers(&out) == expected(1).concat().repeat(30));
+
     // A file that has another size now is not what its place was made for.
     let padded = Padded::of(&names, &hdus).unwrap();
     std::fs::write(&names[0], [empty, &image_of("A", 1, [3, 3])].concat()).unwrap();
-    assert!(padded.read_into(&mut [0; 54]).is_err());
+    assert!(padded.read_into(&mut [0; 54]).is_err() && padded_many.read_into(&mut out).is_err());
 }
 
 #[test]
@@ -373,6 +384,30 @@ fn an_open_file_shows_what_others_write_to_it() {
     assert!(held.now().is_err());
     held.close();
     assert!(held.is_closed() && held.now().unwrap().is_none());
+}
+
+#[test]
+fn what_somebody_closes_stays_closed() {
+    use std::os::unix::fs::FileExt;
+    let temporary = Temporary::new("closed", &file());
+    let writer = std::fs::File::options().write(true).open(&temporary.0).unwrap();
+    let mut found = [0; 2];
+    for i in 0..2000 {
+        let held = Held::new(Fits::open(temporary.name()).unwrap(), temporary.name());
+        // The file has changed, so whoever asks for it opens it again, and that takes a while.
+        writer.write_all_at(&[b' '], 79).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..i % 64 * 50 {
+                    std::hint::spin_loop();
+                }
+                held.close();
+            });
+            found[usize::from(held.now().unwrap().is_some())] += 1;
+        });
+        assert!(held.is_closed() && held.now().unwrap().is_none());
+    }
+    assert!(found.iter().all(|&count| count > 0), "{found:?}");
 }
 
 /// Ask everything about a file, whatever is in it.

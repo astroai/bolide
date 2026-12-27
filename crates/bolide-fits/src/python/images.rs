@@ -52,8 +52,6 @@ pub fn give(py: Python<'_>, array: Array) -> PyResult<Bound<'_, PyAny>> {
 
 type Objects<'py> = Vec<Bound<'py, PyAny>>;
 
-/// So many files are open at the same time on their way to a GPU.
-const OPEN: usize = 64;
 /// A GPU gets the pixels of one image in parts of so many bytes, or more.
 const LEAST_PART: usize = 2 << 20;
 
@@ -179,7 +177,7 @@ fn bring_images<'py>(paths: Vec<String>, hdu: i64, device: &Bound<'py, PyAny>) -
         return Ok(None);
     };
     let mut made = Vec::with_capacity(paths.len());
-    for names in paths.chunks(OPEN) {
+    for names in paths.chunks(stacks::OPEN) {
         let opened = py.detach(|| stacks::open_files(names, &hdu)).map_err(raised)?;
         let mut at = 0;
         while at < names.len() {

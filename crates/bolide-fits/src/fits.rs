@@ -968,7 +968,13 @@ impl Held {
                 (now?, owner == us)
             }
         };
-        let old = std::mem::replace(&mut *self.state.lock(), State::Open(now.clone(), us));
+        let mut state = self.state.lock();
+        // Somebody else can have closed it meanwhile, and then it stays closed.
+        if matches!(*state, State::Closed) {
+            return Ok(None);
+        }
+        let old = std::mem::replace(&mut *state, State::Open(now.clone(), us));
+        drop(state);
         if !is_ours {
             std::mem::forget(old);
         }

@@ -39,6 +39,10 @@ impl Hdus {
     }
 }
 
+/// So many images stay open from a look at their sizes until somebody reads them. A process often has no more than 256 or
+/// 1024 files.
+pub(crate) const OPEN: usize = 64;
+
 /// Some rows along the first axis of an image: the first one, and the one before which they end.
 pub type Rows = [usize; 2];
 
@@ -124,8 +128,10 @@ pub struct Padded<'a> {
     names: &'a [String],
     hdus: &'a Hdus,
     to: Type,
-    /// One file after the other.
-    images: Vec<Arc<Image>>,
+    /// The sides of each image, one file after the other.
+    sides: Vec<Vec<usize>>,
+    /// The images themselves, if they are few.
+    opened: Vec<Arc<Image>>,
     /// The sides of the room for each image.
     room: Vec<usize>,
 }
@@ -138,13 +144,17 @@ impl<'a> Padded<'a> {
         }
         let which = images_of(names, hdus);
         let (files, _) = threads_for(which.len());
-        let open = |(name, hdu): (&String, &Which)| Fits::open_image_of(name, hdu, Needs::All);
-        let images = pool::map_each(which, files, open).ok()?;
-        let to = type_of(images.first()?, false);
-        let mut room = sides_of(&images[0]).to_vec();
+        let stay = which.len() <= OPEN;
+        let images = pool::map_each(which, files, |(name, hdu)| {
+            let image = Fits::open_image_of(name, hdu, Needs::All)?;
+            let (of_type, sides) = (type_of(&image, false), sides_of(&image).to_vec());
+            Ok::<_, Error>((of_type, sides, stay.then_some(image)))
+        });
+        let images = images.ok()?;
+        let (to, mut room) = images.first().map(|(of_type, sides, _)| (*of_type, sides.clone()))?;
         for of_file in images.chunks_exact(hdus.list().len()) {
-            let sides = sides_of(&of_file[0]);
-            let is_like_it = |image: &Arc<Image>| type_of(image, false) == to && sides_of(image) == sides;
+            let (_, sides, _) = &of_file[0];
+            let is_like_it = |(of_type, others, _): &(Type, Vec<usize>, _)| *of_type == to && others == sides;
             if sides.len() != room.len() || sides.contains(&0) || !of_file.iter().all(is_like_it) {
                 return None;
             }
@@ -152,11 +162,13 @@ impl<'a> Padded<'a> {
                 .zip(sides)
                 .for_each(|(room, &side)| *room = side.max(*room));
         }
+        let (sides, opened): (_, Vec<_>) = images.into_iter().map(|(_, sides, image)| (sides, image)).unzip();
         Some(Padded {
             names,
             hdus,
             to,
-            images,
+            sides,
+            opened: opened.into_iter().flatten().collect(),
             room,
         })
     }
@@ -171,8 +183,8 @@ impl<'a> Padded<'a> {
 
     /// The shape of what is there of each file.
     pub fn shapes(&self) -> impl Iterator<Item = Vec<usize>> {
-        let of_files = self.images.chunks_exact(self.hdus.list().len());
-        of_files.map(|images| self.hdus.shape(sides_of(&images[0])))
+        let of_files = self.sides.chunks_exact(self.hdus.list().len());
+        of_files.map(|images| self.hdus.shape(&images[0]))
     }
 
     pub fn read_into(&self, out: &mut [u8]) -> Result<()> {
@@ -180,10 +192,10 @@ impl<'a> Padded<'a> {
         let which = images_of(self.names, self.hdus);
         let (images, threads) = threads_for(which.len());
         let pieces = pieces(out, self.to, &self.room, which.len())?;
-        let parts = which.into_iter().zip(&self.images).zip(pieces).collect();
-        pool::run_each(parts, images, |(((name, hdu), first), out)| {
-            let sides = sides_of(first);
-            make_of_opened(name, hdu, first, |image| {
+        let parts = which.into_iter().enumerate().zip(pieces).collect();
+        pool::run_each(parts, images, |((i, which), out)| {
+            let sides = &self.sides[i][..];
+            make_of(which, (self.to, sides), self.opened.get(i), |image| {
                 let read = |is_long: bool, out: &mut [u8]| read_all(image, threads, is_long, out);
                 if sides[1..] == self.room[1..] {
                     let (pixels, gap) = out.split_at_mut(self.to.size() * sides.iter().product::<usize>());
@@ -207,11 +219,11 @@ impl<'a> Padded<'a> {
 
     /// Fill an array of the same shape with 1 where there is a pixel of an image, and with 0 behind it.
     pub fn mark_into(&self, out: &mut [u8]) -> Result<()> {
-        let (images, _) = threads_for(self.images.len());
-        let pieces = pieces(out, Type::U8, &self.room, self.images.len())?;
-        pool::run_each(self.images.iter().zip(pieces).collect(), images, |(image, out)| {
+        let (images, _) = threads_for(self.sides.len());
+        let pieces = pieces(out, Type::U8, &self.room, self.sides.len())?;
+        pool::run_each(self.sides.iter().zip(pieces).collect(), images, |(sides, out)| {
             let (mut one, mut zero) = (|out: &mut [u8]| out.fill(1), |out: &mut [u8]| out.fill(0));
-            place(out, &self.room, sides_of(image), &mut one, &mut zero);
+            place(out, &self.room, sides, &mut one, &mut zero);
             Ok(())
         })
     }
@@ -252,28 +264,29 @@ pub fn read_opened(names: &[String], hdu: &Which, images: &[Arc<Image>], places:
     let (files, of_each) = threads_for(places.len());
     let parts = names.iter().zip(images).zip(places).collect();
     pool::run_each(parts, files, |((name, first), out)| {
-        make_of_opened(name, hdu, first, |image| {
+        let kind = (type_of(first, false), sides_of(first));
+        make_of((name, hdu), kind, Some(first), |image| {
             read_all(image, of_each, false, out)?;
             Ok(steady::filled(out))
         })
     })
 }
 
-/// Make something of an image that is open already. If another program writes to its file meanwhile, it is opened again. It
-/// has to have the same type and the same sides then.
-fn make_of_opened(
-    name: &str,
-    hdu: &Which,
-    first: &Arc<Image>,
+/// Make something of an image that has this type and these sides. `opened` is this image if it is open already. If another
+/// program writes to its file meanwhile, it is opened again, and has to be like that even so.
+fn make_of(
+    (name, hdu): (&String, &Which),
+    kind: (Type, &[usize]),
+    opened: Option<&Arc<Image>>,
     mut work: impl FnMut(&Image) -> Result<Option<u64>>,
 ) -> Result<()> {
-    let mut opened = Some(first.clone());
+    let mut opened = opened.cloned();
     let made = steady(|| {
         let image = match opened.take() {
             Some(image) => image,
             None => Fits::open_image_of(name, hdu, Needs::All)?,
         };
-        if type_of(&image, false) != type_of(first, false) || sides_of(&image) != sides_of(first) {
+        if (type_of(&image, false), sides_of(&image)) != kind {
             return Err(is_another(name));
         }
         work(&image)
