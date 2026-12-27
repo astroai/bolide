@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use crate::lock::{Once, at_fork};
+use crate::lock::{Once, at_fork, process};
 use crate::{at_load, memory, steady};
 
 #[path = "pool/near.rs"]
@@ -250,7 +250,8 @@ pub(crate) fn see_to_memory() {
 }
 
 thread_local! {
-    static LAST_WAITS: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The last answer to [`waits`], and the process that got it.
+    static LAST_WAITS: Cell<(u32, Option<u64>)> = const { Cell::new((0, None)) };
 }
 
 /// How often this thread has waited for something, such as a disk, or None if the system does not tell. It does not
@@ -264,16 +265,18 @@ pub fn waits() -> Option<u64> {
         let usage =
             unsafe { (libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) == 0).then(|| usage.assume_init()) };
         let waits = usage.and_then(|usage| usage.ru_nvcsw.try_into().ok());
-        LAST_WAITS.set(waits);
+        LAST_WAITS.set((process(), waits));
         waits
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     None
 }
 
-/// What [`waits`] has told this thread the last time. That takes no time at all.
+/// What [`waits`] has told this thread the last time. That takes no time at all. A child process does not know it, because
+/// its count begins at 0.
 pub fn last_waits() -> Option<u64> {
-    LAST_WAITS.get()
+    let (owner, waits) = LAST_WAITS.get();
+    waits.filter(|_| owner == process())
 }
 
 /// Ask for another number of threads than there are processors, before the first call that needs them. Later it only
@@ -666,6 +669,8 @@ fn patience(last: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::lock::tests::holds_in_a_child;
     use std::sync::atomic::AtomicU64;
 
     #[test]
@@ -766,6 +771,17 @@ mod tests {
             });
             assert_eq!(last_waits(), waits());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_counts_its_own_waits() {
+        thread::sleep(Duration::from_millis(1));
+        assert!(waits().is_some_and(|waits| waits > 0));
+        assert!(holds_in_a_child(|| {
+            let before = last_waits();
+            before.is_none() && waits().is_some() && last_waits().is_some()
+        }));
     }
 
     #[test]

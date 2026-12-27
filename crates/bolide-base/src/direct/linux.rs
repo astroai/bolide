@@ -206,7 +206,12 @@ impl Room {
         };
         // SAFETY: the pages are ours.
         let is_ours_alone = unsafe { libc::madvise(start.as_ptr().cast(), size, libc::MADV_DONTFORK) } == 0;
-        is_ours_alone.then_some(room).ok_or_else(no_room)
+        if !is_ours_alone {
+            // It must not wait for somebody else, as every other room does after its use.
+            free([room]);
+            return Err(no_room());
+        }
+        Ok(room)
     }
 
     fn bytes(&self) -> &[u8] {
