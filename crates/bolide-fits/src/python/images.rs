@@ -160,12 +160,17 @@ fn bring<'py>(gpu: &mut Gpu<'py>, image: &Image, raw: bool) -> PyResult<bolide_b
     })
 }
 
-/// The images in the same HDU of many files, on a GPU. It is None if the first one is so small that it takes less time to
-/// put many of them into one tensor first, or if the device is no GPU.
+/// The same as `read_images`, on a GPU. It is None if the first one is so small that it takes less time to put many of them
+/// into one tensor first, or if the device is no GPU.
 #[pyfunction]
-fn bring_images<'py>(paths: Vec<String>, hdu: i64, device: &Bound<'py, PyAny>) -> PyResult<Option<Objects<'py>>> {
-    let (py, hdu) = (device.py(), Which::Number(hdu));
-    let open = |path: &str| Fits::open_image_of(path, &hdu, Needs::All);
+fn bring_images<'py>(
+    paths: Vec<String>,
+    hdu: Option<i64>,
+    device: &Bound<'py, PyAny>,
+) -> PyResult<Option<Objects<'py>>> {
+    let (py, hdu) = (device.py(), hdu.map(Which::Number));
+    let hdu = hdu.as_ref();
+    let open = |path: &str| images::open_or_first(path, hdu);
     let wrong = |path: &str, error: Error| raised(error.at(format_args!("Error reading {path}")));
     let Some(first) = paths.first() else {
         return Ok(None);
@@ -180,7 +185,7 @@ fn bring_images<'py>(paths: Vec<String>, hdu: i64, device: &Bound<'py, PyAny>) -
     };
     let mut made = Vec::with_capacity(paths.len());
     for names in paths.chunks(stacks::OPEN) {
-        let opened = py.detach(|| stacks::open_files(names, &hdu)).map_err(raised)?;
+        let opened = py.detach(|| stacks::open_files(names, hdu)).map_err(raised)?;
         let mut at = 0;
         while at < names.len() {
             // Threads read several images side by side, if more than one of them goes into a piece.
@@ -190,7 +195,7 @@ fn bring_images<'py>(paths: Vec<String>, hdu: i64, device: &Bound<'py, PyAny>) -
                 let (names, opened) = (&names[together.clone()], &opened[together.clone()]);
                 let kinds: Vec<_> = opened.iter().map(|image| images::kind_of(image, false)).collect();
                 let tensors = gpu.bring_many(&kinds, |first, places| {
-                    stacks::read_opened(&names[first..], &hdu, &opened[first..], places)
+                    stacks::read_opened(&names[first..], hdu, &opened[first..], places)
                 })?;
                 if let Ok(tensors) = tensors {
                     made.extend(tensors);
@@ -567,10 +572,11 @@ fn cut_if_there<'py>(
     array.map(|array| give(py, array)).transpose()
 }
 
-/// The images in the same HDU of many files.
+/// The images in the same HDU of many files, or with None the one with data in each, as `first_with_data` finds it.
 #[pyfunction]
-fn read_images(py: Python<'_>, paths: Vec<String>, hdu: i64) -> PyResult<Vec<Bound<'_, PyAny>>> {
-    let arrays = away(py, || stacks::read_files(&paths, hdu))?;
+fn read_images(py: Python<'_>, paths: Vec<String>, hdu: Option<i64>) -> PyResult<Vec<Bound<'_, PyAny>>> {
+    let hdu = hdu.map(Which::Number);
+    let arrays = away(py, || stacks::read_files(&paths, hdu.as_ref()))?;
     give_all(py, arrays)
 }
 

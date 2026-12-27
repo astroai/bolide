@@ -1,5 +1,6 @@
 //! The images of many files as one array, or as one for each file.
 
+use std::hash::Hash;
 use std::slice::{self, ChunksExactMut};
 use std::sync::Arc;
 
@@ -195,7 +196,8 @@ impl<'a> Padded<'a> {
         let parts = which.into_iter().enumerate().zip(pieces).collect();
         slow::run_each(parts, images, |((i, which), out)| {
             let sides = &self.sides[i][..];
-            make_of(which, (self.to, sides), self.opened.get(i), |image| {
+            let (name, hdu) = which;
+            make_of((name, Some(hdu)), (self.to, sides), self.opened.get(i), |image| {
                 let read = |is_long: bool, out: &mut [u8]| read_all(image, threads, is_long, out);
                 if sides[1..] == self.room[1..] {
                     let (pixels, gap) = out.split_at_mut(self.to.size() * sides.iter().product::<usize>());
@@ -251,16 +253,17 @@ pub fn read_apart(names: &[String], hdus: &Hdus, rows: Option<Rows>) -> Option<V
 }
 
 /// The images in the same HDU of many files, without their pixels, or what is wrong with the first one that has none.
-pub fn open_files(names: &[String], hdu: &Which) -> Result<Vec<Arc<Image>>> {
+/// Without `hdu`, it is the first one with data in each file.
+pub fn open_files(names: &[String], hdu: Option<&Which>) -> Result<Vec<Arc<Image>>> {
     slow::map_each(names.iter().collect(), pool::available(), |name| {
         // If another program writes to the file now, whoever reads the image finds that out.
-        let open = steady::steady_by(|| Fits::open_image_of(name, hdu, Needs::All), |_| 0);
+        let open = steady::steady_by(|| images::open_or_first(name, hdu), |_| 0);
         open.map_err(|error| error.at(format_args!("Error reading {name}")))
     })
 }
 
 /// Read the first ones of these images, which are open already, each into a place for all of its pixels.
-pub fn read_opened(names: &[String], hdu: &Which, images: &[Arc<Image>], places: Vec<&mut [u8]>) -> Result<()> {
+pub fn read_opened(names: &[String], hdu: Option<&Which>, images: &[Arc<Image>], places: Vec<&mut [u8]>) -> Result<()> {
     let (files, of_each) = threads_for(places.len());
     let parts = names.iter().zip(images).zip(places).collect();
     slow::run_each(parts, files, |((name, first), out)| {
@@ -275,7 +278,7 @@ pub fn read_opened(names: &[String], hdu: &Which, images: &[Arc<Image>], places:
 /// Make something of an image that has this type and these sides. `opened` is this image if it is open already. If another
 /// program writes to its file meanwhile, it is opened again, and has to be like that even so.
 fn make_of(
-    (name, hdu): (&String, &Which),
+    (name, hdu): (&String, Option<&Which>),
     kind: (Type, &[usize]),
     opened: Option<&Arc<Image>>,
     mut work: impl FnMut(&Image) -> Result<Option<u64>>,
@@ -284,7 +287,7 @@ fn make_of(
     let made = steady(|| {
         let image = match opened.take() {
             Some(image) => image,
-            None => Fits::open_image_of(name, hdu, Needs::All)?,
+            None => images::open_or_first(name, hdu)?,
         };
         if (type_of(&image, false), sides_of(&image)) != kind {
             return Err(is_another(name));
@@ -301,15 +304,24 @@ fn read_all(image: &Image, threads: usize, is_long: bool, out: &mut [u8]) -> Res
     done.map_err(|error| failed(image, &error))
 }
 
-/// The images in the same HDU of many files, or what is wrong with the first one that cannot be read.
-pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
+/// The images in the same HDU of many files, or what is wrong with the first one that cannot be read. Without `hdu`, it is
+/// the first one with data in each file.
+pub fn read_files(names: &[String], hdu: Option<&Which>) -> Result<Vec<Array>> {
     let (files, of_each) = threads_for(names.len());
     slow::map_each(names.iter().collect(), files, |name| {
         let read = steady(|| {
-            let image = Fits::open_image_of(name, &Which::Number(hdu), Needs::All)?;
+            let image = images::open_or_first(name, hdu)?;
             read_one_of(names.len(), &image, false, of_each)
         });
         read.map_err(|error| error.at(format_args!("Error reading {name}")))
+    })
+}
+
+/// What `work` makes of the headers of each of many files, or what is wrong with the first one for which it fails.
+pub fn from_headers<T: Hash + Send>(names: &[String], work: impl Fn(&Fits) -> Result<T> + Sync) -> Result<Vec<T>> {
+    slow::map_each(names.iter().collect(), pool::available(), |name| {
+        let made = steady(|| Fits::open(name)?.make_from_headers(&work));
+        made.map_err(|error| error.at(format_args!("Error reading {name}")))
     })
 }
 

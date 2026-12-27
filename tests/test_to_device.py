@@ -197,6 +197,8 @@ def test_a_reader_sees_a_file_that_has_changed(gpu, tmp_path):
 
 
 def test_the_images_of_many_files(gpu, tmp_path):
+    from astropy.io import fits
+
     paths, shapes = [], [(1100, 1000), (30, 40), (2300, 1000), (1100, 1001)]
     for i, shape in enumerate(shapes):
         paths.append(str(tmp_path / f"{i}.fits"))
@@ -204,6 +206,14 @@ def test_the_images_of_many_files(gpu, tmp_path):
     there = as_there(gpu, _native.bring_images(paths, 0, "cuda"))
     for tensor, here in zip(there, _native.read_images(paths, 0), strict=True):
         check(tensor, here)
+    # Without an HDU, it is the first one with data in each file.
+    behind = str(tmp_path / "behind.fits")
+    pixels = np.arange(1_200_000, dtype=">f4").reshape(1200, 1000)
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(pixels)]).writeto(behind)
+    there = as_there(gpu, _native.bring_images([paths[0], behind], None, "cuda"))
+    for tensor, here in zip(there, _native.read_images([paths[0], behind], None), strict=True):
+        check(tensor, here)
+    assert there[1].shape == (1200, 1000)
     assert _native.bring_images(paths[1:], 0, "cuda") is None
     assert _native.bring_images(paths, 0, "cpu") is None
     assert _native.bring_images([], 0, "cuda") is None

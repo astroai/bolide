@@ -275,6 +275,34 @@ def test_somebody_else_makes_the_room_for_the_padding(tmp_path, random):
     assert torch.equal(made, expected) and torch.equal(marks, inside)
 
 
+def test_the_first_hdu_with_data_of_each_file(tmp_path, random):
+    pixels = random.integers(0, 100, (30, 6, 5)).astype(">i2")
+    paths = files(tmp_path, lambda i: [fits.ImageHDU(pixels[i])] if i % 3 else [fits.PrimaryHDU(pixels[i])], 30)
+    for i, image in enumerate(_native.read_images(paths, None)):
+        assert np.array_equal(image, pixels[i])
+    rows = write(tmp_path / "rows.fits", fits.PrimaryHDU(), fits.BinTableHDU.from_columns([]))
+    with pytest.raises(RuntimeError, match="rows.fits"):
+        _native.read_images([*paths, rows], None)
+
+
+def test_the_keywords_of_many_files(tmp_path, random):
+    def make(i):
+        hdu = fits.ImageHDU(np.zeros((2, 2)), name="SCI")
+        hdu.header["CLASS"], hdu.header["OBJECT"] = i, f"M{i}"
+        return [fits.PrimaryHDU(), hdu]
+
+    paths = files(tmp_path, make, 40)
+    for hdu in (1, "sci"):
+        found = _native.read_keys_of_files(paths, hdu, ["OBJECT", "CLASS"])
+        assert found == [{"OBJECT": f"M{i}", "CLASS": i} for i in range(40)]
+        assert found[7] == _native.read_keys(paths[7], hdu, ["OBJECT", "CLASS"])
+    assert _native.read_keys_of_files([], 1, ["CLASS"]) == []
+    # None if anything is wrong with one of them: a keyword, an HDU, or the file.
+    assert _native.read_keys_of_files(paths, 0, ["CLASS"]) is None
+    assert _native.read_keys_of_files(paths, 2, ["CLASS"]) is None
+    assert _native.read_keys_of_files([*paths, str(tmp_path / "missing.fits")], 1, ["CLASS"]) is None
+
+
 def test_what_is_wrong_with_the_arguments():
     for paths, hdu in ((["a.fits"], 1.5), ("a.fits", 1), ([b"a.fits"], 1), ([None], 1), (["a.fits"], None)):
         with pytest.raises(TypeError):

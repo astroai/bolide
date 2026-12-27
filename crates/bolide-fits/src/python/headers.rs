@@ -13,7 +13,7 @@ use pyo3::{IntoPyObjectExt, ffi, intern, wrap_pyfunction};
 
 use super::{VersionTuple, from_headers, hdu_of, raised, version_tuple};
 use crate::cards::{self, Entry, Value};
-use crate::{Fits, Hdu, Which, about, names};
+use crate::{Fits, Hdu, Which, about, names, stacks};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(check_open_name, module)?)?;
@@ -34,6 +34,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_colnames, module)?)?;
     module.add_function(wrap_pyfunction!(read_table_info, module)?)?;
     module.add_function(wrap_pyfunction!(read_keys, module)?)?;
+    module.add_function(wrap_pyfunction!(read_keys_of_files, module)?)?;
     module.add_function(wrap_pyfunction!(read_shape, module)?)
 }
 
@@ -467,6 +468,22 @@ fn read_keys<'py>(
     missing_ok: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     keywords(py, &*hdu_of(py, filename, &hdu, "read_keys")?, &keys, missing_ok)
+}
+
+/// The same for many files, which are read side by side. It is None if one of them cannot be read or lacks a keyword.
+#[pyfunction]
+fn read_keys_of_files<'py>(
+    py: Python<'py>,
+    filenames: Vec<String>,
+    hdu: Which,
+    keys: Vec<String>,
+) -> PyResult<Option<Vec<Bound<'py, PyDict>>>> {
+    let of_file = |fits: &Fits| fits.hdu(fits.number(&hdu)?, "read_keys");
+    let hdus = py.detach(|| stacks::from_headers(&filenames, of_file));
+    Ok(hdus.ok().and_then(|hdus| {
+        let found = hdus.iter().map(|hdu| keywords(py, hdu, &keys, false).ok());
+        found.collect()
+    }))
 }
 
 /// BITPIX and the shape of an image, in the order of a tensor, which is the reverse of NAXISn.

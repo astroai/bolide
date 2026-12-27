@@ -209,6 +209,16 @@ pub fn open_with_two_axes(name: &str, hdu: &Which, needs: Needs) -> Result<Arc<I
     Ok(image)
 }
 
+/// The image in an HDU of a file. Without `hdu`, that is the first one with any data, or the first one of all if none has any.
+pub fn open_or_first(name: &str, hdu: Option<&Which>) -> Result<Arc<Image>> {
+    if let Some(hdu) = hdu {
+        return Fits::open_image_of(name, hdu, Needs::All);
+    }
+    let fits = Fits::open(name)?;
+    let first = fits.make(about::first_with_data)?;
+    fits.image(first.unwrap_or(0))
+}
+
 /// An image if there is one, or else nothing, as [`Fits::open_with_image`] gives it. Without `hdu`, it is the first HDU with
 /// any data.
 pub fn open_if_there(name: &str, hdu: Option<&Which>) -> Option<(Fits, i64, Arc<Image>)> {

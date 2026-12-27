@@ -129,10 +129,18 @@ fn images_by_number_and_by_name() {
     assert_eq!(pixels(&fits, &Which::Number(1))[0], 200);
 
     let names = vec![temporary.name().to_owned(); 9];
-    let all = stacks::read_files(&names, 3).unwrap();
+    let all = stacks::read_files(&names, Some(&Which::Number(3))).unwrap();
     assert!(all.len() == 9 && all.iter().all(|array| array.numbers::<i16>()[0] == 200));
+    // Without a number, it is the first one with data in each file. With an extension in the name, that is another one.
+    let names = [temporary.name().to_owned(), format!("{}[2]", temporary.name())];
+    let first = stacks::read_files(&names, None).unwrap();
+    assert_eq!([first[0].numbers::<i16>()[0], first[1].numbers::<i16>()[0]], [0, 100]);
+    let counts = stacks::from_headers(&names, |fits| Ok(fits.count()? - fits.first())).unwrap();
+    assert_eq!(counts[0], counts[1] + 2);
     let names = [temporary.name().to_owned(), "/no/such/file".to_owned()];
-    let error = stacks::read_files(&names, 1).err().unwrap();
+    let missing = stacks::from_headers(&names, Fits::count).err().unwrap();
+    assert!(matches!(&missing, Error::Missing(text) if text.starts_with("Error reading /no/such/file: ")));
+    let error = stacks::read_files(&names, Some(&Which::Number(1))).err().unwrap();
     assert!(matches!(&error, Error::Missing(text) if text.starts_with("Error reading /no/such/file: ")));
 }
 
@@ -246,7 +254,7 @@ fn images_from_a_slow_disk_are_read_side_by_side() {
         let padded = Padded::of(&names, &hdu).unwrap();
         let mut out = vec![7; 2 * 40 * 16];
         padded.read_into(&mut out).unwrap();
-        let each = stacks::read_files(&names, 1).unwrap();
+        let each = stacks::read_files(&names, Some(&Which::Number(1))).unwrap();
         let apart = stacks::read_apart(&names, &hdu, None).unwrap();
         let windows = windows(&names).unwrap();
         (
@@ -272,7 +280,7 @@ fn images_from_a_slow_disk_are_read_side_by_side() {
     for i in [30, 11, 25] {
         names[i] = format!("/no/such/file-{i}");
     }
-    for error in [stacks::read_files(&names, 1), windows(&names)] {
+    for error in [stacks::read_files(&names, Some(&Which::Number(1))), windows(&names)] {
         let error = error.err().unwrap().to_string();
         assert!(error.starts_with("Error reading /no/such/file-11: "), "{error}");
     }
