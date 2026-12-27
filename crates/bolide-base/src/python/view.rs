@@ -521,7 +521,7 @@ pub(super) unsafe fn list<'a, T>(start: *const T, n: usize) -> &'a [T] {
 }
 
 /// The strides of numbers without gaps.
-pub(super) fn steps(shape: &[usize], size: usize) -> Vec<isize> {
+fn steps(shape: &[usize], size: usize) -> Vec<isize> {
     let mut steps = vec![0; shape.len()];
     let mut step = size as isize;
     for (at, &n) in steps.iter_mut().zip(shape).rev() {

@@ -93,7 +93,7 @@ mod parcel {
     use pyo3::types::PyList;
 
     use super::super::stack::{Looks, Numbers, class_of_pytorch, has_history, shape_of, sides};
-    use super::super::{Array, DType, Library, function, view};
+    use super::super::{Array, DType, Library, function};
     use super::*;
     use crate::array::{ALIGNED, bytes_for};
     use crate::between::{self, Block, Token};
@@ -150,6 +150,8 @@ mod parcel {
         numbers: Numbers,
         dtype: DType,
         shape: Vec<usize>,
+        /// The addresses from its first number to its last one, with all that is between them.
+        span: Range<usize>,
         /// The block that it is in, and where.
         place: Option<(usize, usize)>,
     }
@@ -159,25 +161,6 @@ mod parcel {
             // One that repeats its numbers can have more of them than there are addresses.
             let sides = self.shape.iter();
             sides.fold(self.dtype.size(), |size, &side| size.saturating_mul(side))
-        }
-
-        /// The addresses from its first number to its last one, with all that is between them.
-        fn span(&self) -> Range<usize> {
-            self.numbers.span(&self.shape, self.dtype.size())
-        }
-
-        /// How many numbers there are from one to the next along each axis.
-        fn steps(&self) -> Vec<isize> {
-            let steps = |strides: &Vec<isize>| {
-                strides
-                    .iter()
-                    .map(|stride| stride / self.dtype.size() as isize)
-                    .collect()
-            };
-            self.numbers
-                .strides
-                .as_ref()
-                .map_or_else(|| view::steps(&self.shape, 1), steps)
         }
     }
 
@@ -218,8 +201,10 @@ mod parcel {
             let changed = || Error::Argument("a tensor changed while its batch was on its way".into());
             let (found, dtype) = taker.looks.at(tensor.bind(py))?.ok_or_else(changed)?;
             let shape = sides(shape_of(&found));
+            let numbers = Numbers::of(&found, dtype, &shape);
             pieces.push(Piece {
-                numbers: Numbers::of(&found, dtype, &shape),
+                span: numbers.span(&shape, dtype.size()),
+                numbers,
                 dtype,
                 shape,
                 place: None,
@@ -227,7 +212,7 @@ mod parcel {
         }
         let mut blocks: Vec<Arc<Block>> = Vec::new();
         for piece in pieces.iter_mut().filter(|piece| piece.size() > 0) {
-            if let Some((block, at)) = between::find(piece.numbers.start, piece.span().len()) {
+            if let Some((block, at)) = between::find(piece.numbers.start, piece.span.len()) {
                 let known = blocks.iter().position(|other| Arc::ptr_eq(other, &block));
                 let known = known.unwrap_or_else(|| {
                     blocks.push(block);
@@ -247,9 +232,12 @@ mod parcel {
             let (block, at) = piece.place.expect("each piece is in a block now");
             let dtype = DType::ALL.iter().position(|&dtype| dtype == piece.dtype);
             let dtype = dtype.expect("all types are in this list");
-            message.extend([block, at, dtype, piece.shape.len()].map(|number| number as u64));
+            // How many numbers there are from one to the next along each axis, if there are gaps.
+            let steps = piece.numbers.strides.iter().flatten();
+            let steps = steps.map(|stride| stride / piece.dtype.size() as isize);
+            message.extend([block, at, dtype, piece.shape.len(), steps.clone().count()].map(|number| number as u64));
             message.extend(piece.shape.iter().map(|&side| side as u64));
-            message.extend(piece.steps().into_iter().map(|step| step as u64));
+            message.extend(steps.map(|step| step as u64));
         }
         // Whoever has a token has to come for the block. So nothing can go wrong from here on.
         let tokens = blocks.iter().flat_map(|block| <[u64; 5]>::from(block.send()));
@@ -282,48 +270,38 @@ mod parcel {
         unpickler.call_method0(intern!(py, "load"))
     }
 
-    /// Tensors that share memory, or a single one, and the addresses from their first number to the last one.
-    struct Family<'a> {
+    /// Some of the tensors that a list has in the order of their addresses: those that share memory, or a single one.
+    struct Family {
+        /// The addresses from the first number of all to the last one.
         span: Range<usize>,
-        pieces: Vec<&'a mut Piece>,
+        which: Range<usize>,
     }
 
-    impl<'a> Family<'a> {
-        fn of(piece: &'a mut Piece) -> Family<'a> {
-            Family {
-                span: piece.span(),
-                pieces: vec![piece],
+    /// The families of all these tensors. If there is far more between those that share memory than they have, as for
+    /// some small cutouts of a large image, each of them is alone.
+    fn families(pieces: &[&mut Piece]) -> Vec<Family> {
+        let alone = |i: usize| Family {
+            span: pieces[i].span.clone(),
+            which: i..i + 1,
+        };
+        let mut families = Vec::with_capacity(pieces.len());
+        let mut first = 0;
+        while first < pieces.len() {
+            let Family { mut span, mut which } = alone(first);
+            while let Some(next) = pieces.get(which.end).filter(|next| next.span.start < span.end) {
+                span.end = span.end.max(next.span.end);
+                which.end += 1;
             }
-        }
-
-        /// The same, or each of them alone if there is far more between them than they have, as for some small cutouts
-        /// of a large image.
-        fn if_near(self) -> Vec<Family<'a>> {
-            let bytes = self.pieces.iter().map(|piece| piece.size());
+            first = which.end;
+            let bytes = pieces[which.clone()].iter().map(|piece| piece.size());
             let bytes = bytes.fold(0, usize::saturating_add);
-            if self.pieces.len() == 1 || self.span.len() <= bytes.saturating_mul(2).max(NEAR) {
-                return vec![self];
-            }
-            self.pieces.into_iter().map(Family::of).collect()
-        }
-    }
-
-    /// All tensors that are in no block yet.
-    fn families(pieces: &mut [Piece]) -> impl Iterator<Item = Family<'_>> {
-        let mut rest: Vec<_> = pieces.iter_mut().filter(|piece| piece.place.is_none()).collect();
-        rest.sort_by_key(|piece| piece.span().start);
-        let mut families: Vec<Family> = Vec::with_capacity(rest.len());
-        for piece in rest {
-            let new = Family::of(piece);
-            match families.last_mut() {
-                Some(last) if new.span.start < last.span.end => {
-                    last.span.end = last.span.end.max(new.span.end);
-                    last.pieces.extend(new.pieces);
-                }
-                _ => families.push(new),
+            if which.len() == 1 || span.len() <= bytes.saturating_mul(2).max(NEAR) {
+                families.push(Family { span, which });
+            } else {
+                families.extend(which.map(alone));
             }
         }
-        families.into_iter().flat_map(Family::if_near)
+        families
     }
 
     /// Bytes that go to one place of a block, side by side: numbers of this shape and size.
@@ -340,11 +318,12 @@ mod parcel {
     /// that is between them, and so does one that has a number in several places, which can be far larger than its
     /// memory. PyTorch cannot do that for us, because the first tensor has left the pickler when the second one comes.
     fn gather(py: Python<'_>, pieces: &mut [Piece], number: usize) -> Option<Arc<Block>> {
-        let mut end = 0;
-        let mut copies = Vec::new();
-        for Family { span, mut pieces } in families(pieces) {
+        let mut pieces: Vec<_> = pieces.iter_mut().filter(|piece| piece.place.is_none()).collect();
+        pieces.sort_by_key(|piece| piece.span.start);
+        let (mut end, mut copies) = (0, Vec::with_capacity(pieces.len()));
+        for Family { span, which } in families(&pieces) {
             let start = usize::next_multiple_of(end, ALIGNED);
-            let copy = match &mut pieces[..] {
+            let copy = match &mut pieces[which] {
                 // Nobody needs the gaps of a tensor that is alone.
                 [piece] if piece.size() < span.len() => {
                     piece.place = Some((number, start));
@@ -430,9 +409,9 @@ mod parcel {
         let loans = loans.into_iter().collect::<Result<Vec<_>, _>>()?;
         let tensors = PyList::empty(py);
         while !rest.is_empty() {
-            let (&[block, at, dtype, axes], more) = rest.split_first_chunk::<4>().ok_or_else(is_wrong)?;
+            let (&[block, at, dtype, axes, steps], more) = rest.split_first_chunk::<5>().ok_or_else(is_wrong)?;
             let (shape, more) = more.split_at_checked(axes as usize).ok_or_else(is_wrong)?;
-            let (steps, more) = more.split_at_checked(shape.len()).ok_or_else(is_wrong)?;
+            let (steps, more) = more.split_at_checked(steps as usize).ok_or_else(is_wrong)?;
             let shape: Vec<_> = shape.iter().map(|&side| side as usize).collect();
             let loan = loans.get(block as usize).ok_or_else(is_wrong)?;
             let dtype = *DType::ALL.get(dtype as usize).ok_or_else(is_wrong)?;
@@ -441,11 +420,9 @@ mod parcel {
                 let array = unsafe { Array::between(loan.clone(), loan.numbers(), at as usize, dtype, shape) }?;
                 array.into_python(py, Library::PyTorch)
             };
-            let has_gaps = view::steps(&shape, 1)
-                .iter()
-                .zip(steps)
-                .any(|(&step, &sent)| step as u64 != sent);
-            tensors.append(if has_gaps {
+            tensors.append(if steps.is_empty() {
+                of_shape(&shape)?
+            } else {
                 // How many numbers there are up to the last one, with all that is between them.
                 let more = |count: u64, (&side, step): (&usize, &u64)| {
                     let way = (side as u64).checked_sub(1)?.checked_mul(*step)?;
@@ -454,8 +431,6 @@ mod parcel {
                 let count = shape.iter().zip(steps).try_fold(1, more).ok_or_else(is_wrong)?;
                 let all = of_shape(&[count as usize])?;
                 all.call_method1(intern!(py, "as_strided"), (shape, steps))?
-            } else {
-                of_shape(&shape)?
             })?;
             rest = more;
         }
