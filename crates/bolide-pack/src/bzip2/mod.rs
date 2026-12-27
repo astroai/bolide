@@ -2,6 +2,7 @@
 
 mod pack;
 mod rotations;
+mod together;
 mod unpack;
 
 use std::io::Read;
@@ -9,6 +10,7 @@ use std::io::Read;
 use bzip2::bufread::BzDecoder;
 
 pub use pack::Packer;
+pub use together::{Run, unpack_together};
 
 /// Unpacks one stream after the other, in the same memory.
 #[derive(Default)]
@@ -25,7 +27,9 @@ impl Unpacker {
         // The library knows all kinds of streams, but it sets 464 KB to zero or more for each. That takes longer than to
         // unpack a small tile.
         out.clear();
-        BzDecoder::new(packed).take(most as u64 + 1).read_to_end(out).ok()?;
+        // One more, to see whether there are too many. Nobody has room for all that a `usize` can say.
+        let one_more = (most as u64).saturating_add(1);
+        BzDecoder::new(packed).take(one_more).read_to_end(out).ok()?;
         (out.len() <= most).then_some(())
     }
 

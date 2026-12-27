@@ -4,7 +4,7 @@
 use super::checksum;
 
 /// The bytes in a block, for each step from "BZh1" to "BZh9".
-const STEP: usize = 100_000;
+pub const STEP: usize = 100_000;
 /// So many symbols in a row have the same code.
 const IN_A_ROW: usize = 50;
 /// The bits of the longest codes, and those of the codes that one look into a table finds.
@@ -16,36 +16,74 @@ const MOST_SYMBOLS: usize = 256 + 2;
 /// Put the content of a stream behind `out`. None means that there is something unusual, or more than `most` bytes.
 /// `block` is memory that the next call can use again.
 pub fn usual(stream: &[u8], most: usize, block: &mut Vec<u32>, out: &mut Vec<u8>) -> Option<()> {
-    let (&[b'B', b'Z', b'h', level @ b'1'..=b'9'], rest) = stream.split_first_chunk()? else {
+    let read = walk(&mut Bits::at(stream, 0), |bits, size, expected| {
+        read_and_write(bits, size, expected, most, block, out)
+    });
+    read.map(drop)
+}
+
+/// Go through a stream, from its first bit to the byte behind its end. `block` gets the bits behind the start of each
+/// block, how many bytes it can have before runs become longer, and its checksum, and goes on to its end.
+pub fn walk<'a>(bits: &mut Bits<'a>, mut block: impl FnMut(&mut Bits<'a>, usize, u32) -> Option<()>) -> Option<()> {
+    let (magic, level) = (bits.take(24)?, bits.take(8)?);
+    if magic != 0x42_5a68 || !(b'1'.into()..=b'9'.into()).contains(&level) {
         return None;
-    };
-    let (mut bits, size) = (Bits { rest, word: 0, n: 0 }, usize::from(level - b'0') * STEP);
+    }
+    let size = (level - u32::from(b'0')) as usize * STEP;
     let mut sum = 0_u32;
     loop {
         match (bits.take(24)?, bits.take(24)?, bits.take(32)?) {
             (0x31_4159, 0x26_5359, expected) => {
-                let start = out.len();
-                let first = read_block(&mut bits, size, block)?;
-                write_block(block, first, most, out)?;
-                if checksum(&out[start..]) != expected {
-                    return None;
-                }
+                block(bits, size, expected)?;
                 sum = sum.rotate_left(1) ^ expected;
             }
-            (0x17_7245, 0x38_5090, expected) => return (sum == expected).then_some(()),
+            (0x17_7245, 0x38_5090, expected) => {
+                bits.skip(bits.n % 8)?;
+                return (sum == expected).then_some(());
+            }
             _ => return None,
         }
     }
 }
 
+/// Unpack a block, of which these are the bits behind its checksum, and put its bytes behind `out`.
+pub fn read_and_write(
+    bits: &mut Bits,
+    size: usize,
+    expected: u32,
+    most: usize,
+    block: &mut Vec<u32>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let start = out.len();
+    let first = read_block(bits, size, block)?;
+    write_block(block, first, most, out)?;
+    (checksum(&out[start..]) == expected).then_some(())
+}
+
 /// The bits of a stream. `n` of them are in `word`, from its highest bit on.
-struct Bits<'a> {
+pub struct Bits<'a> {
     rest: &'a [u8],
     word: u64,
     n: usize,
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
+    /// Those of a stream from this one on.
+    pub fn at(stream: &'a [u8], bit: usize) -> Bits<'a> {
+        let rest = stream.get(bit / 8..).unwrap_or_default();
+        let mut bits = Bits { rest, word: 0, n: 0 };
+        bits.fill();
+        // There are none behind the end.
+        bits.skip(bit % 8).unwrap_or_default();
+        bits
+    }
+
+    /// How many are left.
+    pub fn left(&self) -> usize {
+        8 * self.rest.len() + self.n
+    }
+
     /// Have at least 56 bits in `word`, or all that are left. Behind them there are zeros, or bits that come next, and
     /// then the same ones are added again later.
     #[inline(always)]
@@ -69,7 +107,7 @@ impl Bits<'_> {
     }
 
     /// The next `n` bits, from 1 to 32.
-    fn take(&mut self, n: usize) -> Option<u32> {
+    pub fn take(&mut self, n: usize) -> Option<u32> {
         self.fill();
         let bits = (self.word >> (64 - n)) as u32;
         self.skip(n)?;

@@ -1,8 +1,12 @@
 //! What comes out is what went in, for another library.
 
+mod common;
+
 use std::io::Read;
 
-use bolide_pack::bzip2::{Packer, Unpacker};
+use bolide_pack::bzip2::{self, Packer, Unpacker};
+use common::in_c::Bzip2;
+use common::pages::Guarded;
 
 /// Numbers that look random.
 struct Random(u64);
@@ -57,12 +61,14 @@ fn everything_comes_back_from_bzip2() {
             let mut packed = vec![1, 2, 3];
             packer.pack(&bytes, &mut packed);
             let mut out = Vec::new();
-            bzip2::read::BzDecoder::new(&packed[3..]).read_to_end(&mut out).unwrap();
+            ::bzip2::read::BzDecoder::new(&packed[3..])
+                .read_to_end(&mut out)
+                .unwrap();
             assert!(out == bytes, "{what}: {} bytes", bytes.len());
             unpacker.unpack(&packed[3..], bytes.len(), &mut out).unwrap();
             assert!(out == bytes, "{what}: {} bytes with our own", bytes.len());
             let (size, mut other) = (packed.len() - 3, Vec::new());
-            bzip2::read::BzEncoder::new(&bytes[..], bzip2::Compression::best())
+            ::bzip2::read::BzEncoder::new(&bytes[..], ::bzip2::Compression::best())
                 .read_to_end(&mut other)
                 .unwrap();
             assert!(
@@ -74,4 +80,126 @@ fn everything_comes_back_from_bzip2() {
         }
     }
     assert!(all < all_others + all_others / 200, "{all} and {all_others} bytes");
+}
+
+/// Bytes with few or many different ones, in runs of all lengths, and some that come again.
+fn some_bytes(random: &mut common::Random, most: usize) -> Vec<u8> {
+    let (count, mut bytes) = (random.below(most + 1), Vec::new());
+    let (values, longest) = (random.pick(&[1, 2, 3, 20, 256]), random.pick(&[1, 1, 6, 300, 5000]));
+    while bytes.len() < count {
+        if random.below(20) == 0 && !bytes.is_empty() {
+            let from = random.below(bytes.len());
+            bytes.extend_from_within(from..bytes.len().min(from + 300));
+        }
+        let run = 1 + random.below(longest);
+        bytes.resize(bytes.len() + run, random.below(values) as u8);
+    }
+    bytes.truncate(count);
+    bytes
+}
+
+/// Unpack streams by themselves and all streams of a file together, and compare with the library in C. Returns whether
+/// the first stream is right, and how many bytes the streams have that are unpacked together.
+fn compare(library: &Bzip2, stream: &[u8], most: usize, about: &str) -> (bool, usize) {
+    let mut packed = Guarded::new(stream.len());
+    let packed = packed.with(stream, true);
+    let mut out = vec![1; 3];
+    let ours = Unpacker::default().unpack(packed, most, &mut out);
+    let theirs = library.unpack(stream, most);
+    assert!(ours.map(|()| &out) == theirs.as_ref(), "{about}");
+    let run = |count: usize, work: &(dyn Fn(usize) + Sync)| (0..count).rev().for_each(work);
+    let mut together = 0;
+    for at_once in [1, 3, 8] {
+        let mut all = b"before".to_vec();
+        let read = bzip2::unpack_together(packed, at_once, &run, &mut all);
+        let (mut expected, mut rest) = (b"before".to_vec(), &stream[..read]);
+        while !rest.is_empty() {
+            let mut one = ::bzip2::bufread::BzDecoder::new(rest);
+            one.read_to_end(&mut expected).unwrap();
+            rest = one.into_inner();
+        }
+        assert!(all == expected, "{about}, {at_once} at once");
+        together = read;
+    }
+    (theirs.is_some(), together)
+}
+
+#[test]
+fn everything_is_what_the_library_in_c_makes_of_it() {
+    let Some(library) = Bzip2::new() else { return };
+    let (mut random, mut packer) = (common::Random(1), Packer::default());
+    for case in 0..common::cases(12) {
+        let most = random.pick(&[5, 300, 5000, 100_010, 1_000_000]);
+        let bytes = some_bytes(&mut random, most);
+        let mut ours = Vec::new();
+        packer.pack(&bytes, &mut ours);
+        let theirs = library.pack(&bytes, 1 + random.below(9));
+        let several = [&theirs[..], &ours, &library.pack(b"", 9), &theirs, b"something else"].concat();
+        for (what, stream, behind) in [("ours", &ours, 0), ("theirs", &theirs, 0), ("several", &several, 14)] {
+            let about = format!("case {case}, {what}");
+            assert_eq!(
+                compare(&library, stream, bytes.len(), &about),
+                (true, stream.len() - behind),
+                "{about}"
+            );
+            assert!(
+                bytes.is_empty() || !compare(&library, stream, bytes.len() - 1, &about).0,
+                "{about}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_bit_and_every_cut_counts() {
+    let Some(library) = Bzip2::new() else { return };
+    let mut random = common::Random(2);
+    for case in 0..common::cases(4) {
+        let (one, other) = (some_bytes(&mut random, 300), some_bytes(&mut random, 100));
+        let mut stream = [library.pack(&one, 1), library.pack(&other, 1)].concat();
+        for bit in 0..8 * stream.len() {
+            stream[bit / 8] ^= 1 << (bit % 8);
+            compare(&library, &stream, 3000, &format!("case {case}, bit {bit}"));
+            stream[bit / 8] ^= 1 << (bit % 8);
+        }
+        for size in 0..stream.len() {
+            compare(&library, &stream[..size], 3000, &format!("case {case}, cut at {size}"));
+        }
+    }
+}
+
+#[test]
+fn nothing_wrong_is_right_for_somebody_without_a_limit() {
+    let (mut packed, mut out) = (Vec::new(), Vec::new());
+    Packer::default().pack(&[7; 1000], &mut packed);
+    let mut damaged = packed.clone();
+    damaged[packed.len() / 2] ^= 1;
+    // This says that it comes from an encoder before 1997, and only the library knows what that means. It has too few
+    // bytes for a difference.
+    let mut mixed = packed.clone();
+    mixed[14] |= 1 << 7;
+    for most in [1000, usize::MAX - 1, usize::MAX] {
+        let mut unpack = |stream: &[u8]| Unpacker::default().unpack(stream, most, &mut out).map(|()| out.len());
+        assert_eq!(unpack(&packed), Some(1000), "{most}");
+        assert_eq!(unpack(&mixed), Some(1000), "{most}");
+        assert_eq!(unpack(&damaged), None, "{most}");
+        assert_eq!(unpack(b"nonsense"), None, "{most}");
+    }
+}
+
+/// Encoders before 1997 changed the lowest bit of some bytes at fixed places, to sort them faster.
+#[test]
+fn streams_from_before_1997_are_for_the_library() {
+    let stream =
+        b"BZh91AY&SYd\xb3n\xb2\x80\x01\x8f\x81\x000\x00 \x000\x80)\x18\x11`E\xc5\xdc\x91N\x14$\x19,\xdb\xac\x80";
+    let mut expected = b"ab".repeat(800);
+    for place in [617, 1337, 1464] {
+        expected[place] ^= 1;
+    }
+    let mut out = Vec::new();
+    Unpacker::default().unpack(stream, 1600, &mut out).unwrap();
+    assert_eq!(out, expected);
+    let run = |count: usize, work: &(dyn Fn(usize) + Sync)| (0..count).for_each(work);
+    assert_eq!(bzip2::unpack_together(stream, 4, &run, &mut out), 0);
+    assert_eq!(out, expected);
 }
