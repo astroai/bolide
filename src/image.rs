@@ -71,6 +71,16 @@ const fn pixels_per_thread(coding: Coding, size: usize) -> usize {
     }
 }
 
+/// So many tiles make the best use of a decoder, which takes several of them side by side. With one of HCOMPRESS_1, it finds
+/// enough to do.
+const fn tiles_side_by_side(coding: Coding) -> usize {
+    match coding {
+        Coding::Rice => 32,
+        Coding::Gzip { .. } | Coding::Plio { .. } => 8,
+        Coding::Plain(_) | Coding::Hcompress { .. } | Coding::Bzip2(_) => 1,
+    }
+}
+
 /// How to open an image.
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
@@ -588,7 +598,11 @@ impl Image {
             pixels_per_thread(first.coding, size)
         };
         let threads = threads.min(pixels / per_thread + 1);
-        let mut parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
+        let mut parts = match threads {
+            1 => 1,
+            _ if are_all_ready => threads * PARTS_PER_THREAD,
+            _ => self.parts_for(threads, first.coding, &jobs, width),
+        };
         if held.is_none() {
             parts = parts.max(bytes.div_ceil(self.size_of_parts(&span, bytes)?));
         }
@@ -647,6 +661,27 @@ impl Image {
             },
         );
         self.store.check(!are_all_ready).and(done)
+    }
+
+    /// The number of parts for several threads. If there are enough tiles, each part has as many as a decoder makes the best
+    /// use of.
+    fn parts_for(&self, threads: usize, coding: Coding, jobs: &[Job], width: usize) -> usize {
+        let (grid, most) = (&self.layout.grid, threads * PARTS_PER_THREAD);
+        if jobs.len() >= most {
+            return most;
+        }
+        let (mut rows_of_tiles, mut tiles) = (0, 0);
+        for (place, _) in jobs {
+            let rows = place.y..place.y + place.rows;
+            rows_of_tiles += grid.touched(rows.clone(), 0..1);
+            tiles += grid.touched(rows, place.x..place.x + width);
+        }
+        let full = tiles / tiles_side_by_side(coding);
+        // A part ends where a row of tiles does. If one has enough of them, or if there are only a few rows, each is a part.
+        if tiles < MANY_TILES || rows_of_tiles <= full || rows_of_tiles < 2 * threads {
+            return most;
+        }
+        full.clamp(threads, most)
     }
 
     /// So many rows go to the same thread: those of the tiles, or any if these are long and their states are known.
