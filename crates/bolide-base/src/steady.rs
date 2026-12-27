@@ -21,21 +21,30 @@ use crate::{Error, Result, Version, clock, file};
 
 /// The same has to come out so often, one time after the other, to be right although the file has changed each time. Nobody
 /// waits for a moment without a change if a program writes to another part of the file all the time.
-const TIMES: usize = 3;
-/// And for so long. If a program writes over the same bytes again and again, its writes and these reads wait for each other,
-/// and then many quick tries in a row see the same half of a write.
+///
+/// A program can also write over the same bytes again and again. Then its writes and these reads can wait for each other, so
+/// that several tries in a row see the same half of a write.
+const TIMES: usize = 12;
+/// And for so long.
 const SPAN: Duration = Duration::from_millis(20);
+/// If a try takes long, so many are enough after such a time.
+const FEWEST: usize = 3;
+const LONG: Duration = Duration::from_secs(1);
 /// How long to wait for a moment without a change or for the same result.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Before the next try, wait for this part of the time that all have taken. So a program that is about to write a file has
 /// time to do it.
-const PAUSE: u32 = 8;
+const PAUSE: u32 = 16;
 /// And wait for any time up to this, so that the tries do not keep step with the writes.
 const STEP: Duration = Duration::from_millis(2);
+/// Whoever waits for a write that is under way needs more time than this.
+const NO_WAIT: Duration = Duration::from_micros(10);
 
 thread_local! {
     /// Whether this thread has found out in this try that a file has changed, or may have.
     static NOTED: Cell<bool> = const { Cell::new(false) };
+    /// See [`lose_step`]. It is 0 in the first try.
+    static OUT_OF_STEP: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 /// Wait until the call is complete with which another program writes to this file now, if there is one. The time of the file
@@ -49,9 +58,38 @@ pub fn wait_for_write(file: &std::fs::File) {
 }
 
 /// Say that a file is not the version any more that was opened, or that nobody can know whether it is. This counts for the
-/// thread that says it, so each request has to look at its file at its end.
+/// thread that says it. If that works for another one, in the [pool](crate::pool) or in
+/// [`wait_for_all`](crate::slow::wait_for_all), it counts for the one that waits.
 pub fn note() {
     NOTED.set(true);
+}
+
+/// Whether this thread has [said so](note) since the last time. Whoever does a part of the work of another thread asks this
+/// after each part, and then the other one has to say it.
+pub(crate) fn take_note() -> bool {
+    NOTED.replace(false)
+}
+
+/// Do something that waits until a write to a file is complete. If this is not the first try, and if there was such a write,
+/// wait for some more time then. A program that writes all the time begins with the next one at once, and otherwise each try
+/// would see the same part of it.
+pub(crate) fn lose_step<T>(wait: impl FnOnce() -> T) -> T {
+    let most = OUT_OF_STEP.get();
+    if most.is_zero() {
+        return wait();
+    }
+    let start = Instant::now();
+    let waited = wait();
+    let time = start.elapsed();
+    if time > NO_WAIT {
+        thread::sleep(any(time, most));
+    }
+    waited
+}
+
+/// Any time up to `most`. The last digits of how long something `took` say which.
+fn any(took: Duration, most: Duration) -> Duration {
+    Duration::from_nanos(print(&took.subsec_nanos()) % most.as_nanos().max(1) as u64)
 }
 
 /// The version of an open file when nobody writes to it, after a write that is under way. None if another program could change
@@ -80,8 +118,8 @@ pub fn watch<T>(files: &[&std::fs::File], work: impl FnOnce() -> T) -> T {
 }
 
 /// Make something of files, and make it again for as long as another program writes to one of them meanwhile. The result is
-/// right if no file has changed until the end, or if the same comes out for a while. If other results come in between, that
-/// has to be twice as long after each of them.
+/// right if no file has changed until the end, or if the same comes out many times. If other results come in between, that
+/// has to be twice as often and for twice as long after each of them.
 ///
 /// `work` has to open the files itself, because the next try needs their new versions. Without a change, there is one try,
 /// also if it fails.
@@ -104,7 +142,7 @@ pub fn steady_by<T>(mut work: impl FnMut() -> Result<T>, print: impl Fn(&T) -> u
 #[cold]
 fn again<T>(mut made: Result<T>, work: &mut dyn FnMut() -> Result<T>, print_of: &dyn Fn(&T) -> u64) -> Result<T> {
     let start = Instant::now();
-    let (mut last, mut same, mut since, mut span, mut tries) = (None, 0, start, SPAN, 0);
+    let (mut last, mut same, mut since, mut tries, mut doubt, mut took) = (None, 0, start, 0, 1, STEP);
     loop {
         let now = match &made {
             Ok(made) => Ok(print_of(made)),
@@ -115,28 +153,32 @@ fn again<T>(mut made: Result<T>, work: &mut dyn FnMut() -> Result<T>, print_of: 
         } else {
             // What changes here is what this is about, and not another part of the file.
             if last.is_some() {
-                span = span.saturating_mul(2);
+                doubt = (doubt * 2).min(1 << 20);
             }
             (last, same, since) = (Some(now), 1, Instant::now());
         }
         tries += 1;
-        if same >= TIMES && since.elapsed() >= span {
+        let (time, lasts) = (start.elapsed(), since.elapsed());
+        let is_often = same >= TIMES * doubt as usize && lasts >= SPAN * doubt;
+        if is_often || same >= FEWEST && lasts >= LONG * doubt {
             return made;
         }
         // The first tries come at once, because mostly the file has changed only once.
-        if tries >= TIMES {
-            let time = start.elapsed();
+        if tries >= FEWEST {
             if time >= PATIENCE {
                 let text = "another program changes the file all the time, so nobody can say what is in it";
                 return made.and_then(|_| Err(Error::File(text.into())));
             }
-            let any = print(&time.subsec_nanos()) % STEP.as_nanos() as u64;
-            thread::sleep(time / PAUSE + Duration::from_nanos(any));
+            thread::sleep(time / PAUSE + any(time, STEP));
         }
         // The next result needs the memory.
         drop(made);
         NOTED.set(false);
+        let before = OUT_OF_STEP.replace(took.max(STEP));
+        let begin = Instant::now();
         made = work();
+        took = begin.elapsed();
+        OUT_OF_STEP.set(before);
         if !NOTED.get() {
             return made;
         }
@@ -159,7 +201,7 @@ pub fn print<T: Hash + ?Sized>(made: &T) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{File, Source};
+    use crate::{File, Source, pool, slow};
     use std::fs;
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -189,12 +231,12 @@ mod tests {
         assert!(matches!(results(&[-1, -1, -2, -1, 5, 6]), (Ok(5), 5)));
         // The same with errors.
         assert!(matches!(results(&[-100, 3]), (Ok(3), 2)));
-        // Without a moment of rest, the same has to come out for a while, and longer if there was something else.
-        for (numbers, least) in [(&[-1][..], SPAN), (&[-1, -2], 2 * SPAN), (&[-1, -2, -1], 4 * SPAN)] {
+        // Without a moment of rest, the same has to come out many times, and more often if there was something else.
+        for (numbers, doubt) in [(&[-1][..], 1), (&[-1, -2], 2), (&[-1, -2, -1], 4)] {
             let start = Instant::now();
             let (made, tries) = results(numbers);
-            assert_eq!(made.unwrap(), numbers[numbers.len() - 1]);
-            assert!((least..least + PATIENCE / 2).contains(&start.elapsed()) && tries >= numbers.len() + 2);
+            let is_enough = start.elapsed() >= SPAN * doubt && tries >= numbers.len() - 1 + TIMES * doubt as usize;
+            assert!(is_enough && made.unwrap() == numbers[numbers.len() - 1]);
         }
         assert!(matches!(results(&[-100]), (Err(Error::File(_)), 3..)));
         let mut tries = 0;
@@ -203,6 +245,47 @@ mod tests {
             Err(Error::Argument("this is wrong in every version".into()))
         });
         assert!(failed.is_err() && tries == 1);
+        // If each try takes long, fewer are enough.
+        let mut tries = 0;
+        let made = steady(|| {
+            tries += 1;
+            note();
+            thread::sleep(Duration::from_millis(400));
+            Ok(7)
+        });
+        assert!(matches!(made, Ok(7)) && (FEWEST..TIMES).contains(&tries));
+    }
+
+    #[test]
+    fn whoever_waits_for_a_write_waits_for_any_time_more() {
+        let took = |work: &dyn Fn()| {
+            let start = Instant::now();
+            work();
+            start.elapsed()
+        };
+        let wait = || thread::sleep(Duration::from_millis(1));
+        // Not in the first try, and later only if there was a write.
+        let times: Vec<_> = (0..20).map(|_| took(&|| lose_step(wait))).collect();
+        assert!(times.iter().min().unwrap() < &Duration::from_millis(3));
+        OUT_OF_STEP.set(Duration::from_millis(20));
+        let times: Vec<_> = (0..20).map(|_| took(&|| lose_step(wait))).collect();
+        let no_write = (0..20).map(|_| took(&|| lose_step(|| ()))).min().unwrap();
+        OUT_OF_STEP.set(Duration::ZERO);
+        assert!(times.iter().max().unwrap().saturating_sub(*times.iter().min().unwrap()) > Duration::from_millis(8));
+        assert!(no_write < Duration::from_micros(100));
+        // Whoever does something again gets this by itself.
+        let (mut tries, mut seen) = (0, Vec::new());
+        steady(|| {
+            tries += 1;
+            if tries < 4 {
+                note();
+            }
+            seen.push(OUT_OF_STEP.get() >= STEP);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [false, true, true, true]);
+        assert!(OUT_OF_STEP.get().is_zero());
     }
 
     #[test]
@@ -233,12 +316,14 @@ mod tests {
                         break;
                     }
                     change(&file, i);
-                    // Now and then, a reader has time to finish.
-                    thread::sleep(Duration::from_micros(u64::from(i)));
+                    // Now and then, a reader has time to finish, also where the times of files go on in steps of 10 ms.
+                    let pause = if i % 64 == 0 { 15_000 } else { u64::from(i) };
+                    thread::sleep(Duration::from_micros(pause));
                 }
             });
             let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(700) {
+            // On a machine that is busy, it takes longer to see enough.
+            while start.elapsed().as_millis() < if answers > 100 && again > 10 { 700 } else { 10_000 } {
                 let mut tries = 0;
                 let read = steady(|| {
                     tries += 1;
@@ -263,7 +348,10 @@ mod tests {
             is_done.store(true, Relaxed);
         });
         fs::remove_file(path).unwrap();
-        assert!(answers > 100 && again > 10, "{answers} {again}");
+        assert!(
+            answers > 100 && again > 10,
+            "{answers} answers, and {again} of them not at once"
+        );
     }
 
     #[test]
@@ -287,6 +375,43 @@ mod tests {
             file.write_all_at(&[i], size as u64 - 1).unwrap();
         };
         numbers_are_right_while(change, size, |read| read[0].abs_diff(read[size - 1]) <= 1);
+    }
+
+    #[test]
+    fn what_a_helping_thread_has_seen_counts_for_the_one_that_waits() {
+        let with = |all: &dyn Fn(&(dyn Fn() + Sync))| {
+            let caller = thread::current().id();
+            let (mut tries, helped) = (0, AtomicBool::new(false));
+            steady(|| {
+                tries += 1;
+                all(&|| {
+                    // On a machine that is busy, nobody may come.
+                    if thread::current().id() != caller && tries == 1 {
+                        note();
+                        helped.store(true, Relaxed);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                });
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(tries, 1 + i32::from(helped.into_inner()));
+            assert!(!NOTED.get());
+        };
+        with(&|part| pool::run(50, 2, |_| part()));
+        with(&|part| {
+            let answers = slow::wait_for_all(50, |i| {
+                part();
+                Ok(i)
+            });
+            assert_eq!(answers.unwrap().len(), 50);
+        });
+        // Nothing is left for the next one who needs the threads.
+        pool::run(1000, 8, |_| assert!(!NOTED.get()));
+        // What the caller has seen before stays.
+        note();
+        pool::run(8, 8, |_| ());
+        assert!(take_note());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::array::Shared;
 use crate::clock::busy;
 use crate::lock::Lock;
-use crate::{Result, Source, Version};
+use crate::{Result, Source, Version, steady};
 
 /// No more bytes than this are asked for before somebody reads them, and no more pieces.
 pub const WINDOW: u64 = 128 << 20;
@@ -230,9 +230,13 @@ pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync)
         next: AtomicUsize::new(0),
         count: AtomicUsize::new(1),
         failed: AtomicBool::new(false),
+        noted: AtomicBool::new(false),
         answers: Mutex::default(),
     };
     thread::scope(|scope| crew.work(scope));
+    if crew.noted.load(Ordering::Relaxed) {
+        steady::note();
+    }
     let mut answers = crew.answers.into_inner().unwrap_or_else(PoisonError::into_inner);
     answers.sort_unstable_by_key(|answer| answer.0);
     answers.into_iter().map(|(_, answer)| answer).collect()
@@ -250,6 +254,8 @@ struct Crew<T, F> {
     /// How many threads there are.
     count: AtomicUsize,
     failed: AtomicBool,
+    /// Whether a thread has said that a file has changed. That counts for the one that waits for all answers.
+    noted: AtomicBool,
     answers: Mutex<Vec<(usize, Result<T>)>>,
 }
 
@@ -280,6 +286,9 @@ impl<T: Send, F: Fn(usize) -> Result<T> + Sync> Crew<T, F> {
                     break;
                 }
             }
+        }
+        if steady::take_note() {
+            self.noted.store(true, Ordering::Relaxed);
         }
         self.answers
             .lock()

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::lock::Lock;
 use crate::mounts::{self, Times};
-use crate::{Version, files};
+use crate::{Version, files, steady};
 
 /// How old the last change has to be. File systems count time in steps, some of them of 2 s, and a second change
 /// within one step looks like none.
@@ -113,7 +113,11 @@ pub(crate) fn wait_for_write(file: &File) {
 
 /// Wait until nobody writes to the file, which had this version. The result is the version that it has then, and whether it is
 /// [young](is_young). If it is not, every change from now on gives it another version.
-pub(crate) fn after_write(file: &File, mut version: Version) -> (Version, bool) {
+pub(crate) fn after_write(file: &File, version: Version) -> (Version, bool) {
+    steady::lose_step(|| at_rest(file, version))
+}
+
+fn at_rest(file: &File, mut version: Version) -> (Version, bool) {
     for _ in 0..LOOKS {
         wait_for_write(file);
         // After the look, the clock could already have gone on since a change that nobody has seen.
@@ -215,8 +219,8 @@ mod tests {
             .unwrap();
         file.write_all_at(b"some", 0).unwrap();
         let version = || Version::now(&file).unwrap();
-        // It is new, so nobody has changed it.
-        assert!(!is_young(&version(), clock_of_files(), &file));
+        // It is new, so nobody has changed it. Not every system says when somebody made a file.
+        assert!(!is_young(&version(), clock_of_files(), &file) || file.metadata().unwrap().created().is_err());
         std::thread::sleep(Duration::from_millis(70));
         assert!(!is_young(&version(), clock_of_files(), &file));
         // Until the clock goes on, another change could have the same time.

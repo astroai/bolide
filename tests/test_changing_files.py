@@ -30,6 +30,7 @@ while True:
     time.sleep(draw.random() * draw.choice([1e-4, 1e-4, 5e-3]))
 """
 HEIGHT, WIDTH, ROWS = 300, 200, 3000
+LONGEST = 400  # numbers in a row of the column whose rows have different lengths, so that several threads read it
 CORNERS = [(0, 0), (100, 200), (50, 270)]
 FEW = torch.tensor([7, 2900, 1500])
 SOME = ("and", ("cmp", "B", ">", 2990), ("cmp", "B", "<", 50000))
@@ -61,6 +62,17 @@ def table_file(a, b):
     return unit(True, [("BITPIX", 8), ("NAXIS", 0)], b"") + unit(False, cards, bytes(rows.flatten().tolist()))
 
 
+def ragged_file(values):
+    """A table with one column. Its rows have 0, 1, ... and LONGEST - 1 numbers, again and again."""
+    lengths = torch.arange(ROWS) % LONGEST
+    places = torch.stack([lengths, (lengths.cumsum(0) - lengths) * 4], dim=1).to(torch.int32)
+    heap = bytes(swapped(values).flatten().tolist())
+    cards = [("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 8), ("NAXIS2", ROWS), ("PCOUNT", len(heap)), ("GCOUNT", 1)]
+    cards += [("TFIELDS", 1), ("TTYPE1", "'C'"), ("TFORM1", f"'1PJ({LONGEST})'")]
+    rows = bytes(swapped(places).flatten().tolist())
+    return unit(True, [("BITPIX", 8), ("NAXIS", 0)], b"") + unit(False, cards, rows + heap)
+
+
 def cut(image):
     return torch.stack([image[y : y + 30, x : x + 40] for x, y in CORNERS])
 
@@ -71,6 +83,7 @@ TABLES = [
     {name: torch.arange(ROWS, dtype=dtype) + more for name, dtype in [("A", torch.int32), ("B", torch.float64)]}
     for more in (0, 100_000)
 ]
+RAGGED = [torch.arange(int((torch.arange(ROWS) % LONGEST).sum()), dtype=torch.int32) + more for more in (0, 1 << 24)]
 # What opens the file or takes its name, what reads, and what comes out of each version.
 KEPT = {
     "an image": (_native.FitsFile, lambda file: file.read_image(0), IMAGES),
@@ -90,12 +103,14 @@ KEPT = {
         lambda table: table.read(["A"], where=SOME),
         [{"A": table["A"][(table["B"] > 2990) & (table["B"] < 50000)]} for table in TABLES],
     ),
+    "rows of different lengths": (lambda path: _native.Table(path, 1), lambda table: table.read()["C"][0], RAGGED),
 }
 BY_NAME = {
     "an image": (lambda path: _native.read_image(path, 0), IMAGES),
     "a stack": (lambda path: _native.read_stack([path], 0), [image[None] for image in IMAGES]),
     "cutouts": (lambda path: _native.read_cutouts(path, 0, CORNERS, 40, 30), [cut(image) for image in IMAGES]),
     "a table": (lambda path: _native.Table(path, 1).read(), TABLES),
+    "rows of different lengths": (lambda path: _native.Table(path, 1).read()["C"][0], RAGGED),
     "how many": (lambda path: torch.tensor(_native.read_num_hdus(path)), [torch.tensor(1)] * 2),
 }
 
@@ -108,10 +123,14 @@ def is_same(made, wanted):
 
 def read_while_it_changes(folder, how, wanted, start, read):
     """Read many times while a program writes all the time."""
-    is_table = isinstance(wanted[0], dict)
     versions = []
     for number in range(2):
-        content = table_file(*TABLES[number].values()) if is_table else image_file(IMAGES[number])
+        if wanted is RAGGED:
+            content = ragged_file(RAGGED[number])
+        elif isinstance(wanted[0], dict):
+            content = table_file(*TABLES[number].values())
+        else:
+            content = image_file(IMAGES[number])
         versions.append(folder / f"version{number}.fits")
         versions[-1].write_bytes(content)
     path = folder / "file.fits"

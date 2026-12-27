@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use crate::memory;
+use crate::{memory, steady};
 
 #[path = "pool/near.rs"]
 mod near;
@@ -224,6 +224,8 @@ struct Batch {
     next: AtomicUsize,
     left: AtomicUsize,
     caller: Thread,
+    /// Whether a thread has said during a piece that a file has changed. That counts for the caller.
+    noted: AtomicBool,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
@@ -245,6 +247,9 @@ impl Batch {
             if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| work(i))) {
                 let mut first = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
                 first.get_or_insert(panic);
+            }
+            if steady::take_note() {
+                self.noted.store(true, Ordering::Relaxed);
             }
             // The caller may be gone as soon as `left` is 0, so whom to wake has to be known before.
             let caller = self.caller.clone();
@@ -363,6 +368,7 @@ impl Pool {
             next: AtomicUsize::new(0),
             left: AtomicUsize::new(n),
             caller: thread::current(),
+            noted: AtomicBool::new(false),
             panic: Mutex::default(),
         });
         self.offer(&batch, helpers.min(self.workers.load(Ordering::Relaxed)));
@@ -381,6 +387,9 @@ impl Pool {
         }
         if has_slept {
             waits();
+        }
+        if batch.noted.load(Ordering::Relaxed) {
+            steady::note();
         }
         let panic = batch.panic.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(panic) = panic {
