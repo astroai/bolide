@@ -23,8 +23,11 @@ use crate::rice::State;
 use crate::tiles::{self, Kept, Ready, Room};
 use crate::{Error, Result, file_error};
 
-/// So many pixels are decoded before they are converted, so that they are still in the cache.
-const PIXELS_AT_ONCE: usize = 1 << 15;
+/// So many pixels are decoded before they are converted, so that they are still in the cache. The fastest kernel takes
+/// 48 cells at once, and these are a multiple of that for cells of any size.
+const PIXELS_AT_ONCE: usize = 3 << 14;
+/// Cells that follow each other are decoded together, up to so many pixels.
+const MOST_TOGETHER: usize = PIXELS_AT_ONCE / 48;
 /// There are more of them only when the cells are large, and never many more than this.
 const MOST_PIXELS: usize = 1 << 20;
 /// A request is carried out in parts with about this many bytes of output, so that the bytes from the file are still in
@@ -510,7 +513,11 @@ impl Image {
             return self.decode_jobs(request, jobs, width, threads, None);
         }
         // As soon as their states are known, many cells of them are decoded side by side, and by several threads.
-        let ranges = self.ranges(&places, width, false, &Ready::default(), self.store.disk().gap())?;
+        let way = Way {
+            has_many_tiles: false,
+            ..self.way(&places, width)
+        };
+        let ranges = self.ranges(&places, width, way, &Ready::default(), self.store.disk().gap())?;
         let span = ranges[0].start..ranges[ranges.len() - 1].end;
         let held = match self.store.all(&span, middle_of(&span))? {
             None => self.store.pay(&span, &ranges, First::RentsAll)?,
@@ -588,13 +595,17 @@ impl Image {
             }
             self.index.load(layout, &tiles)?;
         }
-        // What the caller has loaded can lack the first bytes of a tile whose states are known.
-        let has_many_tiles = |places: &[Place]| loaded.is_none() && self.has_many_tiles(places, width);
+        let way = |places: &[Place]| {
+            let way = self.way(places, width);
+            // What the caller has loaded can lack the first bytes of a tile whose states are known.
+            let has_many_tiles = way.has_many_tiles && loaded.is_none();
+            Way { has_many_tiles, ..way }
+        };
         // The whole request is planned before anything is read, to know what all of its reads would cost.
         let mut ranges = vec![Vec::new(); parts.len()];
         if held.is_none() {
             for (ranges, (places, _)) in ranges.iter_mut().zip(&parts) {
-                *ranges = self.ranges(places, width, has_many_tiles(places), &ready, self.store.disk().gap())?;
+                *ranges = self.ranges(places, width, way(places), &ready, self.store.disk().gap())?;
             }
             held = self.store.pay(&span, &ranges.concat(), First::RentsAll)?;
         }
@@ -606,6 +617,8 @@ impl Image {
             &mut parts,
             prepare,
             |(places, outputs), bytes, chunk, room| {
+                let way = way(places);
+                chunk.start(self.index.cell_px * way.together);
                 let mut worker = Worker {
                     image: self,
                     request,
@@ -614,7 +627,7 @@ impl Image {
                     outputs,
                     chunk,
                     room,
-                    has_many_tiles: has_many_tiles(places),
+                    way,
                     visits: Vec::new(),
                     wanted: Vec::new(),
                     begins: Vec::new(),
@@ -761,14 +774,19 @@ impl Image {
         let (mut places, width) = (places(&self.layout.grid, starts, shape), shape[shape.len() - 1]);
         places.sort_unstable_by_key(|place| place.y);
         self.complete(&self.touched(&places, width)?, 1)?;
-        let ranges = self.ranges(&places, width, false, &Ready::default(), self.store.disk().gap())?;
+        let way = Way {
+            has_many_tiles: false,
+            ..self.way(&places, width)
+        };
+        let ranges = self.ranges(&places, width, way, &Ready::default(), self.store.disk().gap())?;
         let mut cost = Cost {
             bytes: ranges.iter().map(|range| range.end - range.start).sum(),
             requests: ranges.len() as u64,
             cells: 0,
             pixels: 0,
         };
-        let (mut chunk, mut others) = (Chunk::new(self.index.cell_px, usize::MAX), Vec::new());
+        let cell_px = self.index.cell_px * way.together;
+        let (mut chunk, mut others) = (Chunk::new(cell_px, usize::MAX), Vec::new());
         walk(&self.layout.grid, &places, width, |tile, pixels, segments| {
             if self.layout.tiles[tile].coding != Coding::Rice {
                 cost.pixels += tiles::locate(&self.layout, tile, segments, &mut others) as u64;
@@ -794,28 +812,40 @@ impl Image {
         Ok(tiles)
     }
 
-    /// Whether somebody wants about as many pixels as [`MANY_TILES`] have.
-    fn has_many_tiles(&self, places: &[Place], width: usize) -> bool {
-        let rows: usize = places.iter().map(|place| place.rows).sum();
-        rows * width / MANY_TILES >= self.layout.grid.pixels(0)
+    /// How to decode the tiles for somebody who wants these places.
+    fn way(&self, places: &[Place], width: usize) -> Way {
+        let mut way = Way {
+            has_many_tiles: false,
+            together: 1,
+        };
+        let (grid, cell_px) = (&self.layout.grid, self.index.cell_px);
+        if let Some(first) = places.first() {
+            let rows: usize = places.iter().map(|place| place.rows).sum();
+            way.has_many_tiles = rows * width / MANY_TILES >= grid.pixels(0);
+            // So many pixels are next to each other in a tile. A cell takes about as long to begin as to decode 64 pixels
+            // that nobody wants. So the best cells are as long as the root of what is wanted, in cells.
+            let rows_together = if width == grid.tile_width {
+                first.rows.min(grid.tile_height)
+            } else {
+                1
+            };
+            let long = width.min(grid.tile_width) * rows_together;
+            while (2 * way.together).pow(2) * cell_px <= long && 2 * way.together * cell_px <= MOST_TOGETHER {
+                way.together *= 2;
+            }
+        }
+        way
     }
 
     /// The states of a tile for somebody who wants these segments, if they are known and it is quicker to use them.
-    fn states_for(&self, tile: usize, segments: &[Segment], has_many_tiles: bool) -> Option<&[State]> {
+    fn states_for(&self, tile: usize, segments: &[Segment], way: Way) -> Option<&[State]> {
         let is_whole = || segments.iter().map(|segment| segment.n).sum::<usize>() >= self.layout.grid.pixels(tile);
-        self.index.states(tile).filter(|_| !(has_many_tiles && is_whole()))
+        self.index.states(tile).filter(|_| !(way.has_many_tiles && is_whole()))
     }
 
     /// Where the bytes are that a request needs, but for the tiles that are `ready`. Ranges that are closer than `gap`
     /// become one.
-    fn ranges(
-        &self,
-        places: &[Place],
-        width: usize,
-        has_many_tiles: bool,
-        ready: &Ready,
-        gap: u64,
-    ) -> Result<Vec<Range<u64>>> {
+    fn ranges(&self, places: &[Place], width: usize, way: Way, ready: &Ready, gap: u64) -> Result<Vec<Range<u64>>> {
         let mut ranges: Vec<Range<u64>> = Vec::new();
         if let [place] = places
             && ready.count() == 0
@@ -835,7 +865,7 @@ impl Image {
         }
         walk(&self.layout.grid, places, width, |tile, _, segments| {
             if ready.get(tile).is_none() {
-                self.ranges_in_tile(tile, segments, has_many_tiles, &mut ranges);
+                self.ranges_in_tile(tile, segments, way, &mut ranges);
             }
             Ok(())
         })?;
@@ -843,29 +873,30 @@ impl Image {
     }
 
     /// The bytes that these segments of a tile need.
-    fn ranges_in_tile(&self, tile: usize, segments: &[Segment], has_many_tiles: bool, ranges: &mut Vec<Range<u64>>) {
+    fn ranges_in_tile(&self, tile: usize, segments: &[Segment], way: Way, ranges: &mut Vec<Range<u64>>) {
         let place = &self.layout.tiles[tile];
         if place.coding != Coding::Rice {
             tiles::locate(&self.layout, tile, segments, ranges);
             return;
         }
         // Otherwise the tile is decoded from its start, and nobody knows where in its bytes that will end.
-        let Some(states) = self.states_for(tile, segments, has_many_tiles) else {
+        let Some(states) = self.states_for(tile, segments, way) else {
             ranges.push(place.range());
             return;
         };
-        let (start, cell_px) = (place.start, self.index.cell_px);
+        let (start, cell_px) = (place.start, self.index.cell_px * way.together);
         ranges.extend(segments.iter().map(|segment| {
-            let (from, to) = (segment.pixel / cell_px, (segment.pixel + segment.n).div_ceil(cell_px));
-            start + u64::from(states[from].bit / 8)..start + u64::from(states[to].bit.div_ceil(8))
+            let (first, end) = (segment.pixel / cell_px, (segment.pixel + segment.n).div_ceil(cell_px));
+            let (from, to) = (way.state(states, first), way.state(states, end));
+            start + u64::from(from.bit / 8)..start + u64::from(to.bit.div_ceil(8))
         }));
     }
 
     /// A cell for the kernel, and the state in which it should end. Its bytes start to move into the cache.
-    fn prepare<'a>(&self, cell: &TileCell, bytes: &'a Bytes) -> (Cell<'a>, State) {
+    fn prepare<'a>(&self, cell: &TileCell, way: Way, bytes: &'a Bytes) -> (Cell<'a>, State) {
         let tile = self.layout.tiles[cell.tile].range();
         let states = self.index.states(cell.tile).expect("only tiles with states have cells");
-        let (from, to) = (states[cell.cell], states[cell.cell + 1]);
+        let (from, to) = (way.state(states, cell.cell), way.state(states, cell.cell + 1));
         let first = from.bit / 8;
         let stream = bytes.padded(tile.start + u64::from(first), tile.end);
         prefetch(&stream[..(to.bit.div_ceil(8) - first) as usize]);
@@ -945,6 +976,22 @@ impl Image {
 /// There is nothing to prepare.
 fn nothing<T>(_: &mut T) {}
 
+/// How a request decodes its tiles. What it plans to read depends on that.
+#[derive(Clone, Copy)]
+struct Way {
+    /// Whether somebody wants about as many pixels as [`MANY_TILES`] have.
+    has_many_tiles: bool,
+    /// So many cells that follow each other are decoded as one.
+    together: usize,
+}
+
+impl Way {
+    /// The state in front of such a cell, or that after the last pixel of the tile.
+    fn state(self, states: &[State], cell: usize) -> State {
+        states[(cell * self.together).min(states.len() - 1)]
+    }
+}
+
 /// Carries out one part of a request.
 struct Worker<'a, 'o> {
     image: &'a Image,
@@ -954,7 +1001,7 @@ struct Worker<'a, 'o> {
     outputs: &'a mut [&'o mut [u8]],
     chunk: &'a mut Chunk,
     room: &'a mut Room,
-    has_many_tiles: bool,
+    way: Way,
     /// Tiles that are decoded from their starts, and what is wanted from all of them. That of each tile is in the order
     /// of its pixels, and begins at one of these places.
     visits: Vec<Visit<'a>>,
@@ -979,7 +1026,7 @@ impl Worker<'_, '_> {
                 self.room,
             );
         }
-        let Some(states) = self.image.states_for(tile, segments, self.has_many_tiles) else {
+        let Some(states) = self.image.states_for(tile, segments, self.way) else {
             let is_whole = segments.iter().map(|segment| segment.n).sum::<usize>() >= tile_px;
             segments.sort_unstable_by_key(|segment| segment.pixel);
             let ends = segments.iter().map(|segment| segment.pixel + segment.n);
@@ -999,7 +1046,7 @@ impl Worker<'_, '_> {
             };
         };
         for segment in &*segments {
-            prefetch(&states[segment.pixel / self.image.index.cell_px..][..1]);
+            prefetch(&states[segment.pixel / self.chunk.cell_px() * self.way.together..][..1]);
         }
         let pieces: Vec<Segment>;
         let mut rest = &*segments;
@@ -1062,6 +1109,7 @@ impl Worker<'_, '_> {
     fn decode(&mut self) -> Result<()> {
         let starts = self.run_kernel()?;
         let (chunk, size) = (&mut *self.chunk, self.request.to.size());
+        let cell_px = chunk.cell_px();
         let Some(first) = chunk.cells.first() else {
             return Ok(());
         };
@@ -1073,7 +1121,7 @@ impl Worker<'_, '_> {
             }
             let stored = &chunk.pixels[starts[run.cell] + skip..][..run.n];
             let out = &mut self.outputs[run.place][run.at * size..][..run.n * size];
-            writer.integers(cell.cell * self.image.index.cell_px + skip, stored, out)?;
+            writer.integers(cell.cell * cell_px + skip, stored, out)?;
         }
         chunk.clear();
         Ok(())
@@ -1081,10 +1129,10 @@ impl Worker<'_, '_> {
 
     /// Decode the cells of the chunk, and check where they end. Returns where the pixels of each cell start.
     fn run_kernel(&mut self) -> Result<Vec<usize>> {
-        let (image, bytes, chunk) = (self.image, self.bytes, &mut *self.chunk);
+        let (image, way, bytes, chunk) = (self.image, self.way, self.bytes, &mut *self.chunk);
         let wanted = &chunk.cells;
         // All bytes are on their way to the cache when the first cell is decoded.
-        let located: Vec<(Cell, State)> = wanted.iter().map(|cell| image.prepare(cell, bytes)).collect();
+        let located: Vec<(Cell, State)> = wanted.iter().map(|cell| image.prepare(cell, way, bytes)).collect();
 
         let room = chunk.n_px + ALIGNMENT * (wanted.len() + 1);
         if chunk.pixels.len() < room {

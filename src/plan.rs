@@ -184,10 +184,15 @@ impl Chunk {
         }
     }
 
-    /// Use it for another image.
+    /// Use it for another image, or for cells of another size.
     pub fn start(&mut self, cell_px: usize) {
         self.cell_px = cell_px;
         self.clear();
+    }
+
+    /// The pixels of each cell, but for the last one of a tile.
+    pub fn cell_px(&self) -> usize {
+        self.cell_px
     }
 
     pub fn clear(&mut self) {
