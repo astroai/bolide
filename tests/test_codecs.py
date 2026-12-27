@@ -8,8 +8,10 @@ import resource
 import struct
 import subprocess
 import sys
+import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import fitsio
@@ -381,7 +383,12 @@ def test_rows_that_were_wanted_often_stay(codec, dtype, outer, tmp_path):
     # A band has up to 2^19 pixels, which is 17.5 times as many as a cutout has.
     for one in (image, other, rents):
         check_some(one, 18)
-    # Some rows are there, and the others come from the file.
+    # Some rows are there, and the others come from the file. Many cutouts begin in one band and go on in the next one.
+    for threads in (1, 3):
+        corners = np.stack([rng.integers(0, most, 20) for most in (721, 1451)], axis=1)
+        cutouts = image.cutouts(corners, 80, 50, threads=threads)
+        for (y, x), cutout in zip(corners, cutouts, strict=True):
+            assert (cutout == expected["float32"][..., y : y + 80, x : x + 50]).all()
     for (y, x), height, width in [((250, 900), 200, 70), ((0, 0), 800, 1500), ((299, 0), 501, 1500)]:
         for threads in (1, 3):
             cutout = image.cutouts([[y, x]], height, width, threads=threads)[0]
@@ -400,6 +407,25 @@ def test_rows_that_were_wanted_often_stay(codec, dtype, outer, tmp_path):
         check_some(rents, 1)
     with room_for_unpacked(0), pytest.raises(OSError, match=gone):
         check_some(image, 1)
+
+
+@pytest.mark.parametrize("codec", ["RICE_1", "GZIP_2"])
+def test_many_threads_want_the_same_rows(codec, tmp_path):
+    """Then each of them finds other rows in memory, and some that come while it is at work."""
+    rng, path = np.random.default_rng(8), tmp_path / "image.fits"
+    pixels = rng.integers(0, 1000, (2000, 1000)).astype("i2")
+    fitsio.write(path, pixels, compress=codec, tile_dims=(1, 1000))
+    corners = np.stack([rng.integers(0, 2001 - 64, 200), rng.integers(0, 1001 - 64, 200)], axis=1)
+    expected = np.stack([pixels[y : y + 64, x : x + 64] for y, x in corners])
+    for threads in (1, 1, 1, 2):
+        image, start = open_image(path, 1), threading.Barrier(6)
+
+        def ask(_, image=image, start=start, threads=threads):
+            start.wait()
+            return [(image.cutouts(corners, 64, 64, threads=threads) == expected).all() for _ in range(3)]
+
+        with ThreadPoolExecutor(6) as executor:
+            assert all(sum(executor.map(ask, range(6)), []))
 
 
 @pytest.mark.parametrize("codec", ["GZIP_2", "HCOMPRESS_1"])

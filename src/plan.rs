@@ -77,6 +77,7 @@ pub fn walk(
     width: usize,
     mut visit: impl FnMut(usize, usize, &mut [Segment]) -> Result<()>,
 ) -> Result<()> {
+    debug_assert!(places.is_sorted_by(|a, b| a.y <= b.y && a.y + a.rows <= b.y + b.rows));
     let (mut touched, mut segments) = (Vec::new(), Vec::new());
     let mut first = 0; // the places before this one are done
     let mut top = 0; // the rows above this one are done

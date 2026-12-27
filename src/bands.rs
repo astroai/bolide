@@ -96,7 +96,8 @@ impl Bands {
     }
 
     /// Copy what these jobs want from bands of numbers of this type. When it is time for another band, `decode` gets
-    /// its rows, and since [when](recent::now) somebody has wanted them. This returns the jobs that are left.
+    /// its rows, and since [when](recent::now) somebody has wanted them. This returns the jobs that are left, in the
+    /// order of the image as before.
     pub fn read<'o>(
         &self,
         to: Type,
@@ -170,6 +171,8 @@ impl Bands {
             copies = copies.into_iter().flat_map(parts).collect();
         }
         in_parallel(threads, copies, copy)?;
+        // When a place goes on in the next band, others can begin before that part of it.
+        left.sort_unstable_by_key(|(place, _)| (place.y, place.rows));
         Ok(left)
     }
 }
@@ -244,6 +247,21 @@ mod tests {
         assert_eq!(
             read(&[(490, 0), (495, 990), (1500, 3)], 10, 10, 1),
             [(500, 5), (1500, 10)]
+        );
+        // What is left of many places is in the order of the image, although one goes on in the next band before another
+        // one begins.
+        assert_eq!(
+            read(&[(480, 1), (900, 2), (910, 3), (990, 4), (995, 5)], 100, 1, 1),
+            [
+                (500, 80),
+                (900, 100),
+                (910, 90),
+                (990, 10),
+                (995, 5),
+                (1000, 10),
+                (1000, 90),
+                (1000, 95)
+            ]
         );
         // Whoever wants most of each row gets what is there, but does not count.
         for threads in [1, 3] {
