@@ -3,7 +3,7 @@
 //! A test knows three answers, as in SQL: nobody can say whether a missing value is larger than another one. A row is
 //! chosen only if the answer is yes.
 
-use std::cmp::Ordering;
+use std::cmp;
 use std::ops::Range;
 
 use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
@@ -11,13 +11,11 @@ use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::arrow::Encoding;
 use super::layout::{Column, Element, Missing, Table, range};
-use super::read::{Choice, Job, LEAST_ROWS, MOST_PICKED, Near, Reader, Values};
+use super::read::{Choice, Job, Near, Reader, Values};
 use super::text;
 
 /// Rows in memory that a thread takes at once.
 const ROWS: usize = 32 << 10;
-/// Rows with so many bytes stay in the cache of a core while it tests them and takes what is wanted.
-const IN_CACHE: usize = 1 << 20;
 
 /// A test as somebody writes it.
 #[derive(Clone, Debug)]
@@ -78,15 +76,15 @@ const YES: u8 = 2;
 /// A test of a certain table.
 pub struct Plan {
     root: Node,
-    columns: Vec<Tested>,
+    pub(super) columns: Vec<Tested>,
     /// The same by their numbers in the table.
-    indexes: Vec<usize>,
+    pub(super) indexes: Vec<usize>,
     terms: Terms,
 }
 
 /// A column that a test needs.
-struct Tested {
-    name: String,
+pub(super) struct Tested {
+    pub name: String,
     /// Bytes of a text.
     width: usize,
     dtype: DType,
@@ -118,7 +116,7 @@ enum Check {
 }
 
 impl Op {
-    fn holds(self, order: Ordering) -> bool {
+    fn holds(self, order: cmp::Ordering) -> bool {
         match self {
             Op::Equal => order.is_eq(),
             Op::Different => order.is_ne(),
@@ -449,7 +447,7 @@ impl Reader<'_> {
                 })
                 .collect();
             let gather = |rows, out: &mut [&mut [u8]]| copy(&cells, rows, out);
-            return Ok(plan.select(choice, ROWS, self.threads, gather, Ok)?.concat());
+            return plan.select(choice, ROWS, self.threads, gather);
         }
         let jobs = plan.indexes.iter().map(|&index| Job::new(&self.table.columns[index]));
         let jobs: Vec<_> = jobs.collect();
@@ -461,7 +459,7 @@ impl Reader<'_> {
                     None => error,
                 })
             };
-            Ok(plan.select(choice, near.at_once, self.threads, gather, Ok)?.concat())
+            plan.select(choice, near.at_once, self.threads, gather)
         })
     }
 
@@ -472,84 +470,6 @@ impl Reader<'_> {
         }
         let rows = self.matches(choice, plan)?;
         Ok((rows.len(), self.read(Choice::List(&rows), indexes)?))
-    }
-
-    /// The same in one go, as long as the bytes of a row that the test needs are in the cache. It is None if the rows
-    /// have to be read from the file, or if a value takes much memory.
-    fn read_in_passing(
-        &self,
-        choice: Choice<'_>,
-        plan: &Plan,
-        indexes: &[usize],
-    ) -> Result<Option<(usize, Vec<Values>)>> {
-        let columns: Vec<_> = indexes.iter().map(|&index| &self.table.columns[index]).collect();
-        let largest = columns.iter().map(|column| column.cell.len()).max().unwrap_or(0);
-        if self.table.packed.is_some() || columns.iter().any(|column| column.is_ragged()) || largest > MOST_PICKED {
-            return Ok(None);
-        }
-        columns.iter().try_for_each(|column| column.check())?;
-        let jobs = |indexes: &[usize]| -> Vec<_> {
-            let columns = indexes.iter().map(|&index| &self.table.columns[index]);
-            columns.map(Job::new).collect()
-        };
-        let (tested, wanted) = (jobs(&plan.indexes), jobs(indexes));
-        let (test, near) = (Near::new(*self, choice, &tested)?, Near::new(*self, choice, &wanted)?);
-        if !test.is_seen() || !near.is_seen() {
-            return Ok(None);
-        }
-        let failed = |name: &str, error: Error| error.at(format_args!("Failed to read column {name}"));
-        let at_once = (IN_CACHE / self.table.row.max(1))
-            .max(LEAST_ROWS)
-            .min(near.most_picked());
-        let found = test.with_soon(|soon| {
-            let gather = |rows, out: &mut [&mut [u8]]| {
-                test.gather(rows, out, soon).map_err(|(index, error)| match index {
-                    Some(index) => failed(&plan.columns[index].name, error),
-                    None => error,
-                })
-            };
-            let pick = |rows: Vec<usize>| {
-                let sizes = columns
-                    .iter()
-                    .map(|column| column.dtype().size() * column.shape(rows.len()).iter().product::<usize>());
-                let sizes: Vec<_> = sizes.collect();
-                let mut values = Array::new(DType::UInt8, &[sizes.iter().sum()])?;
-                let mut rest = values.bytes_mut();
-                let part = |size: &usize| rest.split_off_mut(..*size).expect("there is room for all of them");
-                let mut out: Vec<_> = sizes.iter().map(part).collect();
-                near.pick(&rows, &mut out).map_err(|(index, error)| match index {
-                    Some(index) => failed(&columns[index].name, error),
-                    None => error,
-                })?;
-                Ok((rows.len(), values))
-            };
-            plan.select(choice, at_once.min(test.at_once), self.threads, gather, pick)
-        })?;
-        let rows = found.iter().map(|(rows, _)| rows).sum();
-        let arrays = columns
-            .iter()
-            .map(|column| Array::new(column.dtype(), &column.shape(rows)));
-        let mut arrays = arrays.collect::<Result<Vec<_>>>()?;
-        let mut parts: Vec<_> = found
-            .iter()
-            .map(|(count, values)| (*count, values.bytes(), Vec::new()))
-            .collect();
-        for array in &mut arrays {
-            let mut rest = array.bytes_mut();
-            let size = rest.len().checked_div(rows).unwrap_or(0);
-            for (count, _, out) in &mut parts {
-                out.push(rest.split_off_mut(..*count * size).expect("the array has all rows"));
-            }
-        }
-        pool::run_each(parts, self.threads, |(_, mut values, out)| {
-            for out in out {
-                let (now, later) = values.split_at(out.len());
-                out.copy_from_slice(now);
-                values = later;
-            }
-            Ok::<_, Error>(())
-        })?;
-        Ok(Some((rows, arrays.into_iter().map(Values::Same).collect())))
     }
 }
 
@@ -575,7 +495,7 @@ pub fn matches(columns: &[InMemory<'_>], rows: usize, test: &Test, terms: Terms,
     };
     let plan = Plan::of(test, terms, tested)?;
     let gather = |rows, out: &mut [&mut [u8]]| copy(&cells, rows, out);
-    Ok(plan.select(Choice::Span(0, rows), ROWS, threads, gather, Ok)?.concat())
+    plan.select(Choice::Span(0, rows), ROWS, threads, gather)
 }
 
 /// Fill `out` with some rows of columns in memory, of which there are the bytes and the size of a cell.
@@ -586,54 +506,72 @@ fn copy(cells: &[(&[u8], usize)], rows: Range<usize>, out: &mut [&mut [u8]]) -> 
     Ok(())
 }
 
+/// What `work` makes of the rows of `choice`, which it gets in pieces.
+pub(super) fn in_pieces<T: Send>(
+    choice: Choice<'_>,
+    at_once: usize,
+    threads: usize,
+    work: impl Fn(Range<usize>) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let mut done: Vec<_> = (0..choice.len().div_ceil(at_once)).map(|_| None).collect();
+    let pieces = done.iter_mut().enumerate().collect();
+    pool::run_each(pieces, threads, |(piece, done): (usize, &mut Option<T>)| {
+        let start = piece * at_once;
+        *done = Some(work(start..choice.len().min(start + at_once))?);
+        Ok::<_, Error>(())
+    })?;
+    Ok(done.into_iter().flatten().collect())
+}
+
+/// The places where the answer is yes.
+pub(super) fn chosen(answers: &[u8]) -> Vec<u32> {
+    let mut found = vec![0; answers.iter().filter(|&&answer| answer == YES).count() + BLOCK];
+    let mut kept = 0;
+    let mut keep = |place: usize, answer: u8| {
+        // Without a branch, which would be a guess for every row.
+        found[kept] = place as u32;
+        kept += usize::from(answer == YES);
+    };
+    let (blocks, rest) = answers.as_chunks::<BLOCK>();
+    for (block, start) in blocks.iter().zip((0..).step_by(BLOCK)) {
+        if block.contains(&YES) {
+            block.iter().zip(start..).for_each(|(answer, at)| keep(at, *answer));
+        }
+    }
+    let start = answers.len() - rest.len();
+    rest.iter().zip(start..).for_each(|(answer, at)| keep(at, *answer));
+    found.truncate(kept);
+    found
+}
+
 impl Plan {
-    /// What `finish` makes of the rows for which the answer is yes, in pieces. `gather` gets the values of the columns in
-    /// some rows.
-    fn select<T: Send>(
+    /// The rows for which the answer is yes. `gather` gets the values of the columns in some rows.
+    fn select(
         &self,
         choice: Choice<'_>,
         at_once: usize,
         threads: usize,
         gather: impl Fn(Range<usize>, &mut [&mut [u8]]) -> Result<()> + Sync,
-        finish: impl Fn(Vec<usize>) -> Result<T> + Sync,
-    ) -> Result<Vec<T>> {
-        let mut done: Vec<_> = (0..choice.len().div_ceil(at_once)).map(|_| None).collect();
-        let pieces = done.iter_mut().enumerate().collect();
-        pool::run_each(pieces, threads, |(piece, done): (usize, &mut Option<T>)| {
-            let start = piece * at_once;
-            let rows = start..choice.len().min(start + at_once);
-            let room = |column: &Tested| Array::new(column.dtype, &[rows.len() * column.width]);
-            let mut values = self.columns.iter().map(room).collect::<Result<Vec<_>>>()?;
-            let mut out: Vec<_> = values.iter_mut().map(Array::bytes_mut).collect();
-            gather(rows.clone(), &mut out)?;
-            for (column, values) in self.columns.iter().zip(&values) {
-                column.check_text(values, self.terms.encoding)?;
-            }
-            let mut answers = vec![NO; rows.len()];
-            self.answer(&self.root, &values, &mut answers);
-            let mut found = vec![0; answers.iter().filter(|&&answer| answer == YES).count() + BLOCK];
-            let mut kept = 0;
-            let mut keep = |row: usize, answer: u8| {
-                // Without a branch, which would be a guess for every row.
-                found[kept] = row;
-                kept += usize::from(answer == YES);
-            };
-            let (blocks, rest) = answers.as_chunks::<BLOCK>();
-            for (block, start) in blocks.iter().zip(rows.clone().step_by(BLOCK)) {
-                if block.contains(&YES) {
-                    for (at, answer) in (start..).zip(block) {
-                        keep(choice.row(at), *answer);
-                    }
-                }
-            }
-            for (at, answer) in (rows.end - rest.len()..).zip(rest) {
-                keep(choice.row(at), *answer);
-            }
-            found.truncate(kept);
-            *done = Some(finish(found)?);
-            Ok(())
+    ) -> Result<Vec<usize>> {
+        let found = in_pieces(choice, at_once, threads, |rows| {
+            let answers = self.answers(rows.len(), |mut out| gather(rows.clone(), &mut out))?;
+            let row = |place: u32| choice.row(rows.start + place as usize);
+            Ok(chosen(&answers).into_iter().map(row).collect::<Vec<_>>())
         })?;
-        Ok(done.into_iter().flatten().collect())
+        Ok(found.concat())
+    }
+
+    /// The answers for some rows. `gather` fills the room for the values of each column.
+    pub(super) fn answers(&self, rows: usize, gather: impl FnOnce(Vec<&mut [u8]>) -> Result<()>) -> Result<Vec<u8>> {
+        let room = |column: &Tested| Array::new(column.dtype, &[rows * column.width]);
+        let mut values = self.columns.iter().map(room).collect::<Result<Vec<_>>>()?;
+        gather(values.iter_mut().map(Array::bytes_mut).collect())?;
+        for (column, values) in self.columns.iter().zip(&values) {
+            column.check_text(values, self.terms.encoding)?;
+        }
+        let mut answers = vec![NO; rows];
+        self.answer(&self.root, &values, &mut answers);
+        Ok(answers)
     }
 }
 

@@ -5,6 +5,7 @@ mod cells;
 pub mod filter;
 pub mod layout;
 pub mod packed;
+mod passing;
 pub mod read;
 mod text;
 

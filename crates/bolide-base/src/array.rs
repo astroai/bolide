@@ -315,6 +315,20 @@ impl Array {
         Ok(self)
     }
 
+    /// The first of its rows, for somebody who could not know before how many there are. The room for the others stays in
+    /// memory for as long as these.
+    ///
+    /// # Panics
+    /// If the array has fewer rows, or none because it has no axis, or if it belongs to somebody else already.
+    pub fn first_rows(mut self, rows: usize) -> Array {
+        let count = self.shape.first_mut().expect("an array with an axis has rows");
+        assert!(rows <= *count, "there are {count} rows and not {rows}");
+        let memory = Arc::get_mut(&mut self.memory).expect("nobody else has this array yet");
+        memory.size = memory.size / (*count).max(1) * rows;
+        *count = rows;
+        self
+    }
+
     /// The parts along the first axis as arrays of their own. To other libraries, each of them looks as if it had been
     /// made alone. All of them stay in memory until the last one goes.
     ///
@@ -419,6 +433,24 @@ mod tests {
             [[0.0; 2]; 2]
         );
         assert_eq!(Array::of(&[1.5f32, 2.0], &[2]).unwrap().numbers::<f32>(), [1.5, 2.0]);
+    }
+
+    #[test]
+    fn the_first_rows_are_an_array() {
+        let numbers: Vec<_> = (0..12i16).collect();
+        let array = || Array::of(&numbers, &[4, 3]).unwrap();
+        for rows in 0..=4 {
+            let first = array().first_rows(rows);
+            assert_eq!(
+                (first.shape(), first.numbers::<i16>()),
+                (&[rows, 3][..], &numbers[..rows * 3])
+            );
+        }
+        assert_eq!(
+            Array::zeros(DType::Int8, &[0, 3]).unwrap().first_rows(0).shape(),
+            [0, 3]
+        );
+        assert!(std::panic::catch_unwind(|| array().first_rows(5)).is_err());
     }
 
     #[test]

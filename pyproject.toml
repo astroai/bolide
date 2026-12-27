@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "setuptools-rust>=1.10"]
+requires = ["setuptools>=77", "setuptools-rust>=1.12"] # 1.12 is the first that does not link a module to one Python
 build-backend = "setuptools.build_meta"
 
 [project]

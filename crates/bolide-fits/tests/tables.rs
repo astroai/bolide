@@ -415,16 +415,17 @@ const TERMS: Terms = Terms {
 /// The values come in the same pass as the test where the file is in memory, and are the same as in two passes.
 #[test]
 fn values_of_rows_that_pass_a_test() {
-    const ROWS: usize = 20_000;
+    const ROWS: usize = 50_000;
     let temporary = Temporary::new("passing-rows", &all_kinds_in(ROWS));
     let on_disk = Fits::open(temporary.name()).unwrap();
     let (in_memory, table) = open(all_kinds_in(ROWS));
     let backwards: Vec<_> = (0..ROWS).rev().step_by(2).collect();
     let real = |op, number| is("REAL", op, Literal::Real(number));
     let tests = [
-        real(Op::Greater, 1000.0),
-        real(Op::Greater, 4999.0),
         real(Op::Less, -1.0),
+        real(Op::Greater, 124.0),
+        real(Op::Greater, 60.0),
+        real(Op::GreaterOrEqual, 0.0),
         Test::And(
             Box::new(is("FLAG", Op::Equal, Literal::Bool(true))),
             Box::new(real(Op::Different, 3.0)),
@@ -449,6 +450,88 @@ fn values_of_rows_that_pass_a_test() {
                 assert!(found.len() == indexes.len() && found.iter().zip(&expected).all(|(a, b)| is_same(a, b)));
             }
         }
+    }
+}
+
+/// Nobody knows how many rows follow when the first ones have their place.
+#[test]
+fn rows_that_pass_in_one_run() {
+    const ROWS: i32 = 60_000;
+    let row = |i: i32| [&i.to_be_bytes()[..], &f64::from(-i).to_be_bytes(), &[b' '; 200]].concat();
+    let rows: Vec<_> = (0..ROWS).map(row).collect();
+    let columns: [Described<'_>; 3] = [("NUMBER", "J", &[]), ("REAL", "D", &[]), ("BLANKS", "200A", &[])];
+    let temporary = Temporary::new("one-run", &table("BINTABLE", &rows, &[], &columns));
+    let fits = Fits::open(temporary.name()).unwrap();
+    let table = fits.table(1).unwrap();
+    for (first, end) in [
+        (0, 0),
+        (0, 100),
+        (0, 4000),
+        (0, 20_000),
+        (0, ROWS),
+        (20_000, 22_000),
+        (20_000, ROWS),
+        (ROWS - 1, ROWS),
+    ] {
+        let number = |row: i32| Literal::Integer((row).into());
+        let plan = Plan::new(
+            &table,
+            &Test::And(
+                Box::new(is("NUMBER", Op::GreaterOrEqual, number(first))),
+                Box::new(is("NUMBER", Op::Less, number(end))),
+            ),
+            TERMS,
+        );
+        let plan = plan.unwrap();
+        for (threads, indexes) in [(1, &[1, 0][..]), (3, &[1, 0]), (1, &[1, 0, 2])] {
+            let reader = fits.reader(&table, threads);
+            let (count, found) = reader
+                .read_matches(Choice::Span(0, ROWS as usize), &plan, indexes)
+                .unwrap();
+            let [Values::Same(reals), Values::Same(numbers), ..] = &found[..] else {
+                panic!("no column is ragged");
+            };
+            assert_eq!(count, (end - first) as usize);
+            assert!(numbers.numbers::<i32>().iter().copied().eq(first..end));
+            assert!(
+                reals
+                    .numbers::<f64>()
+                    .iter()
+                    .copied()
+                    .eq((first..end).map(|i| f64::from(-i)))
+            );
+            if let Some(Values::Same(blanks)) = found.get(2) {
+                assert_eq!(blanks.shape(), [count, 200]);
+                assert!(blanks.bytes().iter().all(|&c| c == b' '));
+            }
+        }
+    }
+}
+
+/// Many rows pass here, and one that does not has text that is no number.
+#[test]
+fn a_wrong_value_in_a_row_that_does_not_pass() {
+    let text = |i: usize| if i == 25_001 { "wrong".into() } else { format!("{i:5}") };
+    let rows: Vec<_> = (0..40_000)
+        .map(|i| format!("{} {}", text(i), i % 2).into_bytes())
+        .collect();
+    let columns: [Described<'_>; 2] = [("COUNT", "I5", &[("TBCOL", "1")]), ("ODD", "I1", &[("TBCOL", "7")])];
+    let temporary = Temporary::new("wrong-value", &table("TABLE", &rows, &[], &columns));
+    let fits = Fits::open(temporary.name()).unwrap();
+    let table = fits.table(1).unwrap();
+    for threads in [1, 3] {
+        let read = |odd| {
+            let plan = Plan::new(&table, &is("ODD", Op::Equal, Literal::Integer(odd)), TERMS).unwrap();
+            let reader = fits.reader(&table, threads);
+            reader.read_matches(Choice::Span(0, table.rows), &plan, &[0])
+        };
+        let (count, found) = read(0).unwrap();
+        let [Values::Same(numbers)] = &found[..] else {
+            panic!("no column is ragged");
+        };
+        assert_eq!(count, 20_000);
+        assert!(numbers.numbers::<i32>().iter().copied().eq((0..40_000).step_by(2)));
+        assert!(read(1).is_err_and(|error| error.text().contains("column COUNT")));
     }
 }
 
