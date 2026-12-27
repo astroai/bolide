@@ -143,6 +143,32 @@ def test_jax_does_not_change_pixels(tmp_path):
         jax.config.update("jax_enable_x64", False)
 
 
+@pytest.mark.parametrize("bits", [8, 16, 32, 64])
+def test_cutouts_hold_every_whole_number(bits, tmp_path):
+    """float32 has 24 bits for them, and a mask often uses all of its 32. `dtype` can always ask for something else."""
+    most = (1 << bits - 1) - 1  # and its neighbour, which float32 cannot tell from it
+    numbers = [0, 1, most, most - 1]
+    numpy = pytest.importorskip("numpy")
+    for cards, own, scale, is_whole in (
+        ({}, f"int{bits}" if bits > 8 else "uint8", 1, True),
+        ({"BLANK": 0}, "float32" if bits < 32 else "float64", 1, True),
+        ({"BZERO": 10.0}, "float32" if bits < 32 else "float64", 1, True),
+        ({"BSCALE": 0.5}, "float32" if bits < 32 else "float64", 0.5, False),
+    ):
+        head = {"BITPIX": bits, "NAXIS": 2, "NAXIS1": 2, "NAXIS2": 2, **cards}
+        write(tmp_path / "image.fits", head, array.array({8: "b", 16: "h", 32: "i", 64: "q"}[bits], numbers))
+        image = bolide.open(tmp_path / "image.fits", framework="numpy")
+        cutouts = image.cutouts([(0, 0)], 2, 2)
+        assert numpy.dtype(image.dtype) == own and cutouts.dtype == (own if bits > 24 and is_whole else "float32"), (
+            cards
+        )
+        expected = numpy.array(numbers, own) * scale + cards.get("BZERO", 0)
+        expected[0] = numpy.nan if "BLANK" in cards else expected[0]
+        assert numpy.array_equal(cutouts.ravel(), expected.astype(cutouts.dtype), equal_nan=own[0] == "f"), cards
+        assert image.cutouts([(0, 0)], 2, 2, dtype="float32").dtype == "float32"
+        assert image.cutouts([(0, 0)], 2, 2, dtype=image.dtype).dtype == own
+
+
 def test_corners_can_have_any_form(library, path):
     image, corners = bolide.open(path, framework=library), [(3, 20), (50, 5)]
     expected = image.cutouts(corners, 10, 7).tolist()

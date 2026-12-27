@@ -118,6 +118,8 @@ typedef struct {
     int64_t axes;
     int64_t shape[BL_MOST_AXES]; /* the fastest axis comes last */
     int64_t tile[BL_MOST_AXES];  /* tiles at the far edges can be smaller */
+    int32_t is_whole; /* whether the values are whole numbers, also where BLANK makes `values` a float. BL_F32 has 24
+                         bits for them, and changes larger ones */
 } bl_about;
 
 int32_t bl_describe(const bl_image *image, bl_about *about);

@@ -64,7 +64,7 @@ def check_cutouts(rng, image, expected, n=20):
     sizes.append((rng.integers(1, height + 1), rng.integers(1, width + 1)))
     for h, w in sizes:
         corners = random_corners(rng, image, n if h * w < 10**6 else 1, int(h), int(w))
-        cutouts = image.cutouts(corners, int(h), int(w), threads=int(rng.integers(1, 4)))
+        cutouts = image.cutouts(corners, int(h), int(w), threads=int(rng.integers(1, 4)), dtype="float32")
         for (y, x), cutout in zip(corners, cutouts):
             assert same_bits(cutout, expected[y : y + h, x : x + w]).all(), (y, x, h, w)
 

@@ -64,6 +64,7 @@ pub struct About {
     axes: i64,
     shape: [i64; MOST_AXES],
     tile: [i64; MOST_AXES],
+    is_whole: i32,
 }
 
 /// `bl_tile`
@@ -339,6 +340,7 @@ fn describe(image: &Image) -> About {
         axes: layout.grid.shape.len() as i64,
         shape: sides(&layout.grid.shape),
         tile: sides(&layout.grid.tile),
+        is_whole: layout.is_whole().into(),
     }
 }
 

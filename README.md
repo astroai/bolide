@@ -54,7 +54,8 @@ writes into a tensor of PyTorch or NumPy that is already there.
 
 **Whole images, cubes and other types.** `image.read()` returns everything, in the type that can hold all values, and
 `image.read(start, shape)` a box, with a number for every axis. `cutouts` returns all planes of a cube, and also takes a
-`dtype`:
+`dtype`. Without it, cutouts are float32, unless that could change them: it holds whole numbers of 24 bits, so cutouts
+from an image of int32, such as a mask, are int32.
 
 ```python
 cube = bolide.open("cube.fits")

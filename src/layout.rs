@@ -375,11 +375,16 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Whether all values are whole numbers, also if their type is a float, as with BLANK.
+    pub fn is_whole(&self) -> bool {
+        !self.kind.is_float() && self.scale.0.fract() == 0.0 && self.scale.1.fract() == 0.0
+    }
+
     /// What a caller knows about the image and its tiles, but not where they are.
     pub(crate) fn face(&self) -> impl Hash + PartialEq {
         let shapes = (&self.grid.shape, &self.grid.tile, self.tiles.len());
         let types = (self.kind, self.values, self.values_or_nan);
-        (self.hdu, shapes, self.is_compressed, types, self.rice)
+        (self.hdu, shapes, self.is_compressed, types, self.is_whole(), self.rice)
     }
 
     /// Read the description of one HDU, counted from 0, or of the first one that holds pixels of an image. The search

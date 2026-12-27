@@ -57,11 +57,13 @@ def check_with(index, path, expected, rng, hdu):
     small_reads = {"readers": 2, "gap": int(rng.choice([0, 100]))}
     for image in (open_image(path, hdu, index, **options) for index in (None, index) for options in ({}, small_reads)):
         assert image.shape == expected.shape
-        assert same_bits(image.cutouts([[0, 0]], height, width)[0], expected).all()
+        assert same_bits(image.cutouts([[0, 0]], height, width, dtype="float32")[0], expected).all()
         for _ in range(4):
             h, w = int(rng.integers(1, height + 1)), int(rng.integers(1, width + 1))
             corners = np.stack([rng.integers(0, height - h + 1, 5), rng.integers(0, width - w + 1, 5)], axis=1)
-            for (y, x), cutout in zip(corners, image.cutouts(corners, h, w, threads=int(rng.integers(1, 3)))):
+            for (y, x), cutout in zip(
+                corners, image.cutouts(corners, h, w, threads=int(rng.integers(1, 3)), dtype="float32")
+            ):
                 assert same_bits(cutout, expected[..., y : y + h, x : x + w]).all(), (y, x, h, w)
 
 
@@ -452,10 +454,10 @@ def test_what_was_unpacked_twice_stays(codec, quantized, tmp_path):
     keeps, rents = open_image(content, 1), open_image(content, 1, keep=False)
     for image in keeps, rents:
         for _ in range(2):
-            assert same_bits(image.cutouts(corners, 30, 40), wanted).all()
+            assert same_bits(image.cutouts(corners, 30, 40, dtype="float32"), wanted).all()
     wipe(content)
-    assert same_bits(keeps.cutouts(corners, 30, 40), wanted).all()
-    assert same_bits(keeps.cutouts(corners[:1], 30, 200)[..., :40], wanted[:1]).all()
+    assert same_bits(keeps.cutouts(corners, 30, 40, dtype="float32"), wanted).all()
+    assert same_bits(keeps.cutouts(corners[:1], 30, 200, dtype="float32")[..., :40], wanted[:1]).all()
     for image, more in (keeps, [[100, 0]]), (rents, corners):
         with pytest.raises(OSError, match="damaged"):
             image.cutouts(more, 30, 40)
@@ -489,21 +491,26 @@ def test_rows_that_were_wanted_often_stay(codec, dtype, outer, tmp_path):
     # Some rows are there, and the others come from the file. Many cutouts begin in one band and go on in the next one.
     for threads in (1, 3):
         corners = np.stack([rng.integers(0, most, 20) for most in (721, 1451)], axis=1)
-        cutouts = image.cutouts(corners, 80, 50, threads=threads)
+        cutouts = image.cutouts(corners, 80, 50, threads=threads, dtype="float32")
         for (y, x), cutout in zip(corners, cutouts, strict=True):
             assert (cutout == expected["float32"][..., y : y + 80, x : x + 50]).all()
     for (y, x), height, width in [((250, 900), 200, 70), ((0, 0), 800, 1500), ((299, 0), 501, 1500)]:
         for threads in (1, 3):
-            cutout = image.cutouts([[y, x]], height, width, threads=threads)[0]
+            cutout = image.cutouts([[y, x]], height, width, threads=threads, dtype="float32")[0]
             assert (cutout == expected["float32"][..., y : y + height, x : x + width]).all()
     wipe(content)
     check_some(image, 50)
     check_some(other, 50)
-    assert (image.cutouts([[0, 0], [20, 0]], 280, 1500, threads=2)[1] == expected["float32"][..., 20:300, :]).all()
+    assert (
+        image.cutouts([[0, 0], [20, 0]], 280, 1500, threads=2, dtype="float32")[1]
+        == expected["float32"][..., 20:300, :]
+    ).all()
     # Other rows need these bytes, and so do numbers of another type, and whoever does not want anything to stay.
     is_wrong = pytest.raises((OSError, AssertionError))
     with is_wrong:
-        assert (other.cutouts([[500, 0]], 100, 500)[0] == expected["float32"][..., 500:600, :500]).all()
+        assert (
+            other.cutouts([[500, 0]], 100, 500, dtype="float32")[0] == expected["float32"][..., 500:600, :500]
+        ).all()
     with is_wrong:
         check_some(other, 1, "float64")
     with is_wrong:
@@ -525,7 +532,9 @@ def test_many_threads_want_the_same_rows(codec, tmp_path):
 
         def ask(_, image=image, start=start, threads=threads):
             start.wait()
-            return [(image.cutouts(corners, 64, 64, threads=threads) == expected).all() for _ in range(3)]
+            return [
+                (image.cutouts(corners, 64, 64, threads=threads, dtype="float32") == expected).all() for _ in range(3)
+            ]
 
         with ThreadPoolExecutor(6) as executor:
             assert all(sum(executor.map(ask, range(6)), []))
@@ -549,9 +558,9 @@ def test_long_tiles(dtype, shape, tile, tmp_path):
     for threads in (1, 3):
         for y in (0, 450, 1200):
             image = open_image(path, 1)
-            cutout = image.cutouts([[y, 5]], 64, 64, threads=threads)[0]
+            cutout = image.cutouts([[y, 5]], 64, 64, threads=threads, dtype="float32")[0]
             assert same_bits(cutout, expected[..., y : y + 64, 5:69]).all()
-            rows = image.cutouts([[y, 0]], 100, shape[-1], threads=threads)[0]
+            rows = image.cutouts([[y, 0]], 100, shape[-1], threads=threads, dtype="float32")[0]
             assert same_bits(rows, expected[..., y : y + 100, :]).all()
         whole = open_image(path, 1).read(dtype="float32", threads=threads)
         assert same_bits(whole, expected).all()
@@ -572,7 +581,9 @@ def test_a_long_tile_that_is_cut_off(tmp_path):
         with pytest.raises(OSError, match="damaged"):
             image.read(threads=threads)
         # What comes before is there.
-        assert (image.cutouts([[300, 200]], 200, 300, threads=threads)[0] == pixels[300:500, 200:500]).all()
+        assert (
+            image.cutouts([[300, 200]], 200, 300, threads=threads, dtype="float32")[0] == pixels[300:500, 200:500]
+        ).all()
 
 
 @pytest.mark.parametrize("codec", ["GZIP_2", "HCOMPRESS_1"])
@@ -592,7 +603,9 @@ def test_a_damaged_tile_does_not_matter_for_the_others(codec, tmp_path):
     image = open_image(path, 1)
     for _ in range(300):
         y, x = int(rng.integers(0, 61)), int(rng.integers(0, 121))
-        assert same_bits(image.cutouts([[y, x]], 30, 30)[0], pixels[y : y + 30, x : x + 30].astype("f4")).all()
+        assert same_bits(
+            image.cutouts([[y, x]], 30, 30, dtype="float32")[0], pixels[y : y + 30, x : x + 30].astype("f4")
+        ).all()
     with pytest.raises(OSError):
         image.cutouts([[60, 0]], 40, 150)
 

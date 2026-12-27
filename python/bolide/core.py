@@ -94,6 +94,9 @@ class Image:
         self.hdu, self.is_compressed = about.hdu, bool(about.is_compressed)
         self.shape, self.tile = tuple(about.shape[: about.axes]), tuple(about.tile[: about.axes])
         self._values, self._stored = TYPES[about.values], TYPES[about.stored]
+        # float32 has 24 bits for whole numbers, and a mask often uses all of its 32.
+        needs_more = about.is_whole and self._stored.endswith(("32", "64"))
+        self._of_cutouts = self._values if needs_more else "float32"
         self.bytepix, self.block, self.cell_px = about.bytepix, about.block, about.cell_px
 
     def __reduce__(self):
@@ -140,7 +143,7 @@ class Image:
         dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
         return self._read((where, n, owner), shape, dtype, raw, out, threads)
 
-    def cutouts(self, corners, height, width, out=None, threads=None, dtype="float32"):
+    def cutouts(self, corners, height, width, out=None, threads=None, dtype=None):
         """Read cutouts of height x width pixels as [n, height, width]. Missing pixels are NaN.
 
         An image with more axes gives all of its planes, as [n, ..., height, width].
@@ -149,9 +152,11 @@ class Image:
             any library. A cutout cannot reach out of the image.
         out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
         threads: how many may work on it, but never more than there are cores. None takes one.
-        dtype: float32, float64, or the type of this image.
+        dtype: float32, float64, or the type of this image. None takes float32, which holds whole numbers of 24 bits.
+            So it takes the type of the image if that has whole numbers of 32 or 64 bits, as many masks have.
         """
-        return self._read(*self._boxes(corners, height, width), type_name(dtype), False, out, threads)
+        dtype = self._of_cutouts if dtype is None else type_name(dtype)
+        return self._read(*self._boxes(corners, height, width), dtype, False, out, threads)
 
     def _boxes(self, corners, height, width):
         """Cutouts as boxes on all axes."""
@@ -242,6 +247,7 @@ class About(C.Structure):
         *((name, C.c_int64) for name in ("cell_px", "tiles", "axes")),
         ("shape", C.c_int64 * 9),
         ("tile", C.c_int64 * 9),
+        ("is_whole", C.c_int32),
     ]
 
 

@@ -9,7 +9,7 @@ class Image:
         self.shape = self._image.shape
 
     def cutouts(self, corners, height, width, out):
-        self._image.cutouts(corners, height, width, out=out)
+        self._image.cutouts(corners, height, width, out=out, dtype="float32")
 
 
 def prepare(path, hdu, sidecar):
