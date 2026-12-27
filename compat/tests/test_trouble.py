@@ -140,6 +140,38 @@ def test_rows_that_find_no_room_leave_nothing_behind(tmp_path):
     assert path.read_bytes() == before
 
 
+NUMBERS = (c_int * 1000)(*range(1000))
+# What makes a table longer than its last block.
+LONGER = {
+    "rows behind the last one": lambda file: file.ffirow(80, 1000),
+    "rows in the middle": lambda file: file.ffirow(40, 1000),
+    "a number behind the last row": lambda file: file.ffpcl(31, 1, 1000, 1, 1, NUMBERS),
+    "a long array for an old row": lambda file: file.ffpcl(31, 2, 1, 1, 1000, NUMBERS),
+}
+
+
+@pytest.mark.parametrize("behind", [b"", image(5, primary=False)], ids=["last HDU", "HDU in the middle"])
+@pytest.mark.parametrize("change", LONGER.values(), ids=LONGER)
+def test_a_table_that_cannot_grow_keeps_every_byte(tmp_path, change, behind):
+    path = tmp_path / "file.fits"
+    path.write_bytes(binary(80) + behind)
+
+    def run(change):
+        file = Ours(path)
+        assert file.ffmahd(2, None) == 0
+        status = change(file)
+        assert file.ffclos() == 0
+        return status, path.read_bytes()
+
+    _, before = run(lambda file: file.ffflsh(0))  # this writes the longest array into TFORM
+    status, after = run(change)
+    assert status == 0 and len(after) > len(before)
+    for room in range(0, len(after) - len(before), 1000):
+        path.write_bytes(before)
+        with no_file_longer_than(len(before) + room):
+            assert run(change) == (106, before), room
+
+
 @pytest.mark.parametrize("size", [100, 5000, 100_000])
 def test_a_failed_read_leaves_nothing_behind(tmp_path, size):
     """Somebody cuts the file, and puts the bytes back."""

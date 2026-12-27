@@ -41,8 +41,8 @@ ways, for speed.
   networks, no shared memory, no pipes (status 124).
 - A file that is open for reading can be opened for writing as well, which CFITSIO refuses (104). Writing to a file that
   is open for reading fails at once (112), and not when it is closed.
-- When a header or a table has to grow and the disk is full, the file stays as it was. CFITSIO has overwritten data by
-  then.
+- When a header, a table or its heap has to grow and the disk is full, the file stays as it was. CFITSIO has overwritten
+  data by then.
 - In a damaged file, the next HDU always starts behind the header of this one, where CFITSIO can go in circles. A header
   that is cut has no END, and that is an error every time. CFITSIO accepts some of them once, without their last card.
   The search for END gives up after 2^20 cards.

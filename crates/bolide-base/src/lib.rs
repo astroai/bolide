@@ -7,10 +7,11 @@
 //! the copy that the system keeps. [`memory`] keeps what was freed for the next array, and [`stores`] writes large
 //! results past the processor's caches. [`recent`] has what was unpacked last. [`rows`] shares the rows of arrays among
 //! threads, [`padding`] gives things of different sizes the same room, and [`arrow`] has columns for libraries of tables.
-//! [`numbers`] are those of somebody else that go into a file, and [`publish`] gives a new file its name once it is
-//! complete. [`steady`](mod@steady) reads a file again if another program has written to it meanwhile. [`lock`] is a lock
-//! that a child process can open. On Linux, there is also `between` for memory that goes to another process and comes
-//! back. [`Error`] says what went wrong, and which exception that is in Python.
+//! [`numbers`] are those of somebody else that go into a file. [`publish`] gives a new file its name once it is
+//! complete, and [`changing`] is about files that change in their place. [`steady`](mod@steady) reads a file again if
+//! another program has written to it meanwhile. [`lock`] is a lock that a child process can open. On Linux, there is
+//! also `between` for memory that goes to another process and comes back. [`Error`] says what went wrong, and which
+//! exception that is in Python.
 //!
 //! With the feature `python` there is `python`, which hands arrays to other libraries and takes theirs. A crate for a
 //! format has a function `register()` that adds its functions to a module, and so can go into any wheel.
@@ -22,6 +23,8 @@ pub mod arrow;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub mod between;
+#[allow(unsafe_code)]
+pub mod changing;
 #[allow(unsafe_code)]
 mod clock;
 #[allow(unsafe_code)]

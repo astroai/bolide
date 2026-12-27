@@ -2,16 +2,22 @@
 //!
 //! On disk, small reads and writes go through a few windows, so that not every one of them is a call to the system. One
 //! is for the header, one for the rows of a table, one for its heap, and one to spare. Arrays go past them.
+//!
+//! A disk can be full, and a program can be stopped at any moment. So whatever makes a file longer is written before
+//! one of its old bytes changes, and what the windows have for those follows from the end of the file to its front. The
+//! header, which says what all the rest means, comes last. As long as no old byte has changed, [`Storage::undo`] takes
+//! everything back.
 
 use std::collections::TryReserveError;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use bolide::disk::in_parallel;
+use bolide_base::changing::take_room;
 use bolide_base::direct::write_new;
 
 use crate::packed;
@@ -46,6 +52,14 @@ pub struct Pieces {
     pub threads: usize,
 }
 
+impl Pieces {
+    /// The bytes of each piece but the last one, if there are so many bytes.
+    fn size(&self, length: usize) -> usize {
+        let unit = self.unit.max(1);
+        (PIECE / unit).max(1).saturating_mul(unit).min(length)
+    }
+}
+
 pub struct Storage {
     /// Whether these bytes are the only ones: a copy of a section, and not a file that is packed.
     pub is_scratch: bool,
@@ -56,6 +70,9 @@ pub struct Storage {
     stored: u64,
     /// Bytes with those that are only in windows. What nobody wrote is zero.
     size: u64,
+    /// How long the file on the disk is. It can have room for more than was written, see [`Storage::reserve`].
+    length: u64,
+    old: Old,
     /// The one that was used last comes last. They do not overlap.
     windows: Vec<Window>,
     /// Bytes to read at once at a new place.
@@ -70,6 +87,57 @@ enum Place {
     Memory(Vec<u8>),
 }
 
+/// What a file on the disk had when the last change to it was complete.
+struct Old {
+    /// So many bytes. What is behind them is new.
+    size: u64,
+    /// Where the first and the last one of them are that somebody has written over since then.
+    first: AtomicU64,
+    end: AtomicU64,
+}
+
+impl Old {
+    fn new(size: u64) -> Old {
+        Old {
+            size,
+            first: AtomicU64::new(u64::MAX),
+            end: AtomicU64::new(0),
+        }
+    }
+
+    /// Write bytes to the file. Those that make it longer come first, because there may be no room for them.
+    fn write(&self, file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
+        let (old, new) = bytes.split_at(self.size.saturating_sub(at).min(bytes.len() as u64) as usize);
+        file.write_all_at(new, at + old.len() as u64)?;
+        let mut done = 0;
+        while done < old.len() {
+            let place = at + done as u64;
+            match file.write_at(&old[done..], place) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(count) => {
+                    self.lose(place..place + count as u64);
+                    done += count;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// These bytes are not what they were any more.
+    fn lose(&self, range: Range<u64>) {
+        self.first.fetch_min(range.start, Relaxed);
+        self.end.fetch_max(range.end, Relaxed);
+    }
+
+    /// Where all bytes are that are not what they were.
+    fn lost(&self) -> Option<Range<u64>> {
+        let range = self.first.load(Relaxed)..self.end.load(Relaxed);
+        (range.start < range.end).then_some(range)
+    }
+}
+
 /// A copy of a part of the file, or what this part will be.
 struct Window {
     start: u64,
@@ -81,6 +149,11 @@ struct Window {
 impl Window {
     fn end(&self) -> u64 {
         self.start + self.bytes.len() as u64
+    }
+
+    /// Where the first byte goes that has to be written.
+    fn first_change(&self) -> Option<u64> {
+        (!self.changed.is_empty()).then(|| self.start + self.changed.start as u64)
     }
 
     /// Which bytes of the window, and which ones of a range of the file from `at` on, are the same.
@@ -129,6 +202,8 @@ impl Storage {
             target: None,
             stored: size,
             size,
+            length: size,
+            old: Old::new(size),
             windows: Vec::new(),
             least: SOURCES[0].2,
             threads: 1,
@@ -282,13 +357,59 @@ impl Storage {
 
     /// Write what changed in a window. If that is not possible, it still has to be written.
     fn save(&mut self, index: usize) -> io::Result<()> {
+        match self.windows[index].first_change() {
+            Some(first) if first < self.old.size => self.save_from(first),
+            _ => self.save_new(index),
+        }
+    }
+
+    /// Write what a window has behind the old end of the file.
+    fn save_new(&mut self, index: usize) -> io::Result<()> {
         let window = &mut self.windows[index];
+        let old = self
+            .old
+            .size
+            .saturating_sub(window.start)
+            .min(window.changed.end as u64) as usize;
+        let new = window.changed.start.max(old)..window.changed.end;
         if let Place::Disk(file) = &self.place
-            && !window.changed.is_empty()
+            && !new.is_empty()
+        {
+            file.write_all_at(&window.bytes[new.clone()], window.start + new.start as u64)?;
+            self.stored = self.stored.max(window.start + new.end as u64);
+            self.length = self.length.max(self.stored);
+            window.changed.end = new.start;
+        }
+        Ok(())
+    }
+
+    /// Give the file everything that makes it longer. This comes before any change to its old bytes.
+    fn save_all_new(&mut self) -> io::Result<()> {
+        for index in 0..self.windows.len() {
+            self.save_new(index)?;
+        }
+        if let Place::Disk(file) = &self.place
+            && self.length < self.size
+        {
+            file.set_len(self.size)?;
+            self.length = self.size;
+        }
+        Ok(())
+    }
+
+    /// Write what changed in the windows from this place on, from the end of the file to its front.
+    fn save_from(&mut self, at: u64) -> io::Result<()> {
+        self.save_all_new()?;
+        let Place::Disk(file) = &self.place else { return Ok(()) };
+        let changes = |window: &&mut Window| window.first_change().is_some_and(|first| first >= at);
+        while let Some(window) = self
+            .windows
+            .iter_mut()
+            .filter(changes)
+            .max_by_key(|window| window.start)
         {
             let start = window.start + window.changed.start as u64;
-            file.write_all_at(&window.bytes[window.changed.clone()], start)?;
-            self.stored = self.stored.max(window.start + window.changed.end as u64);
+            self.old.write(file, &window.bytes[window.changed.clone()], start)?;
             window.changed = 0..0;
         }
         Ok(())
@@ -300,11 +421,15 @@ impl Storage {
             return Err(ErrorKind::FileTooLarge.into());
         };
         self.fill(end)?;
+        if at < self.old.size && bytes.len() >= DIRECT {
+            self.save_all_new()?;
+        }
         match &mut self.place {
             Place::Memory(all) => all[at as usize..end as usize].copy_from_slice(bytes),
             Place::Disk(file) if bytes.len() >= DIRECT => {
-                file.write_all_at(bytes, at)?;
+                self.old.write(file, bytes, at)?;
                 self.stored = self.stored.max(end);
+                self.length = self.length.max(end);
                 for window in &mut self.windows {
                     if let Some((to, from)) = window.shared(at, bytes.len()) {
                         window.bytes[to.clone()].copy_from_slice(&bytes[from]);
@@ -328,9 +453,44 @@ impl Storage {
         &mut self,
         at: u64,
         length: usize,
-        Pieces { unit, keeps, threads }: Pieces,
+        pieces: Pieces,
         make: impl Fn(usize, &mut [u8]) + Sync,
     ) -> io::Result<()> {
+        let Some(end) = at.checked_add(length as u64) else {
+            return Err(ErrorKind::FileTooLarge.into());
+        };
+        if pieces.keeps && end > self.size {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        let old = self.old.size;
+        if self.file().is_none() || pieces.keeps || length < DIRECT || !(at + 1..end).contains(&old) {
+            return self.write_part(at, length, pieces, &make);
+        }
+        // The first ones take the place of others, such as the zeros behind the last row of a table. They come last,
+        // because there may be no room for the rest.
+        let size = pieces.size(length);
+        let before = (old - at) as usize / size * size;
+        let mut both = vec![0; size.min(length - before)];
+        make(before, &mut both);
+        let (first, rest) = both.split_at((old - at) as usize - before);
+        let after = before + both.len();
+        self.write(old, rest)?;
+        self.write_part(at + after as u64, length - after, pieces, &|from, out| {
+            make(after + from, out)
+        })?;
+        self.write_part(at, before, pieces, &make)?;
+        self.write(at + before as u64, first)
+    }
+
+    /// The same for bytes that are all new, or all in the place of others.
+    fn write_part(
+        &mut self,
+        at: u64,
+        length: usize,
+        pieces: Pieces,
+        make: &(dyn Fn(usize, &mut [u8]) + Sync),
+    ) -> io::Result<()> {
+        let Pieces { keeps, threads, .. } = pieces;
         if length < DIRECT {
             let mut bytes = vec![0; length];
             if keeps {
@@ -339,16 +499,14 @@ impl Storage {
             make(0, &mut bytes);
             return self.write(at, &bytes);
         }
-        let Some(end) = at.checked_add(length as u64) else {
-            return Err(ErrorKind::FileTooLarge.into());
-        };
-        if keeps && end > self.size {
-            return Err(ErrorKind::UnexpectedEof.into());
-        }
+        let end = at + length as u64;
         self.fill(end)?;
         self.leave(at, end)?;
+        if at < self.old.size {
+            self.save_all_new()?;
+        }
         let threads = threads.clamp(1, length / BYTES_PER_THREAD + 1);
-        let piece = (PIECE / unit.max(1)).max(1).saturating_mul(unit.max(1)).min(length);
+        let piece = pieces.size(length);
         match &mut self.place {
             Place::Memory(all) => {
                 let pieces = all[at as usize..end as usize].chunks_mut(piece).enumerate().collect();
@@ -359,14 +517,14 @@ impl Storage {
             }
             Place::Disk(file) if !keeps && at >= self.stored => {
                 if let Err(error) = write_new(file, at, length, piece, threads, make) {
-                    let _ = file.set_len(self.stored);
+                    let _ = file.set_len(self.length);
                     return Err(error);
                 }
-                self.stored = end;
+                (self.stored, self.length) = (end, self.length.max(end));
             }
             Place::Disk(file) => {
                 // What was never written is zero, and the file may end before it.
-                let stored = self.stored;
+                let (stored, old) = (self.stored, &self.old);
                 let next = AtomicUsize::new(0);
                 let work = |room: &mut [u8]| -> io::Result<bool> {
                     let from = next.fetch_add(piece, Relaxed);
@@ -380,7 +538,7 @@ impl Storage {
                         bytes[there..].fill(0);
                     }
                     make(from, bytes);
-                    file.write_all_at(bytes, start)?;
+                    old.write(file, bytes, start)?;
                     Ok(true)
                 };
                 let done = in_parallel(threads, vec![(); threads], |()| {
@@ -389,12 +547,12 @@ impl Storage {
                     Ok(())
                 });
                 if let Err(error) = done {
-                    if end > self.stored {
-                        let _ = file.set_len(self.stored);
+                    if end > self.length {
+                        let _ = file.set_len(self.length);
                     }
                     return Err(io::Error::other(error));
                 }
-                self.stored = self.stored.max(end);
+                (self.stored, self.length) = (self.stored.max(end), self.length.max(end));
             }
         }
         self.size = self.size.max(end);
@@ -414,10 +572,11 @@ impl Storage {
         let (Some(to), Some(new_end)) = ends else {
             return Err(ErrorKind::InvalidInput.into());
         };
-        if threads < 2 || gap > BYTES_PER_THREAD as u64 / 2 || end.max(new_end) > self.stored {
+        if threads < 2 || gap > BYTES_PER_THREAD as u64 / 2 || end.max(new_end) > self.length {
             return Ok(false);
         }
         self.leave(at.min(to), end.max(new_end))?;
+        self.save_all_new()?;
         let Place::Disk(file) = &self.place else {
             return Ok(false);
         };
@@ -437,7 +596,7 @@ impl Storage {
             file.read_exact_at(&mut edge, edge_at)?;
             parts.push((rest, edge, edge_at));
         }
-        let to = |from: u64| from.wrapping_add_signed(by);
+        let (to, old) = (|from: u64| from.wrapping_add_signed(by), &self.old);
         let done = in_parallel(threads, parts, |(mut rest, edge, edge_at)| {
             let mut room = vec![0; PIECE];
             let mut work = || {
@@ -452,12 +611,13 @@ impl Storage {
                         rest.start - piece.len() as u64
                     };
                     file.read_exact_at(piece, from)?;
-                    file.write_all_at(piece, to(from))?;
+                    old.write(file, piece, to(from))?;
                 }
-                file.write_all_at(&edge, to(edge_at))
+                old.write(file, &edge, to(edge_at))
             };
             work().map_err(|error: io::Error| bolide::Error::File(error.to_string()))
         });
+        self.stored = self.stored.max(new_end);
         done.map(|()| true).map_err(io::Error::other)
     }
 
@@ -547,9 +707,16 @@ impl Storage {
     pub fn truncate(&mut self, size: u64) -> io::Result<()> {
         match &mut self.place {
             Place::Memory(bytes) => bytes.truncate(size as usize),
-            // After a write that failed, the file can be longer than anybody knows.
-            Place::Disk(file) => file.set_len(size.min(self.stored))?,
+            Place::Disk(file) => {
+                // After a write that failed, the file can be longer than anybody knows.
+                file.set_len(size.min(self.length))?;
+                if size < self.old.size {
+                    self.old.lose(size..self.old.size);
+                    self.old.size = size;
+                }
+            }
         }
+        self.length = self.length.min(size);
         self.stored = self.stored.min(size);
         self.size = self.size.min(size);
         for window in &mut self.windows {
@@ -561,43 +728,52 @@ impl Storage {
         Ok(())
     }
 
-    /// Make the file longer at once, with zeros. If there is no room for that, it shows before anything else changes.
+    /// Make sure that there is room for so many bytes, before anything changes that needs them. Nobody sees anything of
+    /// that room, and the file loses what it does not need of it in the end.
     pub fn reserve(&mut self, size: u64) -> io::Result<()> {
-        self.flush()?;
-        if let Place::Disk(file) = &self.place {
-            let zeros = vec![0; (size.saturating_sub(self.stored)).min(1 << 20) as usize];
-            let mut end = self.stored;
-            while end < size {
-                let part = &zeros[..(size - end).min(1 << 20) as usize];
-                if let Err(error) = file.write_all_at(part, end) {
-                    let _ = file.set_len(self.stored);
-                    return Err(error);
-                }
-                end += part.len() as u64;
-            }
-            self.stored = end;
+        if let Place::Disk(file) = &self.place
+            && size > self.length
+        {
+            take_room(file, self.length..size)?;
+            self.length = size;
         }
-        self.take_memory(size)?;
-        self.grow(size);
+        self.take_memory(size)
+    }
+
+    /// Hand everything that is not in the file yet to the system. If there is no room for that, nothing that the file
+    /// had has changed by then, and it can be tried again.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.save_from(0)?;
+        if let Place::Disk(file) = &self.place {
+            if self.length > self.size {
+                file.set_len(self.size)?;
+                self.length = self.size;
+            }
+            self.stored = self.size;
+            self.old = Old::new(self.size);
+        }
         Ok(())
     }
 
-    /// Hand everything that is not in the file yet to the system. What makes the file longer comes first, because there
-    /// may be no room for it. Then the file still has all that it had, and the rest can be tried again.
-    pub fn flush(&mut self) -> io::Result<()> {
-        let stored = self.stored;
-        self.windows
-            .sort_by_key(|window| (window.end() <= stored, window.start));
-        for index in 0..self.windows.len() {
-            self.save(index)?;
-        }
+    /// Where old bytes of the file are that somebody has written over since the last [`Storage::flush`]. Until that is
+    /// complete, they do not fit the others.
+    pub fn lost(&self) -> Option<Range<u64>> {
+        self.old.lost()
+    }
+
+    /// Take back everything since the last [`Storage::flush`], unless old bytes of the file are [lost](Storage::lost).
+    pub fn undo(&mut self) {
+        let size = self.old.size;
         if let Place::Disk(file) = &self.place
-            && self.stored < self.size
+            && self.lost().is_none()
         {
-            file.set_len(self.size)?;
-            self.stored = self.size;
+            // A file that nobody has written to keeps the time of its last change.
+            if file.metadata().is_ok_and(|about| about.len() != size) {
+                let _ = file.set_len(size);
+            }
+            self.windows.clear();
+            (self.stored, self.size, self.length) = (size, size, size);
         }
-        Ok(())
     }
 }
 
@@ -647,6 +823,53 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Whatever changes, everything can be taken back until an old byte is another one, and then it is known where.
+    #[test]
+    fn a_change_that_is_given_up_leaves_the_old_bytes() {
+        let path = std::env::temp_dir().join(format!("bolide-storage-undo-{}", std::process::id()));
+        let mut lost_some = 0;
+        for seed in 0..80 {
+            let mut state = seed;
+            let old: Vec<u8> = (0..next(&mut state, 200_000)).map(|i| i as u8).collect();
+            std::fs::write(&path, &old).unwrap();
+            let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut storage = Storage::disk(file, Instant::now()).unwrap();
+            for step in 0..next(&mut state, 12) {
+                let at = next(&mut state, old.len() as u64 + 50_000);
+                let length = [1, 80, 5000, 40_000, 700_000][next(&mut state, 5) as usize];
+                let bytes: Vec<u8> = (0..length).map(|i| (i * 7 + step as usize) as u8).collect();
+                match next(&mut state, 8) {
+                    0 => storage.reserve(at).unwrap(),
+                    1 => storage.grow(at),
+                    2 => storage.truncate(at.max((old.len() as u64).saturating_sub(1))).unwrap(),
+                    3 | 4 => {
+                        let pieces = Pieces {
+                            unit: 7,
+                            keeps: false,
+                            threads: 2,
+                        };
+                        let make = |from: usize, out: &mut [u8]| out.copy_from_slice(&bytes[from..from + out.len()]);
+                        storage.write_pieces(at, length, pieces, make).unwrap();
+                    }
+                    _ => storage.write(at, &bytes).unwrap(),
+                }
+            }
+            storage.undo();
+            let found = std::fs::read(&path).unwrap();
+            match storage.lost() {
+                None => assert!(found == old, "seed {seed}"),
+                Some(lost) => {
+                    let (first, end) = (lost.start as usize, (lost.end as usize).min(old.len()));
+                    assert!(found[..first] == old[..first], "seed {seed}");
+                    assert!(end == old.len() || found[end..old.len()] == old[end..], "seed {seed}");
+                    lost_some += 1;
+                }
+            }
+        }
+        assert!((20..60).contains(&lost_some), "{lost_some}");
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// Whatever is read, written, grown and cut, it looks like plain bytes, on disk and in memory.
     #[test]
     fn windows_hide_nothing() {
@@ -683,7 +906,7 @@ mod tests {
                 match what {
                     0 => assert_eq!(std::fs::read(&path).unwrap(), all, "seed {seed}, step {step}"),
                     1 => all.truncate(at),
-                    2 | 3 => all.resize(all.len().max(at), 0),
+                    2 => all.resize(all.len().max(at), 0),
                     4..20 => {
                         all.resize(all.len().max(at + length), 0);
                         all[at..at + length].copy_from_slice(&bytes);

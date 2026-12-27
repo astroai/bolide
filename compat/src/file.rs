@@ -5,6 +5,7 @@
 
 use std::ffi::c_int;
 use std::fmt::Display;
+use std::ops::Range;
 
 use crate::cards::{self, Card};
 use crate::compressed::{Encoding, Request};
@@ -589,22 +590,25 @@ impl File {
         };
         let bytes = count.saturating_mul(RECORD);
         let end = self.whole_end(at)?;
+        // If the disk has no room for all of it, that shows before anything changes.
+        self.take_room(end.max(at).checked_add(bytes).ok_or(Fail(status::NEG_FILE_POS))?)?;
         if end > at {
-            let size = end.checked_add(bytes).ok_or(Fail(status::NEG_FILE_POS))? as u64;
-            self.storage.reserve(size).map_err(|error| self.unwritable(error))?;
             self.move_bytes(at, end - at, bytes)?;
         }
-        let done = self.put_fill(at, bytes, fill);
-        if done.is_err() && end <= at {
-            // The disk is full. What it took of the blocks belongs to nothing.
-            let _ = self.storage.truncate(at as u64);
-        }
-        done?;
+        self.put_fill(at, bytes, fill)?;
         if place == Insert::Header {
             self.layout.datastart += bytes;
         }
         self.move_starts(bytes);
         Ok(())
+    }
+
+    /// Make sure that the disk has room for a file that is so long.
+    pub fn take_room(&mut self, size: i64) -> Done {
+        self.begin_write(size as u64, 0)?;
+        self.storage
+            .reserve(size as u64)
+            .map_err(|error| self.unwritable(error))
     }
 
     /// Remove blocks at the end of the data of the current HDU, and move everything that follows (`ffdblk`).
@@ -943,6 +947,13 @@ impl File {
     /// Give everything to the system that is still in memory (`ffflsh`).
     pub fn flush(&mut self) -> Done {
         self.storage.flush().map_err(|error| self.unwritable(error))
+    }
+
+    /// Give up all changes since the last [`File::flush`]. The file is as it was then, unless some of the bytes that it
+    /// had were written over already. Then the result is where.
+    pub fn undo(&mut self) -> Option<Range<u64>> {
+        self.storage.undo();
+        self.storage.lost()
     }
 
     /// Come to an end. What remains is a file that has to be closed, if there is one.
