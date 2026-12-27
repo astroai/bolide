@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+use bolide_base::between;
 use bolide_base::python::{gpu, os_error};
 use bolide_base::{direct, files, memory, pool, publish, recent};
 use bolide_fits::guess;
@@ -27,12 +29,15 @@ fn forget_all_files() {
     direct::forget();
 }
 
-/// Give back what was unpacked last, the memory that has waited too long for the next array, and that on the way to a GPU.
+/// Give back what was unpacked last, the memory that has waited too long for the next array, and that on the way to a GPU
+/// or to another process.
 #[pyfunction]
 fn give_memory_back() {
     gpu::give_back();
     recent::clear();
     memory::trim();
+    #[cfg(target_os = "linux")]
+    between::clear();
 }
 
 /// Keep no more files open than this, and with them so many bytes of what is known about them, or as many as before.
@@ -42,7 +47,8 @@ fn keep_files(files: usize, bytes: Option<usize>) {
     files::keep(files, bytes);
 }
 
-/// Keep no more bytes than this of the memory that arrays give back, for the next ones.
+/// Keep no more bytes than this of the memory that arrays give back, for the next ones. With 0, the batches of a worker
+/// process do not go to the main process in memory that comes back either.
 #[pyfunction]
 fn keep_memory(bytes: usize) {
     memory::keep(bytes);

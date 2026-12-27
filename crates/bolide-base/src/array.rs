@@ -1,5 +1,7 @@
 //! Numbers in memory that other libraries can take over.
 
+#[cfg(all(target_os = "linux", feature = "python"))]
+use std::any::Any;
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -138,6 +140,9 @@ enum Owner {
     Other(#[allow(dead_code)] Shared),
     /// These are some of its bytes, and nobody else has the same ones.
     Whole(#[allow(dead_code)] Arc<Memory>),
+    /// Another process has the bytes before or after us.
+    #[cfg(all(target_os = "linux", feature = "python"))]
+    Between(#[allow(dead_code)] Arc<dyn Any + Send + Sync>),
 }
 
 /// Bytes at one place, for as long as anybody has them.
@@ -252,6 +257,34 @@ impl Array {
             dtype,
             shape: shape.to_vec(),
             is_read_only: true,
+        })
+    }
+
+    /// Numbers in the memory of a block that goes from one process to another, from byte `at` on (see [`crate::between`]).
+    ///
+    /// # Safety
+    /// The owner keeps the bytes, and nobody else in any process writes to those of this array meanwhile.
+    #[cfg(all(target_os = "linux", feature = "python"))]
+    pub(crate) unsafe fn between(
+        owner: Arc<dyn Any + Send + Sync>,
+        bytes: NonNull<[u8]>,
+        at: usize,
+        dtype: DType,
+        shape: &[usize],
+    ) -> Result<Array> {
+        let size = bytes_for(dtype, shape)?;
+        if at.checked_add(size).is_none_or(|end| end > bytes.len()) || !at.is_multiple_of(dtype.unit()) {
+            let text = format!("{} of shape {shape:?} cannot begin at byte {at}", dtype.name());
+            return Err(Error::Argument(text));
+        }
+        // SAFETY: there are so many bytes.
+        let start = unsafe { bytes.cast().add(at) };
+        let owner = Owner::Between(owner);
+        Ok(Array {
+            memory: Arc::new(Memory { start, size, owner }),
+            dtype,
+            shape: shape.to_vec(),
+            is_read_only: false,
         })
     }
 

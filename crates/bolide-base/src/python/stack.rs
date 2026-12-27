@@ -89,13 +89,13 @@ impl<'py> Looks<'py> {
 }
 
 /// The shape as the library has it.
-fn shape_of(tensor: &Tensor) -> &[i64] {
+pub(super) fn shape_of(tensor: &Tensor) -> &[i64] {
     // SAFETY: there is an entry for every axis, and whoever looks at a tensor has it.
     unsafe { view::list(tensor.shape, tensor.ndim as usize) }
 }
 
 /// Bytes from one number to the next along each axis. There are none if the library says that there are no gaps.
-fn strides_of(tensor: &Tensor, dtype: DType) -> Vec<isize> {
+pub(super) fn strides_of(tensor: &Tensor, dtype: DType) -> Vec<isize> {
     // SAFETY: as above, and it is null if there are none.
     let steps = unsafe { view::list(tensor.strides, tensor.ndim as usize) };
     steps
@@ -105,12 +105,12 @@ fn strides_of(tensor: &Tensor, dtype: DType) -> Vec<isize> {
 }
 
 /// Whether PyTorch would have to know how a result came about. What we make has no history.
-fn has_history(object: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(super) fn has_history(object: &Bound<'_, PyAny>) -> PyResult<bool> {
     let answer = object.getattr_opt(intern!(object.py(), "requires_grad"))?;
     Ok(answer.is_some_and(|answer| answer.is_truthy().unwrap_or(true)))
 }
 
-fn class_of_pytorch(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
+pub(super) fn class_of_pytorch(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
     static CLASS: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
     Ok(function(py, &CLASS, "torch", "Tensor")?.cast::<PyType>()?.clone())
 }
@@ -187,7 +187,7 @@ impl<'py> Samples<'py> {
     }
 }
 
-fn sides(shape: &[i64]) -> Vec<usize> {
+pub(super) fn sides(shape: &[i64]) -> Vec<usize> {
     shape.iter().map(|&side| side as usize).collect()
 }
 

@@ -9,7 +9,8 @@
 //! threads, [`padding`] gives things of different sizes the same room, and [`arrow`] has columns for libraries of tables.
 //! [`numbers`] are those of somebody else that go into a file, and [`publish`] gives a new file its name once it is
 //! complete. [`steady`](mod@steady) reads a file again if another program has written to it meanwhile. [`lock`] is a lock
-//! that a child process can open. [`Error`] says what went wrong, and which exception that is in Python.
+//! that a child process can open. On Linux, there is also `between` for memory that goes to another process and comes
+//! back. [`Error`] says what went wrong, and which exception that is in Python.
 //!
 //! With the feature `python` there is `python`, which hands arrays to other libraries and takes theirs. A crate for a
 //! format has a function `register()` that adds its functions to a module, and so can go into any wheel.
@@ -18,6 +19,9 @@
 #[allow(unsafe_code)]
 pub mod array;
 pub mod arrow;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub mod between;
 #[allow(unsafe_code)]
 mod clock;
 #[allow(unsafe_code)]

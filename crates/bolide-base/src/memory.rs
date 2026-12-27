@@ -253,6 +253,12 @@ pub fn keep(most: usize) {
     clear();
 }
 
+/// The number of [`keep`].
+#[cfg(target_os = "linux")]
+pub(crate) fn kept() -> usize {
+    KEPT.load(Relaxed)
+}
+
 /// Give all memory back that nobody needs.
 pub fn clear() {
     limit(0);
