@@ -30,9 +30,12 @@ const SMALLEST: usize = 256 << 10;
 const SMALL_PAGE: usize = 4 << 10;
 /// Blocks from 1 MB on begin where a page does, so that a disk can write to them.
 const LONG: usize = direct::LEAST as usize;
-/// Those from 4 MB on are made of large pages, if the system has them. Those have 2 MB.
-const LARGE: usize = 4 << 20;
+/// Large pages have 2 MB, and the system finds one in less than half of the time that it needs for as many bytes of small
+/// ones. So blocks that need at least three quarters of one are made of them, if the system has them.
 const PAGE: usize = 2 << 20;
+const LARGE: usize = PAGE / 4 * 3;
+/// The last page of such a block is a large one as well, if no more than one of so many parts of the block is left over.
+const LEFT_OVER: usize = 4;
 /// So many bytes are lent at a time, because nobody can take the block meanwhile.
 const LENT_AT_ONCE: usize = 8 << 20;
 /// No more bytes than this wait for somebody who needs them, and none for longer than this.
@@ -133,7 +136,7 @@ impl Block {
             }
         }
         #[cfg(target_os = "linux")]
-        if layout.size() >= LARGE {
+        if is_large(&layout) {
             let start = pages::new(layout.size()).ok_or_else(no_room)?;
             return Ok(Block { start, layout, lent: 0 });
         }
@@ -144,7 +147,7 @@ impl Block {
 
     /// Whether the system should be able to take more of it. This is for blocks of large pages.
     fn is_to_lend(&self) -> bool {
-        self.layout.size() >= LARGE && self.lent < self.layout.size()
+        is_large(&self.layout) && self.lent < self.layout.size()
     }
 
     /// Let the system take some more of its pages if it runs out of memory, for as long as nobody writes to them. The
@@ -161,7 +164,7 @@ impl Block {
 
     fn free(&mut self) {
         #[cfg(target_os = "linux")]
-        if self.layout.size() >= LARGE {
+        if is_large(&self.layout) {
             // SAFETY: `new` got them there, and they are freed only once.
             return unsafe { pages::free(self.start, self.layout.size()) };
         }
@@ -194,7 +197,7 @@ impl Drop for Block {
             let idle = SMALL.lock().idle();
             free(idle);
         }
-        if size >= LARGE && !pool::is_awake() {
+        if is_large(&self.layout) && !pool::is_awake() {
             settle();
         }
     }
@@ -365,11 +368,13 @@ fn zeros(size: usize) -> Result<Vec<u8>> {
 /// Have the system use large pages for new memory, if it has any and if it is worth it. It finds them in much less time.
 pub fn prefer_large_pages(room: &mut [MaybeUninit<u8>]) {
     #[cfg(target_os = "linux")]
-    if room.len() >= LARGE {
+    {
         let start = room.as_ptr() as usize;
         let (first, end) = (start.next_multiple_of(PAGE), (start + room.len()) / PAGE * PAGE);
-        // SAFETY: these pages are ours, and this only says what kind of pages would be best.
-        unsafe { libc::madvise(first as *mut libc::c_void, end - first, libc::MADV_HUGEPAGE) };
+        if first < end {
+            // SAFETY: these pages are ours, and this only says what kind of pages would be best.
+            unsafe { libc::madvise(first as *mut libc::c_void, end - first, libc::MADV_HUGEPAGE) };
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = room;
@@ -412,13 +417,20 @@ fn layout(size: usize) -> Option<Layout> {
         SMALL_PAGE.. => 1 << (size.ilog2() - 3),
         _ => 1,
     };
-    let size = size.max(1).checked_next_multiple_of(step)?;
-    let align = match size {
-        LARGE.. => PAGE,
-        LONG.. => direct::PAGE,
-        _ => ALIGNED,
+    let rounded = size.max(1).checked_next_multiple_of(step)?;
+    let of_large_pages = size.checked_next_multiple_of(PAGE)?;
+    let (size, align) = match size {
+        LARGE.. if of_large_pages - size <= of_large_pages / LEFT_OVER => (of_large_pages, PAGE),
+        LARGE.. => (rounded, PAGE),
+        LONG.. => (rounded, direct::PAGE),
+        _ => (rounded, ALIGNED),
     };
     Layout::from_size_align(size, align).ok()
+}
+
+/// Whether a block is made of large pages, if the system has them.
+fn is_large(layout: &Layout) -> bool {
+    layout.align() == PAGE
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -493,10 +505,10 @@ pub(crate) mod tests {
         let _alone = ALONE.lock();
         clear();
         let lent = || BLOCKS.lock().waiting.iter().map(|(block, _)| block.lent).sum::<usize>();
-        for size in [LARGE - PAGE, LARGE - 1, LARGE, LENT_AT_ONCE + 3 * PAGE] {
+        for size in [LONG, LARGE - 1, LARGE, PAGE + 1, LENT_AT_ONCE + 3 * PAGE] {
             pool::run(100, 2, |_| ());
             let block = Block::new(size).unwrap();
-            let (size, is_large) = (block.layout.size(), size >= LARGE - 1);
+            let (size, is_large) = (block.layout.size(), size >= LARGE);
             assert!(!is_large || block.start.as_ptr().addr().is_multiple_of(PAGE));
             drop(block);
             let all = if is_large && has_large_pages() { size } else { 0 };
@@ -544,9 +556,10 @@ pub(crate) mod tests {
     fn blocks_come_back() {
         let _alone = ALONE.lock();
         clear();
-        for size in [SMALLEST + 5000, 3 << 20, LARGE + 5000, 100 << 20] {
+        for size in [SMALLEST + 5000, 5 << 18, LARGE + 5000, 5 << 19, 7 << 19, 100 << 20] {
             let block = Block::new(size).unwrap();
-            assert!(block.layout.size() >= size && block.layout.size() <= size + size / 8);
+            let more = if size >= LARGE { size / 3 } else { size / 8 };
+            assert!((size..=size + more).contains(&block.layout.size()));
             let start = block.start;
             drop(block);
             let again = Block::new(size - 1).unwrap();
@@ -643,6 +656,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn large_blocks_have_whole_pages() {
+        const MB: usize = 1 << 20;
+        let size = |size: usize| {
+            let layout = layout(size).unwrap();
+            assert!(layout.size() >= size && layout.size().is_multiple_of(ALIGNED));
+            (layout.size(), is_large(&layout))
+        };
+        assert_eq!(size(LARGE - 1), (LARGE, false));
+        for (needed, all) in [
+            (LARGE, 2),
+            (2 * MB, 2),
+            (3 * MB, 4),
+            (9 * MB / 2, 6),
+            (100 * MB - 7, 100),
+        ] {
+            assert_eq!(size(needed), (all * MB, true));
+        }
+        // Too much would be left over.
+        assert_eq!(size(5 * MB / 2), (5 * MB / 2, true));
+        assert_eq!(size(3 * MB - 1), (3 * MB, true));
+    }
+
+    #[test]
     fn small_and_impossible_sizes() {
         let _alone = ALONE.lock();
         for size in [0, 1, 63, 64, 1000, SMALL_PAGE - 1] {
@@ -670,9 +706,9 @@ pub(crate) mod tests {
         assert_ne!(three.as_ptr(), start);
         drop((two, three));
         // The smallest one that is large enough comes first, and none that is much too large.
-        drop(Buffer::new(5 << 20).unwrap());
-        assert_ne!(Buffer::new(1 << 20).unwrap().bytes.len(), 5 << 20);
-        assert_eq!(Buffer::new(3 << 20).unwrap().bytes.len(), 5 << 20);
+        drop(Buffer::new(6 << 20).unwrap());
+        assert_ne!(Buffer::new(1 << 20).unwrap().bytes.len(), 6 << 20);
+        assert_eq!(Buffer::new(3 << 20).unwrap().bytes.len(), 6 << 20);
         assert!(Buffer::new(100_000).unwrap().bytes.len() < SMALL_BUFFER);
         assert_eq!(Buffer::new(0).unwrap().len(), 0);
 
