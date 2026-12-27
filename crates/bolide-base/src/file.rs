@@ -382,7 +382,8 @@ impl File {
 
     /// Whether every change since then gives the file another version, so that [`Version::at`] is enough to know that
     /// something from this file is still right. That is not so if the last change was less than some seconds before, or
-    /// on a file system whose times say too little.
+    /// less than a minute on storage whose clock may be another one than ours, or on a file system whose times say too
+    /// little.
     pub fn is_settled(&self) -> bool {
         clock::is_settled(&self.version, self.opened, &self.file)
     }

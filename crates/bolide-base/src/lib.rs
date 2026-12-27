@@ -41,6 +41,7 @@ mod hash;
 pub mod lock;
 #[allow(unsafe_code)]
 pub mod memory;
+#[allow(unsafe_code)]
 mod mounts;
 pub mod numbers;
 pub mod padding;

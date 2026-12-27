@@ -199,8 +199,9 @@ pub(crate) fn limit() -> Option<libc::rlim_t> {
 
 /// The version of a file that `path` leads to now. It is open already if somebody has used it not long ago.
 ///
-/// A file whose last change is less than some seconds old does not stay open, and neither does one on a file system
-/// whose times say too little. There another change could go unnoticed.
+/// A file whose last change is less than some seconds old does not stay open, because another change could go unnoticed
+/// there. Where another machine may give it its times, that is a minute, so that the clocks of the two can differ by nearly
+/// as much. No file stays open on a file system whose times say too little.
 pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
     open_with(path, &[], 0, |_| Vec::new()).map(|(file, _)| file)
 }

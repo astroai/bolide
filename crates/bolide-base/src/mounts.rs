@@ -1,7 +1,18 @@
 //! What brings the bytes of a file. With FUSE, a program is the file system, and most of those on clusters and in clouds
 //! bring the bytes through a network, although nothing about their files says so.
+//!
+//! The system gives a file system a number, and once it is gone, the next one can get the same. So what somebody has found
+//! out about a number is only right as long as the mounts are the same.
 
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+
+use crate::clock;
 use crate::lock::Lock;
+#[cfg(target_os = "linux")]
+use crate::lock::process;
+
+/// All mounts, as Linux shows them to this process.
+const LIST: &str = "/proc/self/mountinfo";
 
 /// These programs only show what a disk in the same machine has in another way.
 const LOCAL: [&str; 7] = [
@@ -24,21 +35,101 @@ pub(crate) enum Kind {
     Other,
 }
 
+/// Something about each device that takes a while to find out. It is forgotten when the mounts have changed.
+pub(crate) struct OfDevices<T> {
+    /// After so many [changes], this is known.
+    known: Lock<(u64, Vec<(u64, T)>)>,
+}
+
+impl<T: Copy> OfDevices<T> {
+    pub(crate) const fn new() -> OfDevices<T> {
+        OfDevices {
+            known: Lock::new((0, Vec::new())),
+        }
+    }
+
+    /// What `find_out` has said about the device, now or before.
+    pub(crate) fn get(&self, device: u64, find_out: impl FnOnce() -> T) -> T {
+        let now = changes();
+        let known = {
+            let mut known = self.known.lock();
+            if known.0 != now {
+                *known = (now, Vec::new());
+            }
+            known.1.iter().find(|(known, _)| *known == device).copied()
+        };
+        if let Some((_, known)) = known {
+            return known;
+        }
+        let new = find_out();
+        let mut known = self.known.lock();
+        // The mounts can have changed while it looked.
+        if known.0 == now {
+            known.1.push((device, new));
+        }
+        new
+    }
+}
+
+/// How often the mounts have changed, or may have, as far as this process has seen. It looks once in a few milliseconds,
+/// because it takes longer than that to replace a file system and to put files there. So this costs some nanoseconds.
+fn changes() -> u64 {
+    static LOOKED: AtomicI64 = AtomicI64::new(i64::MIN);
+    static CHANGES: AtomicU64 = AtomicU64::new(0);
+    let now = clock::tick();
+    if LOOKED.load(Relaxed) != now {
+        if have_changed() {
+            CHANGES.fetch_add(1, Relaxed);
+        }
+        LOOKED.store(now, Relaxed);
+    }
+    CHANGES.load(Relaxed)
+}
+
+/// Whether the mounts may have changed since the last call.
+#[cfg(target_os = "linux")]
+fn have_changed() -> bool {
+    use std::os::fd::AsRawFd;
+    /// The list of all mounts, and the process that has opened it. The system says there once after each change that there
+    /// was one.
+    static WATCHED: Lock<Option<(std::fs::File, u32)>> = Lock::new(None);
+    let mut watched = WATCHED.lock();
+    if let Some((list, owner)) = &*watched
+        && *owner == process()
+    {
+        let mut question = libc::pollfd {
+            fd: list.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        // SAFETY: there is one question, and nobody waits for an answer.
+        return unsafe { libc::poll(&mut question, 1, 0) } != 0;
+    }
+    // If a child process asked with what it has from its parent, only one of the two would hear of each change.
+    *watched = std::fs::File::open(LIST).ok().map(|list| (list, process()));
+    true
+}
+
+/// Other systems do not tell.
+#[cfg(not(target_os = "linux"))]
+fn have_changed() -> bool {
+    true
+}
+
 /// The file system of this device.
 pub(crate) fn kind(device: u64) -> Kind {
-    static KNOWN: Lock<Vec<(u64, Kind)>> = Lock::new(Vec::new());
-    let Some(number) = number_without_disk(device) else {
+    static KNOWN: OfDevices<Kind> = OfDevices::new();
+    if !has_no_disk(device) {
         return Kind::Other;
-    };
-    let known = KNOWN.lock().iter().find(|(known, _)| *known == device).copied();
-    if let Some((_, kind)) = known {
-        return kind;
     }
-    // Once for each device. To ask the file system itself would be a round trip where it is a server.
-    let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-    let kind = kind_in(&String::from_utf8_lossy(&mounts), &number);
-    KNOWN.lock().push((device, kind));
-    kind
+    // To ask the file system itself would be a round trip where it is a server.
+    KNOWN.get(device, || kind_in(&list(), &number(device)))
+}
+
+/// The list of all mounts now.
+fn list() -> String {
+    let list = std::fs::read(LIST).unwrap_or_default();
+    String::from_utf8_lossy(&list).into_owned()
 }
 
 /// What a file system takes as the time of a change.
@@ -54,26 +145,17 @@ pub(crate) enum Times {
 
 /// The same for the file system of this device.
 pub(crate) fn times(device: u64) -> Times {
-    static KNOWN: Lock<Vec<(u64, Times)>> = Lock::new(Vec::new());
-    let known = KNOWN.lock().iter().find(|(known, _)| *known == device).copied();
-    if let Some((_, times)) = known {
-        return times;
-    }
-    #[cfg(target_os = "linux")]
-    let times = {
-        let number = format!("{}:{}", libc::major(device), libc::minor(device));
-        let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    static KNOWN: OfDevices<Times> = OfDevices::new();
+    KNOWN.get(device, || {
+        if !cfg!(target_os = "linux") {
+            return Times::Unknown;
+        }
         let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-        times_in(&String::from_utf8_lossy(&mounts), &number, &release)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let times = Times::Unknown;
-    KNOWN.lock().push((device, times));
-    times
+        times_in(&list(), &number(device), &release)
+    })
 }
 
 /// The same for this list of all mounts and this release of Linux.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn times_in(mounts: &str, number: &str, release: &str) -> Times {
     /// From this version on, some file systems look at a finer clock if they have to.
     const FINER: [u32; 2] = [6, 13];
@@ -88,15 +170,16 @@ fn times_in(mounts: &str, number: &str, release: &str) -> Times {
     }
 }
 
-/// The number of a device that is no disk, as Linux writes it. File systems on a disk have its number, and those of
-/// programs, servers and memory have one of their own, whose first part is 0.
-fn number_without_disk(device: u64) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    if libc::major(device) == 0 {
-        return Some(format!("0:{}", libc::minor(device)));
-    }
-    let _ = device;
-    None
+/// Whether this is the number of no disk. File systems on a disk have its number, and those of programs, servers and memory
+/// have one of their own, whose first part is 0. Other systems do not tell.
+fn has_no_disk(device: u64) -> bool {
+    cfg!(target_os = "linux") && libc::major(device as libc::dev_t) == 0
+}
+
+/// The number of a device, as Linux writes it.
+fn number(device: u64) -> String {
+    let device = device as libc::dev_t;
+    format!("{}:{}", libc::major(device), libc::minor(device))
 }
 
 /// The names of the file systems on the device with this number in a list of all mounts. Its lines look like
@@ -165,6 +248,43 @@ mod tests {
             }
         }
         assert_eq!(times_in(mounts, "8:1", ""), Times::Steps);
+    }
+
+    /// Somebody who may do this works in a child process, whose mounts nobody else sees.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_number_of_a_device_can_mean_another_file_system_later() {
+        use crate::lock::tests::holds_in_a_child;
+        use std::os::unix::fs::MetadataExt;
+        let place = std::env::temp_dir().join(format!("bolide-mounts-{}", std::process::id()));
+        std::fs::create_dir_all(&place).unwrap();
+        let name = std::ffi::CString::new(place.to_str().unwrap()).unwrap();
+        let mount = |kind: &std::ffi::CStr| {
+            let nothing = std::ptr::null();
+            // SAFETY: the names end with a 0, and the call has no other conditions.
+            let done = unsafe { libc::mount(kind.as_ptr(), name.as_ptr(), kind.as_ptr(), 0, nothing) };
+            (done == 0).then(|| place.metadata().unwrap().dev())
+        };
+        let is_right = || {
+            let root = c"/".as_ptr();
+            // SAFETY: as above.
+            let is_alone = unsafe {
+                libc::unshare(libc::CLONE_NEWNS) == 0
+                    && libc::mount(root, root, root, libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) == 0
+            };
+            let Some(first) = is_alone.then(|| mount(c"tmpfs")).flatten() else {
+                return true; // this process may not do it
+            };
+            let before = times(first);
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::umount(name.as_ptr()) }, 0);
+            let second = mount(c"ramfs").unwrap();
+            // Files get there later than this.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            before != Times::Unknown && times(second) == Times::Unknown
+        };
+        assert!(holds_in_a_child(is_right));
+        std::fs::remove_dir_all(place).unwrap();
     }
 
     #[test]

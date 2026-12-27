@@ -4,13 +4,15 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
-use crate::lock::Lock;
-use crate::mounts::{self, Times};
+use crate::mounts::{self, OfDevices, Times};
 use crate::{Version, files, steady};
 
 /// How old the last change has to be. File systems count time in steps, some of them of 2 s, and a second change
 /// within one step looks like none.
 const SETTLED_NS: i64 = 3_000_000_000;
+/// The same if another machine serves the file, whose clock gives the time and can be behind ours. Such clocks are seldom
+/// apart by more than some seconds.
+const SETTLED_FROM_AFAR_NS: i64 = 60_000_000_000;
 /// The clock went back if it lost more than this. To adjust it slowly takes far less.
 const LOST_NS: i64 = 1_000_000_000;
 
@@ -76,25 +78,26 @@ pub(crate) fn now() -> Option<i64> {
     (!WENT_BACK.load(Ordering::Relaxed)).then_some(time)
 }
 
+/// Another number every few milliseconds on Linux, and every second elsewhere. This takes some nanoseconds.
+pub(crate) fn tick() -> i64 {
+    let now = clock_of_files().unwrap_or(0);
+    if cfg!(target_os = "linux") {
+        now
+    } else {
+        now / SECOND_NS
+    }
+}
+
 /// Whether every change after `now` will give the file another version than this one.
 pub(crate) fn is_settled(version: &Version, now: Option<i64>, file: &File) -> bool {
-    static DEVICES: Lock<Vec<(u64, bool)>> = Lock::new(Vec::new());
+    static AFTER: OfDevices<Option<i64>> = OfDevices::new();
     let last = version.changed_ns.max(version.modified_ns);
-    if now.is_none_or(|now| now.saturating_sub(last) < SETTLED_NS) {
-        return false;
-    }
-    let known = DEVICES
-        .lock()
-        .iter()
-        .find(|(device, _)| *device == version.device)
-        .copied();
-    if let Some((_, is_exact)) = known {
-        return is_exact;
-    }
+    let age = now.map_or(0, |now| now.saturating_sub(last));
     // Once for each device, because a cluster can take long to answer.
-    let is_exact = has_exact_times(file);
-    DEVICES.lock().push((version.device, is_exact));
-    is_exact
+    age >= SETTLED_NS
+        && AFTER
+            .get(version.device, || settles_after(file))
+            .is_some_and(|least| age >= least)
 }
 
 /// Whether the call that made the last change of a file could still be under way. A program can write much of a file with one
@@ -183,22 +186,17 @@ fn is_new(version: &Version, file: &File) -> bool {
     })
 }
 
-/// Programs that serve files with FUSE may not know the time of the last change, and FAT has none.
-fn has_exact_times(file: &File) -> bool {
+/// How old the last change of this file has to be, or None if its file system does not tell when that was.
+fn settles_after(file: &File) -> Option<i64> {
     use std::os::fd::AsRawFd;
     // SAFETY: zeros are a valid value of this struct.
     let mut about: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: the file is open, and the struct is there to be filled.
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut about) } != 0 {
-        return false;
+        return None;
     }
     #[cfg(target_os = "linux")]
-    {
-        const FUSE: i64 = 0x6573_5546;
-        const FAT: i64 = 0x4d44;
-        const EXFAT: i64 = 0x2011_bab0;
-        ![FUSE, FAT, EXFAT].contains(&(about.f_type as i64))
-    }
+    return settles_after_on(about.f_type as u32);
     #[cfg(not(target_os = "linux"))]
     {
         let name: Vec<u8> = about
@@ -208,7 +206,39 @@ fn has_exact_times(file: &File) -> bool {
             .take_while(|&c| c != 0)
             .collect();
         let name = String::from_utf8_lossy(&name);
-        !(name.contains("fuse") || name == "msdos" || name == "exfat")
+        let is_local = about.f_flags as u64 & libc::MNT_LOCAL as u64 != 0;
+        let after = if is_local { SETTLED_NS } else { SETTLED_FROM_AFAR_NS };
+        (!(name.contains("fuse") || name == "msdos" || name == "exfat")).then_some(after)
+    }
+}
+
+/// The same for the number that Linux gives to a kind of file systems.
+#[cfg(target_os = "linux")]
+fn settles_after_on(kind: u32) -> Option<i64> {
+    /// Programs that serve files with FUSE may not know the time of the last change, and FAT and exFAT have none.
+    const WITHOUT_TIMES: [u32; 3] = [0x6573_5546, 0x4d44, 0x2011_bab0];
+    /// Those that take the times from the clock of this machine: ext2 to ext4, XFS, btrfs, tmpfs, ramfs, overlayfs, ZFS,
+    /// F2FS, bcachefs, NTFS, SquashFS, EROFS and ISO 9660. Any other one can be a server. If it is not, some files only
+    /// begin to stay open a little later.
+    const LOCAL: [u32; 13] = [
+        0xef53,
+        0x5846_5342,
+        0x9123_683e,
+        0x0102_1994,
+        0x8584_58f6,
+        0x794c_7630,
+        0x2fc1_2fc1,
+        0xf2f5_2010,
+        0xca45_1a4e,
+        0x7366_746e,
+        0x7371_7368,
+        0xe0f5_e1e2,
+        0x9660,
+    ];
+    match kind {
+        _ if WITHOUT_TIMES.contains(&kind) => None,
+        _ if LOCAL.contains(&kind) => Some(SETTLED_NS),
+        _ => Some(SETTLED_FROM_AFAR_NS),
     }
 }
 
@@ -310,6 +340,31 @@ mod tests {
         assert!(recent(0, time - SECOND_NS) && recent(0, time + 9 * SECOND_NS) && !recent(0, time + 11 * SECOND_NS));
         assert!(recent(1 << 30, time + 100 * SECOND_NS) && !recent(u64::MAX, time + 1000 * SECOND_NS));
         assert!(is_recent(&version(time, 0), None));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn files_of_other_machines_settle_later() {
+        const NFS: u32 = 0x6969;
+        const CEPH: u32 = 0x00c3_6400;
+        const EXT4: u32 = 0xef53;
+        const FUSE: u32 = 0x6573_5546;
+        let after = [NFS, CEPH, 0x0102_1997, 0xfe53_4d42, 0x1234, EXT4, FUSE].map(settles_after_on);
+        let minute = Some(60 * SECOND_NS);
+        assert_eq!(
+            after,
+            [minute, minute, minute, minute, minute, Some(3 * SECOND_NS), None]
+        );
+        let path = std::env::temp_dir().join(format!("bolide-settled-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let version = Version::now(&file).unwrap();
+        let settled = |seconds: i64| is_settled(&version, Some(version.changed_ns + seconds * SECOND_NS), &file);
+        assert!(!settled(2) && !settled(-100) && !is_settled(&version, None, &file));
+        assert_eq!(
+            [settled(4), settled(61)],
+            [settles_after(&file) == Some(SETTLED_NS), settles_after(&file).is_some()]
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
