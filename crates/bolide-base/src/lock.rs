@@ -72,8 +72,16 @@ unsafe impl<T: Send> Send for Lock<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send> Sync for Lock<T> {}
 
-/// The value of a [`Lock`], which opens when this is dropped.
-pub struct Locked<'a, T>(&'a Lock<T>);
+/// The value of a [`Lock`], which opens when this is dropped. It goes to other threads as a `&mut T` would, so several
+/// of them can only look at a value that is made for that:
+///
+/// ```compile_fail,E0277
+/// # use bolide_base::lock::Lock;
+/// let counter = Lock::new(std::cell::Cell::new(0));
+/// let locked = counter.lock();
+/// std::thread::scope(|scope| _ = scope.spawn(|| locked.set(1)));
+/// ```
+pub struct Locked<'a, T>(&'a Lock<T>, PhantomData<&'a mut T>);
 
 impl<T: Default> Lock<T> {
     pub const fn new(value: T) -> Lock<T> {
@@ -91,12 +99,12 @@ impl<T: Default> Lock<T> {
             }
             self.wait(us, look);
         }
-        Locked(self)
+        Locked(self, PhantomData)
     }
 
     /// The same if no other thread has it now.
     pub fn try_lock(&self) -> Option<Locked<'_, T>> {
-        self.take(counted()).then(|| Locked(self))
+        self.take(counted()).then(|| Locked(self, PhantomData))
     }
 
     /// Whether this thread has it from now on.
