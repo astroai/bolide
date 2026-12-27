@@ -33,8 +33,17 @@ const NEAREST: usize = 1 << 6;
 /// A system that shows many pages at once needs half of this for a byte or less, and one that shows each alone twice as
 /// much, which is as long as a copy takes on a good machine.
 const SHOWN: f64 = 0.04;
+/// To show larger pages takes less than this part of what it takes for the usual ones. Even the first larger ones need only
+/// three quarters.
+const SHOWN_LARGE: f64 = 0.85;
 /// Files with fewer bytes than this always stay in memory.
 const LARGE: u64 = 512 << 20;
+/// Whoever reads fewer bytes than this gives hints for them.
+pub const LONG: u64 = 8 << 20;
+/// Reads without hints may take so many times as long as reads with them, and as long as so many bytes more, because the
+/// system has to find out what comes next.
+const AS_QUICK: f64 = 1.25;
+const TO_BEGIN: u64 = 8 << 20;
 
 /// What a disk has shown.
 pub struct Disk {
@@ -45,6 +54,21 @@ pub struct Disk {
     past: [Lock<Pace>; 2],
     writes: Lock<Option<Seen<Writes>>>,
     maps: Lock<Option<Seen<bool>>>,
+    /// What a byte took that came through the page cache after a hint.
+    hinted: Lock<Option<f64>>,
+    alone: Lock<Option<Seen<bool>>>,
+}
+
+/// How to bring a long range to the page cache, when a disk has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reading {
+    /// The system gets to know what comes next, and keeps it in pages of 4 KB.
+    WithHints,
+    /// One read begins after the other, and the system guesses what comes next. Newer ones keep the file in larger and
+    /// larger pages then, and all who read it later need less time.
+    Alone,
+    /// The same, but nobody has seen yet whether it is as good as that.
+    Try,
 }
 
 /// What a disk has shown when somebody wrote to it.
@@ -139,6 +163,8 @@ impl Disk {
             past: Default::default(),
             writes: Lock::default(),
             maps: Lock::default(),
+            hinted: Lock::default(),
+            alone: Lock::default(),
         }
     }
 
@@ -168,9 +194,11 @@ impl Disk {
         Seen::last(&self.usual.lock().known)
     }
 
-    /// It took a thread so long to get so many bytes through the page cache, and for a part of this time it was busy.
-    pub fn note_usual(&self, bytes: u64, took: Duration, busy: Duration) {
-        let is_busy = busy >= took.mul_f64(BUSY);
+    /// It took a thread so long to get so many bytes through the page cache. For a part of this time it was busy, and for
+    /// another one it waited until the disk began to answer. That says nothing about how quickly bytes come.
+    pub fn note_usual(&self, bytes: u64, took: Duration, busy: Duration, to_answer: Duration) {
+        let is_busy = busy >= took.saturating_sub(to_answer).mul_f64(BUSY);
+        *self.hinted.lock() = Some(took.as_nanos() as f64 / bytes.max(1) as f64);
         self.usual
             .lock()
             .note(bytes, busy.as_nanos() as f64, FIRST, |_| is_busy);
@@ -228,6 +256,29 @@ impl Disk {
         (past - there) * f64::from(times) >= usual
     }
 
+    /// How to read so many bytes through the page cache, which does not have them.
+    pub fn reading(&self, bytes: u64) -> Reading {
+        match Seen::last(&self.alone.lock()) {
+            _ if bytes < LONG => Reading::WithHints,
+            Some(true) => Reading::Alone,
+            Some(false) => Reading::WithHints,
+            None => Reading::Try,
+        }
+    }
+
+    /// Whether this is as quick as with hints, if so many bytes took so long without any.
+    pub fn is_as_quick(&self, bytes: u64, took: Duration) -> bool {
+        let hinted = self.hinted.lock().unwrap_or(f64::INFINITY);
+        took.as_nanos() as f64 <= hinted * AS_QUICK * (bytes + TO_BEGIN) as f64
+    }
+
+    /// A file came without hints. `shown` says how many nanoseconds the system needs afterwards to show each byte that has
+    /// come after a hint, and each one that has come without.
+    pub fn note_alone(&self, is_as_quick: bool, shown: impl FnOnce() -> Option<[f64; 2]>) {
+        let is_better = is_as_quick && shown().is_some_and(|[hinted, alone]| alone < hinted * SHOWN_LARGE);
+        Seen::note(&mut self.alone.lock(), is_better, is_better);
+    }
+
     /// What this process has seen lately when it wrote to the disk.
     pub fn writes(&self) -> Option<Writes> {
         Seen::last(&self.writes.lock())
@@ -243,9 +294,9 @@ impl Disk {
         Seen::last(&self.maps.lock())
     }
 
-    /// It took so long to show so many bytes that the page cache has.
-    pub fn note_shown(&self, bytes: u64, took: Duration) -> bool {
-        let is_quick = took.as_nanos() as f64 <= SHOWN * bytes as f64;
+    /// It took so many nanoseconds to show each byte that the page cache has.
+    pub fn note_shown(&self, each: f64) -> bool {
+        let is_quick = each <= SHOWN;
         Seen::note(&mut self.maps.lock(), is_quick, is_quick);
         is_quick
     }
@@ -361,7 +412,7 @@ mod tests {
         let disk = Disk::known(None, None);
         assert_eq!((disk.usual(), disk.past(All), disk.past(Waits)), (None, None, None));
         assert_eq!((disk.limit(true, All, 1), disk.limit(false, Waits, 1)), (QUICK, QUICK));
-        disk.note_usual(100_000_000, ms(40), ms(30));
+        disk.note_usual(100_000_000, ms(40), ms(30), ms(0));
         assert_eq!((disk.usual(), disk.past(All)), (Some(0.3), None));
         assert!([1, 2, 8].iter().all(|&n| is_about(disk.limit(true, All, n), 0.21)));
         assert!(
@@ -381,11 +432,14 @@ mod tests {
         assert!(disk.past(All).is_some_and(|past| is_about(past, 0.25)));
         assert_eq!(disk.past(Waits), None);
         // A processor that takes so long does not make a slow disk quicker.
-        disk.note_usual(FIRST, ms(1000), ms(1000));
+        disk.note_usual(FIRST, ms(1000), ms(1000), ms(0));
         assert_eq!([All, Waits].map(|counts| disk.limit(true, counts, 2)), [QUICK; 2]);
+        // It took the disk a while to answer, but then the bytes came quickly.
+        disk.note_usual(FIRST, ms(1000), ms(600), ms(100));
+        assert!(disk.past(All).is_some_and(f64::is_finite));
         // This thread has waited for the disk. Whoever goes past the page cache would do so, too, unless there is something
         // else to do meanwhile.
-        disk.note_usual(FIRST, ms(1000), ms(600));
+        disk.note_usual(FIRST, ms(1000), ms(600), ms(50));
         assert_eq!((disk.past(All), disk.past(Waits)), (Some(f64::INFINITY), None));
         // Only a request that measures says how long it takes now.
         disk.note_past(All, 2 * some, 0.1 * 2.0 * some as f64, 0.2);
@@ -398,7 +452,12 @@ mod tests {
         use Counts::{All, Waits};
         let disk = Disk::known(None, None);
         assert!(!disk.is_often(1000, All, 1));
-        disk.note_usual(100_000_000, Duration::from_millis(40), Duration::from_millis(40));
+        disk.note_usual(
+            100_000_000,
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+            Duration::ZERO,
+        );
         let first = |counts, threads| (0..1000).find(|&times| disk.is_often(times, counts, threads));
         // More threads would take the bytes from the page cache in less time.
         disk.note_past(All, 100_000_000, 0.17 * 1e8, 1.0);
@@ -467,7 +526,32 @@ mod tests {
         assert_eq!((0..9).map(|_| note(false)).max(), Some(60));
         assert!(!disk.writes().unwrap().is_quick);
         assert_eq!(disk.shows_quickly(), None);
-        assert!(disk.note_shown(1_000_000, Duration::from_micros(20)) && disk.shows_quickly() == Some(true));
-        assert!(!disk.note_shown(1_000_000, Duration::from_micros(80)) && disk.shows_quickly() == Some(false));
+        assert!(disk.note_shown(0.02) && disk.shows_quickly() == Some(true));
+        assert!(!disk.note_shown(0.08) && disk.shows_quickly() == Some(false));
+    }
+
+    #[test]
+    fn hints_are_for_disks_and_systems_that_need_them() {
+        let disk = Disk::known(None, None);
+        let ms = Duration::from_millis;
+        assert_eq!(
+            [LONG - 1, LONG].map(|bytes| disk.reading(bytes)),
+            [Reading::WithHints, Reading::Try]
+        );
+        // Nobody has seen how long it takes with hints.
+        assert!(disk.is_as_quick(1, ms(1000)));
+        disk.note_usual(4 << 20, ms(4), ms(1), ms(1));
+        // The first bytes may take longer.
+        assert_eq!([11, 16].map(|took| disk.is_as_quick(4 << 20, ms(took))), [true, false]);
+        assert_eq!([80, 95].map(|took| disk.is_as_quick(64 << 20, ms(took))), [true, false]);
+        let read = |is_as_quick, shown| {
+            disk.note_alone(is_as_quick, || shown);
+            [LONG - 1, LONG].map(|bytes| disk.reading(bytes))
+        };
+        let (hints, alone) = ([Reading::WithHints; 2], [Reading::WithHints, Reading::Alone]);
+        assert_eq!(read(true, Some([0.02, 0.012])), alone);
+        // Somebody who reads the file later gains nothing, or nobody knows.
+        assert_eq!([read(true, Some([0.02, 0.019])), read(true, None)], [hints; 2]);
+        assert_eq!(read(false, Some([0.02, 0.012])), hints);
     }
 }

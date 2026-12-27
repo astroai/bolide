@@ -13,13 +13,18 @@
 //!   page cache and to copy it. And if threads unpack what comes, they can have so much to do that they do not wait for
 //!   any disk.
 //!
-//! A process does not know a disk before it has seen it, and others may use it at the same time. So the first bytes of its
-//! first request come through the page cache, which shows for how long they keep a processor busy. The next ones come past
-//! it, unless the thread had to wait for the disk already, and the request measures what they cost. If that is more, it
-//! leaves the rest to the page cache, and so do the next requests for a while.
+//! A process does not know a disk before it has seen it, and others may use it at the same time. So the first bytes that its
+//! first request needs from there come through the page cache, which shows for how long they keep a processor busy. The next
+//! ones come past it, unless the thread had to wait for the disk already, and the request measures what they cost. If that
+//! is more, it leaves the rest to the page cache, and so do the next requests for a while.
 //!
 //! Most files are read once. Of those that come again and again, a copy from the page cache takes less time than any disk.
 //! So a request that has come often goes there: once the disk has cost as much more as it takes to bring the bytes there.
+//!
+//! A long range from a slower disk comes through the page cache with one read after the other, without a word to the system
+//! about what comes next. Newer ones read ahead just as far then, and keep the file in larger pages than after such hints.
+//! That takes less work, and everybody who reads or maps the file later needs up to a third less time. Other systems need
+//! the hints. So the first long range that a process reads that way shows both.
 //!
 //! At the other end of a network are many disks, and what they bring depends on how much is asked for at the same time.
 //! The page cache cannot take as much as they give, so a very long range comes past it the first time, and through it as
@@ -33,7 +38,7 @@ use std::os::unix::fs::MetadataExt;
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bolide_map::Map;
 
@@ -58,7 +63,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-use pace::{Counts, Disk, Id, is_huge, will_stay};
+use pace::{Counts, Disk, Id, LONG, is_huge, will_stay};
 pub use pace::{forget, read_through_everything};
 pub use pieces::{write_new, write_new_bytes};
 pub use system::{Loaded, is_cached, read_if_cached};
@@ -103,6 +108,8 @@ pub struct Way<'a> {
     is_far: bool,
     /// Nobody has to find out whether this is the best way.
     is_sure: bool,
+    /// The page cache is known to be better, and a disk has to bring a long range there.
+    is_usual: bool,
     /// If the page cache would still have the bytes when somebody wants them again, how often somebody has already.
     stays: Option<u32>,
 }
@@ -137,16 +144,21 @@ pub fn shows_quickly(file: &Arc<File>, device: u64, range: &Range<u64>) -> bool 
         if sample.is_empty() || is_cached(file, sample.start) != Some(true) {
             return false;
         }
-        let show = || {
-            // SAFETY: nobody takes anything from these bytes.
-            let map = unsafe { Map::new(file.clone(), sample.clone()) }.ok()?;
-            let start = Instant::now();
-            map.show(0..map.bytes().len()).then(|| start.elapsed())
-        };
-        // The first time shows how far away the system had what it knows about these pages.
-        let took = show().and_then(|_| show()).unwrap_or(Duration::MAX);
-        disk.note_shown(sample.end - sample.start, took)
+        disk.note_shown(shown(file, &sample).unwrap_or(f64::INFINITY))
     })
+}
+
+/// How many nanoseconds the system needs for each byte of this range to show it in a map, if it can do that at once.
+fn shown(file: &Arc<File>, range: &Range<u64>) -> Option<f64> {
+    let show = || {
+        // SAFETY: nobody takes anything from these bytes.
+        let map = unsafe { Map::new(file.clone(), range.clone()) }.ok()?;
+        let start = Instant::now();
+        map.show(0..map.bytes().len()).then(|| start.elapsed())
+    };
+    // The first time shows how far away the system had what it knows about these pages.
+    let took = show().and_then(|_| show()?.min(show()?).into())?;
+    Some(took.as_nanos() as f64 / (range.end - range.start) as f64)
 }
 
 /// A number below `end`, another one each time.
@@ -255,12 +267,14 @@ impl Direct {
             None if is_far => true,
             _ => disk.past(counts).is_none_or(|past| past <= limit),
         };
-        is_best.then_some(Way {
+        let is_long = !is_far && matches!(counts, Counts::All) && bytes >= LONG;
+        (is_best || is_long).then_some(Way {
             file,
             direct,
             disk,
             is_far,
             is_sure: is_far || is_huge,
+            is_usual: !is_best,
             stays: stays.filter(|_| !is_far),
         })
     }
@@ -298,6 +312,12 @@ impl Way<'_> {
     /// in much less time than any disk takes should leave this way then.
     pub fn stays(&self) -> bool {
         self.stays.is_some()
+    }
+
+    /// Whether all bytes come through the page cache, because this is known to be better. It is still the best way to bring
+    /// a long range there.
+    pub fn is_usual(&self) -> bool {
+        self.is_usual
     }
 
     /// Ranges of a job that are closer than this should be one, because one more read costs as much as so many bytes.

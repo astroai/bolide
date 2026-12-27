@@ -14,8 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{io, slice, thread};
 
-use super::pace::{Counts, ENOUGH_TO_TELL, FIRST};
-use super::{Direct, PAGE, Way};
+use super::pace::{Counts, ENOUGH_TO_TELL, FIRST, Reading};
+use super::{Direct, PAGE, SHOWN_FIRST, Way, shown};
 use crate::lock::{Lock, process};
 use crate::memory::Spare;
 use crate::{Error, Result, clock, file, pool};
@@ -42,6 +42,13 @@ const FAR: Depth = Depth {
     read: 4 << 20,
     reads: 32,
     bytes: 128 << 20,
+};
+/// The same without hints: one read after the other. Linux reads as much ahead as it gets asked for at once, if that is no
+/// more than a disk takes.
+const ALONE: Depth = Depth {
+    read: 4 << 20,
+    reads: 1,
+    bytes: 4 << 20,
 };
 /// Ranges for several jobs come with one read if that has no more bytes than this.
 const SHARED: u64 = 256 << 10;
@@ -328,6 +335,14 @@ unsafe trait Block: Send {
 
     /// Where the bytes are in the file.
     fn range(&self) -> Range<u64>;
+
+    /// Make long blocks of those that lie next to each other, before any of them begins.
+    fn join(blocks: Vec<Self>) -> Vec<Self>
+    where
+        Self: Sized,
+    {
+        blocks
+    }
 }
 
 /// A part of the memory of the caller.
@@ -358,6 +373,18 @@ unsafe impl Block for Part<'_> {
 
     fn range(&self) -> Range<u64> {
         self.at..self.at + self.size as u64
+    }
+
+    fn join(mut blocks: Vec<Self>) -> Vec<Self> {
+        blocks.dedup_by(|next, this| {
+            // Where a part is in memory follows from where it is in the file.
+            let is_next = next.at == this.range().end && this.size + next.size <= ALONE.read;
+            if is_next {
+                this.size += next.size;
+            }
+            is_next
+        });
+        blocks
     }
 
     fn begin(&mut self, deep: Depth) -> Result<Vec<Read>> {
@@ -430,7 +457,7 @@ impl Drop for Unshared<'_> {
 
 pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl Fn(&mut [u8]) + Sync) -> Result<()> {
     let deep = depth(way);
-    if !Direct::fits(at, out) {
+    if !way.is_usual && !Direct::fits(at, out) {
         let parts = (at..).step_by(deep.read).zip(out.chunks_mut(deep.read));
         let jobs = parts.map(|(at, part)| {
             let end = at + part.len() as u64;
@@ -468,10 +495,13 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
         work(part.finish());
         Ok(())
     };
+    if way.is_usual {
+        return run_as_usual(way, parts, none, None, threads, deep, finish);
+    }
     match Unshared::new(out) {
         // Through the page cache, the bytes would come to a small room first, and be turned on the way to their place.
         Some(_unshared) => run(way, parts, none, threads, deep, Counts::All, finish),
-        None => run_as_usual(way, parts, none, threads, deep, finish),
+        None => run_as_usual(way, parts, none, None, threads, deep, finish),
     }
 }
 
@@ -1048,20 +1078,12 @@ fn run<B: Block, E: From<Error> + Send>(
     finish: impl Fn(B::Job) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
     let is_often = |times| way.disk.is_often(times, counts, threads);
-    if way.stays.is_some_and(is_often) {
-        return run_as_usual(way, blocks, ready, threads, deep, finish);
+    if way.is_usual || way.stays.is_some_and(is_often) {
+        return run_as_usual(way, blocks, ready, None, threads, deep, finish);
     }
+    let mut hinted = None;
     if way.stays() && way.disk.usual().is_none() {
-        let mut bytes = 0;
-        let is_first = |block: &B| {
-            let range = block.range();
-            let is_first = bytes < FIRST;
-            bytes += range.end - range.start;
-            is_first
-        };
-        let rest = blocks.split_off(blocks.iter().map(is_first).take_while(|is_first| *is_first).count());
-        read_first(way, blocks, &mut ready, deep)?;
-        blocks = rest;
+        hinted = read_first(way, &mut blocks, &mut ready, deep)?;
     }
     let limit = match way.is_sure {
         true => f64::INFINITY,
@@ -1070,7 +1092,7 @@ fn run<B: Block, E: From<Error> + Send>(
     let known = way.disk.past(counts).map(|past| past <= limit);
     let may_be_best = !blocks.is_empty() && known != Some(false);
     let Some(queue) = may_be_best.then(Queue::take).flatten() else {
-        return run_as_usual(way, blocks, ready, threads, deep, finish);
+        return run_as_usual(way, blocks, ready, hinted, threads, deep, finish);
     };
     let places: Vec<_> = blocks.iter().map(Block::range).collect();
     let reads = Reads {
@@ -1121,7 +1143,7 @@ fn run<B: Block, E: From<Error> + Send>(
     if left.is_empty() {
         return Ok(());
     }
-    run_as_usual(way, left, VecDeque::new(), threads, deep, finish)
+    run_as_usual(way, left, VecDeque::new(), hinted, threads, deep, finish)
 }
 
 /// Write to each page of the memory for these reads, and say how long that took. The system gives new memory when somebody
@@ -1137,25 +1159,47 @@ fn touch(reads: &[Read]) -> Duration {
     start.elapsed()
 }
 
-/// Read the first blocks through the page cache, to see how long that takes. Their jobs are `ready` then.
+/// Read the first blocks through the page cache, to see how long that takes. Their jobs are `ready` then. The result is
+/// where they are, if there are any.
 fn read_first<B: Block>(
     way: &Way,
-    mut blocks: Vec<B>,
+    blocks: &mut Vec<B>,
     ready: &mut VecDeque<(usize, B::Job)>,
     deep: Depth,
-) -> Result<()> {
-    let reads = blocks.iter_mut().map(|block| block.begin(deep));
+) -> Result<Option<Range<u64>>> {
+    let mut bytes = 0;
+    let is_first = |block: &mut B| {
+        let range = block.range();
+        // What another process has left in the page cache does not show anything about the disk.
+        let is_first = bytes < FIRST && is_cached(way.file, range.start.midpoint(range.end)) != Some(true);
+        if is_first {
+            bytes += range.end - range.start;
+        }
+        is_first
+    };
+    let mut first: Vec<B> = blocks.extract_if(.., is_first).collect();
+    if first.is_empty() {
+        return Ok(None);
+    }
+    let reads = first.iter_mut().map(|block| block.begin(deep));
     let reads = reads.collect::<Result<Vec<_>>>()?;
     for reads in &reads {
         touch(reads);
     }
     let (start, busy) = (Instant::now(), clock::busy());
-    blocks.iter().for_each(|block| hint(way, block.range()));
-    reads.iter().flatten().try_for_each(|read| read.as_usual(way.file))?;
-    let bytes = blocks.iter().map(|block| block.range().end - block.range().start).sum();
-    way.disk.note_usual(bytes, start.elapsed(), clock::busy() - busy);
-    blocks.into_iter().for_each(|block| block.end(ready));
-    Ok(())
+    first.iter().for_each(|block| hint(way, block.range()));
+    let mut to_answer = Duration::ZERO;
+    for (i, reads) in reads.iter().enumerate() {
+        reads.iter().try_for_each(|read| read.as_usual(way.file))?;
+        if i == 0 && first.len() > 1 {
+            to_answer = start.elapsed().saturating_sub(clock::busy() - busy);
+        }
+    }
+    let busy = clock::busy() - busy;
+    way.disk.note_usual(bytes_of(&first), start.elapsed(), busy, to_answer);
+    let place = first_and_last(&first);
+    first.into_iter().for_each(|block| block.end(ready));
+    Ok(Some(place))
 }
 
 fn hint(way: &Way, range: Range<u64>) {
@@ -1166,15 +1210,100 @@ fn hint(way: &Way, range: Range<u64>) {
     }
 }
 
-/// The same through the page cache.
-fn run_as_usual<B: Block, E: From<Error> + Send>(
+fn bytes_of<B: Block>(blocks: &[B]) -> u64 {
+    blocks.iter().map(|block| block.range().end - block.range().start).sum()
+}
+
+/// From the start of the first one to the end of the last one.
+fn first_and_last<B: Block>(blocks: &[B]) -> Range<u64> {
+    let place = |block: Option<&B>| block.map_or(0..0, Block::range);
+    place(blocks.first()).start..place(blocks.last()).end
+}
+
+/// Reads without hints, one after the other.
+struct Alone<B> {
+    left: std::vec::IntoIter<B>,
+    bytes: u64,
+    took: Duration,
+}
+
+/// Read one block after the other through the page cache, and finish each job on any thread. If somebody has to find out
+/// whether this is a good way, it ends as soon as it takes longer than with hints.
+fn run_alone<B: Block, E: From<Error> + Send>(
     way: &Way,
     blocks: Vec<B>,
     ready: VecDeque<(usize, B::Job)>,
     threads: usize,
+    is_try: bool,
+    finish: &(impl Fn(B::Job) -> Result<(), E> + Sync),
+) -> Result<Alone<B>, E> {
+    let jobs = ready.into_iter().map(Some);
+    let jobs = jobs.chain(blocks.iter().map(|_| None)).collect();
+    let alone = Mutex::new(Alone {
+        left: blocks.into_iter(),
+        bytes: 0,
+        took: Duration::ZERO,
+    });
+    pool::run_each(jobs, threads, |job| {
+        let mut ready: VecDeque<_> = job.into_iter().collect();
+        if ready.is_empty() {
+            // The system only sees one read after the other if nobody else reads meanwhile.
+            let mut alone = alone.lock().unwrap_or_else(PoisonError::into_inner);
+            if is_try && !way.disk.is_as_quick(alone.bytes, alone.took) {
+                return Ok(());
+            }
+            let Some(mut block) = alone.left.next() else {
+                return Ok(());
+            };
+            let range = block.range();
+            let reads = block.begin(ALONE)?;
+            touch(&reads);
+            let start = Instant::now();
+            reads.iter().try_for_each(|read| read.as_usual(way.file))?;
+            alone.took += start.elapsed();
+            alone.bytes += range.end - range.start;
+            block.end(&mut ready);
+        }
+        ready.into_iter().try_for_each(|(_, job)| finish(job))
+    })?;
+    Ok(alone.into_inner().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The same through the page cache, after somebody has read the range `hinted` with hints, if there is one.
+fn run_as_usual<B: Block, E: From<Error> + Send>(
+    way: &Way,
+    mut blocks: Vec<B>,
+    mut ready: VecDeque<(usize, B::Job)>,
+    mut hinted: Option<Range<u64>>,
+    threads: usize,
     deep: Depth,
     finish: impl Fn(B::Job) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
+    let bytes = bytes_of(&blocks);
+    let mut reading = way.disk.reading(bytes);
+    if reading != Reading::WithHints && !way.is_far {
+        blocks = B::join(blocks);
+        if blocks.len() as u64 > bytes / (ALONE.read / 2) as u64 {
+            reading = Reading::WithHints;
+        }
+        if reading == Reading::Try && hinted.is_none() {
+            hinted = read_first(way, &mut blocks, &mut ready, ALONE)?;
+        }
+        if reading != Reading::WithHints && !blocks.is_empty() {
+            let (is_try, alone) = (reading == Reading::Try, first_and_last(&blocks));
+            let done = run_alone(way, blocks, ready, threads, is_try, &finish)?;
+            if is_try {
+                let is_as_quick = done.left.len() == 0 && way.disk.is_as_quick(done.bytes, done.took);
+                let shown = |range: &Range<u64>| {
+                    let sample = range.start.max(range.end.saturating_sub(SHOWN_FIRST))..range.end;
+                    shown(&Arc::new(way.file.try_clone().ok()?), &sample)
+                };
+                let shown = || Some([shown(hinted.as_ref()?)?, shown(&alone)?]);
+                way.disk.note_alone(is_as_quick, shown);
+            }
+            (blocks, ready) = (done.left.collect(), VecDeque::new());
+        }
+    }
     let finish_all = |ready: VecDeque<(usize, B::Job)>| ready.into_iter().try_for_each(|(_, job)| finish(job));
     // While somebody works on one block, the system reads the next ones.
     let (places, hinted) = (blocks.iter().map(Block::range).collect::<Vec<_>>(), Lock::new(0));

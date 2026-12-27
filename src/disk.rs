@@ -34,6 +34,8 @@ const LONGEST_TURN: usize = 1 << 19;
 /// A thread that writes what becomes of the bytes past its caches reads so many at once, always to the same place. They
 /// are in the second cache of any processor then, and the memory only has to take the result.
 const THROUGH: usize = 1 << 17;
+/// When a disk has to bring a long range, it comes in pieces of this size.
+const LONG_PIECE: usize = 4 << 20;
 /// Every thread gets several pieces of a whole range, so that nobody waits long for the slowest one.
 const PIECES_PER_THREAD: usize = 8;
 /// [`Disk::read`] takes at least this many bytes at once. Most headers are shorter.
@@ -707,10 +709,22 @@ impl Disk {
         // From afar, nothing comes past the page cache for somebody who has to put the numbers somewhere else.
         let may_have_way = numbers.turn.is_some() || !self.is_remote;
         if let Some(way) = may_have_way.then(|| self.way_into(&range)).flatten() {
-            let Some(turn) = numbers.turn else {
-                return Ok(false);
-            };
-            way.read_into(range.start, out, threads, turn)?;
+            let (from, to) = numbers.sizes;
+            match numbers.turn {
+                Some(turn) => way.read_into(range.start, out, threads, turn)?,
+                None if way.is_usual() => {
+                    let places = out.chunks_mut(LONG_PIECE / from * to);
+                    let jobs = places.zip((range.start..).step_by(LONG_PIECE)).map(|(out, at)| {
+                        let piece = at..at + (out.len() / to * from) as u64;
+                        (out, vec![piece])
+                    });
+                    way.read_each(jobs.collect(), threads, |out, loaded| {
+                        (numbers.write)(loaded[0].bytes(), out);
+                        Ok::<_, Error>(())
+                    })?;
+                }
+                None => return Ok(false),
+            }
             return Ok(true);
         }
         // The numbers of a large result go past the caches. So they come through a small room, and do not wait where they

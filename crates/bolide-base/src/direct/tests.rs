@@ -5,10 +5,11 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use super::pace::{
     Counts::{All, Waits},
-    Writes, read_through_everything,
+    Reading, Writes, read_through_everything,
 };
 use super::pieces::{Pieces, Ready};
 use super::*;
@@ -41,6 +42,7 @@ impl Sample {
             disk: Disk::known(known.0, known.1),
             is_far: false,
             is_sure: false,
+            is_usual: false,
             stays: Some(0),
         }
     }
@@ -220,17 +222,20 @@ fn only_cold_ranges_have_a_way_and_only_if_the_disk_keeps_up() {
     let is_like = |usual: f64, past: [f64; 2]| {
         disk.forget();
         let took = Duration::from_nanos((usual * MANY as f64) as u64);
-        disk.note_usual(MANY, took, took);
+        disk.note_usual(MANY, took, took, Duration::ZERO);
         for (counts, past) in [All, Waits].into_iter().zip(past) {
             disk.note_past(counts, MANY, past * MANY as f64, 1.0);
         }
     };
-    let has_way_into = |range: &Range<u64>| {
+    let is_usual_into = |range: &Range<u64>| {
         forget();
-        direct.way_into(&sample.file, range).is_some()
+        direct.way_into(&sample.file, range).map(|way| way.is_usual())
     };
+    let has_way_into = |range: &Range<u64>| is_usual_into(range) == Some(false);
     is_like(0.4, [0.29, 0.29]);
     assert!(!has_way(&all) && !has_way_into(&all[0]));
+    // A long range has a way of its own through the page cache.
+    assert_eq!([&all[0], &(1..8 << 20)].map(is_usual_into), [Some(true), None]);
     is_like(0.4, [0.29, 0.27]);
     assert!(has_way(&all) && !has_way_into(&all[0]));
     is_like(0.4, [0.27, 0.27]);
@@ -335,6 +340,59 @@ fn from_afar_only_the_first_one_comes_past_the_page_cache() {
 }
 
 #[test]
+fn a_long_range_can_come_with_hints_or_without() {
+    let _alone = ALONE.lock();
+    let sample = Sample::new("alone", (26 << 20) + 1234);
+    let Some(direct) = system::open(&sample.file) else {
+        return;
+    };
+    let size = sample.bytes.len();
+    let mut room = vec![0; size + 64];
+    for (start, threads) in [(0, 1), (2880, 3), (4096 + 512, 2)] {
+        for reading in [Reading::WithHints, Reading::Alone, Reading::Try] {
+            sample.forget();
+            let mut way = sample.way(&direct, (Some(1.0), Some(f64::INFINITY)));
+            way.is_usual = true;
+            let shown = || Some([1.0, 0.5]);
+            match reading {
+                Reading::WithHints => way.disk.note_alone(false, shown),
+                Reading::Alone => way.disk.note_alone(true, shown),
+                Reading::Try => (),
+            }
+            assert_eq!(way.disk.reading(LONG), reading);
+            // The memory does not have to fit, and every part comes once.
+            let out = &mut room[start % 7..][..size - start];
+            out.fill(0);
+            let turn = |part: &mut [u8]| part.iter_mut().for_each(|byte| *byte = !*byte);
+            way.read_into(start as u64, out, threads, turn).unwrap();
+            assert!(out.iter().zip(&sample.bytes[start..]).all(|(out, byte)| *out == !byte));
+            assert_ne!(way.disk.reading(LONG), Reading::Try);
+            assert_ne!(seems_cached(&sample.file, &[0..size as u64]), Some(false));
+            // The same for pieces that need room.
+            let piece = 4 << 20;
+            let jobs = (start..size)
+                .step_by(piece)
+                .map(|at| (at, vec![at as u64..size.min(at + piece) as u64]));
+            let count = AtomicUsize::new(0);
+            let look = |at: usize, loaded: Vec<Loaded>| {
+                assert!(loaded[0].bytes() == &sample.bytes[at..size.min(at + piece)]);
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, Error>(())
+            };
+            way.read_each(jobs.collect(), threads, look).unwrap();
+            assert_eq!(count.into_inner(), (size - start).div_ceil(piece));
+        }
+    }
+    let end = size as u64;
+    let mut way = sample.way(&direct, (Some(1.0), Some(f64::INFINITY)));
+    way.is_usual = true;
+    assert!(
+        way.read_into(end - (20 << 20), &mut room[..21 << 20], 2, |_| ())
+            .is_err()
+    );
+}
+
+#[test]
 fn what_comes_often_goes_through_the_page_cache() {
     let _alone = ALONE.lock();
     let sample = Sample::new("often", 12 << 20);
@@ -352,6 +410,28 @@ fn what_comes_often_goes_through_the_page_cache() {
         assert!(out.bytes() == sample.bytes);
         assert_eq!(seems_cached(&sample.file, &all), Some(is_there), "{times}");
     }
+}
+
+#[test]
+fn only_what_comes_from_a_disk_shows_how_quick_it_is() {
+    let _alone = ALONE.lock();
+    let sample = Sample::new("left", 14 << 20);
+    let Some(direct) = system::open(&sample.file).filter(|_| can_forget(&sample)) else {
+        return;
+    };
+    // Another process has left this in the page cache. Short reads bring hardly more than what they want.
+    let left = (0..4 << 20).step_by(1 << 16);
+    left.for_each(|at| sample.file.read_exact_at(&mut [0; 1 << 16], at).unwrap());
+    let mut out = Array::for_bytes_at(0, DType::UInt8, &[14 << 20]).unwrap();
+    let mut way = sample.way(&direct, (None, None));
+    way.is_sure = true;
+    way.read_into(0, out.bytes_mut(), 1, |_| ()).unwrap();
+    assert!(out.bytes() == sample.bytes && way.disk.usual().is_some());
+    // So the next bytes came through it as well, and all others past it.
+    assert_eq!(
+        [7, 12].map(|at| is_cached(&sample.file, at << 20)),
+        [true, false].map(Some)
+    );
 }
 
 #[test]
