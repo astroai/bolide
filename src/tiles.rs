@@ -286,20 +286,23 @@ struct Unpacking<'a, 'r, 'o> {
 }
 
 impl<'a, 'r> Jobs<'a> for Unpacking<'a, 'r, '_> {
-    /// Tiles that are the same in the file, one after the other. In a mask every second one can be like the one before.
+    /// Tiles that are the same in the file and mean the same numbers, one after the other. In a mask every second one
+    /// can be like the one before.
     type Label = &'r [Gzipped];
 
     fn next(&mut self) -> Option<Job<'a, Self::Label>> {
         let (first, others) = self.tiles.split_first().filter(|_| self.result.is_ok())?;
         let layout = self.request.layout;
+        // The same bytes can be integers in one tile and floats in the next one.
+        let form = |one: &Gzipped| (layout.grid.pixels(one.tile), layout.tiles[one.tile].coding);
         let packed = |one: &Gzipped| self.bytes.get(layout.tiles[one.tile].range());
-        let pixels = |one: &Gzipped| layout.grid.pixels(one.tile);
-        let is_same = |one: &&Gzipped| pixels(one) == pixels(first) && packed(one) == packed(first);
+        let (form_of_all, packed_of_all) = (form(first), packed(first));
+        let is_same = |one: &&Gzipped| form(one) == form_of_all && packed(one) == packed_of_all;
         let n = others.iter().take_while(is_same).count();
         let (label, rest) = self.tiles.split_at(1 + n);
         self.tiles = rest;
         Some(Job {
-            packed: packed(first),
+            packed: packed_of_all,
             out: self.rooms.pop().expect("there is one for each that is under way"),
             label,
         })

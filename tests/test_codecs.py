@@ -275,6 +275,24 @@ def test_floats_among_quantized_tiles_keep_their_values(column, scaling, tmp_pat
     check(path, expected, rng)
 
 
+@pytest.mark.parametrize("codec", ["GZIP_1", "GZIP_2"])
+def test_integers_and_floats_with_the_same_bytes_are_not_the_same(codec, tmp_path):
+    """Neighbours that are the same in the file share what stays of them, but not when only one of them holds floats."""
+    rng, path = np.random.default_rng(5), tmp_path / "image.fits"
+    whole, stream = b"\1" * 32, np.frombuffer(gzip.compress(b"\1" * 32), "u1")
+    columns = {"COMPRESSED_DATA": ("PB()", [stream, stream, [], []] * 2)}
+    columns |= {"GZIP_COMPRESSED_DATA": ("PB()", [[], [], stream, stream] * 2)}
+    columns |= {"ZSCALE": ("D", np.full(8, 0.5)), "ZZERO": ("D", np.full(8, 3.0))}
+    write_table(path, 1, columns, {"ZCMPTYPE": codec, "ZBITPIX": -32, "ZNAXIS1": 8, "ZNAXIS2": 8})
+    integers, floats = np.frombuffer(whole, ">i4") * 0.5 + 3, np.frombuffer(whole, ">f4")
+    expected = np.array([integers, integers, floats, floats] * 2, "f4")
+    check(path, expected, rng)
+    for x, width in (0, 8), (1, 5):
+        image = open_image(path)
+        for turn in range(4):  # Parts of tiles stay from the second time on, and whole ones from the third.
+            assert same_bits(image.cutouts([(0, x)], 8, width)[0], expected[:, x : x + width]).all(), turn
+
+
 def test_the_outer_scale_applies_once(tmp_path):
     """CFITSIO applies BSCALE and BZERO again when they and the scale of the tile together are 1 and 0."""
     rng, path = np.random.default_rng(8), tmp_path / "image.fits"
