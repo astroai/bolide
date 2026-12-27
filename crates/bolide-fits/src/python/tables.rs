@@ -17,7 +17,7 @@ use super::images::give;
 use super::{VersionTuple, away, from_file, raised, version_tuple};
 use crate::tables::arrow::{self, Encoding, Wishes};
 use crate::tables::filter::{self, InMemory};
-use crate::tables::{self, Choice, Literal, Op, Plan, Reader, Terms, Test, Values};
+use crate::tables::{self, Choice, Literal, Op, Plan, Reader, Step, Terms, Test, Values};
 use crate::{Fits, Held, Which, cards};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -31,7 +31,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 ///
 /// All methods take the same arguments for the rows. `start` and `stop` count from 0. `rows` has the numbers of any
 /// rows in any order, in place of a window. `where` is a test as `torchfits.where.parse_where_expression` returns it,
-/// and leaves those rows of the others for which it holds.
+/// and leaves those rows of the others for which it holds. A `not` never holds in a row where a value that it compares
+/// is missing, which is stricter than in SQL.
 #[pyclass(frozen, module = "bolide")]
 pub struct Table {
     held: Held,
@@ -241,15 +242,41 @@ fn numbers(object: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     rows.numbers::<i64>().iter().map(|&row| check(row)).collect()
 }
 
-/// A test from tuples such as `("cmp", "MAG", "<", 20)`.
+/// A test from tuples such as `("cmp", "MAG", "<", 20)`, or `("not", ..)` and `("and", .., ..)` with others in them.
 fn read_test(tuple: &Bound<'_, PyTuple>) -> PyResult<Test> {
-    let kind: String = tuple.get_item(0)?.extract()?;
-    let part = |i| -> PyResult<Box<Test>> { Ok(Box::new(read_test(tuple.get_item(i)?.cast()?)?)) };
+    /// What is left to do: a tuple to look into, or a step whose parts are done by then.
+    enum Left<'py> {
+        Part(Bound<'py, PyTuple>),
+        Step(Step),
+    }
+    let (mut left, mut steps) = (vec![Left::Part(tuple.clone())], Vec::new());
+    while let Some(next) = left.pop() {
+        let tuple = match next {
+            Left::Part(tuple) => tuple,
+            Left::Step(step) => {
+                steps.push(step);
+                continue;
+            }
+        };
+        let kind: String = tuple.get_item(0)?.extract()?;
+        let (step, parts) = match &kind[..] {
+            "and" => (Step::And, 2),
+            "or" => (Step::Or, 2),
+            "not" => (Step::Not, 1),
+            _ => (read_question(&kind, &tuple)?, 0),
+        };
+        left.push(Left::Step(step));
+        for part in (1..=parts).rev() {
+            left.push(Left::Part(tuple.get_item(part)?.cast_into()?));
+        }
+    }
+    Ok(Test(steps))
+}
+
+/// What a tuple asks about one column.
+fn read_question(kind: &str, tuple: &Bound<'_, PyTuple>) -> PyResult<Step> {
     let name = || tuple.get_item(1)?.extract::<String>();
-    Ok(match &kind[..] {
-        "and" => Test::And(part(1)?, part(2)?),
-        "or" => Test::Or(part(1)?, part(2)?),
-        "not" => Test::Not(part(1)?),
+    Ok(match kind {
         "cmp" => {
             let op: String = tuple.get_item(2)?.extract()?;
             let op = match &op[..] {
@@ -261,12 +288,12 @@ fn read_test(tuple: &Bound<'_, PyTuple>) -> PyResult<Test> {
                 ">=" => Op::GreaterOrEqual,
                 _ => return Err(PyValueError::new_err(format!("Unsupported where operator '{op}'"))),
             };
-            Test::Compare(name()?, op, read_literal(&tuple.get_item(3)?)?)
+            Step::Compare(name()?, op, read_literal(&tuple.get_item(3)?)?)
         }
         "in" => {
             let literals = tuple.get_item(2)?;
             let literals = literals.try_iter()?.map(|literal| read_literal(&literal?));
-            Test::OneOf(
+            Step::OneOf(
                 name()?,
                 literals.collect::<PyResult<_>>()?,
                 tuple.get_item(3)?.extract()?,
@@ -274,9 +301,9 @@ fn read_test(tuple: &Bound<'_, PyTuple>) -> PyResult<Test> {
         }
         "between" => {
             let (low, high) = (read_literal(&tuple.get_item(2)?)?, read_literal(&tuple.get_item(3)?)?);
-            Test::Between(name()?, low, high, tuple.get_item(4)?.extract()?)
+            Step::Between(name()?, low, high, tuple.get_item(4)?.extract()?)
         }
-        "isnull" => Test::IsMissing(name()?, tuple.get_item(2)?.extract()?),
+        "isnull" => Step::IsMissing(name()?, tuple.get_item(2)?.extract()?),
         _ => return Err(PyValueError::new_err("Invalid where AST")),
     })
 }

@@ -1,10 +1,15 @@
 //! Which rows of a table somebody wants.
 //!
 //! A test knows three answers, as in SQL: nobody can say whether a missing value is larger than another one. A row is
-//! chosen only if the answer is yes.
+//! chosen only if the answer is yes. But `not` is stricter than in SQL: it never chooses a row in which a value that it
+//! compares is missing. So `NOT (A = 1 AND B = 1)` leaves out a row without A also if B is 2, and SQL does not.
+//!
+//! Programs write conditions with 100,000 parts, and a thread can have a small stack. So nothing here calls itself for
+//! the parts of a condition: they are in a list, in the order in which their answers are found.
 
 use std::cmp;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bolide_base::{Array, DType, Element as Number, Error, Result, pool};
 use bolide_pack::wide::{Work, with_wide_vectors};
@@ -17,13 +22,17 @@ use super::text;
 /// Rows in memory that a thread takes at once.
 const ROWS: usize = 32 << 10;
 
-/// A test as somebody writes it.
+/// A test as somebody writes it. What joins or turns around the answers of other parts comes right behind these: `A and
+/// not B` is `[A, B, Not, And]`.
 #[derive(Clone, Debug)]
-pub enum Test {
-    And(Box<Test>, Box<Test>),
-    Or(Box<Test>, Box<Test>),
-    /// No for all rows in which a value that the test compares is missing.
-    Not(Box<Test>),
+pub struct Test(pub Vec<Step>);
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    And,
+    Or,
+    /// No for all rows in which a value that the part compares is missing.
+    Not,
     Compare(String, Op, Literal),
     /// Whether the value is one of these, or with `true` none of them.
     OneOf(String, Vec<Literal>, bool),
@@ -75,7 +84,8 @@ const YES: u8 = 2;
 
 /// A test of a certain table.
 pub struct Plan {
-    root: Node,
+    /// Each finds its answers from the last ones that are there, and leaves its own in their place.
+    nodes: Vec<Node>,
     pub(super) columns: Vec<Tested>,
     /// The same by their numbers in the table.
     pub(super) indexes: Vec<usize>,
@@ -94,12 +104,12 @@ pub(super) struct Tested {
 }
 
 enum Node {
-    And(Box<Node>, Box<Node>),
-    Or(Box<Node>, Box<Node>),
+    And,
+    Or,
     /// The other answer, if there is one.
-    Inverse(Box<Node>),
+    Inverse,
     /// The other answer, but no if a value of these columns is missing.
-    Not(Box<Node>, Vec<usize>),
+    Not(Arc<Vec<usize>>),
     Check(usize, Check),
     IsMissing(usize, bool),
 }
@@ -151,29 +161,90 @@ impl std::fmt::Display for Literal {
     }
 }
 
+impl Step {
+    /// The column that it asks about.
+    fn column(&self) -> Option<&str> {
+        match self {
+            Step::And | Step::Or | Step::Not => None,
+            Step::Compare(name, ..) | Step::OneOf(name, ..) | Step::Between(name, ..) | Step::IsMissing(name, _) => {
+                Some(name)
+            }
+        }
+    }
+}
+
 impl Test {
     /// The names of the columns that it needs, each once.
     pub fn columns(&self) -> Vec<&str> {
         let mut names = Vec::new();
-        self.each_leaf(&mut |name, _| {
+        for name in self.0.iter().filter_map(Step::column) {
             if !names.contains(&name) {
                 names.push(name);
             }
-        });
+        }
         names
     }
+}
 
-    fn each_leaf<'a>(&'a self, see: &mut dyn FnMut(&'a str, bool)) {
-        match self {
-            Test::And(a, b) | Test::Or(a, b) => {
-                a.each_leaf(see);
-                b.each_leaf(see);
-            }
-            Test::Not(inner) => inner.each_leaf(see),
-            Test::Compare(name, ..) | Test::OneOf(name, ..) | Test::Between(name, ..) => see(name, true),
-            Test::IsMissing(name, _) => see(name, false),
+/// A part of a test, while a plan comes together.
+struct Part {
+    nodes: Vec<Node>,
+    /// The most answers for the same rows that are in memory at once until it has its own.
+    answers: usize,
+}
+
+impl Part {
+    fn new(node: Node) -> Part {
+        Part {
+            nodes: vec![node],
+            answers: 1,
         }
     }
+
+    /// The part for which both are needed. What needs more memory comes first, because then hardly any answers have to
+    /// wait for others: 100,000 parts need 18 at most, in whatever way they are nested.
+    fn join(self, other: Part, node: Node) -> Part {
+        let (mut first, second) = if self.answers < other.answers {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        first.answers += usize::from(first.answers == second.answers);
+        first.nodes.extend(second.nodes);
+        first.with(node)
+    }
+
+    fn with(mut self, node: Node) -> Part {
+        self.nodes.push(node);
+        self
+    }
+}
+
+/// Tell each `not` which columns the part before it needs, if that compares a value of any of them.
+fn tell_columns(nodes: &mut [Node]) -> Option<()> {
+    let mut parts: Vec<(Arc<Vec<usize>>, bool)> = Vec::new();
+    for node in nodes {
+        match node {
+            Node::Check(column, _) => parts.push((Arc::new(vec![*column]), true)),
+            Node::IsMissing(column, _) => parts.push((Arc::new(vec![*column]), false)),
+            Node::And | Node::Or => {
+                let (others, compares) = parts.pop()?;
+                let (columns, also) = parts.last_mut()?;
+                *also |= compares;
+                for other in &*others {
+                    if !columns.contains(other) {
+                        Arc::make_mut(columns).push(*other);
+                    }
+                }
+            }
+            Node::Inverse => {}
+            Node::Not(needed) => {
+                let (columns, compares) = parts.last()?;
+                *needed = if *compares { columns.clone() } else { Arc::default() };
+            }
+        }
+    }
+    Some(())
 }
 
 /// A column in memory, with a value for each row, or as many bytes of a text.
@@ -215,58 +286,56 @@ impl Plan {
     fn of(test: &Test, terms: Terms, tested: impl FnMut(&str) -> Result<Tested>) -> Result<Plan> {
         let names = test.columns();
         let mut plan = Plan {
-            root: Node::Check(0, Check::Always(true)),
+            nodes: Vec::new(),
             columns: names.iter().copied().map(tested).collect::<Result<_>>()?,
             indexes: Vec::new(),
             terms,
         };
-        plan.root = plan.node(test, &names)?;
+        let lacks_a_part = || Error::Internal("a part of a condition is missing".into());
+        let mut parts: Vec<Part> = Vec::new();
+        for step in &test.0 {
+            let mut last = || parts.pop().ok_or_else(lacks_a_part);
+            let part = match step {
+                Step::And | Step::Or => {
+                    let (second, first) = (last()?, last()?);
+                    let is_and = matches!(step, Step::And);
+                    first.join(second, if is_and { Node::And } else { Node::Or })
+                }
+                Step::Not => last()?.with(Node::Not(Arc::default())),
+                _ => plan.question(step, &names)?,
+            };
+            parts.push(part);
+        }
+        plan.nodes = parts.pop().filter(|_| parts.is_empty()).ok_or_else(lacks_a_part)?.nodes;
+        if test.0.iter().any(|step| matches!(step, Step::Not)) {
+            tell_columns(&mut plan.nodes).ok_or_else(lacks_a_part)?;
+        }
         Ok(plan)
     }
 
-    fn node(&self, test: &Test, names: &[&str]) -> Result<Node> {
-        let index = |name: &str| names.iter().position(|other| *other == name).unwrap_or(0);
-        let inverse = |node: Node, is_inverse: bool| {
-            if is_inverse {
-                Node::Inverse(Box::new(node))
-            } else {
-                node
+    /// What asks about one column, of which there are the names in the order of the plan.
+    fn question(&self, step: &Step, names: &[&str]) -> Result<Part> {
+        let at = names.iter().position(|name| step.column() == Some(name)).unwrap_or(0);
+        let check = |name: &str, op, literal| self.columns[at].check(name, op, literal);
+        let part = |check| Part::new(Node::Check(at, check));
+        let (part, is_inverse) = match step {
+            Step::Compare(name, op, literal) => (part(check(name, *op, literal)?), false),
+            Step::OneOf(name, literals, is_inverse) => {
+                let check = self.columns[at].one_of(name, literals)?;
+                (part(check), *is_inverse)
             }
-        };
-        Ok(match test {
-            Test::And(a, b) => Node::And(Box::new(self.node(a, names)?), Box::new(self.node(b, names)?)),
-            Test::Or(a, b) => Node::Or(Box::new(self.node(a, names)?), Box::new(self.node(b, names)?)),
-            Test::Not(inner) => {
-                let (mut needed, mut compares) = (Vec::new(), false);
-                inner.each_leaf(&mut |name, is_comparison| {
-                    needed.push(index(name));
-                    compares |= is_comparison;
-                });
-                if !compares {
-                    needed.clear();
-                }
-                Node::Not(Box::new(self.node(inner, names)?), needed)
-            }
-            Test::Compare(name, op, literal) => {
-                let at = index(name);
-                Node::Check(at, self.columns[at].check(name, *op, literal)?)
-            }
-            Test::OneOf(name, literals, is_inverse) => {
-                let at = index(name);
-                inverse(Node::Check(at, self.columns[at].one_of(name, literals)?), *is_inverse)
-            }
-            Test::Between(name, low, high, is_inverse) => {
+            Step::Between(name, low, high, is_inverse) => {
                 if [low, high].contains(&&Literal::Null) {
                     return Err(Error::Argument("where BETWEEN does not support NULL bounds".into()));
                 }
-                let at = index(name);
-                let low = self.columns[at].check(name, Op::GreaterOrEqual, low)?;
-                let high = self.columns[at].check(name, Op::LessOrEqual, high)?;
-                let both = Node::And(Box::new(Node::Check(at, low)), Box::new(Node::Check(at, high)));
-                inverse(both, *is_inverse)
+                let low = part(check(name, Op::GreaterOrEqual, low)?);
+                let high = part(check(name, Op::LessOrEqual, high)?);
+                (low.join(high, Node::And), *is_inverse)
             }
-            Test::IsMissing(name, is_inverse) => Node::IsMissing(index(name), *is_inverse),
-        })
+            Step::IsMissing(_, is_inverse) => (Part::new(Node::IsMissing(at, *is_inverse)), false),
+            Step::And | Step::Or | Step::Not => return Err(Error::Internal("this asks about no column".into())),
+        };
+        Ok(if is_inverse { part.with(Node::Inverse) } else { part })
     }
 }
 
@@ -569,69 +638,71 @@ impl Plan {
         for (column, values) in self.columns.iter().zip(&values) {
             column.check_text(values, self.terms.encoding)?;
         }
-        let mut answers = vec![NO; rows];
-        self.answer(&self.root, &values, &mut answers);
-        Ok(answers)
+        with_wide_vectors(Answer {
+            plan: self,
+            values: &values,
+            rows,
+        })
+        .ok_or_else(|| Error::Internal("an answer is missing".into()))
     }
 }
 
-/// Compare the values of a column in some rows.
-struct Compare<'a> {
-    check: &'a Check,
-    column: &'a Tested,
-    values: &'a Array,
-    terms: Terms,
-    out: &'a mut [u8],
+/// Answer a test for so many rows with these values.
+struct Answer<'a> {
+    plan: &'a Plan,
+    values: &'a [Array],
+    rows: usize,
 }
 
-impl Work for Compare<'_> {
-    type Result = ();
+impl Work for Answer<'_> {
+    /// None if the plan lacks a part, which no plan does.
+    type Result = Option<Vec<u8>>;
 
     #[inline(always)]
-    fn run(self) {
-        self.check.answer(self.column, self.values, self.terms, self.out);
-    }
-}
-
-impl Plan {
-    fn answer(&self, node: &Node, values: &[Array], out: &mut [u8]) {
-        match node {
-            Node::And(a, b) | Node::Or(a, b) => {
-                self.answer(a, values, out);
-                let mut other = vec![NO; out.len()];
-                self.answer(b, values, &mut other);
-                let is_and = matches!(node, Node::And(..));
-                for (a, b) in out.iter_mut().zip(other) {
-                    *a = if is_and { b.min(*a) } else { b.max(*a) };
+    fn run(self) -> Option<Vec<u8>> {
+        let Answer { plan, values, rows } = self;
+        // The first of these wait for somebody who needs them, and nobody needs the others any more.
+        let (mut answers, mut waiting): (Vec<Vec<u8>>, usize) = (Vec::new(), 0);
+        for node in &plan.nodes {
+            if let Node::Check(..) | Node::IsMissing(..) = node {
+                if answers.len() == waiting {
+                    answers.push(vec![NO; rows]);
                 }
+                waiting += 1;
             }
-            Node::Inverse(inner) => {
-                self.answer(inner, values, out);
-                out.iter_mut().for_each(|answer| *answer = YES - *answer);
-            }
-            Node::Not(inner, needed) => {
-                self.answer(inner, values, out);
-                out.iter_mut()
-                    .for_each(|answer| *answer = if *answer == YES { NO } else { YES });
-                for &index in needed {
-                    self.columns[index].mark_missing(&values[index], out, NO);
+            let out = &mut answers[..waiting];
+            match node {
+                Node::And => {
+                    let [out, other] = out.last_chunk_mut()?;
+                    out.iter_mut().zip(other).for_each(|(a, b)| *a = (*b).min(*a));
+                    waiting -= 1;
                 }
-            }
-            Node::Check(index, check) => {
-                with_wide_vectors(Compare {
-                    check,
-                    column: &self.columns[*index],
-                    values: &values[*index],
-                    terms: self.terms,
-                    out,
-                });
-            }
-            Node::IsMissing(index, is_inverse) => {
-                let (found, other) = if *is_inverse { (NO, YES) } else { (YES, NO) };
-                out.fill(other);
-                self.columns[*index].mark_missing(&values[*index], out, found);
+                Node::Or => {
+                    let [out, other] = out.last_chunk_mut()?;
+                    out.iter_mut().zip(other).for_each(|(a, b)| *a = (*b).max(*a));
+                    waiting -= 1;
+                }
+                Node::Inverse => out.last_mut()?.iter_mut().for_each(|answer| *answer = YES - *answer),
+                Node::Not(needed) => {
+                    let out = out.last_mut()?;
+                    out.iter_mut()
+                        .for_each(|answer| *answer = if *answer == YES { NO } else { YES });
+                    for &index in &**needed {
+                        plan.columns[index].mark_missing(&values[index], out, NO);
+                    }
+                }
+                Node::Check(index, check) => {
+                    check.answer(&plan.columns[*index], &values[*index], plan.terms, out.last_mut()?);
+                }
+                Node::IsMissing(index, is_inverse) => {
+                    let (found, other) = if *is_inverse { (NO, YES) } else { (YES, NO) };
+                    let out = out.last_mut()?;
+                    out.fill(other);
+                    plan.columns[*index].mark_missing(&values[*index], out, found);
+                }
             }
         }
+        (waiting == 1).then(|| answers.swap_remove(0))
     }
 }
 

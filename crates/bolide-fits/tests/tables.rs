@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bolide_base::{Array, DType, Error, slow};
 use bolide_fits::Fits;
 use bolide_fits::tables::arrow::{self, Encoding, Wishes};
-use bolide_fits::tables::{Choice, Literal, Op, Plan, Table, Terms, Test, Values};
+use bolide_fits::tables::{Choice, Literal, Op, Plan, Step, Table, Terms, Test, Values};
 use bolide_fits::writing::packed::unpack;
 use common::{Random, Temporary};
 use made::{Described, all_kinds, all_kinds_in, ragged, table};
@@ -403,7 +403,11 @@ fn table_with_text(field: &str) -> Vec<u8> {
 }
 
 fn is(name: &str, op: Op, literal: Literal) -> Test {
-    Test::Compare(name.into(), op, literal)
+    Test(vec![Step::Compare(name.into(), op, literal)])
+}
+
+fn joined(first: Test, second: Test, step: Step) -> Test {
+    Test([first.0, second.0, vec![step]].concat())
 }
 
 const TERMS: Terms = Terms {
@@ -426,9 +430,10 @@ fn values_of_rows_that_pass_a_test() {
         real(Op::Greater, 124.0),
         real(Op::Greater, 60.0),
         real(Op::GreaterOrEqual, 0.0),
-        Test::And(
-            Box::new(is("FLAG", Op::Equal, Literal::Bool(true))),
-            Box::new(real(Op::Different, 3.0)),
+        joined(
+            is("FLAG", Op::Equal, Literal::Bool(true)),
+            real(Op::Different, 3.0),
+            Step::And,
         ),
     ];
     let indexes: Vec<_> = (0..table.columns.len()).rev().collect();
@@ -476,9 +481,10 @@ fn rows_that_pass_in_one_run() {
         let number = |row: i32| Literal::Integer((row).into());
         let plan = Plan::new(
             &table,
-            &Test::And(
-                Box::new(is("NUMBER", Op::GreaterOrEqual, number(first))),
-                Box::new(is("NUMBER", Op::Less, number(end))),
+            &joined(
+                is("NUMBER", Op::GreaterOrEqual, number(first)),
+                is("NUMBER", Op::Less, number(end)),
+                Step::And,
             ),
             TERMS,
         );
@@ -554,8 +560,10 @@ fn rows_that_pass_a_test() {
     expect(is("SHORT", Op::GreaterOrEqual, Literal::Real(497.5)), &|i| i > 497);
     expect(is("SHORT", Op::Equal, Literal::Real(5.5)), &|_| false);
     expect(is("SHORT", Op::Less, integer(1 << 90)), &|i| i != 7);
-    expect(Test::Not(Box::new(is("SHORT", Op::Less, integer(490)))), &|i| i >= 490);
-    expect(Test::IsMissing("SHORT".into(), false), &|i| i == 7);
+    let is_not_less = [is("SHORT", Op::Less, integer(490)).0, vec![Step::Not]].concat();
+    expect(Test(is_not_less), &|i| i >= 490);
+    let is_missing = Test(vec![Step::IsMissing("SHORT".into(), false)]);
+    expect(is_missing.clone(), &|i| i == 7);
     // Row 0 has none here.
     expect(is("UNSIGNED", Op::LessOrEqual, integer(2)), &|i| i == 1 || i == 2);
     expect(is("REAL", Op::Greater, Literal::Real(124.0)), &|i| i > 496);
@@ -565,25 +573,17 @@ fn rows_that_pass_a_test() {
         i % 256 < 4 && i % 256 != 3
     });
     let some = vec![integer(4), Literal::Null, integer(7), integer(1 << 40), integer(499)];
-    expect(Test::OneOf("SHORT".into(), some.clone(), false), &|i| {
-        i == 4 || i == 499
-    });
-    expect(Test::OneOf("SHORT".into(), some, true), &|i| ![4, 7, 499].contains(&i));
+    let one_of = |name: &str, all, is_other| Test(vec![Step::OneOf(name.into(), all, is_other)]);
+    expect(one_of("SHORT", some.clone(), false), &|i| i == 4 || i == 499);
+    expect(one_of("SHORT", some, true), &|i| ![4, 7, 499].contains(&i));
     let names = vec![text("row1"), text("row9")];
-    expect(Test::OneOf("NAME".into(), names, false), &|i| i == 1 || i == 9);
-    let between = |is_other| Test::Between("SHORT".into(), integer(5), integer(9), is_other);
+    expect(one_of("NAME", names, false), &|i| i == 1 || i == 9);
+    let between = |is_other| Test(vec![Step::Between("SHORT".into(), integer(5), integer(9), is_other)]);
     expect(between(false), &|i| (5..=9).contains(&i) && i != 7);
     expect(between(true), &|i| !(5..=9).contains(&i));
-    let either = Test::Or(
-        Box::new(between(false)),
-        Box::new(Test::IsMissing("SHORT".into(), false)),
-    );
-    expect(either, &|i| (5..=9).contains(&i));
-    let both = Test::And(
-        Box::new(between(false)),
-        Box::new(is("FLAG", Op::Equal, Literal::Bool(true))),
-    );
-    expect(both, &|i| i == 6 || i == 9);
+    expect(joined(between(false), is_missing, Step::Or), &|i| (5..=9).contains(&i));
+    let is_true = is("FLAG", Op::Equal, Literal::Bool(true));
+    expect(joined(between(false), is_true, Step::And), &|i| i == 6 || i == 9);
 
     let wrong = [
         is("BITS", Op::Equal, integer(1)),
@@ -597,6 +597,49 @@ fn rows_that_pass_a_test() {
     for test in wrong {
         assert!(matches!(find(&test), Err(Error::Argument(_))), "{test:?}");
     }
+    let good = || is("SHORT", Op::Equal, integer(1));
+    for lacking in [
+        vec![],
+        vec![Step::Not],
+        [good().0, vec![Step::And]].concat(),
+        [good().0, good().0].concat(),
+    ] {
+        assert!(matches!(find(&Test(lacking)), Err(Error::Internal(_))));
+    }
+}
+
+/// Whichever way they are nested, on a thread that has hardly any stack.
+#[test]
+fn a_test_with_very_many_parts() {
+    const PARTS: usize = 100_000;
+    let bytes = all_kinds();
+    let number = |i: usize| is("SHORT", Op::Equal, Literal::Integer(2 * i as i128)).0;
+    let numbers = || (0..PARTS).flat_map(number);
+    let to_the_left = (0..PARTS).flat_map(|i| [number(i), vec![Step::Or; usize::from(i > 0)]].concat());
+    let to_the_right = numbers().chain(vec![Step::Or; PARTS - 1]);
+    let turned = number(0).into_iter().chain(vec![Step::Not; PARTS]);
+    // Two parts become one, two of these one, and so on.
+    let halves = |i: usize| vec![Step::Or; (i + 1).trailing_zeros() as usize];
+    let in_halves = (0..1 << 16).flat_map(|i| [number(i), halves(i)].concat());
+    let even = |row: &usize| row.is_multiple_of(2);
+    let tests: [(Vec<Step>, Vec<usize>); 4] = [
+        (to_the_left.collect(), (0..20).filter(even).collect()),
+        (to_the_right.collect(), (0..20).filter(even).collect()),
+        (in_halves.collect(), (0..20).filter(even).collect()),
+        (turned.collect(), vec![0]),
+    ];
+    let work = move || {
+        let (fits, table) = open(bytes);
+        for (steps, rows) in tests {
+            let plan = Plan::new(&table, &Test(steps), TERMS).unwrap();
+            assert_eq!(
+                fits.reader(&table, 1).matches(Choice::Span(0, 20), &plan).unwrap(),
+                rows
+            );
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(512 << 10).spawn(work);
+    thread.unwrap().join().unwrap();
 }
 
 #[test]
@@ -661,35 +704,41 @@ fn text_in_any_encoding() {
     assert_eq!(part(2).bytes(), "café éé".as_bytes());
 }
 
-#[test]
-fn damaged_tables_are_errors() {
-    let ask = |bytes: Vec<u8>| {
-        let fits = Fits::in_memory(bytes);
-        let Ok(table) = fits.table(1) else { return };
-        let reader = fits.reader(&table, 1);
-        let all = Choice::Span(0, table.rows);
-        for (index, column) in table.columns.iter().enumerate() {
-            let values = reader.read(all, &[index]);
-            let wishes = Wishes {
-                text: Some(Encoding::Utf8),
-                strips: true,
-                sees_missing: true,
-            };
-            if let Ok(mut values) = values {
-                let _ = arrow::column(column, values.remove(0), table.rows, wishes, 1).is_ok();
-            }
-            let test = is(&column.name, Op::Less, Literal::Integer(3));
+/// Read every column of a file that may be damaged, and test it. Returns how many could be read.
+fn ask(bytes: Vec<u8>) -> usize {
+    let fits = Fits::in_memory(bytes);
+    let Ok(table) = fits.table(1) else { return 0 };
+    let reader = fits.reader(&table, 1);
+    let all = Choice::Span(0, table.rows);
+    let mut good = 0;
+    for (index, column) in table.columns.iter().enumerate() {
+        let wishes = Wishes {
+            text: Some(Encoding::Utf8),
+            strips: true,
+            sees_missing: true,
+        };
+        if let Ok(mut values) = reader.read(all, &[index]) {
+            let _ = arrow::column(column, values.remove(0), table.rows, wishes, 1).is_ok();
+            good += 1;
+        }
+        for literal in [Literal::Integer(3), Literal::Text(b"a".into())] {
+            let test = is(&column.name, Op::Less, literal);
             let _ = Plan::new(&table, &test, TERMS).map(|plan| reader.matches(all, &plan).is_ok());
         }
-    };
+    }
+    good
+}
+
+#[test]
+fn damaged_tables_are_errors() {
     let mut random = Random::default();
     let packed = [pack(&all_kinds(), 200, "GZIP_2"), pack(&ragged(), 7, "RICE_1")];
     for good in [all_kinds(), ragged(), table_with_text("1234")]
         .into_iter()
         .chain(packed)
     {
-        ask(good.clone());
-        (0..2000).for_each(|_| ask(random.damage(&good)));
+        assert!(ask(good.clone()) > 0);
+        (0..2000).for_each(|_| _ = ask(random.damage(&good)));
     }
 }
 
