@@ -119,7 +119,8 @@ fn fail(kind: &str) -> PyResult<()> {
     })?
 }
 
-#[pymodule]
+// The functions of `bolide-base` for tensors rely on this, as its README says.
+#[pymodule(gil_used = true)]
 fn handoff(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bolide_base::python::register(module)?;
     module.add_function(wrap_pyfunction!(counted, module)?)?;

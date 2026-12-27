@@ -95,7 +95,8 @@ fn set_thread_limit(threads: usize) {
     pool::set_limit(threads);
 }
 
-#[pymodule]
+// Many functions look at several tensors, and use what they have seen, while no other code of Python can run.
+#[pymodule(gil_used = true)]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bolide_base::python::register(module)?;
     bolide_fits::python::register(module)?;

@@ -72,4 +72,8 @@ fn read(py: Python<'_>, path: PathBuf, library: Library) -> PyResult<Py<PyAny>> 
 }
 ```
 
+The module itself has to say `#[pymodule(gil_used = true)]`. What `python` has for tensors looks at where their numbers
+are, and uses them, while no other code of Python can run. Without the attribute, PyO3 tells a Python without the global
+lock that the module needs none, and then another thread could change a tensor or free it in between.
+
 `examples/handoff.rs` is a small module like that, and `tests/test_base.py` tries it with each library.

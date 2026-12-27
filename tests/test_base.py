@@ -9,6 +9,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import sysconfig
 import warnings
 from pathlib import Path
 
@@ -205,6 +206,13 @@ def test_tensors_of_a_later_dlpack_are_refused(base):
     ctypes.c_uint32.from_address(version).value = 2
     with pytest.raises(BufferError, match="version 2"):
         base.seen(Carrier(capsule))
+
+
+def test_a_python_without_its_lock_takes_it_back(base):
+    """The functions for tensors look at them, and use what they have seen, while nobody else can do anything."""
+    if not sysconfig.get_config_var("Py_GIL_DISABLED") or os.environ.get("PYTHON_GIL") == "0":
+        pytest.skip("this Python always has its lock, or never")
+    assert sys._is_gil_enabled()
 
 
 def test_read_only_arrays_stay_read_only(base):
