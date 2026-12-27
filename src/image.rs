@@ -15,7 +15,7 @@ use crate::bands::Bands;
 use crate::disk::{Bytes, Disk, First, Keep, Numbers, Reading, Store, in_parallel, merge, middle_of};
 use crate::index::{Index, LONG_TILE, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
-use crate::layout::{Coding, Layout};
+use crate::layout::{Coding, Layout, Rules};
 use crate::numbers::{Request, Rows, Type};
 use crate::plain::{Boxes, Piece};
 use crate::plan::{Chunk, Job, Place, Segment, TileCell, places, split, walk};
@@ -181,7 +181,7 @@ impl Scratch {
 }
 
 /// Read the header and the table of an image, and its saved index if there is one.
-fn find(disk: &Disk, options: &Options) -> Result<(Layout, Index)> {
+fn find(disk: &Disk, options: &Options, rules: Rules) -> Result<(Layout, Index)> {
     // On shared storage, one round trip brings the index and the start of the image, where the header often is.
     // The next one brings the header and the states, or whatever is still missing.
     let saved = options
@@ -191,13 +191,19 @@ fn find(disk: &Disk, options: &Options) -> Result<(Layout, Index)> {
     let layout = match (&saved, options.header) {
         (Some(saved), _) => saved.disk.while_reading(WHOLE_INDEX, || {
             saved.check(disk, options.hdu)?;
-            Layout::read(disk, Some(saved.head.hdu), saved.head.hdu, saved.head.range.start)
+            Layout::read(
+                disk,
+                Some(saved.head.hdu),
+                saved.head.hdu,
+                saved.head.range.start,
+                rules,
+            )
         })?,
         (None, Some(start)) => {
             let hdu = options.hdu.unwrap_or(0);
-            Layout::read(disk, Some(hdu), hdu, start)?
+            Layout::read(disk, Some(hdu), hdu, start, rules)?
         }
-        (None, None) => Layout::read(disk, options.hdu, 0, 0)?,
+        (None, None) => Layout::read(disk, options.hdu, 0, 0, rules)?,
     };
     let index = Index::new(&layout, options.cell_px, saved)?;
     Ok((layout, index))
@@ -215,7 +221,12 @@ impl Image {
 
     /// Read the header and the table. Everything else is read when it is first needed.
     pub fn from(disk: Disk, options: &Options) -> Result<Image> {
-        let found = find(&disk, options);
+        Image::by_rules(disk, options, Rules::Cfitsio)
+    }
+
+    /// The same for somebody who chooses what the header means.
+    pub fn by_rules(disk: Disk, options: &Options, rules: Rules) -> Result<Image> {
+        let found = find(&disk, options, rules);
         if found.is_err() {
             // Another program may write the file right now.
             disk.look_at_file();
@@ -428,7 +439,7 @@ impl Image {
         out: &mut [u8],
     ) -> Result<()> {
         let (layout, size, threads) = (&self.layout, to.size(), as_many_as_there_are(threads));
-        layout.check_type(to, is_raw, layout.values)?;
+        layout.check_type(to, is_raw)?;
         self.layout.check_boxes(starts, shape)?;
         let pixels = (starts.len() / shape.len()).checked_mul(shape.iter().product());
         if Some(out.len()) != pixels.and_then(|pixels| pixels.checked_mul(size)) {

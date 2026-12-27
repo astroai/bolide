@@ -49,6 +49,17 @@ const CODECS: [&CStr; 7] = [
     c"NOCOMPRESS",
 ];
 
+/// What a header means where CFITSIO and the standard do not agree, see rules 1 and 3 of "Images of any type" in
+/// `docs/contract.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rules {
+    /// For whoever takes the place of CFITSIO. ZBLANK does not make the values floats, so they can hold the numbers of
+    /// missing pixels. In a plain image, a BSCALE without a value is 0, and then all pixels are equal.
+    Cfitsio,
+    /// Missing pixels are always NaN, and a BSCALE or BZERO without a value is as good as none.
+    Standard,
+}
+
 /// How an image is cut into tiles. Tiles at the far edges can be smaller.
 ///
 /// Whatever the number of axes, the rest of the core sees rows of pixels. A plane has the last two axes, and planes
@@ -367,9 +378,6 @@ pub struct Layout {
     /// The type of the stored numbers, which BITPIX or ZBITPIX names, and the one that can hold their values.
     pub kind: Kind,
     pub values: Type,
-    /// The same with room for NaN wherever something says which integers are missing pixels. `values` is as in CFITSIO,
-    /// which does not look for ZBLANK, and has numbers in its place.
-    pub values_or_nan: Type,
     scalings: Scalings,
     /// BSCALE and BZERO, which come on top of the scaling of each tile. CFITSIO applies them twice when both together
     /// are 1 and 0.
@@ -397,13 +405,13 @@ impl Layout {
     /// What a caller knows about the image and its tiles, but not where they are.
     pub(crate) fn face(&self) -> impl Hash + PartialEq {
         let shapes = (&self.grid.shape, &self.grid.tile, self.tiles.len());
-        let types = (self.kind, self.values, self.values_or_nan);
-        (self.hdu, shapes, self.codec, types, self.is_whole(), self.rice)
+        let types = (self.kind, self.values, self.is_whole());
+        (self.hdu, shapes, self.codec, types, self.rice)
     }
 
     /// Read the description of one HDU, counted from 0, or of the first one that holds pixels of an image. The search
     /// begins with the HDU number `first`, whose header is at byte `start`.
-    pub fn read(disk: &Disk, wanted: Option<usize>, first: usize, start: u64) -> Result<Layout> {
+    pub fn read(disk: &Disk, wanted: Option<usize>, first: usize, start: u64, rules: Rules) -> Result<Layout> {
         let mut count = first;
         for hdu in hdus(disk, first, start) {
             let hdu = hdu?;
@@ -418,7 +426,7 @@ impl Layout {
                     } else {
                         Layout::plain
                     };
-                    return read(disk, hdu.number, &hdu.header, hdu.start + hdu.header.size, shape);
+                    return read(disk, &hdu, shape, rules);
                 }
                 None if wanted.is_some() => {
                     return Err(file_error!("HDU {} is not an image{}", hdu.number, listed(disk)));
@@ -433,7 +441,8 @@ impl Layout {
         ))
     }
 
-    fn plain(disk: &Disk, hdu: usize, header: &Header, start: u64, shape: Vec<usize>) -> Result<Layout> {
+    fn plain(disk: &Disk, hdu: &Hdu, shape: Vec<usize>, rules: Rules) -> Result<Layout> {
+        let (header, start, hdu) = (&hdu.header, hdu.start + hdu.header.size, hdu.number);
         if header.is_true("GROUPS") {
             return Err(file_error!("HDU {hdu} holds random groups"));
         }
@@ -442,9 +451,13 @@ impl Layout {
         // There can be parameters before the pixels. `shape` has checked that the size of the image fits into 64 bits.
         let first = header.count("PCOUNT", 0)?.saturating_mul(size).saturating_add(start);
         check_end(disk, &grid, first.saturating_add(grid.size() as u64 * size))?;
+        let last = match rules {
+            Rules::Cfitsio => Header::last_number,
+            Rules::Standard => Header::last_filled_number,
+        };
         let scale = (
-            header.last_number("BSCALE").unwrap_or(1.0),
-            header.last_number("BZERO").unwrap_or(0.0),
+            last(header, "BSCALE").unwrap_or(1.0),
+            last(header, "BZERO").unwrap_or(0.0),
         );
         let blank = header.last_integer("BLANK").filter(|_| !kind.is_float());
         let tile = |i| {
@@ -458,14 +471,12 @@ impl Layout {
                 coding: Coding::Plain(kind),
             }
         };
-        let values = type_of_values(kind, scale, blank.is_some());
         Ok(Layout {
             hdu,
             is_compressed: false,
             codec: None,
             kind,
-            values,
-            values_or_nan: values,
+            values: type_of_values(kind, scale, blank.is_some()),
             scalings: Scalings::Same(Scaling { blank, ..Scaling::NONE }),
             scale,
             rice: Rice::DEFAULT,
@@ -479,7 +490,8 @@ impl Layout {
         })
     }
 
-    fn compressed(disk: &Disk, hdu: usize, header: &Header, start: u64, shape: Vec<usize>) -> Result<Layout> {
+    fn compressed(disk: &Disk, hdu: &Hdu, shape: Vec<usize>, rules: Rules) -> Result<Layout> {
+        let (header, start, hdu) = (&hdu.header, hdu.start + hdu.header.size, hdu.number);
         let (row_size, rows) = (header.size("NAXIS1", None)?.max(1), header.size("NAXIS2", None)?);
         // Without these keywords, every row of the image is a tile.
         let tile = (0..shape.len()).map(|i| {
@@ -528,13 +540,18 @@ impl Layout {
         if bytes > disk.size {
             return Err(file_error!("the tiles overlap"));
         }
+        let first = match rules {
+            Rules::Cfitsio => Header::first_number,
+            Rules::Standard => Header::first_filled_number,
+        };
         let scale = (
-            header.first_number("BSCALE").unwrap_or(1.0),
-            header.first_number("BZERO").unwrap_or(0.0),
+            first(header, "BSCALE").unwrap_or(1.0),
+            first(header, "BZERO").unwrap_or(0.0),
         );
-        // For the type, CFITSIO looks for nothing but a BLANK that is a plain integer.
-        let has_blank = header.first_integer("BLANK").is_some();
-        let can_miss = columns.blank.is_some() || columns.blanks.is_some();
+        let has_blank = match rules {
+            Rules::Cfitsio => header.first_integer("BLANK").is_some(),
+            Rules::Standard => columns.blank.is_some() || columns.blanks.is_some(),
+        };
         Ok(Layout {
             hdu,
             grid,
@@ -542,7 +559,6 @@ impl Layout {
             codec: Some(columns.codec),
             kind: columns.kind,
             values: type_of_values(columns.kind, scale, has_blank),
-            values_or_nan: type_of_values(columns.kind, scale, can_miss),
             scale,
             rice,
             dither: Dither::new(header, columns.is_quantized)?,
@@ -568,9 +584,9 @@ impl Layout {
     }
 
     /// Whether somebody can have the pixels as numbers of this type. Stored numbers come in their own type, and values
-    /// as floats or in the type of the image, which is `values` or `values_or_nan`.
-    pub fn check_type(&self, to: Type, is_raw: bool, values: Type) -> Result<()> {
-        let stored = self.kind.into();
+    /// as floats or in the type of the image.
+    pub fn check_type(&self, to: Type, is_raw: bool) -> Result<()> {
+        let (stored, values) = (self.kind.into(), self.values);
         let text = match is_raw {
             true if to != stored => format!("the stored numbers of this image are {stored}, and not {to}"),
             false if !to.is_float() && to != values => {

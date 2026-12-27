@@ -136,9 +136,10 @@ torchfits 1.4.1 is the reference, which reads them with CFITSIO. `tests/test_ima
    it `_native.read_image`, does not look for it when it chooses the type, and then gives such pixels as numbers.
 2. **Rule 6 of `image_cutouts` holds for every type.**
 3. **Plain images** take the last `BSCALE`, `BZERO`, `BLANK` and `PCOUNT`, and only numbers count, for `BLANK` only
-   integers. **Compressed images** take the first ones, and there `T` is 1, `F` is 0 and text can hold a number. A card
-   without a value does not count in either, as if it were not there. CFITSIO takes such a `BSCALE` for 0. What cannot
-   be read as a number, such as `1.5d-3` with a small letter, does not count either.
+   integers. **Compressed images** take the first ones, and there `T` is 1, `F` is 0 and text can hold a number. What
+   cannot be read as a number, such as `1.5d-3` with a small letter, does not count. A `BSCALE` or `BZERO` without a
+   value is as good as none, for `bolide.open`. CFITSIO, and with it `_native.read_image`, takes it for 0 in a plain
+   image, and all pixels are equal if it is `BSCALE`. If the `BLANK` that counts has no value, no pixel is missing.
 4. **A header that CFITSIO refuses is an error.** The first keywords have a fixed order and hold plain integers. Random
    groups are refused too.
 5. **Lossy `HCOMPRESS_1`** can leave the range of the type where pixels lie at its ends. Then int16 gets the nearest

@@ -370,27 +370,38 @@ def test_missing_pixels_are_nan_whatever_marks_them(mark, bitpix, tmp_path):
 
 @pytest.mark.parametrize("compress", [None, "GZIP_1"])
 def test_a_scale_without_a_value_does_not_count(compress, tmp_path):
-    """The standard calls such a value undefined. For CFITSIO it is 0, which would make all pixels equal."""
+    """The standard calls such a value undefined. For CFITSIO it is 0, and the native module gives what CFITSIO does."""
     path, pixels = tmp_path / "image.fits", np.arange(20, dtype="i2").reshape(4, 5)
-    fitsio.write(path, pixels, compress=compress, header={"BSCALE": 7, "BZERO": 7, "OTHER1": 7, "OTHER2": 7})
+    names = "BSCALE", "BZERO", "BLANK", "OTHER1", "OTHER2", "OTHER3"
+    fitsio.write(path, pixels, compress=compress, header=dict.fromkeys(names, 77))
     content = path.read_bytes()
     first = content.index(b"BSCALE  =")
 
-    def scaled(**cards):
-        """The pixels when the cards of these names have such values."""
+    def read(**cards):
+        """The pixels when these cards take the places of those with such names. The others go."""
         other = bytearray(content)
-        for name, card in cards.items():
+        for name in names:
             start = content.index(name.ljust(8).encode() + b"=", first)
-            other[start : start + 80] = card.ljust(80).encode()
+            other[start : start + 80] = cards.get(name, "COMMENT").ljust(80).encode()
         path.write_bytes(other)
-        return open_image(path).read()
+        native = np.asarray(_native.read_image(str(path), int(compress is not None)))
+        if compress is None:  # fitsio does not look for BLANK, and has other types
+            known = fitsio.read(path)
+            assert np.array_equal(native[~np.isnan(native)], known[~np.isnan(native)])
+        return open_image(path).read(), native
 
     for empty in "", "/ to be filled in":
-        found = scaled(BSCALE=f"BSCALE  = {empty}", BZERO=f"BZERO   = {empty}")
+        found, native = read(BSCALE=f"BSCALE  = {empty}", BZERO=f"BZERO   = {empty}")
         assert found.dtype == pixels.dtype and (found == pixels).all()
-    for full, empty in (("BSCALE", "BZERO"), ("OTHER1", "OTHER2")), (("OTHER1", "OTHER2"), ("BSCALE", "BZERO")):
+        assert (native == (0 if compress is None else pixels)).all()
+        # The card that counts is the last one of a plain image, and the first one of a compressed one.
+        for blank, other in (f"BLANK   = {empty}", "BLANK   = 2"), ("BLANK   = 2", f"BLANK   = {empty}"):
+            is_missing = "2" in (other if compress is None else blank)
+            for answer in read(BLANK=blank, OTHER1=other):
+                assert np.array_equal(answer, np.where(is_missing & (pixels == 2), np.nan, pixels), equal_nan=True)
+    for full, empty in (names[:2], names[3:5]), (names[3:5], names[:2]):
         cards = dict(zip(full, ("BSCALE  = 2", "BZERO   = 3"))) | dict(zip(empty, ("BSCALE  =", "BZERO   =")))
-        assert (scaled(**cards) == pixels * 2 + 3).all()
+        assert (read(**cards)[0] == pixels * 2 + 3).all()
 
 
 def test_unsigned_integers_in_plio_tiles(tmp_path):

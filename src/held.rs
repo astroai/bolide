@@ -15,6 +15,7 @@ use crate::fits::Header;
 use crate::hdus::Name;
 use crate::image::{Image, Options};
 use crate::kernels::Kernels;
+use crate::layout::Rules;
 use crate::{Error, Result, file_error};
 
 /// `bl_image`
@@ -184,16 +185,15 @@ impl Again {
 
 /// The image with this name if there is one, and else the one that the options ask for.
 fn named(disk: Disk, name: Option<&Name>, options: &Options) -> Result<Image> {
-    let Some(name) = name else {
-        return Image::from(disk, options);
-    };
+    let open = |disk, options: &Options| Image::by_rules(disk, options, Rules::Standard);
+    let Some(name) = name else { return open(disk, options) };
     if options.index.is_none() {
         let hdu = name.find(&disk).inspect_err(|_| {
             // Another program may write the file right now.
             disk.look_at_file();
         })?;
         let (hdu, header) = (Some(hdu.number), Some(hdu.start));
-        return Image::from(
+        return open(
             disk,
             &Options {
                 hdu,
@@ -203,16 +203,12 @@ fn named(disk: Disk, name: Option<&Name>, options: &Options) -> Result<Image> {
         );
     }
     // The index knows where its image is. So nobody has to look at the HDUs in front of it.
-    let image = Image::from(disk, options)?;
-    let layout = image.layout();
-    if name.is_of(&Header::read(image.disk(), layout.head.start)?) {
-        Ok(image)
-    } else {
-        Err(file_error!(
-            "the index is about HDU {}, which is not {name}",
-            layout.hdu
-        ))
+    let image = open(disk, options)?;
+    let (hdu, head) = (image.layout().hdu, &image.layout().head);
+    if !name.is_of(&Header::read(image.disk(), head.start)?) {
+        return Err(file_error!("the index is about HDU {hdu}, which is not {name}"));
     }
+    Ok(image)
 }
 
 fn is_pinned() -> Error {

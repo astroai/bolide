@@ -26,7 +26,7 @@ impl Image {
         if shape.len() != image.len() || shape.contains(&0) || layout.check_boxes(starts, shape).is_ok() {
             return self.read(to, is_raw, starts, shape, threads, out);
         }
-        layout.check_type(to, is_raw, layout.values)?;
+        layout.check_type(to, is_raw)?;
         let (n, pixels) = (starts.len() / shape.len(), shape.iter().product::<usize>());
         if (starts.len(), out.len(), fill.len()) != (n * shape.len(), n * pixels * to.size(), to.size()) {
             let text = "the boxes, the output or the number for pixels outside do not have the size that they need";

@@ -136,35 +136,38 @@ impl Header {
         Some(text.trim()).filter(|text| !text.is_empty())
     }
 
-    /// What the cards with this name say. A card without a value does not count, while CFITSIO takes a BSCALE like that
-    /// for 0, and all pixels would be equal.
-    fn numbers(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.values(name).filter(|value| !value.is_empty())
-    }
-
     /// The first number with this name, as CFITSIO reads it for compressed images. It takes `T` for 1, `F` for 0, and
     /// text that holds a number. None when there is no such card, or nothing that it can read.
     pub fn first_number(&self, name: &str) -> Option<f64> {
-        let value = self.numbers(name).next()?;
-        match value.as_bytes()[0] {
-            b'T' => Some(1.0),
-            b'F' => Some(0.0),
-            _ => number(value.trim_matches('\'').trim()),
-        }
+        as_text(self.values(name).next()?)
     }
 
-    /// The last number with this name, as CFITSIO reads it for plain images. It takes nothing but a number.
+    /// The same among the cards that have a value. For the standard, the value of the others is undefined.
+    pub fn first_filled_number(&self, name: &str) -> Option<f64> {
+        as_text(self.values(name).find(|value| !value.is_empty())?)
+    }
+
+    /// The last number with this name, as CFITSIO reads it for plain images. It takes nothing but a number, and 0 for a
+    /// card without a value.
     pub fn last_number(&self, name: &str) -> Option<f64> {
-        self.numbers(name).last().and_then(number)
+        self.values(name).last().and_then(number)
+    }
+
+    /// The same among the cards that have a value.
+    pub fn last_filled_number(&self, name: &str) -> Option<f64> {
+        self.values(name)
+            .filter(|value| !value.is_empty())
+            .last()
+            .and_then(number)
     }
 
     /// The first and the last integer with this name. Neither a decimal point nor quotes are allowed.
     pub fn first_integer(&self, name: &str) -> Option<i64> {
-        self.numbers(name).next()?.parse().ok()
+        self.values(name).next()?.parse().ok()
     }
 
     pub fn last_integer(&self, name: &str) -> Option<i64> {
-        self.numbers(name).last()?.parse().ok()
+        self.values(name).last()?.parse().ok()
     }
 
     pub fn integer(&self, name: &str) -> Result<Option<i64>> {
@@ -359,8 +362,20 @@ fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
     Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or("?"))
 }
 
-/// A number, which can have a D before its exponent.
+/// `T` is 1, `F` is 0, and text can hold a number.
+fn as_text(value: &str) -> Option<f64> {
+    match value.as_bytes().first()? {
+        b'T' => Some(1.0),
+        b'F' => Some(0.0),
+        _ => number(value.trim_matches('\'').trim()),
+    }
+}
+
+/// A number, which can have a D before its exponent. Nothing at all counts as 0, as in C.
 fn number(text: &str) -> Option<f64> {
+    if text.is_empty() {
+        return Some(0.0);
+    }
     text.replacen('D', "E", 1)
         .parse()
         .ok()

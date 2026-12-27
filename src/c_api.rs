@@ -342,7 +342,7 @@ fn describe(image: &Image) -> About {
         hdu: layout.hdu as i64,
         bitpix: if layout.kind.is_float() { -bits } else { bits },
         stored: layout.kind.into(),
-        values: layout.values_or_nan,
+        values: layout.values,
         is_compressed: layout.is_compressed.into(),
         bytepix: layout.rice.bytepix,
         block: layout.rice.block,
@@ -378,7 +378,7 @@ unsafe fn read(
     let (threads, image) = (size("threads", threads.into())?, given(image, "the image")?);
     let last = image.last();
     let layout = last.layout();
-    layout.check_type(to, is_raw, layout.values_or_nan)?;
+    layout.check_type(to, is_raw)?;
     // SAFETY: the caller says so.
     let (starts, shape) = unsafe { boxes(layout, starts, n, shape) }?;
     let bytes = shape
