@@ -26,7 +26,8 @@ Files:
 - `files`: the files that were used last stay open, together with what somebody has found out about them. After any
   change of a file, the next use gets its new version. Keep facts about a file with `file.known::<YourFacts>()`, and
   they go away with the version of the file that they describe. `files::open_with` also brings the first bytes, and
-  tells a disk what else will be needed.
+  tells a disk what else will be needed. A process that opens many files gets room for them early, before it has to
+  wait.
 - `slow`: for disks and networks that take a while to answer. `Soon` asks for what comes next while threads work,
   `Together` makes one question of ranges that are close to each other, and `wait_for_all` has many questions open at
   the same time. `map_each` and `run_each` share out work like those of `pool`, for example files, and more threads join

@@ -49,6 +49,13 @@ path before you open it: on shared storage every question is a round trip.
 it then arrive together. What one file has told about its layout helps with the next one of its kind
 ([`guess.rs`](../crates/bolide-fits/src/guess.rs)). A training that takes one piece of each file gains most.
 
+**Many open files.** Linux makes a process with several threads wait for 15 to 30 ms when it opens its 64th file, and
+again for the 128th, 256th and 512th. That was half of the time of a loader with two processes and 2,000 small images.
+So `files` makes room for 1,024 at once: with the first file if the process has only one thread, as in a new process of
+a loader, and otherwise in the background from the eighth file on. The last 256 files stay open, but once there are that
+many, a small one only stays until some others have come, unless somebody comes back to it: to sort out the oldest ones
+takes longer than to open such a file again.
+
 **Read or map?** `file.look()` shows the file without a copy. That is quickest for many small parts, and for some
 columns of a wide table. The first look at a page takes a quarter of a microsecond, and `look.bytes()` is plain memory
 after that. The result is None where the system cannot do it, and at first also for a file on storage that is far away.
@@ -58,10 +65,10 @@ no others. **A server** wants many requests at once as well, but large ones: put
 apart. `slow` does both, and begins only once reads turn out to be slow. `slow::expect_very_slow()` turns it on for a
 test.
 
-**Many files.** Share them out with `slow::map_each` or `slow::run_each` instead of `pool`. Where threads wait for longer
-than they work, up to 24 of them read at the same time, however few processors there are. A job with one processor read
-32 images of 20 MB from the shared storage of a cluster in 0.5 seconds like that, and one after the other in 2 to 5. On
-a quick disk nothing changes.
+**Many files.** Share them out with `slow::map_each` or `slow::run_each` instead of `pool`. Where threads wait for
+longer than they work, up to 24 of them read at the same time, however few processors there are. A job with one
+processor read 32 images of 20 MB from the shared storage of a cluster in 0.5 seconds like that, and one after the
+other in 2 to 5. On a quick disk nothing changes.
 
 **Past the page cache.** `direct` lets a disk write straight into the memory of the caller. It pays for what would not
 stay in the page cache, and for disks that are quicker than the page cache is. `direct` measures that by itself, and

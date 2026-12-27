@@ -3,27 +3,46 @@
 //! It takes longer to open a file and to find out where everything is in it than to read a small part of it. So the
 //! files that were used last stay open. Each use looks at the file on disk first, and after a change of any kind, also
 //! by another program, it gets the new version.
+//!
+//! Somebody who goes through thousands of small files uses each of them once. To sort out those before them takes longer
+//! than to read them. So when many files are open, the next small ones only stay for a moment, each until some others have
+//! come, unless somebody uses them again.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+use std::hash::BuildHasher;
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::hash::Quick;
 use crate::lock::{Lock, Locked, process};
 use crate::memory::Buffer;
+use crate::room::Room;
 use crate::{File, Result, Version, clock};
 
 const MOST_FILES: usize = 256;
 const MOST_MEMORY: usize = 128 << 20;
-/// To find the files that were not used for longest takes a while, so this part of the most makes room at once.
+/// To find the files that were not used for longest takes a while, so this part of the most makes room at once. As many
+/// small files stay for a moment.
 const PART: usize = 8;
+const MOST_FRESH: usize = 32;
 /// After so many uses, look again how much memory each file takes, because that grows meanwhile.
 const USES: u64 = 64;
 /// The same when a file comes that was not open, but only for the files that were used since then.
 const NEW_USES: u64 = 8;
+
+/// A file of this size stays open in any case, and one that took so long to open. That is little to what it takes to open
+/// it again. In the tests, no file takes too long.
+const LARGE: u64 = 1 << 20;
+const SLOW: Duration = Duration::from_micros(if cfg!(test) { 60_000_000 } else { 50 });
+/// One of so many small files stays open too, so that others make place that nobody uses any more.
+const SOME: u64 = 1024;
+/// The table for small files that did not stay has so many places.
+const PLACES: usize = 1024;
 
 /// A file that is open.
 struct One {
@@ -36,15 +55,21 @@ struct One {
 
 struct Open {
     /// By the name that somebody used, so that nobody has to resolve it.
-    files: HashMap<OsString, One, Quick>,
+    files: HashMap<Arc<OsStr>, One, Quick>,
     /// The process that opened them.
     process: u32,
     uses: u64,
+    /// Small files that stay for a moment, with the number of the use that opened them, and the place of the oldest one.
+    fresh: [Option<(Arc<OsStr>, u64)>; MOST_FRESH],
+    next: usize,
+    /// The last small files that came: a part of a hash of the name, and the last bits of the number of the use.
+    passed: [(u32, u32); PLACES],
     /// The number of the use when somebody looked last how much memory they take, and what all of them took.
     looked: u64,
     memory: usize,
     most_files: usize,
     most_memory: usize,
+    room: Room,
 }
 
 impl Default for Open {
@@ -59,11 +84,50 @@ impl Open {
             files: HashMap::with_hasher(Quick::new()),
             process: 0,
             uses: 0,
+            fresh: [const { None }; MOST_FRESH],
+            next: 0,
+            passed: [(0, 0); PLACES],
             looked: 0,
             memory: 0,
             most_files: MOST_FILES,
             most_memory: MOST_MEMORY,
+            room: Room::Unknown,
         }
+    }
+
+    /// Let a file stay open. Whoever calls this drops those without the lock that do not stay any more.
+    fn add(&mut self, name: Arc<OsStr>, one: One, is_small: bool) -> Vec<One> {
+        let fresh = (self.most_files / PART).min(MOST_FRESH);
+        let mut gone = Vec::new();
+        if !is_small || self.files.len() < self.most_files - fresh || self.is_back(&name) {
+            if self.uses >= self.looked + NEW_USES {
+                self.look(self.looked);
+            }
+        } else if fresh == 0 {
+            return vec![one];
+        } else {
+            let place = &mut self.fresh[self.next % fresh];
+            let before = place.replace((name.clone(), one.used));
+            self.next = (self.next + 1) % fresh;
+            // Nobody has used it again if it still has the number of its first use.
+            if let Some((name, used)) = before
+                && self.files.get(&name).is_some_and(|one| one.used == used)
+            {
+                gone.extend(self.files.remove(&name));
+            }
+        }
+        gone.extend(self.files.insert(name, one));
+        gone.extend(self.limit());
+        gone
+    }
+
+    /// Whether this small file has come before not long ago. Some of the others count as well.
+    fn is_back(&mut self, name: &OsStr) -> bool {
+        let hash = Quick::new().hash_one(name);
+        let (part, now) = ((hash >> 32) as u32, self.uses as u32);
+        let place = &mut self.passed[hash as usize % PLACES];
+        let (other, before) = std::mem::replace(place, (part, now));
+        other == part && now.wrapping_sub(before) as usize <= self.most_files || self.uses.is_multiple_of(SOME)
     }
 
     /// See how much memory the files take that were used since this use.
@@ -109,26 +173,28 @@ fn list() -> Locked<'static, Open> {
     let mut open = OPEN.lock();
     if open.process != process() {
         // A child begins with an empty list. It does not touch what is in the old one, not even to close it.
-        std::mem::forget(std::mem::take(&mut open.files));
+        std::mem::forget((std::mem::take(&mut open.files), std::mem::take(&mut open.fresh)));
         open.process = process();
         open.most_files = open.most_files.min(share());
+        open.room = Room::Unknown;
     }
     open
 }
 
 /// How many files may stay open here. A process often has no more than 256 or 1024, and others in it need most of them.
 fn share() -> usize {
+    limit().map_or(MOST_FILES / 4, |limit| usize::try_from(limit / 4).unwrap_or(MOST_FILES))
+}
+
+/// How many files this process may have open, if the system tells.
+pub(crate) fn limit() -> Option<libc::rlim_t> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: this writes to `limit` and to nothing else.
     let is_known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0;
-    if is_known {
-        usize::try_from(limit.rlim_cur / 4).unwrap_or(MOST_FILES)
-    } else {
-        MOST_FILES / 4
-    }
+    is_known.then_some(limit.rlim_cur)
 }
 
 /// The version of a file that `path` leads to now. It is open already if somebody has used it not long ago.
@@ -169,30 +235,36 @@ pub fn open_with(
         (known, gone)
     };
     drop(gone);
+    let was_open = known.is_some();
     if let Some(file) = known
         && Version::at(path)? == file.version
     {
         return Ok((file, None));
     }
+    let begin = Instant::now();
     let (file, start) = File::open_with(path.into(), first, start, more)?;
+    let is_small = begin.elapsed() < SLOW && file.version.size < LARGE && !was_open;
     let file = Arc::new(file);
     if clock::is_settled(&file.version, now, &file.file) {
-        let name = path.into();
+        let name = Arc::from(path.as_os_str());
         let mut one = One {
             file: file.clone(),
             used: 0,
             memory: 0,
         };
         let mut open = list();
-        one.used = open.uses;
-        let old = open.files.insert(name, one);
-        if open.uses >= open.looked + NEW_USES {
-            let looked = open.looked;
-            open.look(looked);
+        if !open.room.has_place(file.file.as_raw_fd()) {
+            return Ok((file, start));
         }
-        let gone = open.limit();
+        one.used = open.uses;
+        let gone = open.add(name, one, is_small);
+        let files = open.files.len();
+        let step = open.room.step(files);
         drop(open);
-        drop((old, gone));
+        drop(gone);
+        if let Some(step) = step {
+            step.take(|| list().room = Room::Large);
+        }
     }
     Ok((file, start))
 }
@@ -369,15 +441,53 @@ mod tests {
         assert_eq!(count(), 0);
         assert!(matches!(open(path(7)), Err(Error::Missing(_))));
 
-        // The files that were used last stay.
+        // Small files stay as long as there is place, and after that those that come twice.
         (2..8).for_each(|i| fs::write(path(i), [i as u8]).unwrap());
+        let is_open = |i: usize| list().files.contains_key(path(i).as_os_str());
+        let which = || (0..99).filter(|&i| is_open(i)).collect::<Vec<_>>();
+        let read = |i: usize| assert_eq!(first(&open(path(i)).unwrap()), i as u8);
+        list().uses = 1;
         keep(4, Some(1 << 20));
-        (2..8).for_each(|i| assert_eq!(first(&open(path(i)).unwrap()), i as u8));
-        assert_eq!(count(), 4);
+        (2..8).for_each(read);
+        assert_eq!(which(), [2, 3, 4, 5]);
+        read(6);
+        assert_eq!(which(), [3, 4, 5, 6]);
+        // One that comes back after a long time is as good as new.
+        read(7);
+        [3, 4, 5, 6, 3].into_iter().for_each(read);
+        read(7);
+        assert_eq!(which(), [3, 4, 5, 6]);
+        // Large ones stay at once, and so does a new version of one that is open.
+        fs::write(path(8), vec![8; LARGE as usize]).unwrap();
+        read(8);
+        assert_eq!(which(), [3, 5, 6, 8]);
+        fs::write(path(5), [50]).unwrap();
+        assert!(first(&open(path(5)).unwrap()) == 50 && first(&open(path(5)).unwrap()) == 50);
+        assert_eq!(which(), [3, 5, 6, 8]);
         let six = open(path(6)).unwrap();
         keep(4, Some(1500));
         assert_eq!(count(), 1);
         assert!(Arc::ptr_eq(&six, &open(path(6)).unwrap()));
+        // With place for more, the last small ones stay for a moment, and for longer if somebody uses them.
+        clear();
+        keep(16, Some(1 << 20));
+        (10..40).for_each(|i| fs::write(path(i), [i as u8]).unwrap());
+        let and = |first: Range<usize>, others: &[usize]| [&first.collect::<Vec<_>>()[..], others].concat();
+        (10..30).for_each(read);
+        assert_eq!(which(), and(10..24, &[28, 29]));
+        // The place for 31 comes from those that were not used for longest, because 29 stays now.
+        [29, 30, 31].into_iter().for_each(read);
+        assert_eq!(which(), and(13..24, &[29, 30, 31]));
+        read(32);
+        assert_eq!(which(), and(13..24, &[29, 31, 32]));
+        // One of many stays anyway, so that those go that nobody uses any more.
+        clear();
+        [3, 5, 6, 8].into_iter().for_each(|i| drop(open(path(i)).unwrap()));
+        keep(4, Some(1 << 20));
+        [3, 5, 8].into_iter().for_each(|i| drop(open(path(i)).unwrap()));
+        let other_name = |i: usize| format!("{}{}2", folder.display(), "/".repeat(i));
+        (1..=SOME as usize).for_each(|i| drop(open(other_name(i)).unwrap()));
+        assert_eq!((which().len(), count()), (3, 4));
         clear();
         assert_eq!(count(), 0);
         keep(MOST_FILES, Some(MOST_MEMORY));

@@ -50,6 +50,8 @@ pub mod publish;
 pub mod python;
 pub mod recent;
 #[allow(unsafe_code)]
+mod room;
+#[allow(unsafe_code)]
 pub mod rows;
 pub mod slow;
 pub mod steady;
