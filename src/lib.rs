@@ -2,13 +2,13 @@
 //! allow.
 //!
 //! Read the modules in this order: [`fits`] and [`layout`] understand the file, [`index`] remembers where decoding can
-//! start, [`plan`] finds the cells that a request needs, and [`image`] carries the plan out. [`kernels`] is the border
-//! to the code that decodes, and [`rice`] is the built-in decoder. [`tiles`] reads tiles that have no cells, with the
-//! codecs [`plio`] and [`hcompress`], and [`numbers`] turns stored numbers into values of any type. [`bands`] keeps the
-//! rows of a compressed image that were wanted often. [`plain`] finds the rows of boxes in images that are not
-//! compressed. [`encode`] compresses images, and [`blocks`] has the codecs of compressed tables. The crate
-//! `bolide-pack` has DEFLATE and BZIP2 for all of them. [`disk`] reads bytes from a file or from memory, [`dither`]
-//! holds the random numbers of dithered images, and `c_api` is the way in from C.
+//! start, and [`scan`] finds that out for long tiles. [`plan`] finds the cells that a request needs, and [`image`]
+//! carries the plan out. [`kernels`] is the border to the code that decodes, and [`rice`] is the built-in decoder.
+//! [`tiles`] reads tiles that have no cells, with the codecs [`plio`] and [`hcompress`], and [`numbers`] turns stored
+//! numbers into values of any type. [`bands`] keeps the rows of a compressed image that were wanted often. [`plain`]
+//! finds the rows of boxes in images that are not compressed. [`encode`] compresses images, and [`blocks`] has the
+//! codecs of compressed tables. The crate `bolide-pack` has DEFLATE and BZIP2 for all of them. [`disk`] reads bytes from
+//! a file or from memory, [`dither`] holds the random numbers of dithered images, and `c_api` is the way in from C.
 //!
 //! Files and indexes are untrusted, so everything except [`kernels`] and `c_api` is safe Rust.
 #![deny(unsafe_code)]
@@ -32,6 +32,7 @@ pub mod plain;
 pub mod plan;
 pub mod plio;
 pub mod rice;
+pub mod scan;
 pub mod tiles;
 
 pub use image::Image;

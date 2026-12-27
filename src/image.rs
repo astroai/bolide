@@ -13,7 +13,7 @@ use bolide_base::{Array, DType, pool, recent, stores};
 
 use crate::bands::Bands;
 use crate::disk::{Bytes, Disk, First, Keep, Numbers, Reading, Store, in_parallel, merge, middle_of};
-use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
+use crate::index::{Index, LONG_TILE, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout};
 use crate::numbers::{Request, Rows, Type};
@@ -51,6 +51,8 @@ const VISITS_AT_ONCE: usize = 64;
 const LARGEST_GROUP: u64 = 1 << 20;
 /// Somebody who wants so many whole tiles gets them from their starts, side by side and without a look at their states.
 const MANY_TILES: usize = 16;
+/// Of more long tiles than this, a kernel decodes one cell each at a time, which is as quick as to scan them.
+const MOST_SCANS: usize = 7;
 /// The memory of a request is kept for the next ones of any image, but not if it is more than this, and only for so many
 /// threads.
 const LARGEST_SPARE: usize = 1 << 20;
@@ -283,7 +285,11 @@ impl Image {
         let parts = tiles.chunks(tiles.len().div_ceil(groups));
         let parts = parts.map(|tiles| (tiles, merge(ranges(tiles), self.store.disk().gap())));
         let mut parts: Vec<_> = parts.collect();
+        let threads_of_part = if parts.len() == 1 { threads } else { 1 };
         self.in_parts(threads, held, &mut parts, nothing, |tiles, bytes, chunk, _| {
+            let ends = tiles.iter().map(|&tile| (tile, self.layout.grid.pixels(tile)));
+            self.scan(&self.long_tiles(ends), bytes, &kernels, threads_of_part);
+            let tiles = self.index.missing(&self.layout, tiles.iter().copied());
             tiles.chunks(self.visits_at_once()).try_for_each(|tiles| {
                 let visit = |&tile: &usize| {
                     let range = self.layout.tiles[tile].range();
@@ -299,6 +305,25 @@ impl Image {
                     .visit(&self.layout, &kernels, &visits, &mut chunk.pixels, |_, _, _| Ok(()))
             })
         })
+    }
+
+    /// Those of these tiles that should be scanned before somebody reads their pixels up to these ends.
+    fn long_tiles(&self, ends: impl Iterator<Item = (usize, usize)>) -> Vec<usize> {
+        if self.layout.grid.pixels(0) < LONG_TILE || self.has_guests.load(Relaxed) {
+            return Vec::new();
+        }
+        let is_worth_it = |&(tile, end): &(usize, usize)| self.index.is_worth_a_scan(&self.layout, tile, end);
+        let tiles: Vec<usize> = ends.filter(is_worth_it).map(|(tile, _)| tile).collect();
+        if tiles.len() > MOST_SCANS { Vec::new() } else { tiles }
+    }
+
+    /// Find the states of these tiles, which are in memory.
+    fn scan(&self, tiles: &[usize], bytes: &Bytes, kernels: &Kernels, threads: usize) {
+        for &tile in tiles {
+            let range = self.layout.tiles[tile].range();
+            let stream = bytes.padded(range.start, range.end);
+            self.index.scan(&self.layout, kernels, tile, stream, threads);
+        }
     }
 
     /// One cell of each of these tiles is in memory at a time.
@@ -466,6 +491,48 @@ impl Image {
 
     /// Fill the outputs of these jobs, which are in the order of the image, and all have rows of `width` pixels.
     fn do_jobs(&self, request: Request, jobs: Vec<Job>, width: usize, threads: usize) -> Result<()> {
+        if self.layout.grid.pixels(0) < LONG_TILE {
+            return self.decode_jobs(request, jobs, width, threads, None);
+        }
+        let places: Vec<Place> = jobs.iter().map(|(place, _)| *place).collect();
+        let mut ends = Vec::new();
+        walk(&self.layout.grid, &places, width, |tile, _, segments| {
+            let end = segments.iter().map(|segment| segment.pixel + segment.n).max();
+            ends.push((tile, end.unwrap_or(0)));
+            Ok(())
+        })?;
+        if self.index.is_loading() {
+            let tiles: Vec<usize> = ends.iter().map(|(tile, _)| *tile).collect();
+            self.index.load(&self.layout, &tiles)?;
+        }
+        let tiles = self.long_tiles(ends.into_iter());
+        if tiles.is_empty() {
+            return self.decode_jobs(request, jobs, width, threads, None);
+        }
+        // As soon as their states are known, many cells of them are decoded side by side, and by several threads.
+        let ranges = self.ranges(&places, width, false, &Ready::default(), self.store.disk().gap())?;
+        let span = ranges[0].start..ranges[ranges.len() - 1].end;
+        let held = match self.store.all(&span, middle_of(&span))? {
+            None => self.store.pay(&span, &ranges, First::RentsAll)?,
+            all => all,
+        };
+        let prepare = |jobs: &mut Vec<Job>| populate(jobs.iter_mut().map(|(_, out)| &mut **out));
+        self.in_parts(1, held, &mut [(jobs, ranges)], prepare, |jobs, bytes, _, _| {
+            self.scan(&tiles, bytes, &request.kernels, threads);
+            self.decode_jobs(request, std::mem::take(jobs), width, threads, Some(bytes))
+        })
+    }
+
+    /// The same without a look at how long the tiles are. The caller can have `loaded` the bytes that [`Image::ranges`]
+    /// finds. Otherwise they come from the file.
+    fn decode_jobs(
+        &self,
+        request: Request,
+        jobs: Vec<Job>,
+        width: usize,
+        threads: usize,
+        loaded: Option<&Bytes>,
+    ) -> Result<()> {
         let (layout, size) = (&self.layout, request.to.size());
         let row_size = width * size;
         let bytes: usize = jobs.iter().map(|(_, out)| out.len()).sum();
@@ -487,10 +554,10 @@ impl Image {
             }
         }
         let nothing = Bytes::default();
-        let mut held = if are_all_ready {
-            Some(&nothing)
-        } else {
-            self.store.all(&span, middle_of(&span))?
+        let mut held = match loaded {
+            _ if are_all_ready => Some(&nothing),
+            None => self.store.all(&span, middle_of(&span))?,
+            loaded => loaded,
         };
         let pixels = match first.coding {
             _ if are_all_ready => bytes / size,
@@ -512,7 +579,7 @@ impl Image {
         if held.is_none() {
             parts = parts.max(bytes.div_ceil(self.size_of_parts(&span, bytes)?));
         }
-        let parts = split(&layout.grid, jobs, row_size, parts);
+        let parts = split(self.rows_together(&jobs, width)?, jobs, row_size, parts);
         let parts: Vec<(Vec<Place>, Vec<&mut [u8]>)> = parts.into_iter().map(|jobs| jobs.into_iter().unzip()).collect();
         if self.index.is_loading() {
             let mut tiles = Vec::new();
@@ -521,12 +588,13 @@ impl Image {
             }
             self.index.load(layout, &tiles)?;
         }
+        // What the caller has loaded can lack the first bytes of a tile whose states are known.
+        let has_many_tiles = |places: &[Place]| loaded.is_none() && self.has_many_tiles(places, width);
         // The whole request is planned before anything is read, to know what all of its reads would cost.
         let mut ranges = vec![Vec::new(); parts.len()];
         if held.is_none() {
             for (ranges, (places, _)) in ranges.iter_mut().zip(&parts) {
-                let has_many_tiles = self.has_many_tiles(places, width);
-                *ranges = self.ranges(places, width, has_many_tiles, &ready, self.store.disk().gap())?;
+                *ranges = self.ranges(places, width, has_many_tiles(places), &ready, self.store.disk().gap())?;
             }
             held = self.store.pay(&span, &ranges.concat(), First::RentsAll)?;
         }
@@ -546,7 +614,7 @@ impl Image {
                     outputs,
                     chunk,
                     room,
-                    has_many_tiles: self.has_many_tiles(places, width),
+                    has_many_tiles: has_many_tiles(places),
                     visits: Vec::new(),
                     wanted: Vec::new(),
                     begins: Vec::new(),
@@ -560,6 +628,18 @@ impl Image {
             },
         );
         self.store.check(!are_all_ready).and(done)
+    }
+
+    /// So many rows go to the same thread: those of the tiles, or any if these are long and their states are known.
+    fn rows_together(&self, jobs: &[Job], width: usize) -> Result<usize> {
+        let grid = &self.layout.grid;
+        if grid.pixels(0) < LONG_TILE {
+            return Ok(grid.tile_height);
+        }
+        let places: Vec<Place> = jobs.iter().map(|(place, _)| *place).collect();
+        let tiles = self.touched(&places, width)?;
+        let are_known = tiles.iter().all(|&tile| self.index.states(tile).is_some());
+        Ok(if are_known { 1 } else { grid.tile_height })
     }
 
     /// The size of the parts of a request for `bytes` bytes, which come from this range of the file.

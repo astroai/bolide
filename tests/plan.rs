@@ -64,6 +64,8 @@ fn every_wanted_pixel_comes_from_the_smallest_set_of_cells() {
             starts.extend(start.iter().map(|&start| start as i64));
         }
 
+        // Threads can also share the tiles.
+        let together = random.pick(&[grid.tile_height, grid.tile_height, 1]);
         let mut listed = Vec::new();
         let fill = |out: &mut [u8]| -> bolide::Result<()> {
             let places = places(&grid, &starts, &sides);
@@ -71,7 +73,7 @@ fn every_wanted_pixel_comes_from_the_smallest_set_of_cells() {
             assert_eq!(places.len() * of_place, out.len());
             let mut jobs: Vec<_> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
             jobs.sort_by_key(|(place, _)| (place.y, place.x));
-            for part in split(&grid, jobs, 4 * width, random.pick(&[1, 2, 5, usize::MAX])) {
+            for part in split(together, jobs, 4 * width, random.pick(&[1, 2, 5, usize::MAX])) {
                 let (places, mut outputs): (Vec<_>, Vec<_>) = part.into_iter().unzip();
                 let mut chunk = Chunk::new(cell_px, most_px);
                 walk(&grid, &places, width, |tile, pixels, segments| {
@@ -129,7 +131,7 @@ fn every_wanted_pixel_comes_from_the_smallest_set_of_cells() {
             .collect();
         assert_eq!(listed.iter().copied().collect::<HashSet<_>>(), wanted, "seed {seed}");
         assert!(
-            most_px < usize::MAX || listed.len() == wanted.len(),
+            most_px < usize::MAX || together < grid.tile_height || listed.len() == wanted.len(),
             "seed {seed}: a cell is listed twice"
         );
     }

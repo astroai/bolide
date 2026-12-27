@@ -428,6 +428,50 @@ def test_many_threads_want_the_same_rows(codec, tmp_path):
             assert all(sum(executor.map(ask, range(6)), []))
 
 
+@pytest.mark.parametrize("dtype", ["u1", "i2", "i4", "f4"])
+@pytest.mark.parametrize("shape, tile", [((1300, 900), (1300, 900)), ((3, 1300, 1700), (1, 1300, 900))])
+def test_long_tiles(dtype, shape, tile, tmp_path):
+    """They are decoded from many places at once, and several threads share them."""
+    rng, path = np.random.default_rng(9), tmp_path / "image.fits"
+    noise = np.repeat(10 ** rng.uniform(0, 1 if dtype == "u1" else 3, 13), 100)[:, None]
+    pixels = rng.normal(0, 1, shape) * noise + 100
+    # Empty rows, a column that is too bright, and stars.
+    pixels[..., 400:520, :] = 7
+    pixels[..., 333] = 30_000
+    pixels[..., rng.integers(0, 1300, 300), rng.integers(0, 900, 300)] = 20_000
+    pixels = pixels.clip(0, 255).astype(dtype) if dtype == "u1" else pixels.astype(dtype)
+    fitsio.write(path, pixels, compress="RICE_1", tile_dims=tile)
+    expected = fitsio.read(path).astype("f4")
+    check(path, expected, rng)
+    for threads in (1, 3):
+        for y in (0, 450, 1200):
+            image = open_image(path, 1)
+            cutout = image.cutouts([[y, 5]], 64, 64, threads=threads)[0]
+            assert same_bits(cutout, expected[..., y : y + 64, 5:69]).all()
+            rows = image.cutouts([[y, 0]], 100, shape[-1], threads=threads)[0]
+            assert same_bits(rows, expected[..., y : y + 100, :]).all()
+        whole = open_image(path, 1).read(dtype="float32", threads=threads)
+        assert same_bits(whole, expected).all()
+
+
+def test_a_long_tile_that_is_cut_off(tmp_path):
+    rng, path = np.random.default_rng(10), tmp_path / "image.fits"
+    pixels = rng.normal(0, 100, (1300, 900)).astype("i2")
+    fitsio.write(path, pixels, compress="RICE_1", tile_dims=pixels.shape)
+    data = bytearray(path.read_bytes())
+    with fits.open(path, disable_image_compression=True) as hdus:
+        start = hdus[1]._data_offset
+    size = struct.unpack(">i", data[start : start + 4])[0]
+    data[start : start + 4] = struct.pack(">i", size // 2)
+    path.write_bytes(data)
+    for threads in (1, 3):
+        image = open_image(path, 1)
+        with pytest.raises(OSError, match="damaged"):
+            image.read(threads=threads)
+        # What comes before is there.
+        assert (image.cutouts([[300, 200]], 200, 300, threads=threads)[0] == pixels[300:500, 200:500]).all()
+
+
 @pytest.mark.parametrize("codec", ["GZIP_2", "HCOMPRESS_1"])
 def test_a_damaged_tile_does_not_matter_for_the_others(codec, tmp_path):
     """Its band cannot stay in memory then, but that is nobody's problem."""

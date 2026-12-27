@@ -81,7 +81,7 @@ pub fn unzigzag(number: u32) -> i32 {
 
 /// Bits of the field in front of every block.
 #[inline(always)]
-fn field_bits(bytepix: i32) -> u32 {
+pub fn field_bits(bytepix: i32) -> u32 {
     3 + bytepix.ilog2()
 }
 

@@ -270,18 +270,19 @@ impl Chunk {
 /// A place, and the part of the output that it fills.
 pub type Job<'a> = (Place, &'a mut [u8]);
 
-/// Cut a request into up to `count` parts of about the same size, for threads or because it is large. The cuts are
-/// between rows of tiles, so no two parts share a cell. A row of a place has `row_size` bytes in the output.
-pub fn split<'a>(grid: &Grid, jobs: Vec<Job<'a>>, row_size: usize, count: usize) -> Vec<Vec<Job<'a>>> {
-    let Some(height) = jobs.first().map(|(place, _)| place.rows) else {
+/// Cut a request into up to `count` parts of about the same size, for threads or because it is large. A cut is where a
+/// group of `height` rows of the image ends. If these are the rows of its tiles, no two parts share a cell. A row of a
+/// place has `row_size` bytes in the output.
+pub fn split(height: usize, jobs: Vec<Job>, row_size: usize, count: usize) -> Vec<Vec<Job>> {
+    let Some(each) = jobs.first().map(|(place, _)| place.rows) else {
         return Vec::new();
     };
     // Every part starts after the same number of wanted rows, counted through all jobs from the first one on.
-    let rows = jobs.len() * height;
-    let count = count.min(grid.down());
+    let rows = jobs.len() * each;
+    let count = count.min(rows);
     let mut cuts: Vec<usize> = (1..count)
         .map(|part| part * rows / count)
-        .map(|row| (jobs[row / height].0.y + row % height) / grid.tile_height * grid.tile_height)
+        .map(|row| (jobs[row / each].0.y + row % each) / height * height)
         .collect();
     cuts.sort_unstable();
     cuts.dedup();

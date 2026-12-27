@@ -8,6 +8,13 @@ touches a tile decodes it from its start to the last pixel that is wanted, as an
 decodes it to its end and notes its states, and all later ones use them. `image.build_index()` does this for all tiles
 at once.
 
+**Long tiles** do not wait for a second request. Some surveys, such as ZTF, compress a whole image as one tile. When a
+tile has a million pixels or more, and somebody wants more than its first half, `src/scan.rs` finds all of its states
+first. It starts decoders at many places of the stream. After some blocks, each of them meets the true ones by chance,
+and stays with them. One walk from the start of the tile then puts their states together, and takes over nothing that
+it has not reached itself. That takes less than half as long as to decode the tile from its start, and several threads
+can share the work, as they share the tile afterwards.
+
 **It can be saved.** `image.save_index(path)` completes the index and writes it to a file. With
 `bolide.open(..., index=path)`, a request reads the states of the tiles that it touches, and no tile is ever decoded
 as a whole.

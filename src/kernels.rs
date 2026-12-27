@@ -53,6 +53,12 @@ impl<'a> Cell<'a> {
             stream: PhantomData,
         }
     }
+
+    /// The cell that starts here in the same stream.
+    #[inline(always)]
+    pub fn go_on(&mut self, from: State) {
+        self.from = from;
+    }
 }
 
 /// `bl_scaling`
