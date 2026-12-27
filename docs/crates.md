@@ -58,6 +58,11 @@ no others. **A server** wants many requests at once as well, but large ones: put
 apart. `slow` does both, and begins only once reads turn out to be slow. `slow::expect_very_slow()` turns it on for a
 test.
 
+**Many files.** Share them out with `slow::map_each` or `slow::run_each` instead of `pool`. Where threads wait for longer
+than they work, up to 24 of them read at the same time, however few processors there are. A job with one processor read
+32 images of 20 MB from the shared storage of a cluster in 0.5 seconds like that, and one after the other in 2 to 5. On
+a quick disk nothing changes.
+
 **Past the page cache.** `direct` lets a disk write straight into the memory of the caller. It pays for what would not
 stay in the page cache, and for disks that are quicker than the page cache is. `direct` measures that by itself, and
 gives None where the ordinary way is better.

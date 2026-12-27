@@ -45,6 +45,16 @@ pub(crate) fn busy() -> Duration {
     Duration::from_nanos(read(libc::CLOCK_THREAD_CPUTIME_ID).unwrap_or(0) as u64)
 }
 
+/// For how long this thread has waited for a processor, if the system tells. That takes about a microsecond.
+pub(crate) fn queued() -> Option<Duration> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let said = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanoseconds = said.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    Some(Duration::from_nanos(nanoseconds))
+}
+
 /// The time in ns since 1970, or None from the moment on when the clock of the system was seen to go back. Then a
 /// second change could have an earlier time than the first one.
 pub(crate) fn now() -> Option<i64> {

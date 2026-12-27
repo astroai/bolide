@@ -122,6 +122,29 @@ def test_there_is_nothing_after_a_change(tmp_path):
     assert opened(str(path))[0].cut(0, 0).tolist() == [[0.0] * 7]
 
 
+def test_windows_of_many_images(tmp_path):
+    draw = random.Random(4)
+    windows = []
+    for i in range(30):
+        shape = draw.choice(SHAPES[1:3])
+        pixels = torch.randint(0, 200, shape).to(draw.choice(KINDS))
+        path = write(tmp_path / f"{i}.fits", pixels, compress=draw.choice([None, "RICE_1"]))
+        name = "IMAGE" if i % 7 == 0 else int(fits.getheader(path)["NAXIS"] == 0)
+        windows.append((path, name, *(draw.randint(-2, 9) for _ in range(4))))
+    for path in [window[0] for window in windows if window[1] == "IMAGE"]:
+        with fits.open(path, "update", disable_image_compression=True) as file:
+            file[-1].header["EXTNAME"] = "IMAGE"
+    many = _native.read_windows(windows)
+    for one, window in zip(many, windows, strict=True):
+        alone = _native.read_window(*window)
+        assert one.dtype == alone.dtype and torch.equal(one, alone)
+    assert _native.read_windows([]) == []
+    # One that is wrong, whatever the reason: no file, no HDU, and a single axis.
+    row = write(tmp_path / "row.fits", torch.ones(5))
+    for wrong in [(str(tmp_path / "none"), 0), (windows[0][0], 9), (row, 0)]:
+        assert _native.read_windows([windows[0], (*wrong, 0, 0, 1, 1), *windows]) is None
+
+
 def test_an_image_comes_with_its_header(tmp_path):
     pixels = torch.arange(6, dtype=torch.int16).reshape(2, 3)
     path = write(tmp_path / "file.fits", pixels, OBJECT="M31")

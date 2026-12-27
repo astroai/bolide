@@ -29,7 +29,8 @@ Files:
   tells a disk what else will be needed.
 - `slow`: for disks and networks that take a while to answer. `Soon` asks for what comes next while threads work,
   `Together` makes one question of ranges that are close to each other, and `wait_for_all` has many questions open at
-  the same time. All of it begins only when reads turn out to be slow.
+  the same time. `map_each` and `run_each` share out work like those of `pool`, for example files, and more threads join
+  in where these mostly wait. All of it begins only when reads turn out to be slow.
 - `direct`: long reads and writes that go past the page cache, where a disk is quicker than that, or where the page
   cache could not keep the bytes. It measures the disk, and leaves the way to the page cache where that is better.
 - `publish`: a new file gets its name once it is complete, and takes the place of an old one in one step.

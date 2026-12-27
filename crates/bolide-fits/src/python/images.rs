@@ -15,7 +15,7 @@ use pyo3::{intern, wrap_pyfunction};
 use super::headers::{Headers, header_by};
 use super::{VersionTuple, away, from_file, from_files, raised, version_tuple};
 use crate::images::{self, Cutouts};
-use crate::stacks::{self, Hdus, Padded, Rows, Stack};
+use crate::stacks::{self, Hdus, Padded, Rows, Stack, Window};
 use crate::{Fits, Held, Kind, Needs, Which};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -26,6 +26,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_image_and_header, module)?)?;
     module.add_function(wrap_pyfunction!(send, module)?)?;
     module.add_function(wrap_pyfunction!(read_window, module)?)?;
+    module.add_function(wrap_pyfunction!(read_windows, module)?)?;
     module.add_function(wrap_pyfunction!(read_cutouts, module)?)?;
     module.add_function(wrap_pyfunction!(cut_if_there, module)?)?;
     module.add_function(wrap_pyfunction!(read_images, module)?)?;
@@ -333,6 +334,19 @@ fn read_window<'py>(
         images::read_window(&image, [x1, y1, x2, y2])
     })?;
     give(py, array)
+}
+
+/// The same for windows of many images, which are read at the same time. Each is a name, an HDU and four numbers. It is None
+/// if one of them cannot be read, whatever the reason.
+#[pyfunction]
+fn read_windows(
+    py: Python<'_>,
+    windows: Vec<(String, Which, i64, i64, i64, i64)>,
+) -> PyResult<Option<Vec<Bound<'_, PyAny>>>> {
+    let window = |(name, hdu, x1, y1, x2, y2)| -> Window { (name, hdu, [x1, y1, x2, y2]) };
+    let windows: Vec<_> = windows.into_iter().map(window).collect();
+    let arrays = py.detach(|| stacks::read_windows(&windows)).ok();
+    arrays.map(|arrays| give_all(py, arrays)).transpose()
 }
 
 /// The first column and row of each cutout.

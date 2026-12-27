@@ -71,22 +71,7 @@ pub fn run(n: usize, threads: usize, work: impl Fn(usize) + Sync) {
 /// The same for `work` that can fail. After an error, nothing new begins. It returns the error of the first one that
 /// failed.
 pub fn try_run<E: Send>(n: usize, threads: usize, work: impl Fn(usize) -> Result<(), E> + Sync) -> Result<(), E> {
-    let first = Mutex::new(None::<(usize, E)>);
-    let end = AtomicUsize::new(n);
-    run(n, threads, |i| {
-        if i >= end.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Err(error) = work(i) {
-            end.fetch_min(i, Ordering::Relaxed);
-            let mut first = first.lock().unwrap_or_else(PoisonError::into_inner);
-            if first.as_ref().is_none_or(|(at, _)| i < *at) {
-                *first = Some((i, error));
-            }
-        }
-    });
-    let first = first.into_inner().unwrap_or_else(PoisonError::into_inner);
-    first.map_or(Ok(()), |(_, error)| Err(error))
+    Threads(threads).try_run(n, work)
 }
 
 /// What `work` makes of each of these, in the same order.
@@ -95,12 +80,7 @@ pub fn map_each<T: Send, R: Send, E: Send>(
     threads: usize,
     work: impl Fn(T) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
-    let mut made: Vec<Option<R>> = parts.iter().map(|_| None).collect();
-    run_each(parts.into_iter().zip(&mut made).collect(), threads, |(part, made)| {
-        *made = Some(work(part)?);
-        Ok(())
-    })?;
-    Ok(made.into_iter().flatten().collect())
+    Threads(threads).map_each(parts, work)
 }
 
 /// Gives each of these to one call of `work`, for example the parts of a slice that one can write to.
@@ -109,18 +89,68 @@ pub fn run_each<T: Send, E: Send>(
     threads: usize,
     work: impl Fn(T) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
-    struct Part<T>(UnsafeCell<Option<T>>);
-    // SAFETY: every part belongs to one thread at a time, because `try_run` calls with every number once.
-    unsafe impl<T: Send> Sync for Part<T> {}
-    let parts: Vec<_> = parts
-        .into_iter()
-        .map(|part| Part(UnsafeCell::new(Some(part))))
-        .collect();
-    try_run(parts.len(), threads, |i| {
-        let part = &parts[i];
-        // SAFETY: as above.
-        unsafe { &mut *part.0.get() }.take().map_or(Ok(()), &work)
-    })
+    Threads(threads).run_each(parts, work)
+}
+
+/// So many threads of the pool.
+struct Threads(usize);
+
+impl Run for Threads {
+    fn run(self, n: usize, work: impl Fn(usize) + Sync) {
+        run(n, self.0, work);
+    }
+}
+
+/// Some threads that call `work` with every number below `n` and give out these numbers in rising order.
+pub(crate) trait Run: Sized {
+    fn run(self, n: usize, work: impl Fn(usize) + Sync);
+
+    fn try_run<E: Send>(self, n: usize, work: impl Fn(usize) -> Result<(), E> + Sync) -> Result<(), E> {
+        let first = Mutex::new(None::<(usize, E)>);
+        let end = AtomicUsize::new(n);
+        self.run(n, |i| {
+            if i >= end.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Err(error) = work(i) {
+                end.fetch_min(i, Ordering::Relaxed);
+                let mut first = first.lock().unwrap_or_else(PoisonError::into_inner);
+                if first.as_ref().is_none_or(|(at, _)| i < *at) {
+                    *first = Some((i, error));
+                }
+            }
+        });
+        let first = first.into_inner().unwrap_or_else(PoisonError::into_inner);
+        first.map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    fn map_each<T: Send, R: Send, E: Send>(
+        self,
+        parts: Vec<T>,
+        work: impl Fn(T) -> Result<R, E> + Sync,
+    ) -> Result<Vec<R>, E> {
+        let mut made: Vec<Option<R>> = parts.iter().map(|_| None).collect();
+        self.run_each(parts.into_iter().zip(&mut made).collect(), |(part, made)| {
+            *made = Some(work(part)?);
+            Ok(())
+        })?;
+        Ok(made.into_iter().flatten().collect())
+    }
+
+    fn run_each<T: Send, E: Send>(self, parts: Vec<T>, work: impl Fn(T) -> Result<(), E> + Sync) -> Result<(), E> {
+        struct Part<T>(UnsafeCell<Option<T>>);
+        // SAFETY: every part belongs to one thread at a time, because `try_run` calls with every number once.
+        unsafe impl<T: Send> Sync for Part<T> {}
+        let parts: Vec<_> = parts
+            .into_iter()
+            .map(|part| Part(UnsafeCell::new(Some(part))))
+            .collect();
+        self.try_run(parts.len(), |i| {
+            let part = &parts[i];
+            // SAFETY: as above.
+            unsafe { &mut *part.0.get() }.take().map_or(Ok(()), &work)
+        })
+    }
 }
 
 /// The same parts in another order for [`run_each`], so that those which threads work on at the same time are far away from

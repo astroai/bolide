@@ -8,9 +8,9 @@ use bolide::numbers::Type;
 use bolide_base::memory::Buffer;
 use bolide_base::padding::place;
 use bolide_base::steady::{self, steady};
-use bolide_base::{Array, DType, Error, Result, pool, stores};
+use bolide_base::{Array, DType, Error, Result, pool, slow, stores};
 
-use crate::images::{dtype, failed, read_one_of, type_of};
+use crate::images::{self, dtype, failed, read_one_of, type_of};
 use crate::{Fits, Needs, Which, names};
 
 /// Which images of each file.
@@ -106,7 +106,7 @@ impl<'a> Stack<'a> {
         let which = images_of(self.names, self.hdus);
         let (images, threads) = threads_for(which.len());
         let pieces = pieces(out, self.to, &self.sides, which.len())?;
-        pool::run_each(which.into_iter().zip(pieces).collect(), images, |((name, hdu), out)| {
+        slow::run_each(which.into_iter().zip(pieces).collect(), images, |((name, hdu), out)| {
             steady(|| {
                 let image = Fits::open_image_of(name, hdu, self.needs)?;
                 if type_of(&image, false) != self.to || image.layout().grid.shape != self.whole {
@@ -145,7 +145,7 @@ impl<'a> Padded<'a> {
         let which = images_of(names, hdus);
         let (files, _) = threads_for(which.len());
         let stay = which.len() <= OPEN;
-        let images = pool::map_each(which, files, |(name, hdu)| {
+        let images = slow::map_each(which, files, |(name, hdu)| {
             let image = Fits::open_image_of(name, hdu, Needs::All)?;
             let (of_type, sides) = (type_of(&image, false), sides_of(&image).to_vec());
             Ok::<_, Error>((of_type, sides, stay.then_some(image)))
@@ -193,7 +193,7 @@ impl<'a> Padded<'a> {
         let (images, threads) = threads_for(which.len());
         let pieces = pieces(out, self.to, &self.room, which.len())?;
         let parts = which.into_iter().enumerate().zip(pieces).collect();
-        pool::run_each(parts, images, |((i, which), out)| {
+        slow::run_each(parts, images, |((i, which), out)| {
             let sides = &self.sides[i][..];
             make_of(which, (self.to, sides), self.opened.get(i), |image| {
                 let read = |is_long: bool, out: &mut [u8]| read_all(image, threads, is_long, out);
@@ -246,13 +246,13 @@ pub fn read_apart(names: &[String], hdus: &Hdus, rows: Option<Rows>) -> Option<V
         let stack = Stack::of(name, hdus, rows).ok_or_else(|| is_another(&name[0]))?;
         Ok::<_, Error>(stack.read()?.into_rows())
     };
-    let arrays = pool::map_each(names.chunks(1).collect(), files, read).ok()?;
+    let arrays = slow::map_each(names.chunks(1).collect(), files, read).ok()?;
     Some(arrays.into_iter().flatten().collect())
 }
 
 /// The images in the same HDU of many files, without their pixels, or what is wrong with the first one that has none.
 pub fn open_files(names: &[String], hdu: &Which) -> Result<Vec<Arc<Image>>> {
-    pool::map_each(names.iter().collect(), pool::available(), |name| {
+    slow::map_each(names.iter().collect(), pool::available(), |name| {
         // If another program writes to the file now, whoever reads the image finds that out.
         let open = steady::steady_by(|| Fits::open_image_of(name, hdu, Needs::All), |_| 0);
         open.map_err(|error| error.at(format_args!("Error reading {name}")))
@@ -263,7 +263,7 @@ pub fn open_files(names: &[String], hdu: &Which) -> Result<Vec<Arc<Image>>> {
 pub fn read_opened(names: &[String], hdu: &Which, images: &[Arc<Image>], places: Vec<&mut [u8]>) -> Result<()> {
     let (files, of_each) = threads_for(places.len());
     let parts = names.iter().zip(images).zip(places).collect();
-    pool::run_each(parts, files, |((name, first), out)| {
+    slow::run_each(parts, files, |((name, first), out)| {
         let kind = (type_of(first, false), sides_of(first));
         make_of((name, hdu), kind, Some(first), |image| {
             read_all(image, of_each, false, out)?;
@@ -304,7 +304,7 @@ fn read_all(image: &Image, threads: usize, is_long: bool, out: &mut [u8]) -> Res
 /// The images in the same HDU of many files, or what is wrong with the first one that cannot be read.
 pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
     let (files, of_each) = threads_for(names.len());
-    pool::map_each(names.iter().collect(), files, |name| {
+    slow::map_each(names.iter().collect(), files, |name| {
         let read = steady(|| {
             let image = Fits::open_image_of(name, &Which::Number(hdu), Needs::All)?;
             read_one_of(names.len(), &image, false, of_each)
@@ -313,8 +313,26 @@ pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
     })
 }
 
+/// An image in a file, and the pixels of it from the corner `(x, y)` to the one before `(right, bottom)`.
+pub type Window = (String, Which, [i64; 4]);
+
+/// One window from each of many images, as [`images::read_window`] gives it, or what is wrong with the first one that cannot
+/// be read.
+pub fn read_windows(windows: &[Window]) -> Result<Vec<Array>> {
+    let (files, _) = threads_for(windows.len());
+    slow::map_each(windows.iter().collect(), files, |(name, hdu, window)| {
+        let [x, y, right, bottom] = *window;
+        let (corners, size) = (&[x, y], [right.saturating_sub(x), bottom.saturating_sub(y)]);
+        let read = steady(|| {
+            let image = images::open_with_two_axes(name, hdu, Needs::Boxes { corners, size })?;
+            images::read_window(&image, *window)
+        });
+        read.map_err(|error| error.at(format_args!("Error reading {name}")))
+    })
+}
+
 /// How many of so many images to read at the same time, and with how many threads each. With fewer images than threads, all
-/// threads read one after the other.
+/// threads read one after the other. Files that keep the threads waiting are read side by side in any case.
 fn threads_for(images: usize) -> (usize, usize) {
     let threads = pool::available();
     if images < threads { (1, threads) } else { (threads, 1) }

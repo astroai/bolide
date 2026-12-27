@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bolide_base::Error;
+use bolide_base::{Array, Error, slow};
 use bolide_fits::images::{self, Cutouts};
 use bolide_fits::stacks::{self, Hdus, Padded, Stack};
 use bolide_fits::{Fits, Held, Kind, Needs, Which, about, cards};
@@ -224,6 +224,60 @@ fn images_of_many_files_become_one_array() {
     let one = Hdus::One(Which::Number(1));
     let stack = Stack::of(&names, &one, None).unwrap();
     assert!(matches!(stack.read_into(&mut [0; 47]), Err(Error::Argument(_))));
+}
+
+#[test]
+fn images_from_a_slow_disk_are_read_side_by_side() {
+    let of_file = |i: i16| {
+        let bytes = [&file()[..BLOCK], &image_of("A", 100 * i, [4, 3 + i % 2])].concat();
+        Temporary::new(&format!("slow-{i}"), &bytes)
+    };
+    let files: Vec<_> = (0..40).map(of_file).collect();
+    let mut names: Vec<_> = files.iter().map(|file| file.name().to_owned()).collect();
+    let same_size: Vec<_> = names.iter().step_by(2).cloned().collect();
+    let hdu = Hdus::One(Which::Number(1));
+    let numbers = |array: &Array| array.numbers::<i16>().to_vec();
+    let windows = |names: &[String]| {
+        let window = |name: &String| (name.clone(), Which::Number(1), [1, 1, 3, 99]);
+        stacks::read_windows(&names.iter().map(window).collect::<Vec<_>>())
+    };
+    let read = || {
+        let stack = Stack::of(&same_size, &hdu, None).unwrap().read().unwrap();
+        let padded = Padded::of(&names, &hdu).unwrap();
+        let mut out = vec![7; 2 * 40 * 16];
+        padded.read_into(&mut out).unwrap();
+        let each = stacks::read_files(&names, 1).unwrap();
+        let apart = stacks::read_apart(&names, &hdu, None).unwrap();
+        let windows = windows(&names).unwrap();
+        (
+            numbers(&stack),
+            out,
+            [each, apart, windows].map(|all| all.iter().map(numbers).collect::<Vec<_>>()),
+        )
+    };
+    let quick = read();
+    let [each, apart, cut] = &quick.2;
+    let first = |i: i16| 100 * i;
+    assert!(
+        each.iter()
+            .zip(0..40)
+            .all(|(all, i)| all[..2] == [first(i), first(i) + 1])
+            && apart == each
+    );
+    assert!(cut[1] == [105, 106, 109, 110, 113, 114] && cut[2] == [205, 206, 209, 210]);
+    // Then more threads come at once, as many as wait for the shared storage of a cluster.
+    slow::expect_very_slow();
+    assert!(read() == quick);
+    // Of those that are wrong, the first one counts.
+    for i in [30, 11, 25] {
+        names[i] = format!("/no/such/file-{i}");
+    }
+    for error in [stacks::read_files(&names, 1), windows(&names)] {
+        let error = error.err().unwrap().to_string();
+        assert!(error.starts_with("Error reading /no/such/file-11: "), "{error}");
+    }
+    let nothing = stacks::read_windows(&[(names[0].clone(), Which::Number(7), [0; 4])]);
+    assert!(nothing.is_err() && stacks::read_windows(&[]).unwrap().is_empty());
 }
 
 #[test]

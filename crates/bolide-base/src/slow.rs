@@ -4,17 +4,19 @@
 //!
 //! [`Timed`] and [`timed`] watch the reads. [`Soon`] asks for the next pieces while threads work on those before them, and
 //! [`Together`] makes one question of those that are close together. [`wait_for_all`] is for questions that nobody can ask
-//! ahead of time, for example what a small file says, or where the next one is.
+//! ahead of time, for example what a small file says, or where the next one is. [`map_each`] and [`run_each`] are the same
+//! for work that also needs the threads of the pool.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::{self, Scope};
 use std::time::{Duration, Instant};
 
 use crate::array::Shared;
-use crate::clock::busy;
+use crate::clock::{busy, queued};
 use crate::lock::Lock;
+use crate::pool::{self, Run};
 use crate::{Result, Source, Version, steady};
 
 /// No more bytes than this are asked for before somebody reads them, and no more pieces.
@@ -52,6 +54,8 @@ const NO_WAIT: Duration = Duration::from_micros(100);
 /// Who waits for less than this in a call does not wait. After a few such calls, a thread is not needed.
 const QUICK: Duration = Duration::from_micros(300);
 const FEW: usize = 4;
+/// So many times as many threads as could work while one waits, because some calls wait for longer than others.
+const MARGIN: u128 = 2;
 
 fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -224,85 +228,195 @@ impl<S: Source> Source for Timed<S> {
 /// Calls `work` with every number below `n`, on more threads for as long as calls take a while, because all that they do
 /// is to wait for the source. The answers are in order, and an error is the one of the first call that failed.
 pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-    let crew = Crew {
-        n,
-        work,
-        next: AtomicUsize::new(0),
-        count: AtomicUsize::new(1),
-        failed: AtomicBool::new(false),
-        noted: AtomicBool::new(false),
-        answers: Mutex::default(),
-    };
-    thread::scope(|scope| crew.work(scope));
-    if crew.noted.load(Ordering::Relaxed) {
-        steady::note();
-    }
-    let mut answers = crew.answers.into_inner().unwrap_or_else(PoisonError::into_inner);
-    answers.sort_unstable_by_key(|answer| answer.0);
-    answers.into_iter().map(|(_, answer)| answer).collect()
+    map_each((0..n).collect(), 1, work)
 }
 
-/// Threads that share the calls of [`wait_for_all`].
+/// [`pool::map_each`] for calls that work, but may have to wait for a source as well, for example to read a file each. For
+/// as long as they wait, other threads join those of the pool.
+pub fn map_each<T: Send, R: Send, E: Send>(
+    parts: Vec<T>,
+    threads: usize,
+    work: impl Fn(T) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
+    WithGuests(threads).map_each(parts, work)
+}
+
+/// [`pool::run_each`] in the same way.
+pub fn run_each<T: Send, E: Send>(
+    parts: Vec<T>,
+    threads: usize,
+    work: impl Fn(T) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    WithGuests(threads).run_each(parts, work)
+}
+
+/// So many threads of the pool, and guests for as long as somebody waits.
+struct WithGuests(usize);
+
+/// How many guests the last crew still had at its end, in the lowest byte, and above it until when that counts, in
+/// milliseconds of `now`. Most of the time, the next files of a long list are like the last ones.
+static LAST_GUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many guests should come at once.
+fn expected_guests() -> usize {
+    let last = LAST_GUESTS.load(Ordering::Relaxed);
+    match last & 0xff {
+        _ if is_very_slow() => MOST_WAITING,
+        guests if guests > 0 && now() < last >> 8 => guests as usize,
+        _ => 0,
+    }
+}
+
+impl Run for WithGuests {
+    fn run(self, n: usize, work: impl Fn(usize) + Sync) {
+        let threads = self.0.min(n).max(1);
+        let crew = Crew {
+            n,
+            work,
+            next: AtomicUsize::new(0),
+            threads,
+            most_guests: MOST_WAITING.saturating_sub(threads),
+            guests: AtomicUsize::new(0),
+            noted: AtomicBool::new(false),
+        };
+        thread::scope(|scope| {
+            crew.call_guests(scope, expected_guests().min(n - threads.min(n)));
+            pool::run(threads, threads, |_| crew.work(scope, false));
+        });
+        let last = match crew.guests.into_inner() {
+            0 => 0,
+            guests => (now() + WHILE) << 8 | guests as u64,
+        };
+        if last != LAST_GUESTS.load(Ordering::Relaxed) {
+            LAST_GUESTS.store(last, Ordering::Relaxed);
+        }
+        if crew.noted.into_inner() {
+            steady::note();
+        }
+    }
+}
+
+/// Threads that share the calls of [`map_each`] and [`run_each`].
 ///
 /// A container often has a small share of a machine with many processors. There, threads that ask for what is known already
 /// get in each other's way, and use up this share within milliseconds. Then the system stops all of them for a while. So
-/// everybody who waited calls for help, the more the longer it took, and those who did not wait for a few times leave.
-struct Crew<T, F> {
+/// everybody who waited calls guests, but only as many as can work while others wait. Whoever is not needed for a few
+/// times leaves.
+struct Crew<F> {
     n: usize,
     work: F,
     next: AtomicUsize,
-    /// How many threads there are.
-    count: AtomicUsize,
-    failed: AtomicBool,
+    /// Those of the pool. Each of them should have a processor.
+    threads: usize,
+    most_guests: usize,
+    /// At the end, these are the ones who have waited until then.
+    guests: AtomicUsize,
     /// Whether a thread has said that a file has changed. That counts for the one that waits for all answers.
     noted: AtomicBool,
-    answers: Mutex<Vec<(usize, Result<T>)>>,
 }
 
-impl<T: Send, F: Fn(usize) -> Result<T> + Sync> Crew<T, F> {
-    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
-        let (mut answers, mut quick) = (Vec::new(), 0);
-        while quick < FEW || !self.leave() {
+impl<F: Fn(usize) + Sync> Crew<F> {
+    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, is_guest: bool) {
+        // A guest is new, so it has not waited for a processor yet.
+        let mut before = Moment {
+            queued: is_guest.then_some(Duration::ZERO),
+            ..Moment::now()
+        };
+        let mut last = before.time;
+        // How often there were enough others, or 1 before this thread has done anything.
+        let mut spare = 1;
+        while !is_guest || spare <= FEW {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
-            if i >= self.n || self.failed.load(Ordering::Relaxed) {
+            if i >= self.n {
                 break;
             }
-            let (start, before) = (Instant::now(), busy());
-            let answer = (self.work)(i);
-            // Threads that get in each other's way are busy, and more of them would make it worse.
-            let wait = start.elapsed().saturating_sub(busy().saturating_sub(before));
-            self.failed.fetch_or(answer.is_err(), Ordering::Relaxed);
-            answers.push((i, answer));
-            let waits = (wait.as_nanos() / QUICK.as_nanos()) as usize;
-            quick = if waits == 0 { quick + 1 } else { 0 };
-            for _ in 0..waits.min(self.n.saturating_sub(i + 1)) {
-                if self.count.fetch_add(1, Ordering::Relaxed) >= MOST_WAITING {
-                    self.count.fetch_sub(1, Ordering::Relaxed);
-                    break;
-                }
-                // Without more threads, there are fewer answers at the same time.
-                if thread::Builder::new().spawn_scoped(scope, || self.work(scope)).is_err() {
-                    self.count.fetch_sub(1, Ordering::Relaxed);
-                    break;
-                }
+            (self.work)(i);
+            // This look at the time costs much less than the one at everything.
+            let now = Instant::now();
+            let mut useful = 0;
+            if now.duration_since(last) >= QUICK {
+                let mut after = Moment::now();
+                useful = self.useful_guests(&before, &mut after);
+                before = after;
             }
+            last = now;
+            let guests = self.guests.load(Ordering::Relaxed);
+            let left = self.n.saturating_sub(i + 1);
+            self.call_guests(scope, useful.saturating_sub(guests).min(left));
+            spare = if useful < guests.max(1) { spare + 1 } else { 0 };
+        }
+        if is_guest && spare > 0 {
+            self.guests.fetch_sub(1, Ordering::Relaxed);
         }
         if steady::take_note() {
             self.noted.store(true, Ordering::Relaxed);
         }
-        self.answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .append(&mut answers);
     }
 
-    /// Whether this thread can go, because it is not the last one.
-    fn leave(&self) -> bool {
-        let is_last = self.count.fetch_sub(1, Ordering::Relaxed) == 1;
-        if is_last {
-            self.count.fetch_add(1, Ordering::Relaxed);
+    /// How many guests can work while threads wait, if they all wait like this one between two moments. Threads that work
+    /// for longer than they wait do without. A quick disk is like that. There, guests mostly get in the way of the others,
+    /// and with them, files took up to 1.4 times as long.
+    fn useful_guests(&self, before: &Moment, after: &mut Moment) -> usize {
+        let waited = after.waited_since(before);
+        let busy = after.busy.saturating_sub(before.busy);
+        if waited < QUICK || waited < busy {
+            return 0;
         }
-        !is_last
+        let guests = MARGIN * self.threads as u128 * waited.as_nanos() / busy.as_nanos().max(1);
+        guests.min(self.most_guests as u128) as usize
+    }
+
+    /// So many, or as many as there is room for.
+    fn call_guests<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, count: usize) {
+        for _ in 0..count {
+            let is_full = self.guests.fetch_add(1, Ordering::Relaxed) >= self.most_guests;
+            let guest = || self.work(scope, true);
+            // Without them, there are fewer answers at the same time.
+            if is_full || thread::Builder::new().spawn_scoped(scope, guest).is_err() {
+                self.guests.fetch_sub(1, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+}
+
+/// What the system tells a thread about itself.
+struct Moment {
+    time: Instant,
+    /// For how long processors have worked for it.
+    busy: Duration,
+    /// How often it has waited for something other than a processor.
+    waits: Option<u64>,
+    /// For how long it has waited for a processor, if anybody has asked.
+    queued: Option<Duration>,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Moment {
+            busy: busy(),
+            waits: pool::waits(),
+            queued: None,
+            time: Instant::now(),
+        }
+    }
+
+    /// How long this thread has waited since then for something other than a processor. More threads would only make it
+    /// wait longer for that. The first time, this does not know how long that was, but it does whether there was anything
+    /// else to wait for.
+    fn waited_since(&mut self, before: &Moment) -> Duration {
+        let time = self.time.duration_since(before.time);
+        let waited = time.saturating_sub(self.busy.saturating_sub(before.busy));
+        if waited < QUICK {
+            self.queued = before.queued;
+            return Duration::ZERO;
+        }
+        self.queued = queued();
+        if self.waits.is_some() && self.waits == before.waits {
+            return Duration::ZERO;
+        }
+        let queued = self.queued.zip(before.queued);
+        waited.saturating_sub(queued.map_or(Duration::ZERO, |(now, before)| now.saturating_sub(before)))
     }
 }
 
@@ -432,8 +546,10 @@ impl<'a> Soon<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
-    use crate::{Error, pool};
+    use crate::Error;
 
     /// Remembers what it was asked for.
     #[derive(Default)]
@@ -555,6 +671,88 @@ mod tests {
         assert_eq!(done.unwrap().len(), 20_000);
         let most = most.into_inner();
         assert!(most < MOST_WAITING / 2, "{most} threads at the end");
+    }
+
+    #[test]
+    fn guests_join_the_threads_of_the_pool() {
+        // Each of the first calls is long enough to call them all, and then nobody goes on before they are there. With one
+        // processor, the second thread of the pool does not come.
+        const ALL: usize = MOST_WAITING - 1;
+        let many = std::sync::Barrier::new(ALL);
+        let doubles = map_each((0..5 * ALL).collect(), 2, |i| {
+            match i {
+                0 | 1 => thread::sleep(MOST_WAITING as u32 * QUICK),
+                _ if i < 2 + 4 * ALL => {
+                    many.wait();
+                    thread::sleep(QUICK);
+                }
+                _ => {}
+            }
+            Ok::<_, Error>(2 * i)
+        });
+        assert!(doubles.unwrap().into_iter().eq((0..5 * ALL).map(|i| 2 * i)));
+        let mut places = vec![0; 100];
+        let parts = places.iter_mut().enumerate().collect();
+        run_each(parts, 3, |(i, place)| {
+            *place = i;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+        assert!(places.into_iter().eq(0..100));
+    }
+
+    /// Without the count of the system for what a thread waits for, a busy machine looks like a slow disk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nobody_comes_to_those_who_work() {
+        // The same for those who wait for a much shorter time than they work.
+        let caller = thread::current().id();
+        for wait in [Duration::ZERO, 2 * QUICK] {
+            assert!(at_last(|| {
+                let is_caller = map_each((0..20).collect(), 1, |_: usize| {
+                    let start = busy();
+                    while busy() - start < 10 * QUICK {}
+                    if !wait.is_zero() {
+                        thread::sleep(wait);
+                    }
+                    Ok::<_, Error>(thread::current().id() == caller)
+                });
+                is_caller.unwrap() == [true; 20]
+            }));
+        }
+    }
+
+    #[test]
+    fn guests_come_at_once_if_the_last_ones_were_of_use() {
+        // How many calls have begun when the first one ends, if each of them takes so long.
+        let many = |took: Duration| {
+            let begun = AtomicUsize::new(0);
+            let at_the_end = map_each((0..MOST_WAITING).collect(), 1, |_: usize| {
+                begun.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(took);
+                Ok::<_, Error>(begun.load(Ordering::Relaxed))
+            });
+            at_the_end.unwrap()[0]
+        };
+        assert!(at_last(|| {
+            many(20 * QUICK);
+            expected_guests() > 0 && many(20 * QUICK) > MOST_WAITING / 2
+        }));
+        assert!(at_last(|| {
+            many(Duration::ZERO);
+            expected_guests() == 0
+        }));
+    }
+
+    /// Whether this is true after some tries. Other tests say meanwhile that reads are slow, or that they are not.
+    fn at_last(is_true: impl Fn() -> bool) -> bool {
+        (0..10).any(|_| {
+            let is_true = is_true();
+            if !is_true {
+                thread::sleep(Duration::from_millis(300));
+            }
+            is_true
+        })
     }
 
     #[test]
