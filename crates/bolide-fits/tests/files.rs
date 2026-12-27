@@ -103,7 +103,7 @@ fn images_by_number_and_by_name() {
     assert_eq!(pixels(&fits, &name("LAST")), (300..312).collect::<Vec<_>>());
 
     let read = |hdu: Option<Which>| {
-        let image = images::open_if_there(temporary.name(), hdu.as_ref())?;
+        let (_, _, image) = images::open_if_there(temporary.name(), hdu.as_ref())?;
         images::read_whole(&image, false, 1)
             .ok()
             .map(|array| array.numbers::<i16>()[0])

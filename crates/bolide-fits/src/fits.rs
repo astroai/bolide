@@ -302,6 +302,11 @@ impl Fits {
 
     /// The image in an HDU of what a name asks for.
     pub fn open_image_of(name: &str, hdu: &Which, needs: Needs) -> Result<Arc<Image>> {
+        Ok(Fits::open_with_image(name, hdu, needs)?.2)
+    }
+
+    /// The same with its file, and with the number of the HDU.
+    pub fn open_with_image(name: &str, hdu: &Which, needs: Needs) -> Result<(Fits, i64, Arc<Image>)> {
         // The first two HDUs are found without everything that the headers say, which takes longer than a small image.
         if let &Which::Number(number @ 0..=1) = hdu
             && names::is_plain(name)
@@ -313,11 +318,11 @@ impl Fits {
                 let size = file.size();
                 let (mut fits, was_seen) = Fits::begin(file);
                 if let Some(image) = fits.known_image(number) {
-                    return Ok(image);
+                    return Ok((fits, number, image));
                 }
                 if let Some(image) = fits.open_first_image(number as usize, start, was_seen) {
                     guess.learn(size, image.layout());
-                    return Ok(image);
+                    return Ok((fits, number, image));
                 }
             }
         }
@@ -326,7 +331,8 @@ impl Fits {
             Which::Number(number) => *number,
             Which::Name(name) => fits.make(|fits| fits.find(name))?,
         };
-        fits.image(number)
+        let image = fits.image(number)?;
+        Ok((fits, number, image))
     }
 
     /// Make something of this version of the file. Afterwards, this looks whether another program has written to it
@@ -345,8 +351,17 @@ impl Fits {
         made
     }
 
-    /// The same for what follows from headers alone. If somebody has read these before, and the file was still the same
-    /// afterwards, nobody has to look at it again.
+    /// The same for a request to an image. Each of these looks at the file when it is done, unless that was unpacked.
+    pub fn ask<T>(&self, image: &Image, work: impl FnOnce(&Image) -> Result<T>) -> Result<T> {
+        if image.file().is_some() {
+            work(image)
+        } else {
+            self.make(|_| work(image))
+        }
+    }
+
+    /// The same as [`Fits::make`] for what follows from headers alone. If somebody has read these before, and the file was
+    /// still the same afterwards, nobody has to look at it again.
     pub fn make_from_headers<T>(&self, work: impl FnOnce(&Fits) -> Result<T>) -> Result<T> {
         let made = work(self);
         let is_sure = {
@@ -646,7 +661,8 @@ impl Fits {
         }
     }
 
-    fn known_image(&self, number: i64) -> Option<Arc<Image>> {
+    /// The image in an HDU, if somebody has asked for it before.
+    pub fn known_image(&self, number: i64) -> Option<Arc<Image>> {
         let index = self.index(number)?;
         self.known.images.lock().get(&index).cloned()
     }
@@ -993,6 +1009,20 @@ impl Held {
     /// Make something of the file as it is now, and make it again if another program writes to it meanwhile. `closed` is
     /// what to say if somebody has closed it.
     pub fn make<T: Hash>(&self, closed: &str, mut work: impl FnMut(&Fits) -> Result<T>) -> Result<T> {
+        self.watch(closed, |fits| fits.make(&mut work))
+    }
+
+    /// The same for a request to one of its images.
+    pub fn ask<T: Hash>(&self, closed: &str, number: i64, mut work: impl FnMut(&Image) -> Result<T>) -> Result<T> {
+        self.watch(closed, |fits| match fits.known_image(number) {
+            Some(image) => fits.ask(&image, &mut work),
+            // If there is no such image, another program may be writing to the file.
+            None => fits.make(|fits| work(&*fits.image(number)?)),
+        })
+    }
+
+    /// Do something that looks at the file at its end, until nobody has written to the file meanwhile.
+    fn watch<T: Hash>(&self, closed: &str, mut work: impl FnMut(&Fits) -> Result<T>) -> Result<T> {
         // If nobody has written to the file until the end, nobody had before, and one question to the system is enough.
         let mut last = self.last();
         steady(|| {
@@ -1000,7 +1030,7 @@ impl Held {
                 Some(fits) => fits,
                 None => self.now()?.ok_or_else(|| Error::File(closed.into()))?,
             };
-            fits.make(&mut work)
+            work(&fits)
         })
     }
 

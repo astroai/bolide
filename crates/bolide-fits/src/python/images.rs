@@ -12,17 +12,18 @@ use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{intern, wrap_pyfunction};
 
-use super::headers::Headers;
+use super::headers::{Headers, header_by};
 use super::{VersionTuple, away, from_file, from_files, raised, version_tuple};
 use crate::images::{self, Cutouts};
 use crate::stacks::{self, Hdus, Padded, Rows, Stack};
-use crate::{Fits, Held, Needs, Which};
+use crate::{Fits, Held, Kind, Needs, Which};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ImageReader>()?;
     module.add_function(wrap_pyfunction!(set_library, module)?)?;
     module.add_function(wrap_pyfunction!(read_image, module)?)?;
     module.add_function(wrap_pyfunction!(read_if_image, module)?)?;
+    module.add_function(wrap_pyfunction!(read_image_and_header, module)?)?;
     module.add_function(wrap_pyfunction!(send, module)?)?;
     module.add_function(wrap_pyfunction!(read_window, module)?)?;
     module.add_function(wrap_pyfunction!(read_cutouts, module)?)?;
@@ -242,24 +243,59 @@ fn read_if_image<'py>(
     let Ok(name) = filename.cast_exact::<PyString>().map(|name| name.to_str()) else {
         return Ok(None);
     };
-    let name = name?;
-    let which = if hdu.is_none() {
-        None
-    } else {
-        match which(hdu) {
-            Some(Which::Name(name)) if name.trim().eq_ignore_ascii_case("auto") => None,
-            None => return Ok(None),
-            which => which,
-        }
+    let (name, py) = (name?, filename.py());
+    let Some(which) = which_or_first(hdu) else {
+        return Ok(None);
     };
-    let py = filename.py();
     let open = || images::open_if_there(name, which.as_ref()).ok_or_else(nothing);
     if let Some(device) = device {
-        return read_on(device, raw, open).map(bolide_base::Result::ok);
+        return read_on(device, raw, || Ok(open()?.2)).map(bolide_base::Result::ok);
     }
-    let read = || images::read_whole(&*open()?, raw, pool::available());
+    let read = || images::read_whole(&open()?.2, raw, pool::available());
     let array = py.detach(|| steady(read)).ok();
     array.map(|array| give(py, array)).transpose()
+}
+
+/// The same with the header that `make` gives for its text, as [`header_by`] says. There is nothing for a compressed image
+/// either, because it can be quicker to keep its pixels.
+#[pyfunction]
+fn read_image_and_header<'py>(
+    filename: &Bound<'py, PyAny>,
+    hdu: &Bound<'py, PyAny>,
+    make: &Bound<'py, PyAny>,
+) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+    let Ok(name) = filename.cast_exact::<PyString>().map(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let (name, py) = (name?, filename.py());
+    let Some(which) = which_or_first(hdu) else {
+        return Ok(None);
+    };
+    let read = || {
+        let (fits, number, image) = images::open_if_there(name, which.as_ref()).ok_or_else(nothing)?;
+        let hdu = fits.hdu(number, "read_header")?;
+        if hdu.kind != Kind::Image {
+            return Err(nothing());
+        }
+        let array = fits.ask(&image, |image| images::read_whole(image, false, pool::available()))?;
+        Ok((fits, hdu, array))
+    };
+    let Ok((fits, hdu, array)) = py.detach(|| steady(read)) else {
+        return Ok(None);
+    };
+    Ok(Some((give(py, array)?, header_by(make, &fits, &hdu)?)))
+}
+
+/// The HDU that an object names. The inner value is None if that is the first one with data, for None or "auto", and the
+/// outer one if this is no name.
+fn which_or_first(hdu: &Bound<'_, PyAny>) -> Option<Option<Which>> {
+    if hdu.is_none() {
+        return Some(None);
+    }
+    match which(hdu)? {
+        Which::Name(name) if name.trim().eq_ignore_ascii_case("auto") => Some(None),
+        which => Some(Some(which)),
+    }
 }
 
 /// The HDU that an object names, if it is nothing but a number or a string.
@@ -269,7 +305,7 @@ fn which(hdu: &Bound<'_, PyAny>) -> Option<Which> {
 }
 
 /// An integer that is nothing else.
-fn integer(object: &Bound<'_, PyAny>) -> Option<i64> {
+pub(super) fn integer(object: &Bound<'_, PyAny>) -> Option<i64> {
     object.cast_exact::<PyInt>().ok()?.extract().ok()
 }
 
@@ -626,7 +662,7 @@ fn read_images_and_headers<'py>(
         let hdus = hdus.collect::<bolide_base::Result<Vec<_>>>()?;
         Ok((fits.clone(), arrays, hdus))
     })?;
-    let headers = Headers::new(header, card)?;
+    let headers = Headers::new(header, card);
     let headers = hdus.iter().map(|hdu| headers.of(&fits, hdu));
     Ok((give_all(py, arrays)?, headers.collect::<PyResult<_>>()?))
 }

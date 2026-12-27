@@ -3,16 +3,19 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use bolide_base::{Error, pool};
+use bolide::Image;
+use bolide_base::{Array, Error, Version, pool, steady};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
 
 use super::headers::{card_texts, keywords, table_info};
-use super::images::give;
+use super::images::{give, integer};
 use super::tables::Table;
 use super::{VersionTuple, away, from_files, raised, version_tuple};
 use crate::{Fits, Hdu, Held, Kind, Which, about, cards, images};
+
+const CLOSED: &str = "FITSFile is closed";
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyFile>()
@@ -26,6 +29,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 struct PyFile {
     held: Held,
     name: String,
+    /// The version that was opened.
+    first: Option<Version>,
 }
 
 impl PyFile {
@@ -35,7 +40,17 @@ impl PyFile {
         py: Python<'_>,
         work: impl FnMut(&Fits) -> bolide_base::Result<T> + Send,
     ) -> PyResult<T> {
-        away(py, || self.held.make("FITSFile is closed", work))
+        away(py, || self.held.make(CLOSED, work))
+    }
+
+    /// Pixels of an image in the file as it is now.
+    fn pixels<'py>(
+        &self,
+        py: Python<'py>,
+        hdu: i64,
+        work: impl FnMut(&Image) -> bolide_base::Result<Array> + Send,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        give(py, away(py, || self.held.ask(CLOSED, hdu, work))?)
     }
 
     fn at(&self, py: Python<'_>, hdu: i64) -> PyResult<Arc<Hdu>> {
@@ -50,8 +65,10 @@ impl PyFile {
 impl PyFile {
     #[new]
     fn new(py: Python<'_>, path: &str) -> PyResult<PyFile> {
+        let fits = from_files(py, || Fits::open(path))?;
         Ok(PyFile {
-            held: Held::new(from_files(py, || Fits::open(path))?, path),
+            first: fits.version(),
+            held: Held::new(fits, path),
             name: path.to_owned(),
         })
     }
@@ -84,10 +101,7 @@ impl PyFile {
     /// The pixels of an image, or with `raw` the numbers in the file, without BSCALE and BZERO.
     #[pyo3(signature = (hdu, *, raw=false))]
     fn read_image<'py>(&self, py: Python<'py>, hdu: i64, raw: bool) -> PyResult<Bound<'py, PyAny>> {
-        let array = self.with(py, |fits| {
-            images::read_whole(&*fits.image(hdu)?, raw, pool::available())
-        })?;
-        give(py, array)
+        self.pixels(py, hdu, |image| images::read_whole(image, raw, pool::available()))
     }
 
     /// The pixels from (x1, y1) to (x2, y2), without the last row and column, or as many of them as the image has.
@@ -100,8 +114,27 @@ impl PyFile {
         x2: i64,
         y2: i64,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let array = self.with(py, |fits| images::read_window(&*fits.image(hdu)?, [x1, y1, x2, y2]))?;
-        give(py, array)
+        self.pixels(py, hdu, |image| images::read_window(image, [x1, y1, x2, y2]))
+    }
+
+    /// The window of an image that `key` names, with a number or a slice for the rows and one for the columns, or one alone
+    /// for the rows, or for the pixels if there are no rows. A number stands for a slice of one row or column.
+    ///
+    /// This is a quick way to what is asked for most of the time. None if `key` is something else, if nobody has read this
+    /// image before, or if the file is not the one any more that was opened.
+    fn cut<'py>(&self, py: Python<'py>, hdu: i64, key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Some(fits) = self.held.last().filter(|fits| fits.version() == self.first) else {
+            return Ok(None);
+        };
+        let Some(image) = fits.known_image(hdu) else {
+            return Ok(None);
+        };
+        let Some(window) = window(&image.layout().grid.shape, key) else {
+            return Ok(None);
+        };
+        let read = || steady::once(|| fits.ask(&image, |image| images::read_window(image, window)));
+        let array = py.detach(read).and_then(Result::ok);
+        array.map(|array| give(py, array)).transpose()
     }
 
     fn num_hdus(&self, py: Python<'_>) -> PyResult<usize> {
@@ -213,4 +246,32 @@ impl PyFile {
         let state = if self.closed() { "closed" } else { "open" };
         format!("<FitsFile {:?}, {state}>", self.name)
     }
+}
+
+/// The window that an index names in an image of this shape, as [`images::read_window`] takes it.
+fn window(shape: &[usize], key: &Bound<'_, PyAny>) -> Option<[i64; 4]> {
+    let (&columns, rest) = shape.split_last()?;
+    let all = |length: usize| Some([0, length as i64]);
+    let (rows, columns) = match (rest.last(), key.cast_exact::<PyTuple>()) {
+        (None, _) => (Some([0, 1]), range(columns, key)),
+        (Some(&rows), Err(_)) => (range(rows, key), all(columns)),
+        (Some(&rows), Ok(both)) if both.len() == 2 => {
+            let of = |place, length| range(length, &*both.get_borrowed_item(place).ok()?);
+            (of(0, rows), of(1, columns))
+        }
+        _ => return None,
+    };
+    let ([y, bottom], [x, right]) = (rows?, columns?);
+    Some([x, y, right, bottom])
+}
+
+/// The numbers of an axis with this length that a number or a slice names, if it is a usual one.
+fn range(length: usize, key: &Bound<'_, PyAny>) -> Option<[i64; 2]> {
+    if let Ok(slice) = key.cast_exact::<PySlice>() {
+        let range = slice.indices(length as isize).ok().filter(|range| range.step == 1)?;
+        return Some([range.start as i64, range.stop as i64]);
+    }
+    let number = integer(key)?;
+    let index = if number < 0 { number + length as i64 } else { number };
+    (0..length as i64).contains(&index).then_some([index, index + 1])
 }

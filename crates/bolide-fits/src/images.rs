@@ -209,15 +209,16 @@ pub fn open_with_two_axes(name: &str, hdu: &Which, needs: Needs) -> Result<Arc<I
     Ok(image)
 }
 
-/// An image if there is one, or else nothing. Without `hdu`, it is the first HDU with any data.
-pub fn open_if_there(name: &str, hdu: Option<&Which>) -> Option<Arc<Image>> {
+/// An image if there is one, or else nothing, as [`Fits::open_with_image`] gives it. Without `hdu`, it is the first HDU with
+/// any data.
+pub fn open_if_there(name: &str, hdu: Option<&Which>) -> Option<(Fits, i64, Arc<Image>)> {
     if !names::is_plain(name) {
         return None;
     }
     let first = |fits: &Fits| about::first_with_data(fits);
     let first = || Some(Which::Number(Fits::open(name).ok()?.make(first).ok()??));
     let found = if hdu.is_none() { first() } else { None };
-    Fits::open_image_of(name, hdu.or(found.as_ref())?, Needs::All).ok()
+    Fits::open_with_image(name, hdu.or(found.as_ref())?, Needs::All).ok()
 }
 
 /// Cutouts of an image if there is one that has them all, or else nothing.

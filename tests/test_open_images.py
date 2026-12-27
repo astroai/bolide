@@ -1,0 +1,170 @@
+"""Quick ways to a window of an open image, and to an image with its header."""
+
+import random
+from pathlib import Path
+
+import pytest
+from astropy.io import fits
+
+from bolide import _native
+
+torch = pytest.importorskip("torch")
+
+SHAPES = [(11,), (9, 7), (3, 9, 7), (2, 3, 5, 6)]
+KINDS = [torch.int16, torch.uint16, torch.float32, torch.float64, torch.uint8]
+
+
+class Header(dict):
+    """What somebody makes of the text of a header."""
+
+
+def make(text):
+    header = Header(lines=len(text) // 80)
+    header._cards = [text[at : at + 80] for at in range(0, len(text), 80)]
+    return header
+
+
+def write(path, pixels, compress=None, **cards):
+    hdu = {"data": pixels, "header": cards}
+    _native.write_file(str(path), [hdu], algorithm=compress, replace=True)
+    return str(path)
+
+
+def opened(path, hdu=0):
+    """A file whose image somebody has read."""
+    file = _native.FitsFile(path)
+    return file, file.read_image(hdu)
+
+
+def a_range(draw, length):
+    """An index that has a length, and the same as a slice from 0 to the length."""
+    if draw.random() < 0.3:
+        number = draw.randrange(length)
+        return draw.choice([number, number - length]), slice(number, number + 1)
+    ends = [draw.choice([None, draw.randint(-length - 3, length + 3)]) for _ in range(2)]
+    return slice(*ends, draw.choice([None, 1])), slice(*ends)
+
+
+@pytest.mark.parametrize(
+    "shape, compress", [*((shape, None) for shape in SHAPES), *((shape, "GZIP_2") for shape in SHAPES[:3])]
+)
+def test_windows_are_parts_of_the_whole(tmp_path, shape, compress):
+    draw = random.Random(len(shape))
+    for kind in KINDS:
+        pixels = torch.randint(0, 200, shape).to(kind)
+        hdu = 0 if compress is None else 1
+        file, whole = opened(write(tmp_path / f"{kind}.fits", pixels, compress), hdu)
+        assert compress or torch.equal(whole, pixels)
+        for _ in range(40):
+            rows, columns = (a_range(draw, length) for length in (1, *shape)[-2:])
+            if len(shape) == 1:
+                key, wanted = columns[0], whole[columns[1]]
+            elif draw.random() < 0.3:
+                key, wanted = rows[0], whole[..., rows[1], :]
+            else:
+                key, wanted = (rows[0], columns[0]), whole[..., rows[1], columns[1]]
+            window = file.cut(hdu, key)
+            assert (window.dtype, window.shape) == (wanted.dtype, wanted.shape), key
+            assert torch.equal(window, wanted), key
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        slice(None, None, 2),
+        slice(None, None, -1),
+        slice(0.0, 2.0),
+        (0, 0, 0),
+        (0,),
+        (),
+        ...,
+        None,
+        True,
+        1.0,
+        "1",
+        9,
+        -10,
+        (0, 7),
+        (0, -8),
+        2**70,
+        [0, 1],
+        (slice(0, 2), [0, 1]),
+        torch.tensor(1),
+    ],
+)
+def test_there_is_nothing_for_unusual_keys(tmp_path, key):
+    file, _ = opened(write(tmp_path / "file.fits", torch.ones(9, 7)))
+    assert file.cut(0, key) is None
+
+
+def test_there_is_nothing_for_what_is_not_there(tmp_path):
+    path = write(tmp_path / "file.fits", torch.ones(9, 7))
+    file = _native.FitsFile(path)
+    # Nobody has read it yet.
+    assert file.cut(0, 0) is None
+    file.read_window(0, 0, 0, 1, 1)
+    assert file.cut(0, 0).tolist() == [[1.0] * 7]
+    assert [file.cut(hdu, 0) for hdu in (1, -1, 2**40)] == [None] * 3
+    file.close()
+    assert file.cut(0, 0) is None
+
+
+def test_there_is_nothing_after_a_change(tmp_path):
+    path = tmp_path / "file.fits"
+    file, _ = opened(write(path, torch.ones(9, 7)))
+    other = open(write(tmp_path / "other.fits", torch.zeros(9, 7)), "rb").read()
+    with path.open("r+b") as out:
+        out.write(other)
+    # The first one finds out that the file has changed, and the others know it.
+    for _ in range(3):
+        assert file.cut(0, 0) is None
+        assert file.read_window(0, 0, 0, 7, 1).tolist() == [[0.0] * 7]
+    assert opened(str(path))[0].cut(0, 0).tolist() == [[0.0] * 7]
+
+
+def test_an_image_comes_with_its_header(tmp_path):
+    pixels = torch.arange(6, dtype=torch.int16).reshape(2, 3)
+    path = write(tmp_path / "file.fits", pixels, OBJECT="M31")
+    seen = []
+
+    def noted(text):
+        seen.append(text)
+        return make(text)
+
+    for hdu in (0, None, "auto", " Auto "):
+        image, header = _native.read_image_and_header(path, hdu, noted)
+        assert torch.equal(image, pixels)
+        assert type(header) is Header and header == {"lines": len(header._cards)}
+        assert any(card.startswith("OBJECT  = 'M31") for card in header._cards)
+        # Each caller can change what it gets.
+        header["more"] = 1
+        image += 1
+    assert set(seen) == {_native.read_header_string(path, 0)}
+    write(path, pixels + 1, OBJECT="M32")
+    image, header = _native.read_image_and_header(path, 0, noted)
+    assert torch.equal(image, pixels + 1) and "'M32" in seen[-1]
+
+
+def test_a_header_is_made_once():
+    # Nobody can know yet whether a new file has changed, so this takes an old one.
+    path = str(Path(fits.__file__).parent / "tests/data/arange.fits")
+    seen, others = [], []
+    first, second = (lambda text, texts=texts: texts.append(text) or make(text) for texts in (seen, others))
+    headers = [_native.read_image_and_header(path, 0, maker)[1] for maker in [first, first, second, second]]
+    assert (len(seen), len(others)) == (1, 1) and seen == others
+    assert all(header == headers[0] and header._cards == headers[0]._cards for header in headers)
+    assert len({id(header) for header in headers}) == 4
+
+
+def test_only_a_plain_image_comes_with_its_header(tmp_path):
+    pixels = torch.zeros(4, 4, dtype=torch.int16)
+    path = write(tmp_path / "file.fits", pixels)
+    packed = write(tmp_path / "packed.fits", pixels, "RICE_1")
+    for name, hdu in [(packed, 1), (path, 1), (path, -1), (path, 0.0), (path + "[0]", 0), (path + "x", 0)]:
+        assert _native.read_image_and_header(name, hdu, make) is None
+    assert _native.read_image_and_header(tmp_path / "file.fits", 0, make) is None
+    with pytest.raises(ZeroDivisionError):
+        _native.read_image_and_header(path, 0, lambda text: 1 / 0)
+    for wrong, error in [(lambda text: 1, TypeError), (lambda text: {}, AttributeError), (1, TypeError)]:
+        with pytest.raises(error):
+            _native.read_image_and_header(path, 0, wrong)

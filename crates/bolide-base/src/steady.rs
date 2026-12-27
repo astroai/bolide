@@ -117,6 +117,14 @@ pub fn watch<T>(files: &[&std::fs::File], work: impl FnOnce() -> T) -> T {
     made
 }
 
+/// Make something of files that stay open, once. None if another program may have written to one of them meanwhile. This is
+/// for a quick way, and whoever gets None goes a longer one.
+pub fn once<T>(work: impl FnOnce() -> T) -> Option<T> {
+    let before = NOTED.replace(false);
+    let made = work();
+    (!NOTED.replace(before)).then_some(made)
+}
+
 /// Make something of files, and make it again for as long as another program writes to one of them meanwhile. The result is
 /// right if no file has changed until the end, or if the same comes out many times. If other results come in between, that
 /// has to be twice as often and for twice as long after each of them.
@@ -206,6 +214,17 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn work_that_is_done_once_says_whether_a_file_changed() {
+        assert_eq!(once(|| 1), Some(1));
+        assert_eq!(once(note), None);
+        // Neither this nor what came before gets lost.
+        assert!(!take_note());
+        note();
+        assert_eq!(once(|| 1), Some(1));
+        assert!(take_note());
+    }
 
     /// Tries that give these numbers, one after the other, and the last one again and again. For negative ones, the file has
     /// changed.

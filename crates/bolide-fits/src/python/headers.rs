@@ -201,29 +201,84 @@ impl Fact for Parsed {
     }
 }
 
-/// Makes headers: objects of a subclass of dict, with a tuple of the cards as `_cards`.
+/// What a function of the caller has made of the texts of the headers of a file: that function, the class of what it gave,
+/// and the contents.
+type Made = (Py<PyAny>, Py<PyType>, Contents);
+
+/// The same for each HDU that somebody asked for.
+#[derive(Default)]
+struct AllMade(Lock<HashMap<usize, Made>>);
+
+impl Fact for AllMade {
+    fn memory(&self) -> usize {
+        self.0.lock().len() * 50_000
+    }
+}
+
+/// A new header: an object of a subclass of dict, with a tuple of the cards as `_cards`. The caller can change what it gets,
+/// so each one gets a dict of its own. The cards never change.
+fn new_header<'py>(
+    class: &Bound<'py, PyType>,
+    mapping: &Bound<'py, PyDict>,
+    cards: Bound<'py, PyTuple>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = class.py();
+    if !class.is_subclass_of::<PyDict>()? {
+        return Err(PyValueError::new_err("a header has to be a dict"));
+    }
+    let new = new_of(&py.get_type::<PyDict>())?;
+    // SAFETY: `new` is `dict.__new__`, and this is how Python calls it for a subclass.
+    let out = unsafe {
+        let made = new(class.as_type_ptr(), PyTuple::empty(py).as_ptr(), std::ptr::null_mut());
+        Bound::from_owned_ptr_or_err(py, made)?
+    };
+    // SAFETY: both are dicts that are alive.
+    if unsafe { ffi::PyDict_Update(out.as_ptr(), mapping.as_ptr()) } < 0 {
+        return Err(PyErr::fetch(py));
+    }
+    out.setattr(intern!(py, "_cards"), cards)?;
+    Ok(out)
+}
+
+/// The header that `make` gives for the text of an HDU, for a caller who can change it. It is an object of a subclass of
+/// dict with its cards as `_cards`, of which this makes a tuple. `make` is called once for each header.
+pub(super) fn header_by<'py>(make: &Bound<'py, PyAny>, fits: &Fits, hdu: &Hdu) -> PyResult<Bound<'py, PyAny>> {
+    let py = make.py();
+    let all = fits.file().map(|file| file.known::<AllMade>());
+    let known = all.as_ref().and_then(|all| {
+        let all = all.0.lock();
+        let (_, class, (mapping, cards)) = all.get(&hdu.index).filter(|(by, ..)| by.is(make))?;
+        Some((class.clone_ref(py), mapping.clone_ref(py), cards.clone_ref(py)))
+    });
+    if let Some((class, mapping, cards)) = known {
+        return new_header(class.bind(py), mapping.bind(py), cards.into_bound(py));
+    }
+    let header = make.call1((cards::whole_text(hdu.header.cards()),))?;
+    let mapping = header.cast::<PyDict>()?.copy()?;
+    let name = intern!(py, "_cards");
+    let cards = header.getattr(name)?.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+    let cards = PyTuple::new(py, cards)?;
+    header.setattr(name, &cards)?;
+    if let Some(all) = all {
+        let contents = (mapping.unbind(), cards.unbind());
+        let made = (make.clone().unbind(), header.get_type().unbind(), contents);
+        let old = all.0.lock().insert(hdu.index, made);
+        drop(old);
+    }
+    Ok(header)
+}
+
+/// Makes headers of a class, with cards of another one.
 pub(super) struct Headers<'a, 'py> {
     header: &'a Bound<'py, PyType>,
     card: &'a Bound<'py, PyType>,
-    new: ffi::newfunc,
-    empty: Bound<'py, PyTuple>,
 }
 
 impl<'a, 'py> Headers<'a, 'py> {
-    pub(super) fn new(header: &'a Bound<'py, PyType>, card: &'a Bound<'py, PyType>) -> PyResult<Headers<'a, 'py>> {
-        let py = header.py();
-        if !header.is_subclass_of::<PyDict>()? {
-            return Err(PyValueError::new_err("a header has to be a dict"));
-        }
-        Ok(Headers {
-            header,
-            card,
-            new: new_of(&py.get_type::<PyDict>())?,
-            empty: PyTuple::empty(py),
-        })
+    pub(super) fn new(header: &'a Bound<'py, PyType>, card: &'a Bound<'py, PyType>) -> Headers<'a, 'py> {
+        Headers { header, card }
     }
 
-    /// The caller can change what it gets, so each one gets a dict of its own. The cards never change.
     pub(super) fn of(&self, fits: &Fits, hdu: &Hdu) -> PyResult<Bound<'py, PyAny>> {
         let py = self.header.py();
         let parsed = fits.file().map(|file| file.known::<Parsed>());
@@ -245,17 +300,7 @@ impl<'a, 'py> Headers<'a, 'py> {
                 (mapping, cards)
             }
         };
-        // SAFETY: `new` is `dict.__new__`, and this is how Python calls it for a subclass.
-        let out = unsafe {
-            let made = (self.new)(self.header.as_type_ptr(), self.empty.as_ptr(), std::ptr::null_mut());
-            Bound::from_owned_ptr_or_err(py, made)?
-        };
-        // SAFETY: both are dicts that are alive.
-        if unsafe { ffi::PyDict_Update(out.as_ptr(), mapping.as_ptr()) } < 0 {
-            return Err(PyErr::fetch(py));
-        }
-        out.setattr(intern!(py, "_cards"), cards)?;
-        Ok(out)
+        new_header(self.header, &mapping, cards)
     }
 }
 
@@ -272,7 +317,7 @@ fn read_header<'py>(
         let hdu = fits.hdu(fits.number(&hdu)?, "read_header")?;
         Ok((fits.clone(), hdu))
     })?;
-    Headers::new(header, card)?.of(&fits, &hdu)
+    Headers::new(header, card).of(&fits, &hdu)
 }
 
 /// The type and the header of every HDU of a file.
@@ -289,7 +334,7 @@ fn read_headers<'py>(
         fits.count()?;
         Ok((fits.clone(), hdus))
     })?;
-    let headers = Headers::new(header, card)?;
+    let headers = Headers::new(header, card);
     let hdus = hdus.iter();
     hdus.map(|hdu| Ok((about::kind(hdu), headers.of(&fits, hdu)?)))
         .collect()
