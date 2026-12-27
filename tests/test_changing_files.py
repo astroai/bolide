@@ -1,5 +1,6 @@
 """Files that another program writes to while somebody reads them. What comes out is one of its versions, or an error."""
 
+import struct
 import subprocess
 import sys
 import time
@@ -147,6 +148,34 @@ def test_an_open_file_gives_one_of_the_versions(what, how, tmp_path):
 def test_a_file_by_name_gives_one_of_the_versions(what, how, tmp_path):
     read, wanted = BY_NAME[what]
     read_while_it_changes(tmp_path, how, wanted, str, read)
+
+
+@pytest.mark.parametrize("stays_open", [False, True])
+def test_a_long_write_is_seen_as_a_whole(stays_open, tmp_path):
+    """One call can write a whole image, and that takes some milliseconds. Whoever reads its first and its last rows twice
+    in this time could take the same wrong numbers for right."""
+    height, width = 4000, 2000
+    cards = [("BITPIX", -32), ("NAXIS", 2), ("NAXIS1", width), ("NAXIS2", height)]
+    versions = [tmp_path / f"version{number}.fits" for number in range(2)]
+    for number, version in enumerate(versions):
+        version.write_bytes(unit(True, cards, struct.pack(">f", number) * (height * width)))
+    path = tmp_path / "file.fits"
+    path.write_bytes(versions[0].read_bytes())
+    corners = [(5, 0), (9, height - 8)]
+    image = _native.ImageReader(str(path), 0) if stays_open else None
+    answers = set()
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", WRITER, path, "over", *versions], stdout=subprocess.PIPE
+    ) as writer:
+        try:
+            assert writer.stdout.readline() == b"go\n"
+            begin = time.monotonic()
+            while (spent := time.monotonic() - begin) < 0.7 or (len(answers) < 2 and spent < 20):
+                made = image.read_cutouts(corners, 8, 8) if image else _native.read_cutouts(str(path), 0, corners, 8, 8)
+                answers.add(tuple(made.flatten().unique().tolist()))
+        finally:
+            writer.kill()
+    assert answers == {(0.0,), (1.0,)}
 
 
 def test_a_file_that_stays_cut_off_is_an_error(tmp_path):

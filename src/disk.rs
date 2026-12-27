@@ -426,10 +426,13 @@ impl Disk {
                 self.was_cut.store(true, Relaxed);
             }
         }
-        if self.has_changed.load(Relaxed) {
-            steady::note();
-        } else if self.is_young {
-            steady::doubt();
+        let has_changed = self.has_changed.load(Relaxed);
+        if has_changed || self.is_young {
+            // Whoever reads the file again must not see the same half of a long write.
+            if !self.is_remote {
+                steady::wait_for_write(file);
+            }
+            if has_changed { steady::note() } else { steady::doubt() }
         }
         !self.was_cut.load(Relaxed)
     }

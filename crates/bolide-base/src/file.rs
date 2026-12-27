@@ -259,7 +259,7 @@ pub struct File {
     /// See [`File::begun`].
     begun: u64,
     pub(crate) version: Version,
-    /// When that was, by [`clock::now`].
+    /// When it was opened, by [`clock::now`].
     opened: Option<i64>,
     /// See [`File::is_young`].
     is_young: bool,
@@ -338,16 +338,19 @@ impl File {
 
     fn with(file: std::fs::File, about: &About, path: PathBuf, now: Option<i64>) -> File {
         let is_far = is_far_away(about.block, about.version.device);
+        let (mut version, mut is_young) = (about.version, false);
         if is_far {
             read_nothing_else(&file);
+        } else if clock::is_recent(&version, now) {
+            (version, is_young) = clock::after_write(&file, version);
         }
         File {
-            is_young: !is_far && clock::is_young(&about.version, now, &file),
+            is_young,
             file: Arc::new(file),
             path,
             ahead: is_far.then(Lock::default),
             begun: 0,
-            version: about.version,
+            version,
             opened: now,
             known: Known::default(),
             map: OnceLock::new(),
@@ -397,9 +400,12 @@ impl File {
         !self.is_young && Version::at(&self.path).is_ok_and(|version| version == self.version)
     }
 
-    /// Whether another program could still be at work on the file, because its last change came just before it was opened, and
-    /// this process has not done it. Nobody can know then whether something from this version is right. Whoever opens the
-    /// file a little later knows more.
+    /// Whether another program could change the file and leave it with the same version, because its last change came just
+    /// before it was opened, and the clock has not gone on since then. Nobody can know then whether something from this
+    /// version is right. Whoever opens the file some milliseconds later knows more. It is always false on recent versions of
+    /// Linux with their usual file systems, for what this process has written, and for files on other machines.
+    ///
+    /// If the last change was still under way, [`File::open`] has waited for it.
     pub fn is_young(&self) -> bool {
         self.is_young
     }
@@ -419,14 +425,23 @@ impl File {
     pub fn check(&self) -> Result<()> {
         let now = Version::now(&self.file).ok();
         if now != Some(self.version) {
+            self.wait_for_write();
             steady::note();
             if now.is_none_or(|now| now.size < self.version.size) {
                 return Err(self.is_gone());
             }
         } else if self.is_young {
+            self.wait_for_write();
             steady::doubt();
         }
         Ok(())
+    }
+
+    /// Whoever reads the file again must not see the same half of a long write.
+    fn wait_for_write(&self) {
+        if !self.is_far() {
+            steady::wait_for_write(&self.file);
+        }
     }
 
     /// The same for somebody who has made another file of this one, and cannot do that again. Any change is an error.

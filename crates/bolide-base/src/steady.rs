@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::hash::Mixer;
-use crate::{Error, Result};
+use crate::{Error, Result, clock};
 
 /// The same has to come out so often, one time after the other, to be right although the file has changed each time. Nobody
 /// waits for a moment without a change if a program writes to another part of the file all the time.
@@ -29,6 +29,16 @@ thread_local! {
     /// How often the same has to come out, after what this thread has found out in this try. 0 means that the first result
     /// is right.
     static NEEDED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Wait until the call is complete with which another program writes to this file now, if there is one. The time of the file
+/// only tells when that began. [`File::open`](crate::File::open) does this if the last change was not long ago, and
+/// [`File::check`](crate::File::check) before somebody reads the file again. Whoever reads a file that stays open has to do it
+/// before they [say](note) that it has changed, because two quick tries would see the same half of a long write.
+///
+/// It takes less than a microsecond if nobody writes to the file. Files on other machines may not tell.
+pub fn wait_for_write(file: &std::fs::File) {
+    clock::wait_for_write(file);
 }
 
 /// Say that a file is not the version any more that was opened. This counts for the thread that says it, so each request has
@@ -74,7 +84,8 @@ fn again<T>(mut made: Result<T>, work: &mut dyn FnMut() -> Result<T>, print_of: 
         };
         same = if last == Some(now) { same + 1 } else { 1 };
         (last, tries) = (Some(now), tries + 1);
-        needed = NEEDED.replace(0).max(needed);
+        let found = NEEDED.replace(0);
+        needed = found.max(needed);
         if same >= needed {
             return made;
         }
@@ -84,7 +95,10 @@ fn again<T>(mut made: Result<T>, work: &mut dyn FnMut() -> Result<T>, print_of: 
                 let text = "another program changes the file all the time, so nobody can say what is in it";
                 return made.and_then(|_| Err(Error::File(text.into())));
             }
-            thread::sleep(time / PAUSE);
+            // If only a doubt is left, the next result tells whether this one is right, and the sooner it comes, the better.
+            if found == AFTER_CHANGE {
+                thread::sleep(time / PAUSE);
+            }
         }
         // The next result needs the memory.
         drop(made);

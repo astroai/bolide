@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use crate::lock::Lock;
+use crate::mounts::{self, Times};
 use crate::{Version, files};
 
 /// How old the last change has to be. File systems count time in steps, some of them of 2 s, and a second change
@@ -18,6 +19,11 @@ const STEP_NS: i64 = 10_000_000;
 const SECOND_NS: i64 = 1_000_000_000;
 /// One call can write so many bytes, and that takes about a nanosecond for each.
 const MOST_AT_ONCE: u64 = 1 << 31;
+/// It takes no longer than this, and so much more for each byte, if the system lets the program wait for a slow disk.
+const SLOW_NS: i64 = 10_000_000_000;
+const SLOW_NS_EACH: i64 = 100;
+/// How often to look at a file to which another program writes all the time.
+const LOOKS: usize = 5;
 /// To make a file takes no longer than this, and so much more for each byte.
 const NEW_NS: i128 = 50_000_000;
 const NEW_NS_EACH: i128 = 10;
@@ -81,17 +87,74 @@ pub(crate) fn is_settled(version: &Version, now: Option<i64>, file: &File) -> bo
     is_exact
 }
 
-/// Whether another program could still be at work on the file, because its last change came just before somebody has opened
-/// it. A program can write much of a file with one call, and the file gets the time when that begins. Another change in the
-/// same step of the clock has the same time, too. `now` is from the moment before the file was opened.
-///
-/// This is about the clock of this machine, and so not about files on others. For nearly all files, it takes no time.
-pub(crate) fn is_young(version: &Version, now: Option<i64>, file: &File) -> bool {
+/// Whether the call that made the last change of a file could still be under way. A program can write much of a file with one
+/// call, and the file gets the time when that begins. `now` is from the moment before the file was opened, and this is about
+/// the clock of this machine.
+pub(crate) fn is_recent(version: &Version, now: Option<i64>) -> bool {
+    let writing = SLOW_NS + SLOW_NS_EACH * version.size.min(MOST_AT_ONCE) as i64;
+    now.is_none_or(|now| now.saturating_sub(version.changed_ns) < writing)
+}
+
+/// Wait until the call is complete with which another program writes to the file now, if there is one. Otherwise this takes
+/// less than a microsecond.
+pub(crate) fn wait_for_write(file: &File) {
+    use std::os::unix::fs::FileExt;
+    // Linux does one write to a file after the other. Whoever asks for the first byte that is no hole has to wait for it as
+    // well on ext4, btrfs and tmpfs, and whoever reads on XFS and on file systems that come from other machines.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the file is open. Nobody uses the place that this changes, because all reads say where.
+        unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_DATA) };
+    }
+    let _ = file.read_at(&mut [0], 0);
+}
+
+/// Wait until nobody writes to the file, which had this version. The result is the version that it has then, and whether it is
+/// [young](is_young). If it is not, every change from now on gives it another version.
+pub(crate) fn after_write(file: &File, mut version: Version) -> (Version, bool) {
+    for _ in 0..LOOKS {
+        wait_for_write(file);
+        // A write that has begun since the last look could be under way again.
+        match Version::now(file) {
+            Ok(now) if now != version => version = now,
+            Ok(_) => return (version, is_young(&version, file)),
+            Err(_) => break,
+        }
+    }
+    (version, true)
+}
+
+/// The clock from which Linux takes the times of files.
+fn clock_of_files() -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_REALTIME_COARSE;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_REALTIME;
+    read(CLOCK)
+}
+
+/// Whether the next change of a file could have the same time as its last one, because the clock has not gone on since then.
+/// For nearly all files, it takes no time to know this.
+fn is_young(version: &Version, file: &File) -> bool {
+    let is_close = |now| could_be_the_same(version, now, Times::Unknown);
+    let is_so = |now| could_be_the_same(version, now, mounts::times(version.device));
+    clock_of_files().is_some_and(|now| is_close(now) && is_so(now))
+        && !files::is_ours(version)
+        && !is_new(version, file)
+}
+
+fn could_be_the_same(version: &Version, now: i64, times: Times) -> bool {
     let last = version.changed_ns;
-    let step = if last % SECOND_NS == 0 { SECOND_NS } else { STEP_NS };
-    let writing = version.size.min(MOST_AT_ONCE) as i64;
-    let is_close = |now: i64| (-STEP_NS..=step + writing).contains(&now.saturating_sub(last));
-    now.is_some_and(is_close) && !files::is_ours(version) && !is_new(version, file)
+    let is_whole = last % SECOND_NS == 0;
+    let most = match times {
+        // There, nobody may have waited for a write either.
+        Times::Unknown => (if is_whole { SECOND_NS } else { STEP_NS }) + version.size.min(MOST_AT_ONCE) as i64,
+        _ if is_whole => SECOND_NS - 1,
+        Times::Steps => 0,
+        Times::Fine => return false,
+    };
+    (-STEP_NS..=most).contains(&now.saturating_sub(last))
 }
 
 /// Whether somebody has made this file just before its last change. Then it has most likely been written once and from the
@@ -151,34 +214,72 @@ mod tests {
             .unwrap();
         file.write_all_at(b"some", 0).unwrap();
         let version = || Version::now(&file).unwrap();
-        let is_young = || is_young(&version(), read(libc::CLOCK_REALTIME), &file);
         // It is new, so nobody has changed it.
-        assert!(!is_young());
+        assert!(!is_young(&version(), &file));
         std::thread::sleep(Duration::from_millis(70));
-        assert!(!is_young());
-        file.write_all_at(b"more", 0).unwrap();
-        assert!(is_young());
+        assert!(!is_young(&version(), &file));
+        // Until the clock goes on, another change could have the same time.
+        let answer = (0..100).find_map(|_| {
+            file.write_all_at(b"more", 0).unwrap();
+            let (more, is_young) = (version(), is_young(&version(), &file));
+            could_be_the_same(&more, clock_of_files().unwrap(), Times::Steps).then_some(is_young)
+        });
+        assert_eq!(answer, Some(mounts::times(version().device) != Times::Fine));
         files::changed(&path);
-        assert!(!is_young(), "it was this process");
+        assert!(!is_young(&version(), &file), "it was this process");
         file.write_all_at(b"some", 0).unwrap();
-        assert!(is_young());
         std::thread::sleep(Duration::from_millis(20));
-        assert!(!is_young());
+        assert!(!is_young(&version(), &file));
+        std::fs::remove_file(path).unwrap();
+    }
 
-        // It takes longer to write a long file, and some times are in seconds.
-        let at = |changed_ns: i64, size: u64| Version {
+    #[test]
+    fn two_changes_can_have_the_same_time() {
+        let version = |changed_ns: i64, size: u64| Version {
             changed_ns,
             size,
-            ..version()
+            device: 0,
+            inode: 0,
+            modified_ns: 0,
         };
-        let time = version().changed_ns / SECOND_NS * SECOND_NS + 100 * SECOND_NS + 1;
-        let is_young = |version: Version, now: i64| super::is_young(&version, Some(now), &file);
-        assert!(is_young(at(time, 0), time - 1000) && !is_young(at(time, 0), time - SECOND_NS));
-        assert!(!is_young(at(time, 1000), time + 50_000_000));
-        assert!(is_young(at(time, 100_000_000), time + 50_000_000));
-        assert!(!is_young(at(time, u64::MAX), time + 3 * SECOND_NS));
-        assert!(is_young(at(time - 1, 0), time + SECOND_NS / 2));
-        assert!(!is_young(at(time - 1, 0), time + 2 * SECOND_NS));
+        let time = 1_800_000_000 * SECOND_NS + 1;
+        let same = |last: i64, now: i64, times| could_be_the_same(&version(last, 0), now, times);
+        // Linux says exactly when the clock of files goes on.
+        assert!(same(time, time, Times::Steps) && same(time, time - 1000, Times::Steps));
+        assert!(!same(time, time + 1, Times::Steps) && !same(time, time - SECOND_NS, Times::Steps));
+        assert!(!same(time, time, Times::Fine));
+        // Some file systems only keep whole seconds of it.
+        for times in [Times::Steps, Times::Fine, Times::Unknown] {
+            assert!(same(time - 1, time + SECOND_NS / 2, times) && !same(time - 1, time + 2 * SECOND_NS, times));
+        }
+        // About others nobody knows much, and it takes longer to write a long file.
+        assert!(same(time, time + STEP_NS, Times::Unknown) && !same(time, time + 5 * STEP_NS, Times::Unknown));
+        let long = |size: u64, now: i64| could_be_the_same(&version(time, size), now, Times::Unknown);
+        assert!(long(100_000_000, time + 50_000_000) && !long(1000, time + 50_000_000));
+        assert!(!long(u64::MAX, time + 3 * SECOND_NS));
+
+        // A slow disk can hold up a write for some seconds, but not for ever.
+        let recent = |size: u64, now: i64| is_recent(&version(time, size), Some(now));
+        assert!(recent(0, time - SECOND_NS) && recent(0, time + 9 * SECOND_NS) && !recent(0, time + 11 * SECOND_NS));
+        assert!(recent(1 << 30, time + 100 * SECOND_NS) && !recent(u64::MAX, time + 1000 * SECOND_NS));
+        assert!(is_recent(&version(time, 0), None));
+    }
+
+    #[test]
+    fn the_file_system_for_temporary_files_has_these_times() {
+        let path = std::env::temp_dir().join(format!("bolide-times-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let mut versions = vec![Version::now(&file).unwrap()];
+        for i in 0..3000 {
+            let before = clock_of_files().unwrap();
+            file.write_all_at(&[i as u8], 0).unwrap();
+            let (now, last) = (Version::now(&file).unwrap(), versions[versions.len() - 1]);
+            let times = mounts::times(now.device);
+            if !could_be_the_same(&last, before, times) {
+                assert_ne!(now, last, "with {times:?}, after {i} changes");
+            }
+            versions.push(now);
+        }
         std::fs::remove_file(path).unwrap();
     }
 }
