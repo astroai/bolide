@@ -3,6 +3,7 @@
 import ctypes as C
 import functools
 import gzip
+import io
 import os
 import pickle
 import re
@@ -856,6 +857,7 @@ def test_errors_say_what_is_needed_and_what_came(path):
         ("hdu", -1, 'a name, or a name and a version as in \\("SCI", 2\\), and not -1$'),
         ("hdu", (1, 2), r"and not \(1, 2\)$"),
         ("hdu", ("SCI", 1.5), "^the version of an HDU should be a whole number"),
+        ("hdu", "SCI\0", r"and not 'SCI\\x00'$"),
         ("cell_px", 50, "^cell_px = 50 is not a multiple of 32"),
         ("cell_px", 6.4, f"^cell_px {number} 6.4$"),
         ("readers", -1, f"^readers {number} -1$"),
@@ -863,13 +865,16 @@ def test_errors_say_what_is_needed_and_what_came(path):
         ("header", 1 << 64, f"^header {number} {1 << 64}$"),
         ("keep", "no", "^keep should be True or False, and not 'no'$"),
         ("index", 5, "^index should be the name of a file, and not 5$"),
+        ("index", "a\0b", r"^index should be the name of a file without null characters, and not 'a\\x00b'$"),
         ("framework", 5, "^framework should be a module or its name, and not 5$"),
     ):
         with pytest.raises((TypeError, ValueError), match=text):
             open_image(path, **{argument: wrong})
-    for wrong in 5, None, [1.5]:
+    for wrong in 5, None, [1.5], io.StringIO("SIMPLE"), io.BufferedIOBase():
         with pytest.raises(TypeError, match="^path should be the name of a file, a file that is open, or the bytes of"):
             open_image(wrong)
+    with pytest.raises(ValueError, match="^path should be the name of a file without null characters, and not "):
+        open_image(f"{path}\0.old")
     for corners, text in (
         ([1, 2], r"and not \[1, 2\]$"),
         ([[1.0, 2.0]], r"but corners\[0\] is \[1.0, 2.0\]$"),
@@ -897,6 +902,7 @@ def test_errors_say_what_is_needed_and_what_came(path):
             r"^start should be integers of shape \(2,\) or \(n, 2\), and not \(0, 0",
         ),
         (lambda: image.read(one), "^boxes with many starts need a shape$"),
+        (lambda: image.save_index(f"{path}\0.index"), "^path should be the name of a file without null characters, "),
         (lambda: image.read(None, 5), "^shape should have 2 whole numbers, one for each axis of the image, and not 5$"),
         (lambda: image.read(None, (5,)), r"^shape should have 2 whole numbers, .* and not \(5,\)$"),
         (lambda: image.read(None, (5, 0.5)), rf"^shape\[1\] {number} 0.5$"),
@@ -963,7 +969,7 @@ def test_an_image_says_what_it_is(path):
     assert repr(image).endswith("RICE_1, closed>")
     assert repr(open_image(path.read_bytes(), hdu=0)).startswith("<bolide.Image b'SIMPLE")
     with path.open("rb") as file:
-        assert repr(open_image(file)).startswith(f"<bolide.Image {file.name!r:.9}")
+        assert repr(open_image(file)).startswith(f"<bolide.Image {file.name!r}, HDU 1: ")
 
 
 def test_the_scalar_kernel_goes_from_state_to_state(path):

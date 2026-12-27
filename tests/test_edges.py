@@ -2,6 +2,7 @@
 
 import functools
 import math
+import reprlib
 
 import fitsio
 import numpy as np
@@ -118,7 +119,8 @@ def test_the_fill_value_fits_into_the_type(tmp_path):
         for fill in wrong:
             with pytest.raises(ValueError, match=f"^fill should be a number that {name} can hold, and not ") as error:
                 image.read((5, 5), (1, 2), fill=fill)
-            assert ('With dtype="float64"' in str(error.value)) == (dtype[0] != "f")
+            more = '. With dtype="float64", it can be any number'
+            assert str(error.value).endswith(reprlib.repr(fill) + more * (dtype[0] != "f"))
     assert np.isnan(open_image(tmp_path / "u1.fits").cutouts([(5, 5)], 1, 1, fill=math.nan)).all()  # it is float32
 
 

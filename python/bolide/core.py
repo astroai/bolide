@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes as C
 import functools
 import importlib
+import io
 import math
 import os
 import reprlib
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from typing import IO, Any, SupportsIndex
 
 CLOSED = "the image is closed"
+NEEDED = "path should be the name of a file, a file that is open, or the bytes of one"
 MOST = (1 << 31) - 1  # the largest number that fits into an int32_t
 
 
@@ -48,8 +50,8 @@ def open(
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody should
         change the bytes as long as the image exists.
     hdu: the number of the HDU, counted from 0, or its name, which is EXTNAME or HDUNAME in letters of any size, or its
-        name and its EXTVER as in ("SCI", 2). The first image that fits counts. None takes the one that the index is
-        about, or the first HDU that holds pixels of an image. `bolide.info` lists them.
+        name and its EXTVER as in ("SCI", 2), where 0 stands for any version. The first image that fits counts. None
+        takes the one that the index is about, or the first HDU that holds pixels of an image. `bolide.info` lists them.
     index: a file that `Image.save_index` wrote. Without it, a tile is decoded from its start when it is needed, as any
         other reader does all the time. The second time puts it into the index, and later ones are fast.
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
@@ -121,14 +123,15 @@ class Image:
                     if file is not None:
                         os.stat(file)  # raises FileNotFoundError or PermissionError
                 raise
-        elif hasattr(path, "fileno"):
-            self._lib.bl_open_file(path.fileno(), *where)
         else:
-            handle.bytes = view = view_of(path)
-            if view is None:
-                needed = "path should be the name of a file, a file that is open, or the bytes of one"
-                raise TypeError(f"{needed}, and not {reprlib.repr(path)}")
-            self._lib.bl_open_memory(view.address, view.size, *where)
+            path = path.getvalue() if isinstance(path, io.BytesIO) else path
+            if hasattr(path, "fileno"):
+                self._lib.bl_open_file(descriptor_of(path), *where)
+            else:
+                handle.bytes = view = view_of(path)
+                if view is None:
+                    raise TypeError(f"{NEEDED}, and not {reprlib.repr(path)}")
+                self._lib.bl_open_memory(view.address, view.size, *where)
         self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
         self._handle = handle
         self._lib.bl_describe(handle, C.byref(about))
@@ -170,7 +173,8 @@ class Image:
 
     def __repr__(self) -> str:
         path = self._opened[0]
-        name = repr(path) if isinstance(path, str) else reprlib.repr(getattr(path, "name", path))
+        name = getattr(path, "name", path)  # of a file that was open
+        name = repr(name) if isinstance(name, str) else reprlib.repr(name)
         sides = " x ".join(map(str, self.shape))
         state = "" if self._handle else ", closed"
         return f"<bolide.Image {name}, HDU {self.hdu}: {sides} {self._values}, {self.compression or 'plain'}{state}>"
@@ -327,7 +331,7 @@ class Image:
 def which(hdu):
     """An HDU as the core wants it: its number, its name and its EXTVER, or -1, None and 0 where it is not given."""
     name, version = hdu if isinstance(hdu, (tuple, list)) and len(hdu) == 2 else (hdu, 0)
-    if isinstance(name, str):
+    if isinstance(name, str) and "\0" not in name:  # which ends a text in C, and is in no header
         return -1, name.encode(), whole(version, "the version of an HDU")
     try:
         return whole(hdu, "hdu"), None, 0
@@ -343,6 +347,14 @@ def name_of_module(framework):
         raise TypeError(f"framework should be a module or its name, and not {reprlib.repr(framework)}") from None
 
 
+def descriptor_of(file):
+    try:
+        return file.fileno()
+    except io.UnsupportedOperation:
+        why = "which has no descriptor. Its `read()` gives the bytes"
+        raise TypeError(f"{NEEDED}, and not {reprlib.repr(file)}, {why}") from None
+
+
 def file_name(path, name):
     """The name of a file from the root, so that it is right wherever the process goes."""
     if not isinstance(path, str):
@@ -350,6 +362,8 @@ def file_name(path, name):
             path = os.fsdecode(path)
         except TypeError:
             raise TypeError(f"{name} should be the name of a file, and not {reprlib.repr(path)}") from None
+    if "\0" in path:  # In C, it would be the name of another file.
+        raise ValueError(f"{name} should be the name of a file without null characters, and not {reprlib.repr(path)}")
     return path if path.startswith("/") or not path else os.path.abspath(path)
 
 

@@ -286,17 +286,16 @@ def is_integer(number: Any) -> bool:
 
 def packed(number: Any, dtype: str, name: str) -> bytes:
     """The bytes of a number, for an argument with this name that has to fit into the type."""
+    is_float = dtype.startswith("float")
     try:
-        if not dtype.startswith("float"):
-            exact = int(number)
-            if exact != number:
-                raise ValueError(number)
-            number = exact
-        return struct.pack(LETTERS[dtype], number)
+        exact = number if is_float else int(number)
+        if not is_float and exact != number:
+            raise ValueError(number)
+        return struct.pack(LETTERS[dtype], exact)
     except (TypeError, ValueError, OverflowError, struct.error):
         # Whoever wants to mark pixels with NaN can have floats of any image.
-        other = "" if dtype.startswith("float") else ' With dtype="float64", it can be any number'
-        text = f"{name} should be a number that {dtype} can hold, and not {reprlib.repr(number)}.{other}"
+        other = "" if is_float else '. With dtype="float64", it can be any number'
+        text = f"{name} should be a number that {dtype} can hold, and not {reprlib.repr(number)}{other}"
         raise ValueError(text) from None
 
 

@@ -3,6 +3,7 @@
 import array
 import ctypes
 import importlib
+import io
 import mmap
 import pickle
 import resource
@@ -244,8 +245,10 @@ def test_pixels_go_into_a_tensor(library, path):
 def test_a_file_in_memory(library, path):
     data = path.read_bytes()
     with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-        for file in data, bytearray(data), mapped, tensor(library, list(data), "uint8"):
+        for file in data, bytearray(data), mapped, io.BytesIO(data), tensor(library, list(data), "uint8"):
             image = bolide.open(file, framework=library)
+            if isinstance(file, io.BytesIO):
+                file.close()  # as any other file can be while the image is open
             assert image.read().tolist() == pixels()
             del image  # which keeps `mapped` open
 

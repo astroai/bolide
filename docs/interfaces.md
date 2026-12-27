@@ -118,9 +118,9 @@ until its second visit, and from then on the index has its states. [index-format
 and the times.
 
 `hdu` is a number, counted from 0, or a name, which is EXTNAME or HDUNAME in letters of any size, or a pair of a name
-and its EXTVER, such as `("SCI", 2)`. The first image that fits counts, also when a table in front of it has the same
-name. Whenever another program has changed the file, the name counts again. With a saved index, it only has to fit the
-HDU that the index is about.
+and its EXTVER, such as `("SCI", 2)`. As in CFITSIO, 0 stands for any version, and a header without EXTVER has 1. The
+first image that fits counts, also when a table in front of it has the same name. Whenever another program has changed
+the file, the name counts again. With a saved index, it only has to fit the HDU that the index is about.
 
 After `close`, only what describes the image is still there, and every use is a `ValueError`. A thread that is in a call
 meanwhile ends it as if nothing had happened, and then the file closes.
