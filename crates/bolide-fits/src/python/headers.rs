@@ -323,14 +323,14 @@ pub(super) fn card_texts(hdu: &Hdu) -> Vec<(String, String, String)> {
 }
 
 #[pyfunction]
-fn read_header_dict(py: Python<'_>, filename: &str, hdu_num: i64) -> PyResult<Vec<(String, String, String)>> {
-    Ok(card_texts(&*hdu_of(py, filename, hdu_num, "read_header_dict")?))
+fn read_header_dict(py: Python<'_>, filename: &str, hdu: Which) -> PyResult<Vec<(String, String, String)>> {
+    Ok(card_texts(&*hdu_of(py, filename, &hdu, "read_header_dict")?))
 }
 
 /// The text of a header, with 80 characters for each card.
 #[pyfunction]
-fn read_header_string(py: Python<'_>, filename: &str, hdu_num: i64) -> PyResult<String> {
-    Ok(read_text(py, filename, &Which::Number(hdu_num))?.0)
+fn read_header_string(py: Python<'_>, filename: &str, hdu: Which) -> PyResult<String> {
+    Ok(read_text(py, filename, &hdu)?.0)
 }
 
 #[pyfunction]
@@ -356,19 +356,19 @@ fn read_num_hdus(py: Python<'_>, filename: &str) -> PyResult<usize> {
 }
 
 #[pyfunction]
-fn read_hdu_type(py: Python<'_>, filename: &str, hdu_num: i64) -> PyResult<&'static str> {
-    Ok(about::kind(&*hdu_of(py, filename, hdu_num, "read_hdu_type")?))
+fn read_hdu_type(py: Python<'_>, filename: &str, hdu: Which) -> PyResult<&'static str> {
+    Ok(about::kind(&*hdu_of(py, filename, &hdu, "read_hdu_type")?))
 }
 
 #[pyfunction]
-fn read_nrows(py: Python<'_>, filename: &str, hdu_num: i64) -> PyResult<i64> {
-    let hdu = hdu_of(py, filename, hdu_num, "read_nrows")?;
+fn read_nrows(py: Python<'_>, filename: &str, hdu: Which) -> PyResult<i64> {
+    let hdu = hdu_of(py, filename, &hdu, "read_nrows")?;
     about::rows(&hdu, "read_nrows").map_err(raised)
 }
 
 #[pyfunction]
-fn read_colnames<'py>(py: Python<'py>, filename: &str, hdu_num: i64) -> PyResult<Bound<'py, PyList>> {
-    let hdu = hdu_of(py, filename, hdu_num, "read_colnames")?;
+fn read_colnames<'py>(py: Python<'py>, filename: &str, hdu: Which) -> PyResult<Bound<'py, PyList>> {
+    let hdu = hdu_of(py, filename, &hdu, "read_colnames")?;
     PyList::new(py, &about::columns(&hdu, "read_colnames").map_err(raised)?.names)
 }
 
@@ -392,8 +392,8 @@ pub(super) fn table_info<'py>(py: Python<'py>, hdu: &Hdu) -> PyResult<Bound<'py,
 
 /// `nrows`, `colnames` and `tforms` of a table.
 #[pyfunction]
-fn read_table_info<'py>(py: Python<'py>, filename: &str, hdu_num: i64) -> PyResult<Bound<'py, PyDict>> {
-    table_info(py, &*hdu_of(py, filename, hdu_num, "read_table_info")?)
+fn read_table_info<'py>(py: Python<'py>, filename: &str, hdu: Which) -> PyResult<Bound<'py, PyDict>> {
+    table_info(py, &*hdu_of(py, filename, &hdu, "read_table_info")?)
 }
 
 pub(super) fn keywords<'py>(
@@ -413,21 +413,21 @@ pub(super) fn keywords<'py>(
 
 /// The values of some keywords, as `read_header` shows them. Small letters find capitals if nothing else has the name.
 #[pyfunction]
-#[pyo3(signature = (filename, hdu_num, keys, missing_ok=false))]
+#[pyo3(signature = (filename, hdu, keys, missing_ok=false))]
 fn read_keys<'py>(
     py: Python<'py>,
     filename: &str,
-    hdu_num: i64,
+    hdu: Which,
     keys: Vec<String>,
     missing_ok: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    keywords(py, &*hdu_of(py, filename, hdu_num, "read_keys")?, &keys, missing_ok)
+    keywords(py, &*hdu_of(py, filename, &hdu, "read_keys")?, &keys, missing_ok)
 }
 
 /// BITPIX and the shape of an image, in the order of a tensor, which is the reverse of NAXISn.
 #[pyfunction]
 fn read_shape<'py>(py: Python<'py>, filename: &str, hdu: Which) -> PyResult<(i32, Bound<'py, PyTuple>)> {
-    let hdu = from_headers(py, filename, |fits| fits.hdu(fits.number(&hdu)?, "read_shape"))?;
+    let hdu = hdu_of(py, filename, &hdu, "read_shape")?;
     let (bitpix, axes) = about::image(&hdu).map_err(raised)?;
     let shape: Vec<_> = axes.iter().rev().copied().collect();
     Ok((bitpix, PyTuple::new(py, shape)?))

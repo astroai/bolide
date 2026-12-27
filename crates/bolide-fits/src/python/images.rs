@@ -13,7 +13,7 @@ use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{intern, wrap_pyfunction};
 
 use super::headers::Headers;
-use super::{away, from_file, from_files, raised};
+use super::{VersionTuple, away, from_file, from_files, raised, version_tuple};
 use crate::images::{self, Cutouts};
 use crate::stacks::{self, Hdus, Padded, Rows, Stack};
 use crate::{Fits, Held, Needs, Which};
@@ -640,10 +640,8 @@ struct ImageReader {
     path: String,
     #[pyo3(get)]
     hdu: i64,
-    #[pyo3(get)]
-    width: usize,
-    #[pyo3(get)]
-    height: usize,
+    /// The height and the width when it was opened.
+    first: [usize; 2],
 }
 
 impl ImageReader {
@@ -668,6 +666,18 @@ impl ImageReader {
         let fits = fits.ok_or_else(|| Error::File("SubsetReader is closed".into()))?;
         fits.image(self.hdu).map_err(changed)
     }
+
+    /// The height and the width that the image has now. If nobody can say that, whoever reads it learns why.
+    fn size(&self, py: Python<'_>) -> [usize; 2] {
+        let size = |fits: &Fits| size_of(&*fits.image(self.hdu)?);
+        away(py, || self.held.make("", size)).unwrap_or(self.first)
+    }
+}
+
+fn size_of(image: &Image) -> bolide_base::Result<[usize; 2]> {
+    let axes = images::check_axes(image)?;
+    let shape = &image.layout().grid.shape;
+    Ok([shape[axes - 2], shape[axes - 1]])
 }
 
 #[pymethods]
@@ -682,17 +692,30 @@ impl ImageReader {
                 fits = fits.for_many_parts();
             }
             let image = fits.image(hdu)?;
-            let axes = images::check_axes(&image)?;
-            let shape = &image.layout().grid.shape;
             Ok(ImageReader {
+                first: size_of(&image)?,
                 held: Held::new(fits, filename),
                 path: filename.to_owned(),
                 hdu,
-                width: shape[axes - 1],
-                height: shape[axes - 2],
             })
         };
         open_first(py, open).map_err(raised)
+    }
+
+    #[getter]
+    fn height(&self, py: Python<'_>) -> usize {
+        self.size(py)[0]
+    }
+
+    #[getter]
+    fn width(&self, py: Python<'_>) -> usize {
+        self.size(py)[1]
+    }
+
+    /// `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` of the file, or None if it is in memory.
+    fn version(&self, py: Python<'_>) -> PyResult<Option<VersionTuple>> {
+        let version = |fits: &Fits| Ok(version_tuple(fits.version()));
+        away(py, || self.held.make("SubsetReader is closed", version))
     }
 
     /// As the function `read_window`.

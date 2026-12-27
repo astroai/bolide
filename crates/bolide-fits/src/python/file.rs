@@ -71,6 +71,11 @@ impl PyFile {
         self.with(py, |fits| Ok(fits.is_packed()))
     }
 
+    /// The number of the HDU to read if nobody says which one, or None if no HDU has any data.
+    fn first_with_data(&self, py: Python<'_>) -> PyResult<Option<i64>> {
+        self.with(py, about::first_with_data)
+    }
+
     /// The number of the first HDU with this name.
     fn find(&self, py: Python<'_>, name: &str) -> PyResult<i64> {
         self.with(py, |fits| fits.find(name))

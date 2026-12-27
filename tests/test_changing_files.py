@@ -52,7 +52,8 @@ def swapped(numbers):
 
 
 def image_file(image):
-    cards = [("BITPIX", -32), ("NAXIS", 2), ("NAXIS1", WIDTH), ("NAXIS2", HEIGHT)]
+    height, width = image.shape
+    cards = [("BITPIX", -32), ("NAXIS", 2), ("NAXIS1", width), ("NAXIS2", height)]
     return unit(True, cards, bytes(swapped(image).flatten().tolist()))
 
 
@@ -74,6 +75,16 @@ def ragged_file(values):
     return unit(True, [("BITPIX", 8), ("NAXIS", 0)], b"") + unit(False, cards, rows + heap)
 
 
+def named_file(order, rows):
+    """Some tables with names, in this order, and so many rows in each."""
+    made = unit(True, [("BITPIX", 8), ("NAXIS", 0)], b"")
+    for name in order:
+        cards = [("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 4), ("NAXIS2", rows[name]), ("PCOUNT", 0), ("GCOUNT", 1)]
+        cards += [("TFIELDS", 1), ("TTYPE1", f"'{name}'"), ("TFORM1", "'1J'"), ("EXTNAME", f"'{name}'")]
+        made += unit(False, cards, bytes(4 * rows[name]))
+    return made
+
+
 def cut(image):
     return torch.stack([image[y : y + 30, x : x + 40] for x, y in CORNERS])
 
@@ -85,6 +96,8 @@ TABLES = [
     for more in (0, 100_000)
 ]
 RAGGED = [torch.arange(int((torch.arange(ROWS) % LONGEST).sum()), dtype=torch.int32) + more for more in (0, 1 << 24)]
+# How many rows the table DATA has. The other one has 7, and in each file it is at another place.
+NAMED = [torch.tensor(3), torch.tensor(5)]
 # Compressed, their tiles have other sizes.
 COUNTS = [(torch.randn(HEIGHT, WIDTH, generator=draw) * spread).to(torch.int16) for spread in (3, 300)]
 FILES = {
@@ -94,6 +107,9 @@ FILES = {
     ),
     "table": lambda path, number: path.write_bytes(table_file(*TABLES[number].values())),
     "ragged": lambda path, number: path.write_bytes(ragged_file(RAGGED[number])),
+    "names": lambda path, number: path.write_bytes(
+        named_file(["DATA", "OTHER"] if number else ["OTHER", "DATA"], {"DATA": int(NAMED[number]), "OTHER": 7})
+    ),
 }
 SAME_CORNERS = [(y, x) for x, y in CORNERS]  # as the core takes them
 # What is in the file, what opens it or takes its name, what reads, and what comes out of each version.
@@ -152,6 +168,12 @@ BY_NAME = {
     ),
     "a table": ("table", lambda path: _native.Table(path, 1).read(), TABLES),
     "rows of different lengths": ("ragged", lambda path: _native.Table(path, 1).read()["C"][0], RAGGED),
+    "rows of a name": ("names", lambda path: torch.tensor(_native.read_nrows(path, "DATA")), NAMED),
+    "columns of a name": (
+        "names",
+        lambda path: torch.tensor(_native.read_colnames(path, "DATA") == ["DATA"]),
+        [torch.tensor(True)] * 2,
+    ),
     "how many": ("image", lambda path: torch.tensor(_native.read_num_hdus(path)), [torch.tensor(1)] * 2),
 }
 
@@ -244,3 +266,23 @@ def test_a_file_that_stays_cut_off_is_an_error(tmp_path):
             read()
     # Nobody waits for a file that does not change any more.
     assert time.monotonic() - begin < 1
+
+
+def test_an_open_image_has_the_size_that_it_has_now(tmp_path):
+    path = tmp_path / "file.fits"
+    path.write_bytes(image_file(IMAGES[0]))
+    reader = _native.ImageReader(str(path), 0)
+    version = reader.version()
+    assert (reader.height, reader.width) == (HEIGHT, WIDTH)
+    assert reader.version() == version == _native.FitsFile(str(path)).version()
+    other = IMAGES[1][:100, :150]
+    with path.open("r+b") as file:
+        file.write(image_file(other))
+        file.truncate()
+    assert (reader.height, reader.width) == (100, 150)
+    assert reader.version() != version
+    assert torch.equal(reader.read(0, 0, 150, 100), other)
+    reader.close()
+    assert (reader.height, reader.width) == (HEIGHT, WIDTH)
+    with pytest.raises(RuntimeError, match="closed"):
+        reader.version()
