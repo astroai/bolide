@@ -82,8 +82,8 @@ fn processors() -> usize {
     pool::processors()
 }
 
-/// Have so many threads, whatever the number of processors, or with 0 as many as there are. Call it before the first
-/// read, because later it cannot add any.
+/// Have so many threads, but at most 64, whatever the number of processors, or with 0 as many as there are. Call it
+/// before the first read, because later it cannot add any.
 #[pyfunction]
 fn set_threads(threads: usize) {
     pool::set_size(threads);

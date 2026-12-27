@@ -277,7 +277,7 @@ pub fn last_waits() -> Option<u64> {
 }
 
 /// Ask for another number of threads than there are processors, before the first call that needs them. Later it only
-/// has an effect if it is less.
+/// has an effect if it is less. There are never more than 64.
 pub fn set_size(size: usize) {
     SIZE.store(size.min(MOST), Ordering::Relaxed);
 }

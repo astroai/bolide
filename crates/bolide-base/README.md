@@ -8,8 +8,8 @@ Numbers and memory:
 - `arrow::Column`: columns in the memory layout of Apache Arrow, for pyarrow, Polars, DuckDB and pandas.
 - `python::View`: tensors of the caller, to read from and to write into, for example for `out=`.
 - `Numbers`: numbers of somebody else that go into a file, wherever they are in memory.
-- `memory`: what was freed waits for the next array, because the system takes long to clear new pages. `Buffer` is for
-  bytes to read into, `keep` sets the limit, and `clear` gives everything back.
+- `memory`: what was freed waits some seconds for the next array, because the system takes long to clear new pages.
+  `Buffer` is for bytes to read into, `keep` sets the limit, and `clear` gives everything back at once.
 - `stores`: writes large results past the caches of the processor, and `pays` knows when that is worth it.
 - `recent::Recent`: chunks or tiles that were unpacked last. All of them in a process share one limit.
 - `rows::Rows`: the rows of some arrays in pieces, for threads that each take the next one.
