@@ -576,7 +576,7 @@ fn rows_that_pass_a_test() {
     let one_of = |name: &str, all, is_other| Test(vec![Step::OneOf(name.into(), all, is_other)]);
     expect(one_of("SHORT", some.clone(), false), &|i| i == 4 || i == 499);
     expect(one_of("SHORT", some, true), &|i| ![4, 7, 499].contains(&i));
-    let names = vec![text("row1"), text("row9")];
+    let names = vec![text("row1"), text("row9 ")];
     expect(one_of("NAME", names, false), &|i| i == 1 || i == 9);
     let between = |is_other| Test(vec![Step::Between("SHORT".into(), integer(5), integer(9), is_other)]);
     expect(between(false), &|i| (5..=9).contains(&i) && i != 7);

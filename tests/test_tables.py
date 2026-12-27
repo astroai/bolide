@@ -1,5 +1,6 @@
 """What tables hold, compared with slow and simple decoders that are written here."""
 
+import operator
 import threading
 
 import numpy as np
@@ -71,3 +72,65 @@ def test_conditions_with_very_many_parts(tmp_path):
     thread.join()
     work()
     assert found == [rows for _, rows in tests for _ in range(3)] * 2
+
+
+def test_conditions_on_tensors_of_every_type():
+    kinds = [torch.float16, torch.bfloat16, torch.float32, torch.float64, torch.uint8, torch.int8]
+    kinds += [torch.int16, torch.uint16, torch.int32, torch.uint32, torch.int64, torch.uint64]
+    for kind in kinds:
+        numbers = torch.arange(40_000).remainder(120).to(kind)
+        is_real = kind.is_floating_point
+        if is_real:
+            numbers[5::7] = torch.nan
+        values = numbers.double()
+        for test, holds in (
+            (("cmp", "A", ">", 7), values > 7),
+            (("cmp", "A", "!=", 7.0), (values != 7) & ~values.isnan()),
+            (("not", ("cmp", "A", "<=", 7.5)), values > 7.5),
+            (("between", "A", 3, 9, False), (values >= 3) & (values <= 9)),
+            (("in", "A", [2, 90.0, 0.5], False), (values == 2) | (values == 90)),
+            (("isnull", "A", True), ~values.isnan()),
+        ):
+            found = _native.matching_rows({"A": numbers}, test)
+            assert torch.equal(found, holds.nonzero()[:, 0]), (kind, test)
+    truths = torch.tensor([True, False, True])
+    assert _native.matching_rows({"A": truths}, ("cmp", "A", "==", False)).tolist() == [1]
+    for kind in (torch.complex64, torch.complex128):
+        for test in (("cmp", "A", ">", 1), ("isnull", "A", False), ("not", ("in", "A", [1], False))):
+            with pytest.raises(ValueError, match="does not support complex column 'A'"):
+                _native.matching_rows({"A": torch.ones(3, dtype=kind)}, test)
+
+
+def test_numbers_that_a_column_cannot_hold(tmp_path):
+    """None of its values is equal to them, but each is smaller or larger. All others become the closest one it has."""
+    exact = {">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le}
+    exact |= {"==": operator.eq, "!=": operator.ne}
+    largest = {torch.float32: 3.4028234663852886e38, torch.bfloat16: 3.3895313892515355e38, torch.float16: 65504.0}
+    for kind, most in largest.items():
+        smallest = 2.0**-24 if kind is torch.float16 else torch.finfo(kind).smallest_normal
+        numbers = torch.tensor([np.nan, 0.0, smallest, 0.1, 2.5, most, np.inf], dtype=kind)
+        numbers = torch.cat([numbers, -numbers])
+        values = numbers.tolist()
+        beyond = [1.0001 * 2 ** (16 if kind is torch.float16 else 128), 1e39, 1e300, 1e-46, 1e-300]
+        for number in [*beyond, *(-x for x in beyond), 0, 2.5, most, np.inf, -np.inf]:
+            for sign, holds in exact.items():
+                test = ("cmp", "A", sign, number)
+                expected = [i for i, value in enumerate(values) if value == value and holds(value, number)]
+                assert _native.matching_rows({"A": numbers}, test).tolist() == expected, (kind, test)
+        found = _native.matching_rows({"A": numbers}, ("in", "A", [0.1, *beyond], False))
+        assert found.tolist() == [3]
+        # 65519.9 is still the largest one.
+        near = most * (1 + (0.4999 if kind is not torch.float32 else 0.4) * torch.finfo(kind).eps / 2)
+        assert _native.matching_rows({"A": numbers}, ("cmp", "A", "==", near)).tolist() == [5]
+    made = table(tmp_path / "a.fits", [("A", "E", {})], cut(np.array([1, np.inf, -np.inf], ">f4")))
+    assert [made.find(("cmp", "A", sign, 1e39)).tolist() for sign in ("==", ">", "<=")] == [[], [1], [0, 2]]
+
+
+def test_blanks_at_the_end_of_a_text_do_not_count(tmp_path):
+    made = table(tmp_path / "a.fits", [("A", "4A", {})], [b"ab  ", b"ab\0 ", b"abc ", b"    "])
+    for text in ("ab", "ab ", "ab      "):
+        assert made.find(("cmp", "A", "==", text)).tolist() == [0, 1]
+        assert made.find(("in", "A", [text], False)).tolist() == [0, 1]
+        assert made.find(("cmp", "A", ">", text)).tolist() == [2]
+    assert made.find(("cmp", "A", "==", "ab  "), strip=False).tolist() == [0]
+    assert made.find(("cmp", "A", "==", "ab"), strip=False).tolist() == [1]

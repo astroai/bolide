@@ -418,7 +418,7 @@ impl ForType for Convert<'_> {
 }
 
 /// A number with 5 bits for the exponent and 10 for the digits.
-fn from_half(half: u16) -> f32 {
+pub(crate) fn from_half(half: u16) -> f32 {
     let (sign, exponent, digits) = (half >> 15, half >> 10 & 31, f32::from(half & 1023));
     let size = match exponent {
         0 => digits / 16_777_216.0,

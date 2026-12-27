@@ -359,7 +359,12 @@ pub fn trimmed(text: &[u8]) -> &[u8] {
 /// What somebody sees of the text in a cell. A zero byte ends it, and so do blanks if `strips`.
 pub fn shown(cell: &[u8], strips: bool) -> &[u8] {
     let text = &cell[..cell.iter().position(|&c| c == 0).unwrap_or(cell.len())];
-    let end = text.iter().rposition(|&c| !(strips && c == b' '));
+    if strips { without_blanks(text) } else { text }
+}
+
+/// Text without the blanks at its end.
+pub fn without_blanks(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|&c| c != b' ');
     &text[..end.map_or(0, |last| last + 1)]
 }
 

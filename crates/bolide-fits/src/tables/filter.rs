@@ -18,6 +18,7 @@ use super::arrow::Encoding;
 use super::layout::{Column, Element, Missing, Table, range};
 use super::read::{Choice, Job, Near, Reader, Values};
 use super::text;
+use crate::writing::boxes::from_half;
 
 /// Rows in memory that a thread takes at once.
 const ROWS: usize = 32 << 10;
@@ -59,14 +60,14 @@ pub enum Literal {
     /// One that is larger than any column can hold can be cut to the largest number of this type.
     Integer(i128),
     Real(f64),
-    /// In the encoding of the column.
+    /// In UTF-8. If the [`Terms`] have no encoding, it has to have the bytes of the column.
     Text(Vec<u8>),
 }
 
 /// What the text of a column is compared as.
 #[derive(Clone, Copy, Debug)]
 pub struct Terms {
-    /// Whether the blanks at the end of a text do not count.
+    /// Whether the blanks at the end of a text do not count, in the table and in the test.
     pub strips: bool,
     /// Whether a number that stands for a missing value counts as one.
     pub sees_missing: bool,
@@ -98,6 +99,8 @@ pub(super) struct Tested {
     /// Bytes of a text.
     width: usize,
     dtype: DType,
+    /// The type that the numbers had before somebody made them wider, because there are no loops for it.
+    stored: DType,
     is_text: bool,
     /// The number that stands for a missing value.
     missing: Option<i128>,
@@ -275,6 +278,7 @@ impl Plan {
                 name: column.name.clone(),
                 width: column.repeat,
                 dtype: column.dtype(),
+                stored: column.dtype(),
                 is_text: column.element == Element::Character,
                 missing,
             })
@@ -316,12 +320,12 @@ impl Plan {
     /// What asks about one column, of which there are the names in the order of the plan.
     fn question(&self, step: &Step, names: &[&str]) -> Result<Part> {
         let at = names.iter().position(|name| step.column() == Some(name)).unwrap_or(0);
-        let check = |name: &str, op, literal| self.columns[at].check(name, op, literal);
+        let check = |name: &str, op, literal| self.columns[at].check(name, op, literal, self.terms);
         let part = |check| Part::new(Node::Check(at, check));
         let (part, is_inverse) = match step {
             Step::Compare(name, op, literal) => (part(check(name, *op, literal)?), false),
             Step::OneOf(name, literals, is_inverse) => {
-                let check = self.columns[at].one_of(name, literals)?;
+                let check = self.columns[at].one_of(name, literals, self.terms)?;
                 (part(check), *is_inverse)
             }
             Step::Between(name, low, high, is_inverse) => {
@@ -339,20 +343,26 @@ impl Plan {
     }
 }
 
-/// Only one value for each row can be compared.
+/// Only one value for each row can be compared, and only if one of two values is the larger one.
 fn check_shape(column: &Column) -> Result<()> {
     let name = &column.name;
-    let is_complex = matches!(column.dtype(), DType::Complex64 | DType::Complex128);
     let why = if column.is_ragged() {
         "list/VLA column"
     } else if column.element != Element::Character && column.repeat != 1 {
         "fixed-size vector column"
-    } else if is_complex {
-        "complex column"
     } else {
-        return Ok(());
+        return check_type(name, column.dtype());
     };
     Err(Error::Argument(format!("where does not support {why} '{name}'")))
+}
+
+fn check_type(name: &str, dtype: DType) -> Result<()> {
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        return Err(Error::Argument(format!(
+            "where does not support complex column '{name}'"
+        )));
+    }
+    Ok(())
 }
 
 impl Tested {
@@ -369,16 +379,17 @@ impl Tested {
         matches!(self.dtype, DType::Float32 | DType::Float64)
     }
 
-    fn check(&self, name: &str, op: Op, literal: &Literal) -> Result<Check> {
+    fn check(&self, name: &str, op: Op, literal: &Literal, terms: Terms) -> Result<Check> {
         let failed = || {
             Error::Argument(format!(
                 "where cannot compare column '{name}' ({}) with {literal} using '{}'",
-                if self.is_text { "text" } else { self.dtype.name() },
+                if self.is_text { "text" } else { self.stored.name() },
                 op.sign()
             ))
         };
         if self.is_text {
             return match (literal, op) {
+                (Literal::Text(text), _) if terms.strips => Ok(Check::Text(op, text::without_blanks(text).to_vec())),
                 (Literal::Text(text), _) => Ok(Check::Text(op, text.clone())),
                 // Text is never missing.
                 (Literal::Null, Op::Equal | Op::Different) => Ok(Check::Always(op == Op::Different)),
@@ -407,12 +418,7 @@ impl Tested {
                 Literal::Text(text) => as_number(text).ok_or_else(failed)?,
                 Literal::Null => return Err(failed()),
             };
-            // The number becomes the closest one that the column can hold, so that it finds what it looks like.
-            let is_single = self.dtype == DType::Float32;
-            return Ok(Check::Real(
-                op,
-                if is_single { f64::from(number as f32) } else { number },
-            ));
+            return Ok(real_check(op, number, self.stored));
         }
         match literal {
             Literal::Bool(value) => Ok(within(op, (*value).into(), None, self.dtype)),
@@ -432,9 +438,9 @@ impl Tested {
         }
     }
 
-    fn one_of(&self, name: &str, literals: &[Literal]) -> Result<Check> {
+    fn one_of(&self, name: &str, literals: &[Literal], terms: Terms) -> Result<Check> {
         let literals = literals.iter().filter(|literal| **literal != Literal::Null);
-        let checks = literals.map(|literal| self.check(name, Op::Equal, literal));
+        let checks = literals.map(|literal| self.check(name, Op::Equal, literal, terms));
         let (mut numbers, mut texts) = (Vec::new(), Vec::new());
         for check in checks {
             match check? {
@@ -457,6 +463,43 @@ impl Tested {
 
 fn as_number(text: &[u8]) -> Option<f64> {
     std::str::from_utf8(text).ok()?.trim().parse().ok()
+}
+
+/// Compare the values of a column, whose numbers were `stored` as this type, with a number.
+fn real_check(op: Op, number: f64, stored: DType) -> Check {
+    // It becomes the closest one that the column can hold, so that it finds what it looks like.
+    if let Some(closest) = closest(number, stored) {
+        return Check::Real(op, closest);
+    }
+    // No value of the column is this number, and none lies between it and the closest one of 32 bits.
+    let near = f64::from(number as f32);
+    let op = match (op, near < number) {
+        (Op::Equal | Op::Different, _) => return Check::Always(op == Op::Different),
+        (Op::Less | Op::LessOrEqual, true) => Op::LessOrEqual,
+        (Op::Less | Op::LessOrEqual, false) => Op::Less,
+        (Op::Greater | Op::GreaterOrEqual, true) => Op::Greater,
+        (Op::Greater | Op::GreaterOrEqual, false) => Op::GreaterOrEqual,
+    };
+    Check::Real(op, near)
+}
+
+/// The number of this type that is closest to another one. There is none for a number that is larger than all of them,
+/// or so small that it would become 0.
+fn closest(number: f64, dtype: DType) -> Option<f64> {
+    // With so many binary digits behind the first one, and no exponent that is less than this.
+    let rounded = |digits: i32, least: i32| {
+        let exponent = (number.to_bits() >> 52 & 0x7ff) as i32 - 1023;
+        let step = f64::powi(2.0, exponent.max(least) - digits);
+        (number / step).round_ties_even() * step
+    };
+    let (closest, largest) = match dtype {
+        DType::Float16 => (rounded(10, -14), 65504.0),
+        DType::BFloat16 => (rounded(7, -126), f64::from(f32::from_bits(0x7f7f_0000))),
+        DType::Float32 => (f64::from(number as f32), f64::from(f32::MAX)),
+        _ => (number, f64::MAX),
+    };
+    let is_beyond = number.is_finite() && closest.abs() > largest || closest == 0.0 && number != 0.0;
+    (!is_beyond).then_some(closest)
 }
 
 /// The bits of a number, which are the same for 0 and -0.
@@ -544,27 +587,53 @@ impl Reader<'_> {
 
 /// The rows of columns in memory for which the answer to a test is yes. All columns have so many rows.
 pub fn matches(columns: &[InMemory<'_>], rows: usize, test: &Test, terms: Terms, threads: usize) -> Result<Vec<usize>> {
-    let mut cells = Vec::new();
+    let (mut cells, mut are_halves) = (Vec::new(), Vec::new());
     let tested = |name: &str| {
         let column = columns.iter().find(|column| column.name == name);
         let column = column.ok_or_else(|| Error::Argument(format!("Column not found: {name}")))?;
+        check_type(name, column.dtype)?;
         let width = column.text.unwrap_or(1);
         let size = width * column.dtype.size();
         if column.bytes.len() != rows * size {
             return Err(Error::Argument(format!("column '{name}' has another number of rows")));
         }
         cells.push((column.bytes, size));
+        let is_half = matches!(column.dtype, DType::Float16 | DType::BFloat16);
+        are_halves.push(is_half.then_some(column.dtype));
         Ok(Tested {
             name: name.to_owned(),
             width,
-            dtype: column.dtype,
+            dtype: if is_half { DType::Float32 } else { column.dtype },
+            stored: column.dtype,
             is_text: column.text.is_some(),
             missing: column.missing.filter(|_| terms.sees_missing),
         })
     };
     let plan = Plan::of(test, terms, tested)?;
-    let gather = |rows, out: &mut [&mut [u8]]| copy(&cells, rows, out);
+    let gather = |rows: Range<usize>, out: &mut [&mut [u8]]| {
+        for ((out, &(bytes, size)), half) in out.iter_mut().zip(&cells).zip(&are_halves) {
+            let bytes = &bytes[rows.start * size..rows.end * size];
+            match half {
+                Some(dtype) => widen(bytes, *dtype, out),
+                None => out.copy_from_slice(bytes),
+            }
+        }
+        Ok(())
+    };
     plan.select(Choice::Span(0, rows), ROWS, threads, gather)
+}
+
+/// Numbers with 16 bits as the same numbers with 32.
+fn widen(halves: &[u8], dtype: DType, out: &mut [u8]) {
+    for (&half, out) in halves.as_chunks().0.iter().zip(out.as_chunks_mut().0) {
+        let half = u16::from_ne_bytes(half);
+        let number = if dtype == DType::Float16 {
+            from_half(half)
+        } else {
+            f32::from_bits(u32::from(half) << 16)
+        };
+        *out = number.to_ne_bytes();
+    }
 }
 
 /// Fill `out` with some rows of columns in memory, of which there are the bytes and the size of a cell.
