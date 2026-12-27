@@ -4,6 +4,7 @@ import array
 import ctypes
 import importlib
 import mmap
+import pickle
 import resource
 import subprocess
 import sys
@@ -143,6 +144,19 @@ def test_jax_does_not_change_pixels(tmp_path):
         jax.config.update("jax_enable_x64", False)
 
 
+def test_a_tensor_with_a_sign_for_later(path):
+    """PyTorch can put off changing the sign, and then the numbers in memory are not those of the tensor."""
+    torch, image = pytest.importorskip("torch"), bolide.open(path)
+    corners = torch._neg_view(torch.tensor([(-3, -20), (-50, -5)]))
+    assert image.cutouts(corners, 10, 7).tolist() == [pixels(3, 20, 10, 7), pixels(50, 5, 10, 7)]
+    assert image.read(corners[0], (10, 7)).tolist() == pixels(3, 20, 10, 7)
+    out = torch._neg_view(torch.zeros(2, 10, 7))
+    with pytest.raises(ValueError, match="out should be .*, but these numbers have another sign than their memory"):
+        image.cutouts(corners, 10, 7, out=out)
+    assert (out == 0).all()
+    image.cutouts(corners, 10, 7, out=out.resolve_neg())
+
+
 @pytest.mark.parametrize("bits", [8, 16, 32, 64])
 def test_cutouts_hold_every_whole_number(bits, tmp_path):
     """float32 has 24 bits for them, and a mask often uses all of its 32. `dtype` can always ask for something else."""
@@ -167,6 +181,33 @@ def test_cutouts_hold_every_whole_number(bits, tmp_path):
         assert numpy.array_equal(cutouts.ravel(), expected.astype(cutouts.dtype), equal_nan=own[0] == "f"), cards
         assert image.cutouts([(0, 0)], 2, 2, dtype="float32").dtype == "float32"
         assert image.cutouts([(0, 0)], 2, 2, dtype=image.dtype).dtype == own
+
+
+def test_only_whole_numbers_are_sizes(path):
+    numpy = pytest.importorskip("numpy")
+    image = bolide.open(path, framework="numpy")
+    for size in 5, numpy.int64(5), numpy.array(5), True:
+        assert image.cutouts([(0, 0)], size, 5).shape == image.read((0, 0), (size, 5))[None].shape == (1, int(size), 5)
+    for size in 5.0, 6.5, float("nan"), "5", None, -5, 1 << 64, numpy.float32(5), [5]:
+        for name, ask in (
+            ("height", lambda size: image.cutouts([(0, 0)], size, 5)),
+            ("width", lambda size: image.cutouts([(0, 0)], 5, size)),
+            ("height", lambda size: image.explain([(0, 0)], size, 5)),
+            ("shape[1]", lambda size: image.read((0, 0), (5, size))),
+        ):
+            with pytest.raises(ValueError) as error:
+                ask(size)
+            assert str(error.value) == f"{name} should be a whole number from 0 on, and not {size!r}"
+
+
+def test_a_framework_can_be_a_module(library, path):
+    module = importlib.import_module(library)
+    image = bolide.open(path, framework=module)
+    assert type(image.read()) is type(bolide.open(path, framework=library).read())
+    assert type(pickle.loads(pickle.dumps(image)).read()) is type(image.read())
+    for other in "math", importlib.import_module("math"):
+        with pytest.raises(ValueError, match="the module math has no from_dlpack"):
+            bolide.open(path, framework=other).read()
 
 
 def test_corners_can_have_any_form(library, path):

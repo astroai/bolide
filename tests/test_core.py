@@ -596,6 +596,18 @@ def versions(request, tmp_path):
     return made
 
 
+def test_an_image_stays_open_when_the_process_goes_to_another_folder(path, tmp_path, monkeypatch):
+    """Its files are opened again in other processes, and the index after another program has written to the image."""
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(path.parent)
+    open_image(path.name).save_index("index")
+    image, expected = open_image(Path(path.name), index="index"), cfitsio(path, 1)
+    monkeypatch.chdir(tmp_path / "other")
+    path.touch()
+    for one in image, pickle.loads(pickle.dumps(image)):
+        check_cutouts(np.random.default_rng(1), one, expected, n=2)
+
+
 def test_an_open_image_follows_its_file(versions, tmp_path):
     rng, path, image = np.random.default_rng(6), tmp_path / "image.fits", None
     for expected, content in versions:

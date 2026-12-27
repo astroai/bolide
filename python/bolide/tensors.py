@@ -149,8 +149,10 @@ class View:
 
     def __init__(self, tensor):
         if hasattr(tensor, "data_ptr"):  # PyTorch
-            if tensor.device.type != "cpu" or not tensor.is_contiguous():
-                raise BufferError("these numbers are on another device, or there are gaps between them")
+            if tensor.device.type != "cpu":
+                raise BufferError(f"these numbers are on the device {tensor.device}")
+            if not tensor.is_contiguous():
+                raise BufferError("there are gaps between these numbers")
             self._owner, self.address, self.size = tensor, tensor.data_ptr(), tensor.nbytes
             self.shape, self.dtype = tuple(tensor.shape), type_name(tensor.dtype)
             self.is_open = not tensor.requires_grad
@@ -166,12 +168,39 @@ class View:
                 self.address = self._owner.address
 
 
-def view_of(tensor):
-    """The `View` of a tensor, or None where there is none."""
+def view_of_other(tensor):
+    """The `View` of a tensor that somebody else has made, or a BufferError that says why there is none."""
     try:
+        # PyTorch can put off changing the sign of numbers, and then those in memory are not what the tensor holds.
+        if hasattr(tensor, "is_neg") and tensor.is_neg():
+            raise BufferError(
+                "these numbers have another sign than their memory. `resolve_neg` makes a tensor of its own"
+            )
         return View(tensor)
-    except (BufferError, RuntimeError, TypeError, ValueError):  # each library has its own for tensors without memory
+    except (RuntimeError, TypeError, ValueError) as error:  # each library has its own for tensors without memory
+        raise BufferError(str(error)) from error
+
+
+def view_of(tensor):
+    """The same, or None where there is none."""
+    try:
+        return view_of_other(tensor)
+    except BufferError:
         return None
+
+
+def output(tensor, dtype, shape):
+    """The `View` of a tensor for so many numbers of this type, or an error that says what is wrong with it."""
+    try:
+        view = view_of_other(tensor)
+        if (view.dtype, view.shape) != (dtype, shape):
+            raise BufferError(f"it is {view.dtype} of shape {view.shape}")
+        if not view.is_open:
+            raise BufferError("nobody may write to it, or it is part of a graph for gradients")
+    except BufferError as error:
+        needed = f"out should be a contiguous, writeable {dtype} tensor of shape {shape} on the CPU"
+        raise ValueError(f"{needed}, but {error}") from None
+    return view
 
 
 def bytes_of(data):

@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::hash::Hash;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
@@ -29,6 +29,7 @@ pub struct Held {
 
 struct Again {
     file: Arc<File>,
+    /// Its name from the root, because the process can go to another folder.
     index: Option<PathBuf>,
     /// Without the index.
     options: Options<'static>,
@@ -59,7 +60,9 @@ impl Held {
         let image = Arc::new(at_rest(open)?);
         let again = image.disk().shared_file().map(|file| Again {
             file: file.clone(),
-            index: options.index.map(Path::to_owned),
+            index: options
+                .index
+                .map(|index| path::absolute(index).unwrap_or(index.to_owned())),
             options: Options {
                 index: None,
                 hdu: options.hdu,

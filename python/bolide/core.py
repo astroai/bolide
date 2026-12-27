@@ -38,8 +38,8 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
     gap: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from shared
         storage.
     header: the first byte of the header of this HDU, if that is known. Then no other header is read.
-    framework: whose tensors the pixels become: "torch", "jax", "numpy", or the name of any other module that has
-        `from_dlpack`. None returns `bolide.tensors.Numbers`, for which this function of any library makes a tensor.
+    framework: whose tensors the pixels become: "torch", "jax", "numpy", or any other module that has `from_dlpack`, or
+        its name. None returns `bolide.tensors.Numbers`, for which this function of any library makes a tensor.
     """
     return Image(path, hdu, index, cell_px, keep, readers, gap, header, framework)
 
@@ -64,7 +64,8 @@ class Image:
             if number is not None and not (is_integer(number) and number >= 0):
                 raise ValueError(f"{name} should be a number counted from 0, not {number!r}")
         self._lib, self._handle, about = library(), C.c_void_p(), About()
-        self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
+        path, index = in_any_folder(path), in_any_folder(index)
+        self._opened = path, hdu, index, cell_px, keep, readers, gap, header, getattr(framework, "__name__", framework)
         options = Options(
             hdu=-1 if hdu is None else hdu,
             header=-1 if header is None else header,
@@ -107,11 +108,16 @@ class Image:
     def _framework(self):
         """The module that makes tensors. Nothing imports it before the first one."""
         name = self._opened[-1]
+        if name is None:
+            return None
+        others = '`open` also takes framework="torch", "jax", "numpy" or None'
         try:
-            return name and importlib.import_module("jax.numpy" if name == "jax" else name)
+            module = importlib.import_module("jax.numpy" if name == "jax" else name)
         except ModuleNotFoundError as error:
-            others = '`open` also takes framework="torch", "jax", "numpy" or None'
             raise ModuleNotFoundError(f"{name} is not here to make tensors of the pixels. {others}") from error
+        if not hasattr(module, "from_dlpack"):
+            raise ValueError(f"the module {name} has no from_dlpack to make tensors of the pixels. {others}")
+        return module
 
     @property
     def dtype(self):
@@ -138,8 +144,8 @@ class Image:
             if n is not None:
                 raise ValueError("many boxes need a shape")
             first = (C.c_int64 * len(self.shape)).from_address(where)
-            shape = [side - at for side, at in zip(self.shape, first)]
-        shape = tuple(int(side) for side in shape)
+            shape = [max(side - at, 0) for side, at in zip(self.shape, first)]
+        shape = tuple(whole(side, f"shape[{axis}]") for axis, side in enumerate(shape))
         dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
         return self._read((where, n, owner), shape, dtype, raw, out, threads)
 
@@ -163,22 +169,21 @@ class Image:
         outer = self.shape[:-2]
         if len(self.shape) < 2:
             raise ValueError("cutouts need an image with two axes or more")
-        return integers(corners, 2, "corners", zeros=len(outer)), (*outer, int(height), int(width))
+        box = *outer, whole(height, "height"), whole(width, "width")
+        return integers(corners, 2, "corners", zeros=len(outer)), box
 
     def _read(self, starts, box, dtype, raw, out, threads):
         where, n, _ = starts
         shape = box if n is None else (n, *box)
         if dtype not in CODES:
             raise ValueError(f"dtype should be one of {', '.join(CODES)}, and not {dtype}")
-        if len(box) != len(self.shape) or min(box) < 0:
+        if len(box) != len(self.shape):
             raise ValueError(f"boxes of {box} do not fit into an image of {self.shape}")
         framework = self._framework if out is None else None
         if out is None:
             out, to = tensors.new(framework, dtype, shape)
         else:
-            to = tensors.view_of(out)
-            if to is None or (to.dtype, to.shape) != (dtype, shape) or not to.is_open:
-                raise ValueError(f"out should be a contiguous, writeable {dtype} tensor of shape {shape} on the CPU")
+            to = tensors.output(out, dtype, shape)
         sides, threads = (C.c_int64 * len(box))(*box), number_of(threads)
         self._lib.bl_read(self._handle, CODES[dtype], raw, where, 1 if n is None else n, sides, threads, to.address)
         return tensors.finished(framework, out)
@@ -220,6 +225,14 @@ class Image:
             raise ValueError(f"operation should be one of {', '.join(KERNELS)}, not {operation!r}")
         kernel = C.CDLL(os.path.abspath(path))[symbol]
         self._lib[f"bl_use_{operation}"](self._handle, C.cast(kernel, C.c_void_p))
+
+
+def in_any_folder(path):
+    """The name of a file, from the root, so that it is right wherever the process goes. Whatever else it is stays."""
+    if not isinstance(path, (str, os.PathLike)):
+        return path
+    path = os.fspath(path)
+    return path if os.path.isabs(path) else os.path.abspath(path)
 
 
 def number_of(threads):
