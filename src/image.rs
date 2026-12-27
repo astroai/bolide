@@ -280,8 +280,10 @@ impl Image {
         self.layout.memory() + self.index.memory() + self.store.copied()
     }
 
-    /// Complete the index, on up to `threads` threads.
+    /// Complete the index, on up to `threads` threads. As for [`read`](Self::read), they are never more than
+    /// [`pool::available`] says, and 0 counts as 1.
     pub fn build_index(&self, threads: usize) -> Result<()> {
+        let threads = as_many_as_there_are(threads);
         let tiles: Vec<usize> = (0..self.layout.tiles.len()).collect();
         self.complete(&tiles, threads)
     }
@@ -423,7 +425,7 @@ impl Image {
         is_long: bool,
         out: &mut [u8],
     ) -> Result<()> {
-        let (layout, size) = (&self.layout, to.size());
+        let (layout, size, threads) = (&self.layout, to.size(), as_many_as_there_are(threads));
         layout.check_type(to, is_raw, layout.values)?;
         self.layout.check_boxes(starts, shape)?;
         let pixels = (starts.len() / shape.len()).checked_mul(shape.iter().product());
@@ -1029,6 +1031,12 @@ impl Image {
         Scratch::forget_large_ones();
         done
     }
+}
+
+/// The threads that a request gets when somebody asks for so many. Memory and work are shared out by this number, so it
+/// is never larger than what the pool can give.
+fn as_many_as_there_are(threads: usize) -> usize {
+    if threads > 1 { threads.min(pool::available()) } else { 1 }
 }
 
 /// There is nothing to prepare.

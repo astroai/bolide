@@ -77,9 +77,9 @@ int64_t bl_memory(const bl_image *image);
  */
 void bl_keep_unpacked(int64_t bytes);
 
-/* Complete the index at once, on so many threads. bl_save_index does this too, before it writes. If the caller did not
- * choose cell_px, the file gets larger cells where that is needed to stay below a tenth of the image. It may replace
- * another index. Any other file at this path is an error, and stays as it is.
+/* Complete the index at once, on so many threads, as in bl_read. bl_save_index does this too, before it writes. If the
+ * caller did not choose cell_px, the file gets larger cells where that is needed to stay below a tenth of the image. It
+ * may replace another index. Any other file at this path is an error, and stays as it is.
  */
 int32_t bl_build_index(const bl_image *image, int32_t threads);
 int32_t bl_save_index(const bl_image *image, const char *path);
@@ -95,7 +95,7 @@ typedef struct {
     int32_t bitpix; /* BITPIX, or ZBITPIX of a compressed image */
     int32_t stored; /* the type of the numbers in the file */
     int32_t values; /* the type that holds their values: an integer when BZERO only changes the sign of the type,
-                       and a float when anything else scales them, or when BLANK marks missing pixels */
+                       and a float when anything else scales them, or when BLANK or ZBLANK marks missing pixels */
     int32_t is_compressed;
     int32_t bytepix, block; /* of RICE_1 */
     int64_t cell_px;
@@ -111,9 +111,10 @@ void bl_describe(const bl_image *image, bl_about *about);
  * from 0, with the axes in the order of bl_about. Every box must lie inside the image, which itself is one box, and a
  * cutout of a cube is a box with all planes. After a failure, `out` can hold anything.
  *
- * type      BL_F32, BL_F64, or `values` of the image. Missing pixels are NaN in a float, and any number in an integer
+ * type      BL_F32, BL_F64, or `values` of the image. Missing pixels are NaN
  * raw       1 for the numbers before BSCALE and BZERO are applied. Then the type is `stored`
- * threads   the calling one is among them. Small requests take fewer
+ * threads   how many may work on it, and the calling one is among them. Small requests take fewer, and none takes more
+ *           than there are cores. 0 stands for the default, which is 1
  *
  * A caller with threads of its own can read parts of an image with one thread each, all at the same time. The parts
  * should end between two rows of tiles, because most codecs decode a tile that belongs to two of them twice.

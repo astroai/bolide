@@ -77,10 +77,10 @@ image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers
                     framework="torch")                          # a name, a file that is open, or the bytes of one
 image.shape, image.tile                                         # one number per axis, the fastest axis last
 image.dtype, image.stored                                       # the types of the values and of the stored numbers
-image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=1)  # a box, or n boxes for n starts
-image.cutouts(corners, height, width, out=None, threads=1, dtype="float32")     # [n, ..., height, width]
+image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=None)  # a box, or n boxes for n starts
+image.cutouts(corners, height, width, out=None, threads=None, dtype="float32")     # [n, ..., height, width]
 image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
-image.build_index(threads=1)                                    # complete the index now, not when it is needed
+image.build_index(threads=None)                                 # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back
 image.use(operation, path, symbol)                              # take a function of another library as the kernel
 bolide.core.built_in_kernels()                                  # "avx512", "avx2", "neon" or "scalar"
@@ -112,6 +112,8 @@ A label says in words what is special about a problem. For a real file it starts
 `open` reads the header and the table, and hardly anything else. Without a saved index, a tile is decoded from its start
 until its second visit, and from then on the index has its states. [index-format.md](index-format.md) has the details
 and the times.
+
+Without `threads`, one thread computes. More of them are a positive whole number, and never more than there are cores.
 
 **Tensors.** The core writes into memory that Python gives it, and knows nothing about tensors. `bolide.tensors` gets
 this memory: from `torch.empty` and `numpy.empty`, and for any other library from the C library, as `Numbers`, which that

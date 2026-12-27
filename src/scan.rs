@@ -64,7 +64,7 @@ pub fn states(
     let cut = |i: usize| first.bit + (length * i as u64 / count as u64) as u32;
     let regions: Vec<Region> = (0..count).map(|i| (cut(i)..cut(i + 1), Mutex::default())).collect();
     let next = AtomicUsize::new(0);
-    in_parallel(threads, (0..threads.max(1)).collect(), |_| {
+    in_parallel(threads, (0..threads.clamp(1, count)).collect(), |_| {
         stream.decode_regions(&regions, &next, kernels);
         Ok(())
     })

@@ -13,7 +13,7 @@ import weakref
 from pathlib import Path
 
 from bolide import tensors
-from bolide.tensors import CODES, TYPES, bytes_of, integers, is_integer, type_name
+from bolide.tensors import CODES, TYPES, bytes_of, integers, is_integer, type_name, whole
 
 
 def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None, framework="torch"):
@@ -118,7 +118,7 @@ class Image:
     def stored(self):
         return getattr(self._framework, self._stored) if self._framework else self._stored
 
-    def read(self, start=None, shape=None, dtype=None, raw=False, out=None, threads=1):
+    def read(self, start=None, shape=None, dtype=None, raw=False, out=None, threads=None):
         """Read the image or a part of it.
 
         start: the lowest pixel, with a number for every axis, counted from 0. None takes the first one. A list or
@@ -127,6 +127,7 @@ class Image:
         dtype: float32, float64, or the type of this image, which None takes. Missing pixels are NaN.
         raw: read the stored numbers instead, without BSCALE and BZERO.
         out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
+        threads: how many may work on it, but never more than there are cores. None takes one.
         """
         start = [0] * len(self.shape) if start is None else start
         where, n, owner = integers(start, len(self.shape), "start", one=True)
@@ -139,7 +140,7 @@ class Image:
         dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
         return self._read((where, n, owner), shape, dtype, raw, out, threads)
 
-    def cutouts(self, corners, height, width, out=None, threads=1, dtype="float32"):
+    def cutouts(self, corners, height, width, out=None, threads=None, dtype="float32"):
         """Read cutouts of height x width pixels as [n, height, width]. Missing pixels are NaN.
 
         An image with more axes gives all of its planes, as [n, ..., height, width].
@@ -147,6 +148,7 @@ class Image:
         corners: integers [n, 2], the lowest pixel (y, x) of each cutout, counted from 0, in a list or in a tensor of
             any library. A cutout cannot reach out of the image.
         out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
+        threads: how many may work on it, but never more than there are cores. None takes one.
         dtype: float32, float64, or the type of this image.
         """
         return self._read(*self._boxes(corners, height, width), type_name(dtype), False, out, threads)
@@ -172,7 +174,7 @@ class Image:
             to = tensors.view_of(out)
             if to is None or (to.dtype, to.shape) != (dtype, shape) or not to.is_open:
                 raise ValueError(f"out should be a contiguous, writeable {dtype} tensor of shape {shape} on the CPU")
-        sides = (C.c_int64 * len(box))(*box)
+        sides, threads = (C.c_int64 * len(box))(*box), number_of(threads)
         self._lib.bl_read(self._handle, CODES[dtype], raw, where, 1 if n is None else n, sides, threads, to.address)
         return tensors.finished(framework, out)
 
@@ -195,9 +197,9 @@ class Image:
             "decoded_per_wanted": cost.pixels / wanted,
         }
 
-    def build_index(self, threads=1):
-        """Complete the index at once, instead of tile by tile when they are needed."""
-        self._lib.bl_build_index(self._handle, threads)
+    def build_index(self, threads=None):
+        """Complete the index at once, instead of tile by tile when they are needed. None takes one thread."""
+        self._lib.bl_build_index(self._handle, number_of(threads))
 
     def save_index(self, path):
         """Complete the index and write it to a file. With `open(..., index=path)`, no tile is ever decoded as a whole.
@@ -213,6 +215,11 @@ class Image:
             raise ValueError(f"operation should be one of {', '.join(KERNELS)}, not {operation!r}")
         kernel = C.CDLL(os.path.abspath(path))[symbol]
         self._lib[f"bl_use_{operation}"](self._handle, C.cast(kernel, C.c_void_p))
+
+
+def number_of(threads):
+    """As the core wants it. It never starts more of them than there are cores."""
+    return 0 if threads is None else min(whole(threads, "threads", least=1), (1 << 31) - 1)
 
 
 # The structs of include/bolide_core.h, and bl_cell of include/bolide.h.

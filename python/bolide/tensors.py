@@ -10,6 +10,7 @@ import itertools
 import math
 import operator
 import os
+import reprlib
 import struct
 import sys
 
@@ -220,6 +221,13 @@ def is_integer(number):
     except (TypeError, ValueError, RuntimeError):
         return False
     return True
+
+
+def whole(number, name, least=0):
+    """The number, for an argument with this name that has to be a whole one, and no less than `least`."""
+    if not is_integer(number) or not least <= operator.index(number) < 1 << 63:
+        raise ValueError(f"{name} should be a whole number from {least} on, and not {reprlib.repr(number)}")
+    return operator.index(number)
 
 
 def type_name(dtype):

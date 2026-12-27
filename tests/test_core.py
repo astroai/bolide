@@ -508,6 +508,44 @@ def test_images_can_be_read_in_any_order_by_many_threads(path, tmp_path):
                 list(pool.map(read, range(8)))
 
 
+WITH_THREADS = """
+import resource, sys, bolide, numpy as np
+images = [
+    lambda keep=keep, path=path: bolide.open(path, framework="numpy", keep=keep)
+    for path in sys.argv[1:] for keep in (True, False)
+]
+expected = [image().read() for image in images]
+in_use = int(open("/proc/self/statm").read().split()[0]) * resource.getpagesize()
+resource.setrlimit(resource.RLIMIT_AS, (in_use + (1 << 30), -1))
+for threads in None, 1, 3, 100, np.int64(1000), 2**31 - 1, 2**31, 2**40:
+    for open_image, whole in zip(images, expected):
+        height, width = whole.shape
+        assert (open_image().read(threads=threads) == whole).all()
+        assert (open_image().cutouts([[0, 0], [1, 3]], height - 1, width - 3, threads=threads)[1] == whole[1:, 3:]).all()
+        image = open_image()
+        image.build_index(threads=threads)
+        assert (image.cutouts([[5, 6]], 7, 8, threads=threads) == whole[5:12, 6:14]).all()
+for threads in 0, -1, 1.0, "2", 1 << 63:
+    for ask in images[0]().read, images[0]().build_index, lambda threads: images[0]().cutouts([[0, 0]], 1, 1, threads=threads):
+        try:
+            ask(threads=threads)
+        except ValueError as error:
+            assert str(error) == f"threads should be a whole number from 1 on, and not {threads!r}"
+        else:
+            raise AssertionError(threads)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="it finds out its memory from /proc")
+def test_any_number_of_threads_can_be_asked_for(tmp_path):
+    """There are never more than cores, and nobody makes room for more."""
+    pixels, paths = np.random.default_rng(1).integers(-99, 99, (1100, 1000), "i2"), []
+    for tile in None, (1, 1000), pixels.shape:
+        paths.append(tmp_path / f"{len(paths)}.fits")
+        fitsio.write(paths[-1], pixels, compress=tile and "RICE_1", tile_dims=tile)
+    subprocess.run([sys.executable, "-P", "-c", WITH_THREADS, *paths], check=True, timeout=60)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="it finds the mapped files in /proc")
 @pytest.mark.parametrize("compress", [None, "RICE"])
 def test_an_image_in_the_page_cache_is_mapped(compress, tmp_path):
