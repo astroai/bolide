@@ -1,6 +1,6 @@
 //! Statistics of many numbers: those at a place of the sorted order, and the usual ones of an image.
 
-use std::ops::{Div, Mul, Range, Sub};
+use std::ops::{Add, Div, Mul, Range, Sub};
 
 use bolide_base::{Array, Element, Result};
 use bolide_pack::wide::{Work, with_wide_vectors};
@@ -424,7 +424,7 @@ pub struct Quantile<T> {
 }
 
 /// Numbers that a quantile can be between.
-pub trait Real: Number + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> {
+pub trait Real: Number + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> {
     const NAN: Self;
 
     fn of(number: f64) -> Self;
@@ -588,6 +588,63 @@ fn first(mut range: Range<usize>, is_true: impl Fn(usize) -> bool) -> usize {
         }
     }
     range.start
+}
+
+/// At how many places two slices have different numbers. Two that are not a number count as the same.
+///
+/// # Panics
+/// If the lengths differ.
+pub fn count_differences<T: Number>(one: &[T], other: &[T]) -> usize {
+    count_pairs(
+        one,
+        other,
+        #[inline(always)]
+        |a, b| (a != b) & !(a.is_nan() & b.is_nan()),
+    )
+}
+
+/// The same for numbers that are farther apart than `absolute + relative * |b|`, where `b` is from the second slice. It
+/// is computed in the type of the numbers, as `numpy.isclose` does.
+///
+/// # Panics
+/// If the lengths differ.
+pub fn count_distant<T: Real>(one: &[T], other: &[T], relative: T, absolute: T) -> usize {
+    count_pairs(
+        one,
+        other,
+        #[inline(always)]
+        |a, b| {
+            let is_close = b.is_finite() & ((a - b).abs() <= absolute + relative * b.abs());
+            !(is_close | (a == b) | (a.is_nan() & b.is_nan()))
+        },
+    )
+}
+
+fn count_pairs<T: Number>(one: &[T], other: &[T], counts: impl Fn(T, T) -> bool + Copy + Send + Sync) -> usize {
+    assert_eq!(one.len(), other.len());
+    let mut found = vec![0; one.len().div_ceil(PIECE)];
+    let parts = one.chunks(PIECE).zip(other.chunks(PIECE));
+    each(found.iter_mut().zip(parts), |(found, (one, other))| {
+        *found = with_wide_vectors(Pairs { one, other, counts });
+    });
+    found.into_iter().sum()
+}
+
+struct Pairs<'a, T, F> {
+    one: &'a [T],
+    other: &'a [T],
+    counts: F,
+}
+
+impl<T: Number, F: Fn(T, T) -> bool> Work for Pairs<'_, T, F> {
+    type Result = usize;
+
+    #[inline(always)]
+    fn run(self) -> usize {
+        let pairs = self.one.iter().zip(self.other);
+        let found: u32 = pairs.map(|(&a, &b)| u32::from((self.counts)(a, b))).sum();
+        found as usize
+    }
 }
 
 /// The statistics of an image.
@@ -781,6 +838,22 @@ mod tests {
         }
         assert!(at_places(Partial::new(&[f32::NAN], None), |_| unreachable!()).is_none());
         assert!(at_places::<u8>(Partial::new(&[], None), |_| unreachable!()).is_none());
+    }
+
+    #[test]
+    fn differences_are_counted() {
+        const NAN: f32 = f32::NAN;
+        const INF: f32 = f32::INFINITY;
+        let one = [1.0, NAN, NAN, INF, -INF, 0.0, 100.0, 5.0];
+        let other = [1.0, NAN, 1.0, INF, INF, -0.0, 100.5, 4.0];
+        assert_eq!(count_differences(&one, &other), 4);
+        assert_eq!(count_distant(&one, &other, 0.01, 0.0), 3);
+        assert_eq!(count_distant(&one, &other, 0.0, 1.0), 2);
+        assert_eq!(count_differences(&[1_u64 << 60, 7], &[(1 << 60) + 1, 7]), 1);
+        let many: Vec<i16> = (0..300_000).map(|i| i as i16).collect();
+        let more: Vec<i16> = many.iter().map(|&x| if x % 5 == 0 { x + 1 } else { x }).collect();
+        let expected = many.iter().filter(|x| *x % 5 == 0).count();
+        assert_eq!(count_differences(&many, &more), expected);
     }
 
     #[test]

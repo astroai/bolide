@@ -18,6 +18,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(block_sums, module)?)?;
     module.add_function(wrap_pyfunction!(clip_by_deviation, module)?)?;
     module.add_function(wrap_pyfunction!(clipped_medians, module)?)?;
+    module.add_function(wrap_pyfunction!(count_differences, module)?)?;
     module.add_function(wrap_pyfunction!(extremes, module)?)?;
     module.add_function(wrap_pyfunction!(image_statistics, module)?)?;
     module.add_function(wrap_pyfunction!(kept_or, module)?)?;
@@ -524,6 +525,53 @@ fn of_kept<T: Real>(view: &View, keep: &View, limit: f64, passes: usize) -> Resu
         })?;
     }
     Array::of(&medians, &shape)
+}
+
+/// At how many places two tensors differ (see [`statistics::count_differences`]). With a tolerance that is not 0, real
+/// numbers may be as far apart (see [`statistics::count_distant`]). The answer is None if they do not have the same type
+/// and shape, or if we do not know the type.
+#[pyfunction]
+#[pyo3(signature = (one, other, *, relative=0.0, absolute=0.0))]
+fn count_differences(
+    one: &Bound<'_, PyAny>,
+    other: &Bound<'_, PyAny>,
+    relative: f64,
+    absolute: f64,
+) -> PyResult<Option<usize>> {
+    let (a, b) = (View::of(one)?, View::of(other)?);
+    let has_gaps = |view: &View| view.is_swapped() || !view.is_contiguous();
+    if has_gaps(&a) || has_gaps(&b) || a.dtype() != b.dtype() || a.shape() != b.shape() {
+        return Ok(None);
+    }
+    macro_rules! of_types {
+        ($($dtype:ident = $type:ty),*; $($real:ident = $real_type:ty),*) => {
+            one.py().detach(|| match a.dtype() {
+                $(DType::$dtype => {
+                    Ok(Some(statistics::count_differences::<$type>(a.numbers()?, b.numbers()?)))
+                })*
+                $(DType::$real if relative == 0.0 && absolute == 0.0 => {
+                    Ok(Some(statistics::count_differences::<$real_type>(a.numbers()?, b.numbers()?)))
+                }
+                DType::$real => {
+                    let (relative, absolute) = (relative as $real_type, absolute as $real_type);
+                    Ok(Some(statistics::count_distant(a.numbers()?, b.numbers()?, relative, absolute)))
+                })*
+                _ => Ok(None),
+            })
+        };
+    }
+    of_types!(
+        UInt8 = u8,
+        Int8 = i8,
+        UInt16 = u16,
+        Int16 = i16,
+        UInt32 = u32,
+        Int32 = i32,
+        UInt64 = u64,
+        Int64 = i64;
+        Float32 = f32,
+        Float64 = f64
+    )
 }
 
 /// How many numbers of an image are not finite, and of all others the least, the greatest, their mean, their standard

@@ -167,3 +167,20 @@ def test_room_is_a_tensor_of_its_own():
     one.fill_(1.0)
     other.fill_(math.pi)
     assert one.sum() == 12.0
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "int16", "uint32", "int64", "float32", "float64"])
+def test_differences_are_counted(dtype):
+    dtype = getattr(torch, dtype)
+    numbers = torch.arange(200_000).remainder(120).reshape(2, 1000, 100)
+    one = numbers.to(dtype, copy=True)
+    numbers[1, 500, 7:20] += 1
+    other = numbers.to(dtype)
+    assert _native.count_differences(one, other) == 13
+    if dtype.is_floating_point:
+        one[0, 0, :5] = other[0, 0, :5] = NAN
+        assert _native.count_differences(one, other) == 13
+        assert _native.count_differences(one, other, absolute=1.5) == 0
+        assert _native.count_differences(one, other, relative=0.1) == (other[1, 500, 7:20] < 10).sum()
+    assert _native.count_differences(one, other[:1]) is None
+    assert _native.count_differences(one, other.to(torch.int8)) is None

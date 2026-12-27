@@ -4,7 +4,8 @@
 //! remembers them for as long as the file does not change. [`guess`] asks a disk for what the next file will need.
 //! [`cards`] turns a header into keywords, values and comments, and [`about`] answers questions about an HDU. [`images`]
 //! reads pixels, which the crate `bolide` decodes, and [`stacks`] those of many files at once. [`tables`] reads tables,
-//! [`writing`] makes files and changes them, and [`checksums`] tells whether they are as somebody wrote them.
+//! [`writing`] makes files and changes them, [`checksums`] tells whether they are as somebody wrote them, and [`compare`]
+//! whether two are the same.
 //!
 //! What a header means is decided in `bolide-compat`, which follows CFITSIO. With the feature `python`, there is
 //! `python::register`, which adds the functions for Python to a module.
@@ -13,6 +14,7 @@
 pub mod about;
 pub mod cards;
 pub mod checksums;
+pub mod compare;
 pub mod fits;
 pub mod guess;
 pub mod images;

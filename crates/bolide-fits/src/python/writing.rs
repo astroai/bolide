@@ -34,6 +34,7 @@ use crate::writing::splice::{self, Piece};
 use crate::writing::sums::{Sums, What};
 use crate::writing::tables::{self, Format, New, Null, Schema};
 use crate::writing::texts::Texts;
+use crate::{Fits, about, compare};
 use crate::{Which, names, writing};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -56,6 +57,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(delete_key, module)?)?;
     module.add_function(wrap_pyfunction!(write_checksums, module)?)?;
     module.add_function(wrap_pyfunction!(write_datasum, module)?)?;
+    module.add_function(wrap_pyfunction!(changed_columns, module)?)?;
     module.add_function(wrap_pyfunction!(verify_checksums, module)?)?;
     module.add_class::<ImageStream>()?;
     module.add_class::<TableStream>()
@@ -1053,6 +1055,30 @@ fn verify_checksums(py: Python<'_>, path: &str, hdu: i64) -> PyResult<(i32, i32)
         Answer::Wrong => -1,
     };
     Ok((number(answers.0), number(answers.1)))
+}
+
+/// The names of the columns whose bytes differ between two HDUs, or None if only the values can tell (see
+/// [`compare::changed_columns`]).
+#[pyfunction]
+fn changed_columns(
+    py: Python<'_>,
+    path: &str,
+    hdu: i64,
+    other_path: &str,
+    other_hdu: i64,
+) -> PyResult<Option<Vec<String>>> {
+    away(py, || {
+        let (one, other) = (Fits::open(path)?, Fits::open(other_path)?);
+        let (a, b) = (
+            one.hdu(hdu, "changed_columns")?,
+            other.hdu(other_hdu, "changed_columns")?,
+        );
+        let changed = compare::changed_columns((&one, &a), (&other, &b), pool::available())?;
+        let name = |i: usize| Ok(about::columns(&a, "changed_columns")?.names[i].clone());
+        changed
+            .map(|changed| changed.into_iter().map(name).collect())
+            .transpose()
+    })
 }
 
 /// Write a DATASUM that the caller has computed, and bring CHECKSUM up to date if there is one.
