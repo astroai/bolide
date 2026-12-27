@@ -74,6 +74,9 @@ unnoticed. Files on FAT and on FUSE never stay open.
 **Read or map?** `file.look()` shows the file without a copy. That is quickest for many small parts, and for some
 columns of a wide table. The first look at a page takes a quarter of a microsecond, and `look.bytes()` is plain memory
 after that. The result is None where the system cannot do it, and at first also for a file on storage that is far away.
+If a disk fails to give a page, there are zeros in its place, and `look.check()` is an error. `steady` then opens the
+file again, and `file.look()` gives None for a second, so have a way with reads at hand. A read either brings the bytes,
+or says at which byte the disk has failed, and what the system says about it.
 
 **A disk** wants many requests at once. One thread that gives hints for what comes next, and decodes behind them, needs
 no others. **A server** wants many requests at once as well, but large ones: put together what is less than 256 KB

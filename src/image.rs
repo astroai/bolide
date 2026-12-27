@@ -466,18 +466,19 @@ impl Image {
             done.inspect_err(|_| drop(self.look_at_file()))
         } else {
             let done = self.read_plain(&request, starts, shape, threads, out);
-            self.store.check(true).and(done)
+            self.store.check().and(done)
         }
     }
 
     /// Ask the system about the file, as every request does when it is done.
     pub fn look_at_file(&self) -> Result<()> {
-        self.store.check(false)
+        self.store.check()
     }
 
     /// Whether somebody has written to the file since the image was opened, as far as the last request has found out, or
-    /// whether [nobody can know](bolide_base::File::is_young). What it has read can be from before that or from later. For a
-    /// file that somebody has in memory, it is always false.
+    /// whether [nobody can know](bolide_base::File::is_young). What it has read can be from before that or from later. It is
+    /// also true if a disk could not [show](bolide_base::lost) a part of the file, because zeros can have come from there. So
+    /// open the image again then. For a file that somebody has in memory, it is always false.
     pub fn has_changed(&self) -> bool {
         self.store.disk().has_changed()
     }
@@ -505,7 +506,7 @@ impl Image {
             let decode = |rows: &Range<usize>, since| self.decode_rows(request, rows, since, threads);
             jobs = bands.read(request.to, jobs, width, threads, decode)?;
             if jobs.is_empty() {
-                return self.store.check(false);
+                return self.store.check();
             }
         }
         self.do_jobs(request, jobs, width, threads)
@@ -605,7 +606,7 @@ impl Image {
             if are_all_ready && (threads == 1 || bytes < COPIED_PER_THREAD) {
                 let mut outputs: Vec<&mut [u8]> = jobs.into_iter().map(|(_, out)| out).collect();
                 let done = ready.write(&request, &places, width, &mut outputs);
-                return self.store.check(false).and(done);
+                return self.store.check().and(done);
             }
         }
         let nothing = Bytes::default();
@@ -692,7 +693,7 @@ impl Image {
                 tiles::finish(&worker.request, bytes, worker.outputs, worker.room)
             },
         );
-        self.store.check(!are_all_ready).and(done)
+        self.store.check().and(done)
     }
 
     /// The number of parts for several threads. If there are enough tiles, each part has as many as a decoder makes the best

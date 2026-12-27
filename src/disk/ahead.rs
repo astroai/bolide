@@ -634,7 +634,7 @@ mod tests {
         let ends_early = disk(&file, None);
         file.set_len(size / 2 + 1000).unwrap();
         let error = ends_early.read_ahead(3, jobs(), |_| (), |_, _| Ok(())).unwrap_err();
-        assert!(error.to_string().contains("reading byte 1048576"), "{error}");
+        assert!(error.to_string().contains("reading byte 1049576"), "{error}");
         let beyond = vec![(0, vec![0..10, size..size + 1])];
         let error = ends_early.read_ahead(1, beyond, |_| (), |_, _| Ok(())).unwrap_err();
         assert!(error.to_string().contains("the file ends at byte"), "{error}");

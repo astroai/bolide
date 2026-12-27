@@ -77,7 +77,7 @@ fn copy_by_system(from: &File, mut range: Range<u64>, to: &File, mut at: u64) ->
     let mut room = vec![0; length(&range)];
     while !range.is_empty() {
         let piece = &mut room[..length(&range)];
-        from.read_exact_at(piece, range.start)?;
+        file::fill(from, piece, range.start)?;
         to.write_all_at(piece, at)?;
         range.start += piece.len() as u64;
         at += piece.len() as u64;

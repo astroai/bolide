@@ -7,7 +7,7 @@ use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-use bolide_base::lock::Latest;
+use bolide_base::lock::{Latest, Lock};
 use bolide_base::steady::{print, steady, steady_by};
 
 use crate::disk::{Disk, Shared};
@@ -24,6 +24,8 @@ pub struct Held {
     image: Latest<Image>,
     /// Whether the caller knows something that is only true for this version of the file.
     is_pinned: AtomicBool,
+    /// Images of this version that had to be opened again. The caller can point to something in them.
+    before: Lock<Vec<Arc<Image>>>,
     /// As the caller has given it, for errors.
     path: Option<PathBuf>,
     /// How to open the image once more. None if its bytes are in the memory of the caller, who does not change them.
@@ -90,6 +92,7 @@ impl Held {
         Ok(Held {
             image: Latest::new(image),
             is_pinned: AtomicBool::new(false),
+            before: Lock::default(),
             path: None,
             again,
         })
@@ -127,21 +130,17 @@ impl Held {
     }
 
     /// The same for somebody who learns something about the tiles of the image, or relies on that. From then on, a
-    /// change of the file is an error, because that would not be true any more.
-    pub fn with_tiles<T>(&self, work: impl FnOnce(&Image) -> Result<T>) -> Result<T> {
+    /// change of the file is an error, because that would not be true any more. What belongs to the image stays where it is
+    /// until this is dropped.
+    pub fn with_tiles<T: Hash>(&self, mut work: impl FnMut(&Image) -> Result<T>) -> Result<T> {
         // An earlier change concerns nobody, unless somebody has been here before.
         self.with(Image::look_at_file)?;
-        // If another thread takes the next version just now, the file has changed, and that is an error below.
         self.is_pinned.store(true, SeqCst);
-        let image = self.last();
-        let made = work(&image);
-        let looked = image.look_at_file();
-        let made = if image.has_changed() {
-            Err(is_pinned())
-        } else {
-            looked.and(made)
-        };
-        made.map_err(|error| self.about(error))
+        self.with(|image| {
+            let made = work(image)?;
+            image.look_at_file()?;
+            Ok(made)
+        })
     }
 
     /// The image in the file as it is after a change.
@@ -157,11 +156,16 @@ impl Held {
             let text = "another program has put another image into the file since it was opened, so open it again";
             return Err(Error::File(text.to_owned()));
         }
-        if self.is_pinned.load(SeqCst) {
+        let is_known = self.is_pinned.load(SeqCst);
+        // If only its disk has failed for a moment, the tiles are the same.
+        if is_known && !new.disk().is_same_version(image.disk()) {
             return Err(is_pinned());
         }
         new.take_kernels_of(&self.last());
-        self.image.replace(new.clone());
+        let old = self.image.replace(new.clone());
+        if is_known {
+            self.before.lock().push(old);
+        }
         Ok(new)
     }
 
@@ -304,6 +308,24 @@ pub(crate) mod tests {
         assert!(numbers(&held).unwrap_err().to_string().contains("its tiles"));
         assert!(held.with_tiles(|_| Ok(())).is_err());
         assert_eq!(numbers(&Held::open(&path, None, &SEEN).unwrap()).unwrap(), [1; 3]);
+        std::fs::remove_file(&path).unwrap();
+    }
+    #[test]
+    fn a_disk_that_failed_for_a_moment_leaves_the_tiles_as_they_are() {
+        let path = std::env::temp_dir().join(format!("bolide-held-lost-{}", std::process::id()));
+        std::fs::write(&path, row(&[1, 2, 3])).unwrap();
+        for knows_tiles in [false, true] {
+            let held = Held::open(&path, None, &SEEN).unwrap();
+            if knows_tiles {
+                held.with_tiles(|_| Ok(())).unwrap();
+            }
+            let before = Arc::downgrade(&held.last());
+            held.last().disk().lose();
+            assert_eq!(numbers(&held).unwrap(), [1, 2, 3]);
+            // The caller can point to something in the old one.
+            assert_eq!(before.upgrade().is_some(), knows_tiles);
+            assert_eq!(held.with_tiles(|image| Ok(image.layout().tiles.len())).unwrap(), 1);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 }

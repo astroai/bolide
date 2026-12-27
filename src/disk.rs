@@ -11,7 +11,6 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::hint::black_box;
 use std::ops::{Deref, Range};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -19,8 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bolide_base::direct::{self, Direct, Loaded, Way};
-use bolide_base::file::{self, Source as _, Version, look_up, read_from_afar, will_need, will_need_from_afar};
+use bolide_base::file::{self, Source as _, Version, fill, look_up, read_from_afar, will_need, will_need_from_afar};
 use bolide_base::lock::{Lock, Once};
+use bolide_base::lost::{self, Since};
 use bolide_base::memory::{ALIGNED, Buffer};
 use bolide_base::{pool, steady};
 use bolide_map::Map;
@@ -143,7 +143,7 @@ const NEAR: usize = 0;
 const FAR_AWAY: usize = SOURCES.len() - 1;
 
 fn is_gone() -> Error {
-    file_error!("a part of the file is gone since it was opened")
+    file_error!("a part of the file is gone since it was opened, or cannot be read")
 }
 
 /// Where to look for one of so many samples of a range: in the middle of its part. The system has often read the beginning
@@ -284,7 +284,8 @@ pub struct Disk {
     direct: Direct,
     /// See [`file::File::is_young`].
     is_young: bool,
-    /// Whether somebody has written to the file since it was opened.
+    since: Since,
+    /// Whether somebody has written to the file since it was opened, or a map of it was [lost].
     has_changed: AtomicBool,
     /// Whether the file has been shorter than it was when it was opened.
     was_cut: AtomicBool,
@@ -405,6 +406,7 @@ impl Disk {
             far,
             direct,
             is_young: false,
+            since: Since::now(),
             has_changed,
             was_cut,
         }
@@ -423,6 +425,23 @@ impl Disk {
         }
     }
 
+    /// Whether this is still about the version of the file that the other one is about. If one of them is
+    /// [young](file::File::is_young), nobody knows.
+    pub fn is_same_version(&self, other: &Disk) -> bool {
+        let version = |disk: &Disk| match disk.origin {
+            Origin::File(_, version) if !disk.is_young => Some(version),
+            _ => None,
+        };
+        version(self).is_some_and(|this| version(other) == Some(this))
+    }
+
+    /// Say that a [map](Bytes::check) of the file was lost. Whatever comes from it can be made of zeros.
+    pub(crate) fn lose(&self) {
+        if let Origin::File(_, opened) = &self.origin {
+            self.since.note(opened);
+        }
+    }
+
     /// Ask the system about the file, which other programs can write to at any time. The result is false from the moment on
     /// when a part of it was gone. Every other change is only remembered, and [`steady`] gets to know of it.
     pub fn look_at_file(&self) -> bool {
@@ -430,7 +449,7 @@ impl Disk {
             return true;
         };
         let now = Version::now(file);
-        if now.as_ref().ok() != Some(opened) {
+        if now.as_ref().ok() != Some(opened) || self.since.is_lost(opened) {
             self.has_changed.store(true, Relaxed);
             if !now.is_ok_and(|now| now.size >= opened.size) {
                 self.was_cut.store(true, Relaxed);
@@ -446,8 +465,8 @@ impl Disk {
         !self.was_cut.load(Relaxed)
     }
 
-    /// Whether somebody has written to the file since it was opened, as far as the last request has found out, or whether
-    /// [nobody can know](file::File::is_young).
+    /// Whether the file has to be opened again: somebody has written to it, as far as the last request has found out, or
+    /// [nobody can know](file::File::is_young), or a disk could [not show](lost) a part of it.
     pub fn has_changed(&self) -> bool {
         self.is_young || self.has_changed.load(Relaxed)
     }
@@ -871,9 +890,11 @@ impl Disk {
     }
 
     /// Whether the copy of this range can be used that the page cache or the caller has. That needs some bytes behind
-    /// the range, and storage that would not take long to read a page again which the cache had to drop.
+    /// the range, and storage that would not take long to read a page again which the cache had to drop, and that has not
+    /// just [failed](lost) to show one.
     fn can_map(&self, range: &Range<u64>) -> bool {
-        let end = match self.origin {
+        let end = match &self.origin {
+            Origin::File(_, opened) if lost::is_recent(opened) => return false,
             // The last page of a file is filled up with zeros.
             Origin::File(..) => self.size.next_multiple_of(PAGE),
             Origin::Memory(_) => self.size,
@@ -957,13 +978,13 @@ impl Disk {
     fn read_at(&self, at: u64, bytes: &mut [u8]) -> Result<()> {
         let done = match &self.origin {
             Origin::File(file, _) if self.is_remote => read_from_afar(file, bytes, at),
-            Origin::File(file, _) => file.read_exact_at(bytes, at),
+            Origin::File(file, _) => fill(file, bytes, at),
             Origin::Memory(all) => {
                 bytes.copy_from_slice(&(**all).as_ref()[at as usize..][..bytes.len()]);
                 Ok(())
             }
         };
-        done.map_err(|error| file_error!("reading byte {at}: {error}"))
+        done.map_err(|error| file_error!("{error}"))
     }
 }
 
@@ -1261,15 +1282,20 @@ impl Store {
         self.all.get()
     }
 
-    /// Do this at the end of each request, because other programs can write to the file while it is at work. Only then it is
-    /// clear whether bytes that came `from_file` were right. If somebody cuts the file off meanwhile, the rest of its last
-    /// page is zeros, and reads can bring them without an error. Tiles in memory can come from such bytes too, because
-    /// another request has just unpacked them. So nothing is right any more once a part of the file is gone.
-    pub fn check(&self, from_file: bool) -> Result<()> {
-        if !self.disk.look_at_file() {
-            return Err(is_gone());
+    /// Do this at the end of each request, because other programs can write to the file while it is at work. If somebody
+    /// cuts the file off meanwhile, the rest of its last page is zeros, and reads can bring them without an error. A disk can
+    /// also fail to show a page of a map, which has zeros then. Tiles in memory can come from such bytes too, because
+    /// another request has just unpacked them. So nothing is right any more after that.
+    pub fn check(&self) -> Result<()> {
+        let shown = self.all.get().map_or(Ok(()), Bytes::check);
+        if shown.is_err() {
+            self.disk.lose();
         }
-        self.all.get().filter(|_| from_file).map_or(Ok(()), Bytes::check)
+        if self.disk.look_at_file() {
+            shown
+        } else {
+            Err(is_gone())
+        }
     }
 
     /// Pay for reading these ranges, which are merged already. When it is time to buy, this returns all tiles instead.
@@ -1413,6 +1439,8 @@ pub fn with_more_threads<T: Send>(threads: usize, jobs: Vec<T>, work: impl Fn(T)
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::FileExt;
+
     use super::*;
 
     /// Read a byte again and again, and count how often that needs the file.
@@ -1459,12 +1487,12 @@ mod tests {
             store.all.set(store.disk.map(&tiles).unwrap()).ok().unwrap();
             store
         };
-        let end = |store: &Store, from_file| (store.check(from_file).is_ok(), store.disk.has_changed());
+        let end = |store: &Store| (store.check().is_ok(), store.disk.has_changed());
         let store = open();
-        assert_eq!([end(&store, true), end(&store, false)], [(true, false); 2]);
+        assert_eq!([end(&store), end(&store)], [(true, false); 2]);
         let file = File::options().append(true).open(&path).unwrap();
         file.write_all_at(&[8; 100], 10_000).unwrap();
-        assert_eq!(end(&store, true), (true, true));
+        assert_eq!(end(&store), (true, true));
         // Its last page is still there, and has zeros where the bytes were.
         let store = open();
         file.set_len(9_990).unwrap();
@@ -1476,10 +1504,10 @@ mod tests {
                 .iter()
                 .all(|&byte| byte == 0)
         );
-        assert_eq!([end(&store, true), end(&store, false)], [(false, true); 2]);
+        assert_eq!([end(&store), end(&store)], [(false, true); 2]);
         // Nobody knows what the requests have seen before it grew again.
         file.set_len(20_000).unwrap();
-        assert_eq!([end(&store, true), end(&store, false)], [(false, true); 2]);
+        assert_eq!([end(&store), end(&store)], [(false, true); 2]);
         std::fs::remove_file(&path).unwrap();
     }
 

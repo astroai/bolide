@@ -268,7 +268,7 @@ pub fn open_with(
     let was_open = known.is_some();
     if let Some(file) = known {
         let now = Version::at(path);
-        if now.as_ref().is_ok_and(|now| *now == file.version) {
+        if now.as_ref().is_ok_and(|now| *now == file.version) && !file.is_lost() {
             return Ok((file, None));
         }
         let_go(path.as_os_str(), &file);

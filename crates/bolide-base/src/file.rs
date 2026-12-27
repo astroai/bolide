@@ -13,6 +13,7 @@ use bolide_map::Map;
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
 use crate::lock::{Lock, Once};
+use crate::lost::{self, Since};
 use crate::memory::{self, Buffer};
 use crate::mounts::{self, Kind};
 use crate::{Error, Result, clock, direct, pool, steady};
@@ -272,6 +273,7 @@ pub struct File {
     opened: Option<i64>,
     /// See [`File::is_young`].
     is_young: bool,
+    since: Since,
     pub(crate) known: Known,
     /// All of it, or None if the system has no place for that.
     map: Once<Option<Map>>,
@@ -355,6 +357,7 @@ impl File {
         }
         File {
             is_young,
+            since: Since::now(),
             file: Arc::new(file),
             path,
             ahead: is_far.then(Lock::default),
@@ -405,9 +408,10 @@ impl File {
         self.known.get()
     }
 
-    /// Whether its path still leads to the version that was opened. For a [young](File::is_young) one it is always false.
+    /// Whether its path still leads to the version that was opened. It is always false for a [young](File::is_young) one, and
+    /// for one that was [lost](File::is_lost).
     pub fn is_current(&self) -> bool {
-        !self.is_young && Version::at(&self.path).is_ok_and(|version| version == self.version)
+        !self.is_young && !self.is_lost() && Version::at(&self.path).is_ok_and(|version| version == self.version)
     }
 
     /// Whether another program could change the file and leave it with the same version, because its last change came just
@@ -420,10 +424,16 @@ impl File {
         self.is_young
     }
 
-    /// Whether nobody has written to the file since it was opened, whatever its path leads to now. For a
-    /// [young](File::is_young) one it is always false.
+    /// Whether nobody has written to the file since it was opened, whatever its path leads to now. It is always false for a
+    /// [young](File::is_young) one, and for one that was [lost](File::is_lost).
     pub fn is_unchanged(&self) -> bool {
-        !self.is_young && Version::now(&self.file).is_ok_and(|now| now == self.version)
+        !self.is_young && !self.is_lost() && Version::now(&self.file).is_ok_and(|now| now == self.version)
+    }
+
+    /// Whether a [map of this file has lost a page](lost) since it was opened, because a disk or a server did not give it.
+    /// What is known about the file can come from the zeros that somebody saw there, so open it [again](File::again).
+    pub fn is_lost(&self) -> bool {
+        self.since.is_lost(&self.version)
     }
 
     /// Ask this at the end of each request, when all bytes have been read, and before the numbers go anywhere. Another
@@ -473,9 +483,13 @@ impl File {
     /// The first look at a page takes about a quarter of a microsecond, and the next ones take nothing, because the file
     /// stays in this place as long as it is open. That needs addresses and no memory, but some systems have none left. Then
     /// the result is None. It is also None at first for a file from far away, because there the system shows only one page
-    /// at a time, and that takes three times as long as to copy it.
+    /// at a time, and that takes three times as long as to copy it. And it is None for some time after a disk or a server
+    /// has [failed to show a page](lost), because only a read tells what is wrong with it.
     pub fn look(&self) -> Option<Look<'_>> {
         if self.is_far() && self.looks.fetch_add(1, Relaxed) < FIRST_COPIES {
+            return None;
+        }
+        if lost::is_recent(&self.version) {
             return None;
         }
         // SAFETY: the comment at `Look::bytes` says what the caller has to know.
@@ -500,9 +514,10 @@ impl<'a> Look<'a> {
     }
 
     /// Ask this before the numbers go anywhere, as [`File::check`]. What is not in the file any more, or could not be
-    /// read, is 0.
+    /// read, is 0. [`steady`](steady::steady) gets to know of it, so that the next try opens the file again, and reads it.
     pub fn check(&self) -> Result<()> {
         if self.map.is_lost() {
+            self.file.since.note(&self.file.version);
             steady::note();
             return Err(self.file.is_gone());
         }
@@ -524,12 +539,10 @@ impl Source for File {
                 self.prepare(next);
             }
         }
-        // It tries again after a signal and after a short read. The standard library reads no more at once than macOS
-        // allows.
         let done = if self.is_far() {
             read_from_afar(&self.file, out, at)
         } else {
-            self.file.read_exact_at(out, at)
+            fill(&self.file, out, at)
         };
         done.map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof => {
@@ -736,13 +749,36 @@ pub fn known_from_afar(file: &std::fs::File) -> u64 {
     }
 }
 
-/// Fill `out` with the bytes of a file that [is far away](is_far). If a program brings them, the system asks for one part
+/// Fill `out` with the bytes of a file from `at` on. An error says at which byte it happened, because a disk can fail to give
+/// a small part of a file only.
+#[inline]
+pub fn fill(file: &std::fs::File, out: &mut [u8], at: u64) -> io::Result<()> {
+    let mut done = 0;
+    while done < out.len() {
+        let here = at + done as u64;
+        // The standard library reads no more at once than macOS allows. Every read can bring less than it should.
+        match file.read_at(&mut out[done..], here) {
+            Ok(0) => return Err(at_byte(here, &io::ErrorKind::UnexpectedEof.into())),
+            Ok(count) => done += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(at_byte(here, &error)),
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+fn at_byte(at: u64, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("reading byte {at}: {error}"))
+}
+
+/// The same for a file that [is far away](is_far). If a program brings them, the system asks for one part
 /// after the other during a read, but for all of them at the same time when it knows about them before.
 pub fn read_from_afar(file: &std::fs::File, out: &mut [u8], at: u64) -> io::Result<()> {
     if out.len() > AT_ONCE_FROM_PROGRAM && is_from_program(file) {
         hint(file, at..at.saturating_add(out.len() as u64), AT_ONCE_FROM_PROGRAM);
     }
-    file.read_exact_at(out, at)
+    fill(file, out, at)
 }
 
 fn is_from_program(file: &std::fs::File) -> bool {

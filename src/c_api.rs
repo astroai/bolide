@@ -74,6 +74,7 @@ pub struct About {
 
 /// `bl_tile`
 #[repr(C)]
+#[derive(Hash)]
 pub struct RawTile {
     pixels: i64,
     bytes: i64,
@@ -526,7 +527,7 @@ pub extern "C" fn bl_describe_tile(
         let description = given(description, "the place for the description")?;
         let tile = given(image, "the image")?.with_tiles(|image| {
             let tile = tile_number(image, tile)?;
-            // They stay where they are until the image is closed, because it is this one from now on.
+            // They stay where they are until the image is closed.
             let states = image.states(tile)?;
             Ok(RawTile {
                 pixels: image.layout().grid.pixels(tile) as i64,

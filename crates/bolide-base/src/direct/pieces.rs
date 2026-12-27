@@ -53,7 +53,7 @@ struct Other<'a>(&'a File, u64);
 
 impl Make for Other<'_> {
     fn fill(&self, from: usize, out: &mut [u8]) -> io::Result<()> {
-        self.0.read_exact_at(out, self.1 + from as u64)
+        file::fill(self.0, out, self.1 + from as u64)
     }
 }
 

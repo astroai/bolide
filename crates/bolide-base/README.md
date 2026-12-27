@@ -39,6 +39,8 @@ Files:
 - `publish`: a new file gets its name once it is complete, and takes the place of an old one in one step.
 - `steady`: does a piece of work again if another program has written to its files meanwhile, so that no result mixes
   two versions of a file.
+- `lost`: files of which a disk or a server could not show a page to `File::look`. They are opened again, and read for a
+  while, so that a short failure does no harm, and a longer one gives an error that names the byte.
 
 On the way to somebody else:
 

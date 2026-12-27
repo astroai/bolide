@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit, size_of};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -309,8 +309,7 @@ impl Read {
     fn as_usual(&self, file: &File) -> Result<()> {
         // SAFETY: as `Block` says, the memory is there, and nobody else has it. All of it counts as written.
         let out = unsafe { slice::from_raw_parts_mut(self.to.as_ptr(), self.needed) };
-        let read = file.read_exact_at(out, self.at);
-        read.map_err(|error| Error::File(format!("reading byte {}: {error}", self.at)))
+        file::fill(file, out, self.at).map_err(|error| Error::File(error.to_string()))
     }
 }
 
