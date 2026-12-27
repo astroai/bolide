@@ -33,7 +33,8 @@ const char *bl_error(void);
  * cell_px   pixels per cell, a multiple of the block size, or 0 for an automatic choice. A saved index has its own (0)
  * keep      0 to read from the file always. Otherwise the compressed image is read once and kept in memory, as soon as
  *           the requests have cost about as much as that. When the page cache has the file, it is mapped instead, and
- *           with 2 nothing but that happens, so that an image that stays open takes little memory (1)
+ *           with 2 nothing but that happens, so that an image that stays open takes little memory. In both cases, what
+ *           was wanted often stays unpacked (see bl_keep_unpacked) (1)
  * readers   the number of reads at the same time, or 0 to let the last reads decide: one for every thread when the page
  *           cache has the file, up to 8 on a disk, and 64 on shared storage (0)
  * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 2 KB, and for 256 KB from
@@ -66,8 +67,10 @@ void bl_close(bl_image *image);
 int bl_descriptor(const bl_image *image);
 /* About how many bytes of memory the image takes: its index, buffers, and a copy of the compressed image. */
 int64_t bl_memory(const bl_image *image);
-/* Keep no more bytes than this of unpacked GZIP tiles, for whoever wants another part of the same ones. All images of a
- * process share them, and what was not used for the longest time goes first. It is 256 MB until somebody says otherwise.
+/* Keep no more bytes than this of unpacked pixels, for whoever wants others from the same place: whole tiles of codecs
+ * like GZIP, and rows of any compressed image from which somebody has read as many pixels in small parts as they have.
+ * All images of a process share them, and what was not used for the longest time goes first. Until somebody says
+ * otherwise, it is 256 MB.
  */
 void bl_keep_unpacked(int64_t bytes);
 

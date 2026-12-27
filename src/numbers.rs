@@ -51,7 +51,7 @@ impl Kind {
 
 /// `bl_type`: the type of a number in memory.
 #[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     U8 = 1,
     I8,

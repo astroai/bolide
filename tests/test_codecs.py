@@ -1,9 +1,11 @@
 """Every codec and images without compression against CFITSIO: random files, what CFITSIO cannot read, and damage."""
 
 import bz2
+import contextlib
 import functools
 import gzip
 import resource
+import struct
 import subprocess
 import sys
 import time
@@ -28,10 +30,27 @@ SPECIAL = np.array([0.0, -0.0, 1e-45, -3e-39, 3e38, np.inf, -np.inf, np.nan])
 UNSIGNED = 1 << 63  # BZERO of unsigned 64-bit integers
 
 
+@contextlib.contextmanager
+def room_for_unpacked(size):
+    """Meanwhile, unpacked tiles and bands take no more bytes than this."""
+    library().bl_keep_unpacked(size)
+    try:
+        yield
+    finally:
+        library().bl_keep_unpacked(256 << 20)
+
+
 def check(path, expected, rng, hdu=None):
     """The whole image, and cutouts of any shape, from memory and from the file, and with a saved index."""
-    (*_, height, width), index = expected.shape, f"{path}.index"
+    index = f"{path}.index"
     open_image(path, hdu).save_index(index)
+    # Without room for what was unpacked, everything comes from the tiles again and again.
+    with room_for_unpacked(int(rng.choice([0, 256 << 20]))):
+        check_with(index, path, expected, rng, hdu)
+
+
+def check_with(index, path, expected, rng, hdu):
+    *_, height, width = expected.shape
     small_reads = {"readers": 2, "gap": int(rng.choice([0, 100]))}
     for image in (open_image(path, hdu, index, **options) for index in (None, index) for options in ({}, small_reads)):
         assert image.shape == expected.shape
@@ -337,12 +356,72 @@ def test_what_was_unpacked_twice_stays(codec, quantized, tmp_path):
         with pytest.raises(OSError, match="reading byte|has changed|is gone"):
             image.cutouts(more, 30, 40)
     # Without room for them, they go.
-    library().bl_keep_unpacked(0)
-    try:
-        with pytest.raises(OSError, match="reading byte|has changed|is gone"):
-            keeps.cutouts(corners, 30, 40)
-    finally:
-        library().bl_keep_unpacked(256 << 20)
+    with room_for_unpacked(0), pytest.raises(OSError, match="reading byte|has changed|is gone"):
+        keeps.cutouts(corners, 30, 40)
+
+
+@pytest.mark.parametrize("codec", ["RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1", "PLIO_1"])
+@pytest.mark.parametrize("dtype, outer", [("i2", ()), ("f4", ()), ("i4", (3,))])
+def test_rows_that_were_wanted_often_stay(codec, dtype, outer, tmp_path):
+    """Those of the first 300 rows. The file is gone when they are there, so nothing can come from it."""
+    rng, path = np.random.default_rng(5), tmp_path / "image.fits"
+    pixels = rng.integers(0, 1000, (*outer, 800, 1500)).astype(dtype)
+    tile = (32, 50) if codec == "HCOMPRESS_1" else (1, 1500)
+    fitsio.write(path, pixels, compress=codec, tile_dims=(*[1] * len(outer), *tile))
+    image, other, rents = (open_image(path, 1, keep=keep) for keep in (True, True, False))
+    expected = {dtype: rents.read(dtype=dtype) for dtype in ("float32", "float64")}
+    assert (expected["float32"] == fitsio.read(path)).all()
+
+    def check_some(image, times, dtype="float32"):
+        for _ in range(times):
+            y, x = int(rng.integers(0, 201)), int(rng.integers(0, 1201))
+            cutout = image.cutouts([[y, x]], 100, 300, dtype=dtype)[0]
+            assert cutout.dtype == dtype and (cutout == expected[dtype][..., y : y + 100, x : x + 300]).all()
+
+    # A band has up to 2^19 pixels, which is 17.5 times as many as a cutout has.
+    for one in (image, other, rents):
+        check_some(one, 18)
+    # Some rows are there, and the others come from the file.
+    for (y, x), height, width in [((250, 900), 200, 70), ((0, 0), 800, 1500), ((299, 0), 501, 1500)]:
+        for threads in (1, 3):
+            cutout = image.cutouts([[y, x]], height, width, threads=threads)[0]
+            assert (cutout == expected["float32"][..., y : y + height, x : x + width]).all()
+    path.write_bytes(b"")
+    check_some(image, 50)
+    check_some(other, 50)
+    assert (image.cutouts([[0, 0], [20, 0]], 280, 1500, threads=2)[1] == expected["float32"][..., 20:300, :]).all()
+    # Other rows need the file, and so do numbers of another type, and whoever does not want anything to stay.
+    gone = "reading byte|has changed|is gone"
+    with pytest.raises(OSError, match=gone):
+        other.cutouts([[0, 0], [500, 0]], 100, 10)
+    with pytest.raises(OSError, match=gone):
+        check_some(other, 1, "float64")
+    with pytest.raises(OSError, match=gone):
+        check_some(rents, 1)
+    with room_for_unpacked(0), pytest.raises(OSError, match=gone):
+        check_some(image, 1)
+
+
+@pytest.mark.parametrize("codec", ["GZIP_2", "HCOMPRESS_1"])
+def test_a_damaged_tile_does_not_matter_for_the_others(codec, tmp_path):
+    """Its band cannot stay in memory then, but that is nobody's problem."""
+    rng, path = np.random.default_rng(6), tmp_path / "image.fits"
+    pixels = rng.normal(0, 100, (100, 150)).astype("i2")
+    fitsio.write(path, pixels, compress=codec, tile_dims=(10, 150))
+    data, tile = bytearray(path.read_bytes()), 9
+    with fits.open(path, disable_image_compression=True) as hdus:
+        header, start = hdus[1].header, hdus[1]._data_offset
+    # Of each row of the table, the first two numbers say where the compressed tile is.
+    size, at = struct.unpack(">2i", data[start + tile * header["NAXIS1"] :][:8])
+    start += header.get("THEAP", header["NAXIS1"] * header["NAXIS2"]) + at
+    data[start : start + size] = bytes(255 - byte for byte in data[start : start + size])
+    path.write_bytes(data)
+    image = open_image(path, 1)
+    for _ in range(300):
+        y, x = int(rng.integers(0, 61)), int(rng.integers(0, 121))
+        assert same_bits(image.cutouts([[y, x]], 30, 30)[0], pixels[y : y + 30, x : x + 30].astype("f4")).all()
+    with pytest.raises(OSError):
+        image.cutouts([[60, 0]], 40, 150)
 
 
 def test_whole_images_stay_from_their_third_time_on(tmp_path):

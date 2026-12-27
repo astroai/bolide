@@ -27,7 +27,8 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
     keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as much,
         so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
-        cache is mapped instead. When another program cuts it off meanwhile, the next request is an error.
+        cache is mapped instead. When another program cuts it off meanwhile, the next request is an error. Pixels of
+        compressed images that were wanted often stay unpacked, 256 MB of them for all images together.
     readers: how many reads there are at the same time. None lets the last reads decide: one for every thread when the
         page cache has the file, up to 8 on a disk, and 64 on shared storage.
     gap: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from shared storage.

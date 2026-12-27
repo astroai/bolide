@@ -33,6 +33,14 @@ SURVEYS = {
 open_image = functools.partial(bolide.open, framework="numpy")
 
 
+@pytest.fixture(autouse=True, params=[0, 256 << 20], ids=["tiles", "bands"])
+def room_for_unpacked(request):
+    """With room for them, rows that were wanted often take the place of their tiles."""
+    core.library().bl_keep_unpacked(request.param)
+    yield
+    core.library().bl_keep_unpacked(256 << 20)
+
+
 def cfitsio(path, hdu, rows=slice(None)):
     """Rows of an image as float32, with NaN for missing pixels."""
     with fitsio.FITS(path) as file:
@@ -348,12 +356,40 @@ def test_the_index_file_is_what_its_description_says(path, tmp_path):
 SLOW_READS = """
     #define _GNU_SOURCE
     #include <dlfcn.h>
+    #include <errno.h>
+    #include <fcntl.h>
+    #include <stdarg.h>
     #include <stdlib.h>
+    #include <sys/uio.h>
     #include <unistd.h>
     ssize_t pread64(int file, void *to, size_t n, off64_t at) {
         ssize_t (*read)(int, void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pread64");
         if (getenv("SLOW")) usleep(100000);
         return read(file, to, n, at);
+    }
+    /* The page cache has nothing of the file, whoever asks, and with whatever call, and there is no way past it. */
+    int open64(const char *path, int flags, ...) {
+        int (*open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open64");
+        va_list all;
+        va_start(all, flags);
+        int mode = va_arg(all, int);
+        va_end(all);
+        return flags & O_DIRECT ? (errno = EINVAL, -1) : open(path, flags, mode);
+    }
+    ssize_t preadv2(int file, const struct iovec *to, int n, off_t at, int flags) {
+        ssize_t (*read)(int, const struct iovec *, int, off_t, int) = dlsym(RTLD_NEXT, "preadv2");
+        if (getenv("SLOW") && flags & RWF_NOWAIT) return errno = EAGAIN, -1;
+        return read(file, to, n, at, flags);
+    }
+    long syscall(long number, ...) {
+        long (*call)(long, ...) = dlsym(RTLD_NEXT, "syscall"), a[6];
+        const long cachestat = 451;
+        if (getenv("SLOW") && number == cachestat) return errno = EOPNOTSUPP, -1;
+        va_list all;
+        va_start(all, number);
+        for (int i = 0; i < 6; i++) a[i] = va_arg(all, long);
+        va_end(all);
+        return call(number, a[0], a[1], a[2], a[3], a[4], a[5]);
     }
 """
 COUNT_ROUND_TRIPS = """
@@ -416,6 +452,7 @@ def test_images_can_be_read_in_any_order_by_many_threads(path, tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="it finds the mapped files in /proc")
 @pytest.mark.parametrize("compress", [None, "RICE"])
 def test_an_image_in_the_page_cache_is_mapped(compress, tmp_path):
+    core.library().bl_keep_unpacked(0)
     rng, path = np.random.default_rng(3), tmp_path / "image.fits"
     pixels = rng.integers(0, 99, (300, 1000), "i2")
     fitsio.write(path, pixels, compress=compress)

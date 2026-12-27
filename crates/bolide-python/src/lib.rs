@@ -47,7 +47,8 @@ fn keep_memory(bytes: usize) {
     memory::keep(bytes);
 }
 
-/// Keep no more bytes than this of unpacked tiles and blocks, for whoever wants another part of the same ones.
+/// Keep no more bytes than this of what was unpacked, for whoever wants other parts of it: tiles, blocks of tables and
+/// files, and rows of images that were wanted often.
 #[pyfunction]
 fn keep_unpacked(bytes: usize) {
     recent::limit(bytes);

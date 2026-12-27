@@ -4,13 +4,14 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bolide_base::lock::Lock;
 use bolide_base::memory::populate;
-use bolide_base::{pool, stores};
+use bolide_base::{Array, DType, pool, recent, stores};
 
+use crate::bands::Bands;
 use crate::disk::{Bytes, Disk, First, Keep, Numbers, Reading, Store, in_parallel, merge, middle_of};
 use crate::index::{Index, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
@@ -100,7 +101,11 @@ pub struct Image {
     store: Store,
     /// Whole tiles that somebody has read more than once, unless nothing may stay.
     kept: Option<Kept>,
+    /// The same for whole rows, since somebody has read a part of the image.
+    bands: OnceLock<Bands>,
     kernels: Mutex<Kernels>,
+    /// Whether somebody has put kernels of his own there, and wants to see them at work.
+    has_guests: AtomicBool,
 }
 
 /// Where the parts of a request are decoded.
@@ -197,7 +202,9 @@ impl Image {
             index,
             store,
             kept,
+            bands: OnceLock::new(),
             kernels: Mutex::default(),
+            has_guests: AtomicBool::new(false),
         })
     }
 
@@ -231,7 +238,8 @@ impl Image {
         is_plain.then_some(first.start)
     }
 
-    /// About how many bytes of memory the image takes, without the tiles in [`Kept`], which have a limit of their own.
+    /// About how many bytes of memory the image takes, without what is in [`Kept`] and [`Bands`], which have a limit of
+    /// their own.
     pub fn memory(&self) -> usize {
         self.layout.memory() + self.index.memory() + self.store.copied()
     }
@@ -298,9 +306,10 @@ impl Image {
         VISITS_AT_ONCE.min(MOST_PIXELS / self.index.cell_px)
     }
 
-    /// Change the kernels for all requests that start later.
+    /// Change the kernels for all requests that start later. From then on, all of them decode what they need.
     pub fn set_kernels(&self, change: impl FnOnce(&mut Kernels)) {
         change(&mut self.kernels.lock().unwrap());
+        self.has_guests.store(true, Relaxed);
     }
 
     /// The compressed bytes of a tile.
@@ -406,12 +415,60 @@ impl Image {
         threads: usize,
         out: &mut [u8],
     ) -> Result<()> {
-        let (layout, size) = (&self.layout, request.to.size());
-        let (places, width) = (places(&layout.grid, starts, shape), shape[shape.len() - 1]);
-        let (bytes, row_size) = (out.len(), width * size);
-        let of_place = places[0].rows * row_size;
+        let grid = &self.layout.grid;
+        let (places, width) = (places(grid, starts, shape), shape[shape.len() - 1]);
+        let of_place = places[0].rows * width * request.to.size();
         let mut jobs: Vec<Job> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
         jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
+        let bands = match self.kept.is_some() && !request.is_raw && !self.has_guests.load(Relaxed) {
+            true if Bands::are_for(width, grid.width) => Some(self.bands.get_or_init(|| Bands::new(grid))),
+            true => self.bands.get(),
+            false => None,
+        };
+        if let Some(bands) = bands {
+            let decode = |rows: &Range<usize>, since| self.decode_rows(request, rows, since, threads);
+            jobs = bands.read(request.to, jobs, width, threads, decode)?;
+            if jobs.is_empty() {
+                return self.store.check(false);
+            }
+        }
+        self.do_jobs(request, jobs, width, threads)
+    }
+
+    /// Whole rows for [`Bands`], if there is room for them, or can be. An error does not matter here: a request finds it if
+    /// it is about one of its tiles.
+    fn decode_rows(&self, request: Request, rows: &Range<usize>, since: u64, threads: usize) -> Option<Array> {
+        let (grid, kept) = (&self.layout.grid, self.kept.as_ref()?);
+        let tiles = grid.tile_at(rows.start, 0)..grid.tile_at(rows.end - 1, grid.width - 1) + 1;
+        let bytes = rows.len() * grid.width * request.to.size();
+        // They take the place of their tiles, which nobody needs any more.
+        let more = bytes.saturating_sub(kept.memory_of(tiles.clone()));
+        if !recent::make_room_for(more, since) {
+            return None;
+        }
+        let mut numbers = Array::new(DType::UInt8, &[bytes]).ok()?;
+        let place = Place {
+            y: rows.start,
+            x: 0,
+            rows: rows.len(),
+            depth: 0,
+        };
+        let request = Request {
+            is_long: false,
+            kept: None,
+            ..request
+        };
+        self.do_jobs(request, vec![(place, numbers.bytes_mut())], grid.width, threads)
+            .ok()?;
+        kept.let_go(tiles);
+        (!self.has_changed()).then_some(numbers)
+    }
+
+    /// Fill the outputs of these jobs, which are in the order of the image, and all have rows of `width` pixels.
+    fn do_jobs(&self, request: Request, jobs: Vec<Job>, width: usize, threads: usize) -> Result<()> {
+        let (layout, size) = (&self.layout, request.to.size());
+        let row_size = width * size;
+        let bytes: usize = jobs.iter().map(|(_, out)| out.len()).sum();
         let (first, last) = (&jobs[0].0, &jobs[jobs.len() - 1].0);
         let first = layout.tiles[layout.grid.tile_at(first.y, first.x)];
         let last = layout.tiles[layout.grid.tile_at(last.y + last.rows - 1, last.x + width - 1)];

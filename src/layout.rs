@@ -152,6 +152,21 @@ impl Grid {
         rows.len() * depth * self.columns(tile % self.across).len()
     }
 
+    /// The image in bands of whole rows of tiles, one after the other. Each has up to so many pixels, or one row of tiles
+    /// if that has more. There are none if a tile can hold pixels of several planes.
+    pub fn bands(&self, pixels: usize) -> Vec<Range<usize>> {
+        if self.depths.iter().any(|&depth| depth > 1) {
+            return Vec::new();
+        }
+        let most = (pixels / (self.tile_height * self.width).max(1)).max(1);
+        let of_layer = |layer: usize| {
+            let rows = move |row: usize| self.rows(layer * self.down + row).0;
+            let first = (0..self.down).step_by(most);
+            first.map(move |first| rows(first).start..rows((first + most).min(self.down) - 1).end)
+        };
+        (0..self.depths.len()).flat_map(of_layer).collect()
+    }
+
     /// The number of tiles that hold some of these rows and columns.
     pub fn touched(&self, rows: Range<usize>, columns: Range<usize>) -> usize {
         let count = |range: Range<usize>, tile: usize| range.end.div_ceil(tile) - range.start / tile;

@@ -129,7 +129,7 @@ where
             if !drives_out {
                 return;
             }
-            make_room(limit - bytes.max(limit / PART));
+            make_room(limit - bytes.max(limit / PART), u64::MAX);
         }
         let used = USES.fetch_add(1, Relaxed);
         // As soon as it is there, another thread can let it go again.
@@ -146,6 +146,28 @@ where
             let us: Arc<dyn Keeper> = self.0.clone();
             ALL.lock().push(Arc::downgrade(&us));
         }
+    }
+
+    /// Let the values with these keys go, because something else takes their place.
+    pub fn let_go(&self, keys: impl IntoIterator<Item = K>) {
+        if self.is_empty() {
+            return;
+        }
+        let mut values = self.0.values.lock();
+        let old: Vec<_> = keys.into_iter().filter_map(|key| values.kept.remove(&key)).collect();
+        self.0.count.store(values.kept.len(), Relaxed);
+        drop(values);
+        give_back(old.iter().map(|kept| kept.bytes).sum());
+    }
+
+    /// About how many bytes the values with these keys take.
+    pub fn memory_of(&self, keys: impl IntoIterator<Item = K>) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let values = self.0.values.lock();
+        let kept = keys.into_iter().filter_map(|key| values.kept.get(&key));
+        kept.map(|kept| kept.bytes).sum()
     }
 
     /// About how many bytes the values take that are here.
@@ -168,17 +190,35 @@ pub fn has_room(bytes: usize) -> bool {
     TAKEN.load(Relaxed).saturating_add(bytes) <= LIMIT.load(Relaxed)
 }
 
+/// The number of the next use of anything, for [`make_room_for`].
+pub fn now() -> u64 {
+    USES.load(Relaxed)
+}
+
+/// Make room for so many bytes more, but only with values that nobody has used since [then](now). Says whether there is
+/// room.
+///
+/// This is for values that are worth their memory only if they stay for a while. Somebody has asked for one of them
+/// several times since then. If all others were used meanwhile, they are worth as much, and would come back soon.
+pub fn make_room_for(bytes: usize, since: u64) -> bool {
+    let limit = LIMIT.load(Relaxed);
+    if bytes <= limit && !has_room(bytes) {
+        make_room(limit - bytes, since);
+    }
+    has_room(bytes)
+}
+
 /// Let all values together take no more bytes than this from now on.
 pub fn limit(most: usize) {
     LIMIT.store(most, Relaxed);
     if TAKEN.load(Relaxed) > most {
-        make_room(most);
+        make_room(most, u64::MAX);
     }
 }
 
 /// Let everything go.
 pub fn clear() {
-    make_room(0);
+    make_room(0, u64::MAX);
 }
 
 // The newest Rust calls it `try_update`, which older ones do not know.
@@ -188,8 +228,9 @@ fn give_back(bytes: usize) {
     TAKEN.fetch_update(Relaxed, Relaxed, less).ok();
 }
 
-/// Let what was not used for longest go, until all others take no more bytes than this.
-fn make_room(most: usize) {
+/// Let what was not used for longest go, until all others take no more bytes than this. If that is not possible without
+/// something that was used `since` then, everything stays.
+fn make_room(most: usize, since: u64) {
     let all: Vec<Arc<dyn Keeper>> = {
         let mut all = ALL.lock();
         all.retain(|keeper| keeper.strong_count() > 0);
@@ -197,11 +238,16 @@ fn make_room(most: usize) {
     };
     let mut uses = Vec::new();
     all.iter().for_each(|keeper| keeper.uses(&mut uses));
-    uses.sort_unstable();
-    let mut taken = uses.iter().map(|(_, bytes)| bytes).sum::<usize>();
+    let sum = |uses: &[(u64, usize)]| uses.iter().map(|(_, bytes)| bytes).sum::<usize>();
+    let mut taken = sum(&uses);
     if COUNTED.swap(process(), Relaxed) != process() {
         TAKEN.store(taken, Relaxed);
     }
+    uses.retain(|(used, _)| *used < since);
+    if taken - sum(&uses) > most {
+        return;
+    }
+    uses.sort_unstable();
     let mut last = None;
     for (used, bytes) in uses {
         // Those that were used at the same time go together.
@@ -320,6 +366,27 @@ mod tests {
         assert_eq!(other.get((2, 2)).as_deref(), Some("e"));
         limit(300);
         assert_eq!((other.memory(), TAKEN.load(Relaxed)), (10, 10));
+
+        // Room for more, but only where nobody has used anything since then.
+        one.keep(5, "h", 100, false);
+        let then = now();
+        one.keep(6, "i", 100, false);
+        assert!(make_room_for(90, then) && !make_room_for(301, u64::MAX));
+        assert_eq!((one.memory(), other.memory()), (200, 10));
+        assert!(!make_room_for(201, then));
+        assert_eq!((one.memory(), other.memory()), (200, 10));
+        assert!(make_room_for(200, then));
+        assert_eq!((one.get_each([5, 6]), other.memory()), (vec![None, Some("i")], 0));
+
+        one.keep(7, "j", 50, false);
+        assert_eq!((one.memory_of([5, 6, 7]), one.memory_of([7, 8])), (150, 50));
+        one.let_go([8, 6, 5]);
+        assert_eq!(
+            (one.memory(), one.memory_of([5, 6, 7]), TAKEN.load(Relaxed)),
+            (50, 50, 50)
+        );
+        one.let_go([7]);
+        assert!(one.is_empty() && one.memory_of([7]) == 0);
         drop(other);
         assert_eq!(TAKEN.load(Relaxed), 0);
 
