@@ -5,29 +5,44 @@
 //! by another program, it gets the new version.
 
 use std::any::{Any, TypeId};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::hash::Quick;
 use crate::lock::{Lock, Locked, process};
 use crate::memory::Buffer;
 use crate::{File, Result, Version, clock};
 
 const MOST_FILES: usize = 256;
 const MOST_MEMORY: usize = 128 << 20;
-/// After so many uses, look again how much memory all of it takes, because that grows meanwhile.
+/// To find the files that were not used for longest takes a while, so this part of the most makes room at once.
+const PART: usize = 8;
+/// After so many uses, look again how much memory each file takes, because that grows meanwhile.
 const USES: u64 = 64;
-/// The same when a file comes that was not open.
+/// The same when a file comes that was not open, but only for the files that were used since then.
 const NEW_USES: u64 = 8;
+
+/// A file that is open.
+struct One {
+    file: Arc<File>,
+    /// The number of its last use.
+    used: u64,
+    /// So many bytes it took when somebody looked last.
+    memory: usize,
+}
 
 struct Open {
     /// By the name that somebody used, so that nobody has to resolve it.
-    files: BTreeMap<OsString, (u64, Arc<File>)>,
+    files: HashMap<OsString, One, Quick>,
     /// The process that opened them.
     process: u32,
     uses: u64,
+    /// The number of the use when somebody looked last how much memory they take, and what all of them took.
+    looked: u64,
+    memory: usize,
     most_files: usize,
     most_memory: usize,
 }
@@ -41,30 +56,50 @@ impl Default for Open {
 impl Open {
     const fn new() -> Open {
         Open {
-            files: BTreeMap::new(),
+            files: HashMap::with_hasher(Quick::new()),
             process: 0,
             uses: 0,
+            looked: 0,
+            memory: 0,
             most_files: MOST_FILES,
             most_memory: MOST_MEMORY,
         }
     }
 
-    /// Take out the files that were not used for longest. Whoever calls this drops them without the lock.
-    fn limit(&mut self, looks_at_memory: bool) -> Vec<Arc<File>> {
-        let files = self.files.values().filter(|_| looks_at_memory);
-        let mut memory: usize = files.map(|(_, file)| file.known.memory()).sum();
-        let mut gone = Vec::new();
-        while self.files.len() > self.most_files || memory > self.most_memory {
-            let Some((name, _)) = self.files.iter().min_by_key(|(_, (used, _))| *used) else {
-                break;
-            };
-            let name = name.clone();
-            if let Some((_, file)) = self.files.remove(&name) {
-                memory = memory.saturating_sub(file.known.memory());
-                gone.push(file);
-            }
+    /// See how much memory the files take that were used since this use.
+    fn look(&mut self, since: u64) {
+        let used = self.files.values_mut().filter(|one| one.used >= since);
+        used.for_each(|one| one.memory = one.file.known.memory());
+        self.memory = self.files.values().map(|one| one.memory).sum();
+        self.looked = self.uses;
+    }
+
+    /// Take out the files that were not used for longest, if there are too many or if they take too much memory. Whoever
+    /// calls this drops them without the lock.
+    fn limit(&mut self) -> Vec<One> {
+        if self.files.len() <= self.most_files && self.memory <= self.most_memory {
+            return Vec::new();
         }
-        gone
+        let mut all: Vec<_> = self.files.values().map(|one| (one.used, one.memory)).collect();
+        all.sort_unstable();
+        let (mut count, mut last) = (all.len(), 0);
+        self.memory = all.iter().map(|(_, memory)| memory).sum();
+        let stay = if count > self.most_files {
+            self.most_files - self.most_files / PART
+        } else {
+            count
+        };
+        for (used, memory) in all {
+            if count <= stay && self.memory <= self.most_memory {
+                break;
+            }
+            (count, last) = (count - 1, used);
+            self.memory -= memory;
+        }
+        self.files
+            .extract_if(|_, one| one.used <= last)
+            .map(|(_, one)| one)
+            .collect()
     }
 }
 
@@ -122,12 +157,15 @@ pub fn open_with(
         let mut open = list();
         open.uses += 1;
         let uses = open.uses;
-        let known = open.files.get_mut(path.as_os_str()).map(|(used, file)| {
-            *used = uses;
-            file.clone()
+        let known = open.files.get_mut(path.as_os_str()).map(|one| {
+            one.used = uses;
+            one.file.clone()
         });
         let is_time = known.is_some() && uses.is_multiple_of(USES);
-        let gone = if is_time { open.limit(true) } else { Vec::new() };
+        let gone = is_time.then(|| {
+            open.look(0);
+            open.limit()
+        });
         (known, gone)
     };
     drop(gone);
@@ -139,10 +177,20 @@ pub fn open_with(
     let (file, start) = File::open_with(path.into(), first, start, more)?;
     let file = Arc::new(file);
     if clock::is_settled(&file.version, now, &file.file) {
+        let name = path.into();
+        let mut one = One {
+            file: file.clone(),
+            used: 0,
+            memory: 0,
+        };
         let mut open = list();
-        let used = open.uses;
-        let old = open.files.insert(path.into(), (used, file.clone()));
-        let gone = open.limit(used.is_multiple_of(NEW_USES));
+        one.used = open.uses;
+        let old = open.files.insert(name, one);
+        if open.uses >= open.looked + NEW_USES {
+            let looked = open.looked;
+            open.look(looked);
+        }
+        let gone = open.limit();
         drop(open);
         drop((old, gone));
     }
@@ -158,14 +206,8 @@ pub fn forget(path: impl AsRef<Path>) {
         let same = |version: Version| (version.device, version.inode) == (file.version.device, file.version.inode);
         name == path.as_os_str() || version.is_some_and(same)
     };
-    let mut gone = Vec::new();
-    list().files.retain(|name, (_, file)| {
-        let goes = is_it(name, file);
-        if goes {
-            gone.push(file.clone());
-        }
-        !goes
-    });
+    let gone: Vec<_> = list().files.extract_if(|name, one| is_it(name, &one.file)).collect();
+    drop(gone);
 }
 
 /// Close all files as soon as nobody uses them any more.
@@ -184,7 +226,8 @@ pub fn keep(most_files: usize, most_memory: Option<usize>) {
     let mut open = list();
     open.most_files = most_files;
     open.most_memory = most_memory.unwrap_or(open.most_memory);
-    let gone = open.limit(true);
+    open.look(0);
+    let gone = open.limit();
     drop(open);
     drop(gone);
 }
