@@ -5,7 +5,7 @@
 use bolide_pack::wide::{Work, with_widest_vectors};
 
 use crate::each;
-use crate::math::{arcsinh, ln, not_below, sinh};
+use crate::math::{arcsinh, exp, ln, not_above, not_below, sinh};
 use crate::pixels::map_both;
 use crate::statistics::{PIECE, Partial};
 
@@ -16,6 +16,8 @@ pub enum Curve {
     Arcsinh { factor: f64, norm: f64 },
     /// `log10(1 + x * factor) / norm`, where `x` and the number in the brackets are no less than 0 and `least`.
     Log { factor: f64, least: f64, norm: f64 },
+    /// `(10^(x * norm) - 1) / factor`, the way back from `Log`, but no more than the largest number of `f32`.
+    Power { factor: f64, norm: f64 },
     /// The square root, or 0 for a number below 0.
     Root,
     /// `sinh(x * norm) / factor`, the way back from `Arcsinh`.
@@ -53,10 +55,20 @@ impl Work for Piece<'_> {
                     (ln(not_below(inner, least)) / norm) as f32
                 });
             }
+            Curve::Power { factor, norm } => {
+                let norm = norm * std::f64::consts::LN_10;
+                self.map(|x| not_above((power(f64::from(x) * norm) - 1.0) / factor, f32::MAX.into()) as f32);
+            }
             Curve::Root => self.map(|x| not_below(x, 0.0).sqrt()),
             Curve::Sinh { factor, norm } => self.map(|x| (sinh(f64::from(x) * norm) / factor) as f32),
         }
     }
+}
+
+/// The power of e, also to a number that is far from 0. It is very large then, or very small.
+#[inline(always)]
+fn power(x: f64) -> f64 {
+    exp(not_above(not_below(x, -700.0), 700.0))
 }
 
 impl Piece<'_> {
@@ -97,6 +109,17 @@ pub fn stretch_inverse_variances(numbers: Partial<'_, f32>, variances: &[f32], o
                 let width = (1.0 + f64::from(x) * factor) * (norm * std::f64::consts::LN_10 / factor);
                 let answer = f64::from(variance) * (width * width);
                 if x > 0.0 { answer as f32 } else { 0.0 }
+            },
+        ),
+        Curve::Power { factor, norm } => map_both(
+            numbers,
+            variances,
+            out,
+            #[inline(always)]
+            move |x, variance| {
+                let norm = norm * std::f64::consts::LN_10;
+                let width = factor / (norm * power(f64::from(x) * norm));
+                (f64::from(variance) * (width * width)) as f32
             },
         ),
         Curve::Root => map_both(
@@ -173,6 +196,10 @@ mod tests {
         compare(Curve::Root, |x| x.max(0.0).sqrt());
         let (factor, norm) = (3.0, 7.0_f64.asinh());
         compare(Curve::Sinh { factor, norm }, |x| (x * norm).sinh() / factor);
+        let most = f64::from(f32::MAX);
+        compare(Curve::Power { factor, norm }, |x| {
+            ((10_f64.powf(x * norm) - 1.0) / factor).min(most)
+        });
     }
 
     #[test]
@@ -192,6 +219,9 @@ mod tests {
                 } else {
                     0.0
                 }
+            }),
+            (Curve::Power { factor, norm }, &|x| {
+                10_f64.powf(x * norm) * 10_f64.ln() * norm / factor
             }),
             (Curve::Root, &|x| if x > 0.0 { 0.5 / x.sqrt() } else { 0.0 }),
             (Curve::Sinh { factor, norm }, &|x| (x * norm).cosh() * norm / factor),
@@ -213,8 +243,8 @@ mod tests {
             }
             // One is not a number, and one is not to keep. There is no room for the last answer, or for the slope there.
             assert_eq!(out[7..9], [0.0, 0.0], "{curve:?}");
-            let is_flat = matches!(curve, Curve::Arcsinh { .. } | Curve::Sinh { .. });
-            assert_eq!(out[9], if is_flat { 0.0 } else { f32::INFINITY }, "{curve:?}");
+            let is_steep = matches!(curve, Curve::Log { .. } | Curve::Root);
+            assert_eq!(out[9], if is_steep { f32::INFINITY } else { 0.0 }, "{curve:?}");
         }
     }
 }

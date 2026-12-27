@@ -19,6 +19,7 @@ pub mod pixels;
 pub mod python;
 pub mod statistics;
 pub mod stretch;
+pub mod tiles;
 pub mod weighted;
 pub mod windows;
 

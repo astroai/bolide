@@ -1,5 +1,6 @@
 """Statistics, stretches and windows of images that are already in memory."""
 
+import itertools
 import math
 
 import pytest
@@ -261,11 +262,28 @@ def test_inverse_variances_after_a_curve(image, keep):
         ("arcsinh", (10.0, 2.5), lambda x: (x * 10.0).arcsinh() / 2.5),
         ("log", (1000.0, 3.0, 1e-10), lambda x: (1.0 + 1000.0 * x.clamp_min(0.0)).log10() / 3.0),
         ("sinh", (3.0, 1.8), lambda x: (x * 1.8).sinh() / 3.0),
+        ("power", (1000.0, 0.3), lambda x: (10.0 ** (x * 0.3) - 1.0) / 1000.0),
     ):
         (slope,) = torch.autograd.grad(f(x).nansum(), x)
         expected = torch.where(x.isfinite() & (slope > 0), ivar.double() / slope.square(), 0.0)
         found = _native.stretched_ivar(image, ivar, curve, *numbers, keep=keep)
         torch.testing.assert_close(found, expected.detach().float(), rtol=3e-7, atol=0.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_noise(image, keep, dtype):
+    generator = torch.Generator().manual_seed(6)
+    x, ivar = image.to(dtype), torch.rand(image.shape, generator=generator).to(dtype)
+    ivar[0, 0, :5] = torch.tensor([NAN, INF, -1.0, 0.0, 1e-38])
+    noise = torch.randn(image.shape, generator=generator).to(dtype)
+    found = _native.with_noise(x, ivar, noise, 0.5, keep=keep)
+    is_known = without(image, keep).isfinite() & ivar.isfinite() & (ivar > 0)
+    expected = torch.where(is_known, x + noise * 0.5 / ivar.sqrt(), x)
+    tolerance = 3e-7 if dtype == torch.float32 else 1e-15
+    torch.testing.assert_close(found, expected, rtol=tolerance, atol=tolerance, equal_nan=True)
+    assert torch.equal(found[~is_known].nan_to_num(7.0), x[~is_known].nan_to_num(7.0))
+    assert _native.with_noise(x, ivar, noise[:, :5], 0.5) is None
+    assert _native.with_noise(x, ivar.half(), noise, 0.5) is None
 
 
 def test_numbers_that_count(image, keep):
@@ -425,3 +443,63 @@ def test_images_out_of_several_bands(channels):
     assert _native.mixed_rgb([bands.double()], *numbers) is None
     with pytest.raises(ValueError, match="its own numbers"):
         _native.mixed_rgb([bands], *numbers[:2], [1.0], 8.0, 1.5)
+
+
+def sky(pixels, limit=3.0, passes=5):
+    """The median of the pixels that are not far away from it."""
+    pixels = pixels[pixels.isfinite()]
+    for _ in range(passes):
+        if not pixels.numel():
+            return torch.tensor(NAN)
+        median = pixels.quantile(0.5)
+        distances = (pixels - median).abs()
+        most = distances.quantile(0.5) * 1.4826 * limit
+        if most > 0:
+            pixels = pixels[distances <= most]
+    return pixels.quantile(0.5)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int16, torch.uint16, torch.int64, torch.float32, torch.float64])
+@pytest.mark.parametrize("places", [None, [0, 3, 200, 409, 4000, 6000, 9999]])
+def test_the_sky_in_tiles(image, keep, dtype, places):
+    if not dtype.is_floating_point:
+        image = (image.nan_to_num(0.0, 0.0, 0.0) * 20 + 100).clamp(0, 250)
+    image = image.to(dtype)
+    # The tiles are not of one size, and the first one has only a few pixels that count.
+    rows, columns = [0, 100, 180, 700], [0, 90, 300, 500]
+    counts = torch.ones(image.shape, dtype=torch.bool) if keep is None else keep.clone()
+    counts[0, :100, :90] = False
+    counts[0, 0, :6] = True
+    looks_at = None if places is None else torch.tensor(places)
+    found = _native.tile_medians(image, rows, columns, looks_at, 3.0, 5, 7, keep=counts)
+    whole = _native.tile_medians(image, rows, columns, looks_at, 3.0, 5, 7, keep=counts, together=True)
+    answer = torch.float64 if dtype in (torch.int64, torch.float64) else torch.float32
+    assert (found.shape, found.dtype) == ((3, 3, 3), answer)
+    assert (whole.shape, whole.dtype) == ((3, 1, 1), answer)
+    x = without(image.to(answer), counts)
+    for one, medians, median in zip(x, found, whole, strict=True):
+        together = []
+        for i, (top, bottom) in enumerate(itertools.pairwise(rows)):
+            for j, (left, right) in enumerate(itertools.pairwise(columns)):
+                tile = one[top:bottom, left:right]
+                if places is not None:
+                    # They are numbers in a tile that is as wide as the widest.
+                    at = [divmod(place, 210) for place in places]
+                    tile = torch.stack([tile[y, x] for y, x in at if y < tile.shape[0] and x < tile.shape[1]])
+                together.append(tile.flatten())
+                is_enough = tile.isfinite().sum() * (bottom - top) * (right - left) >= 7 * tile.numel()
+                assert medians[i, j] == sky(tile) if is_enough else medians[i, j].isnan(), (i, j)
+        assert median[0, 0] == sky(torch.cat(together))
+    if places is None:
+        assert found[0, 0, 0].isnan()
+
+
+def test_tiles_that_are_not_in_the_image(image):
+    with pytest.raises(ValueError, match="not in the image"):
+        _native.tile_medians(image, [0, 701], [0, 500], None, 3.0, 5, 1)
+    with pytest.raises(ValueError, match="not in the image"):
+        _native.tile_medians(image, [0, 700], [0, 300, 200], None, 3.0, 5, 1)
+    with pytest.raises(ValueError, match="one truth value for each number"):
+        _native.tile_medians(image, [0, 700], [0, 500], None, 3.0, 5, 1, keep=image[0] > 0)
+    assert _native.tile_medians(image.half(), [0, 700], [0, 500], None, 3.0, 5, 1) is None
+    assert _native.tile_medians(image, [0], [0, 500], None, 3.0, 5, 1).shape == (3, 0, 1)

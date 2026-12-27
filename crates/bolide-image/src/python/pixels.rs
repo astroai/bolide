@@ -21,6 +21,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(stretched, module)?)?;
     module.add_function(wrap_pyfunction!(stretched_ivar, module)?)?;
     module.add_function(wrap_pyfunction!(valid, module)?)?;
+    module.add_function(wrap_pyfunction!(with_noise, module)?)?;
     module.add_function(wrap_pyfunction!(without_flags, module)?)
 }
 
@@ -29,6 +30,7 @@ impl Curve {
         Ok(match name {
             "arcsinh" => Curve::Arcsinh { factor, norm },
             "log" => Curve::Log { factor, least, norm },
+            "power" => Curve::Power { factor, norm },
             "root" => Curve::Root,
             "sinh" => Curve::Sinh { factor, norm },
             other => return Err(Error::Argument(format!("there is no curve {other:?}"))),
@@ -36,7 +38,7 @@ impl Curve {
     }
 }
 
-/// A tensor of `float32` after a [`Curve`]: `arcsinh`, `log`, `root` or `sinh`. The numbers for the curve are those that
+/// A tensor of `float32` after a [`Curve`]: `arcsinh`, `log`, `power`, `root` or `sinh`. The numbers for the curve are those that
 /// it has. What is not finite or not to `keep` becomes NaN.
 #[pyfunction]
 #[pyo3(signature = (tensor, curve, factor=1.0, norm=1.0, least=0.0, *, keep=None))]
@@ -363,6 +365,37 @@ fn sigmas<'py>(tensor: &Bound<'py, PyAny>, are_inverse: bool) -> PyResult<Option
     let out = tensor
         .py()
         .detach(|| for_reals!(view.dtype(), T => of_type::<T>(&view, are_inverse).map(Some)))?;
+    into_tensor(tensor.py(), out)
+}
+
+/// A tensor with noise as large as its inverse variances `ivar` say (see [`pixels::add_noise`]). The noise for a variance
+/// of 1 is given, and all three have the same shape and type. What is not to `keep` stays as it is.
+#[pyfunction]
+#[pyo3(signature = (tensor, ivar, noise, scale, *, keep=None))]
+fn with_noise<'py>(
+    tensor: &Bound<'py, PyAny>,
+    ivar: &Bound<'py, PyAny>,
+    noise: &Bound<'py, PyAny>,
+    scale: f64,
+    keep: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let (Some((view, ivar, keep)), Some((_, noise, _))) =
+        (with_ivar(tensor, ivar, keep)?, with_ivar(tensor, noise, None)?)
+    else {
+        return Ok(None);
+    };
+    if ivar.dtype() != view.dtype() || noise.dtype() != view.dtype() {
+        return Ok(None);
+    }
+    let out = tensor.py().detach(|| {
+        for_reals!(view.dtype(), T => {
+            let (variances, noise) = (ivar.numbers::<T>()?, noise.numbers::<T>()?);
+            in_parts(&view, keep.as_ref(), 1, |_, numbers, out| {
+                pixels::add_noise(numbers, variances, noise, T::of(scale), out);
+            })
+            .map(Some)
+        })
+    })?;
     into_tensor(tensor.py(), out)
 }
 

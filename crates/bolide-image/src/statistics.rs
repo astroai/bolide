@@ -88,6 +88,15 @@ macro_rules! floats {
 }
 floats!(f32, u32, i32; f64, u64, i64);
 
+/// Puts numbers in rising order. A processor compares their keys twice as fast.
+pub(crate) fn sort<T: Number>(numbers: &mut [T]) {
+    let mut keys: Vec<T::Key> = numbers.iter().map(|x| x.key()).collect();
+    keys.sort_unstable();
+    for (x, key) in numbers.iter_mut().zip(keys) {
+        *x = T::of_key(key);
+    }
+}
+
 /// So many numbers are one piece of work for a thread.
 pub(crate) const PIECE: usize = 1 << 17;
 /// So many are compared at a time, for the vector units of the processor.
@@ -118,13 +127,15 @@ impl<'a, T: Number> Partial<'a, T> {
 
     /// Parts with so many numbers. The last one can have fewer.
     pub(crate) fn parts(self, size: usize) -> impl ExactSizeIterator<Item = Partial<'a, T>> {
-        (0..self.numbers.len()).step_by(size).map(move |start| {
-            let part = start..self.numbers.len().min(start + size);
-            Partial {
-                numbers: &self.numbers[part.clone()],
-                keep: self.keep.map(|keep| &keep[part]),
-            }
-        })
+        let starts = (0..self.numbers.len()).step_by(size);
+        starts.map(move |start| self.part(start..self.numbers.len().min(start + size)))
+    }
+
+    pub(crate) fn part(self, places: Range<usize>) -> Partial<'a, T> {
+        Partial {
+            numbers: &self.numbers[places.clone()],
+            keep: self.keep.map(|keep| &keep[places]),
+        }
     }
 
     /// How many numbers there are with the missing ones.
@@ -552,7 +563,7 @@ fn middle<T: Real>(below: T, above: T, exact: bool) -> T {
 /// away from the median. The deviation is 1.4826 times the median of the distances. Nothing is taken out if that is 0 or
 /// not finite. The numbers are sorted then. The median of no numbers is NaN.
 pub fn clipped_median<T: Real>(numbers: &mut [T], limit: f64, passes: usize) -> T {
-    numbers.sort_unstable_by_key(|x| x.key());
+    sort(numbers);
     // What is left is always a part of the sorted numbers without gaps.
     let mut left = &*numbers;
     for pass in 0..=passes {

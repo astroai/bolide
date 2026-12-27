@@ -1,8 +1,9 @@
 //! Outliers, and what is there without them.
 
-use bolide_pack::wide::{Work, with_wide_vectors, with_widest_vectors};
+use bolide_pack::wide::{Work, with_widest_vectors};
 
-use crate::statistics::{Number, Real};
+use crate::pixels::map;
+use crate::statistics::{Number, Partial, Real};
 use crate::{PIECE, each};
 
 /// Take out all numbers that are more than `limit` standard deviations away from the mean, and again with those that are
@@ -126,34 +127,12 @@ impl<T: Number> Work for Look<'_, T> {
 /// # Panics
 /// If the lengths differ.
 pub fn or_else<T: Number>(numbers: &[T], keep: &[u8], fill: T, out: &mut [T]) {
-    assert!(numbers.len() == keep.len() && numbers.len() == out.len());
-    let parts = numbers.chunks(PIECE).zip(keep.chunks(PIECE));
-    each(out.chunks_mut(PIECE).zip(parts), |(out, (numbers, keep))| {
-        with_wide_vectors(Fill {
-            numbers,
-            keep,
-            fill,
-            out,
-        });
-    });
-}
-
-struct Fill<'a, T> {
-    numbers: &'a [T],
-    keep: &'a [u8],
-    fill: T,
-    out: &'a mut [T],
-}
-
-impl<T: Number> Work for Fill<'_, T> {
-    type Result = ();
-
-    #[inline(always)]
-    fn run(self) {
-        for ((out, &x), &keep) in self.out.iter_mut().zip(self.numbers).zip(self.keep) {
-            *out = if keep != 0 { x } else { self.fill };
-        }
-    }
+    map(
+        Partial::new(numbers, Some(keep)),
+        out,
+        #[inline(always)]
+        move |x, is_there| if is_there { x } else { fill },
+    );
 }
 
 #[cfg(test)]

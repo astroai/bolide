@@ -11,6 +11,7 @@ use pyo3::types::PyTuple;
 use crate::PIECE;
 use crate::clip;
 use crate::statistics::{self, Number, Partial, Quantile, Real, Summary};
+use crate::tiles::{Clip, Tiles};
 use crate::windows::{self, Window};
 
 /// `$work` with the type of real numbers that a tensor has as `$type`. The answer is `Ok(None)` if it has others.
@@ -45,6 +46,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(median_and_deviation, module)?)?;
     module.add_function(wrap_pyfunction!(picked, module)?)?;
     module.add_function(wrap_pyfunction!(quantile_neighbours, module)?)?;
+    module.add_function(wrap_pyfunction!(tile_medians, module)?)?;
     module.add_function(wrap_pyfunction!(windows_of, module)?)?;
     pixels::register(module)?;
     colours::register(module)?;
@@ -420,6 +422,98 @@ fn of_kept<T: Real>(view: &View, keep: &View, limit: f64, passes: usize) -> Resu
         })?;
     }
     Array::of(&medians, &shape)
+}
+
+/// The medians of the tiles of each image, which has the last two axes, or if `together`, one median of all of them (see
+/// [`Tiles`] and [`Clip`]). The tiles begin at these `rows` and `columns`, which also have the end of the last ones.
+/// `places` are the pixels of a tile that count, numbered row by row in one that is as large as the largest. None stands
+/// for all of them. What is not finite or not to `keep` does not count.
+#[pyfunction]
+#[pyo3(signature = (tensor, rows, columns, places, limit, passes, least, *, keep=None, together=false))]
+#[allow(clippy::too_many_arguments)]
+fn tile_medians<'py>(
+    tensor: &Bound<'py, PyAny>,
+    rows: Vec<usize>,
+    columns: Vec<usize>,
+    places: Option<&Bound<'py, PyAny>>,
+    limit: f64,
+    passes: usize,
+    least: usize,
+    keep: Option<&Bound<'py, PyAny>>,
+    together: bool,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let places = places.map(View::of).transpose()?;
+    let Some((view, keep)) = with_some(tensor, keep)? else {
+        return Ok(None);
+    };
+    let &[ref lead @ .., height, width] = view.shape() else {
+        return Ok(None);
+    };
+    let is_mesh = |edges: &[usize], end: usize| edges.is_sorted() && edges.last().is_some_and(|&last| last <= end);
+    if !is_mesh(&rows, height) || !is_mesh(&columns, width) {
+        return Err(Error::Argument("the tiles are not in the image".into()).into());
+    }
+    let widest = columns
+        .windows(2)
+        .map(|edges| edges[1] - edges[0])
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let places = places.map(|places| -> Result<Vec<(usize, usize)>> {
+        let places = places
+            .numbers::<i64>()?
+            .iter()
+            .map(|&place| usize::try_from(place).unwrap_or(usize::MAX));
+        Ok(places.map(|place| (place / widest, place % widest)).collect())
+    });
+    let places = places.transpose()?;
+    let tiles = Tiles {
+        rows: &rows,
+        columns: &columns,
+        places: places.as_deref(),
+    };
+    let clip = Clip { limit, passes, least };
+    let grid = if together {
+        [1, 1]
+    } else {
+        [rows.len() - 1, columns.len() - 1]
+    };
+    let shape: Vec<usize> = lead.iter().copied().chain(grid).collect();
+    macro_rules! of_types {
+        ($($dtype:ident = $type:ty as $as:ty),*) => {
+            tensor.py().detach(|| match view.dtype() {
+                $(DType::$dtype => {
+                    let mut out = Array::new(<$as>::DTYPE, &shape)?;
+                    let images = Partial::new(view.numbers::<$type>()?, keep.as_ref().map(View::bytes).transpose()?);
+                    let images = images.parts((height * width).max(1));
+                    let medians = out.numbers_mut::<$as>().chunks_mut(grid.iter().product::<usize>().max(1));
+                    let threads = threads_for(images.len());
+                    pool::run_each(images.zip(medians).collect(), threads, |(image, medians)| {
+                        if together {
+                            medians[0] = tiles.median_of_all(image, width, clip);
+                        } else {
+                            tiles.medians(image, width, clip, medians);
+                        }
+                        Ok::<_, Error>(())
+                    })?;
+                    Ok(Some(out))
+                })*
+                _ => Ok(None),
+            })
+        };
+    }
+    let medians: Result<Option<Array>> = of_types!(
+        UInt8 = u8 as f32,
+        Int8 = i8 as f32,
+        UInt16 = u16 as f32,
+        Int16 = i16 as f32,
+        UInt32 = u32 as f32,
+        Int32 = i32 as f32,
+        Int64 = i64 as f64,
+        Float32 = f32 as f32,
+        Float64 = f64 as f64
+    );
+    into_tensor(tensor.py(), medians?)
 }
 
 /// At how many places two tensors differ (see [`statistics::count_differences`]). With a tolerance that is not 0, real

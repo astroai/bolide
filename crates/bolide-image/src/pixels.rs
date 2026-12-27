@@ -81,6 +81,31 @@ pub fn mark<T: Number>(numbers: Partial<'_, T>, above: Option<T>, out: &mut [u8]
     }
 }
 
+/// Adds noise that is as large as the inverse variances say: `x + noise * scale / sqrt(variance)`. A number that is
+/// missing stays as it is, and so does one about whose variance nothing is known.
+pub fn add_noise<T: Real>(numbers: Partial<'_, T>, variances: &[T], noise: &[T], scale: T, out: &mut [T]) {
+    assert_eq!(numbers.len(), noise.len());
+    let parts = variances.chunks(PIECE).zip(noise.chunks(PIECE));
+    let parts = parts.map(|(variances, noise)| variances.iter().copied().zip(noise.iter().copied()));
+    assert!(numbers.len() == variances.len() && numbers.len() == out.len());
+    each(
+        numbers.pieces().zip(out.chunks_mut(PIECE)).zip(parts),
+        |((numbers, out), others)| {
+            with_wide_vectors(Map::new(
+                numbers,
+                others,
+                out,
+                #[inline(always)]
+                move |x: T, is_there, (variance, noise): (T, T)| {
+                    let sigma = T::of(1.0) / variance.sqrt() * scale;
+                    let is_known = is_there & x.is_finite() & says_something(variance);
+                    if is_known { x + noise * sigma } else { x }
+                },
+            ));
+        },
+    );
+}
+
 /// Integers whose bits have a meaning of their own.
 pub trait Flags: Number + BitAnd<Output = Self> {
     fn bits(self) -> u64;

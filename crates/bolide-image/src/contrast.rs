@@ -3,7 +3,7 @@
 use bolide_pack::wide::{Work, with_wide_vectors};
 
 use crate::math::{not_above, not_below};
-use crate::statistics::{Partial, Real};
+use crate::statistics::{Partial, Real, sort};
 
 /// Fewer numbers than this do not make a line.
 const LEAST: usize = 5;
@@ -19,7 +19,7 @@ const LANES: usize = 8;
 /// There are up to `samples` numbers, which have the same distance from each other in the image.
 pub fn zscale<T: Real>(numbers: Partial<'_, T>, contrast: f64, samples: usize) -> [T; 2] {
     let mut sample = sample(numbers, samples);
-    sample.sort_unstable_by_key(|x| x.key());
+    sort(&mut sample);
     let sample: Vec<f64> = sample.into_iter().map(T::to_f64).collect();
     let (Some(&least), Some(&most)) = (sample.first(), sample.last()) else {
         return [T::NAN; 2];
