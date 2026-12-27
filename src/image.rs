@@ -42,6 +42,8 @@ const READS_BEFORE_MAPPING: u64 = 3;
 const READS_BEFORE_MAPPING_FROM_AFAR: u64 = 8;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
+/// When a part has taken as long as from a disk, but the page cache has the others, so many times all go on as before.
+const MOST_LOOKS: usize = 4;
 /// So many tiles without states are decoded side by side, unless their cells are large.
 const VISITS_AT_ONCE: usize = 64;
 /// Whole tiles are decoded in groups of about this many bytes.
@@ -765,34 +767,36 @@ impl Image {
             return done;
         }
         let is_near = || held.is_some() || only_one || disk.seems_near();
-        let (mut done, mut left) = (Ok(()), (0..parts.len()).collect());
-        if is_near() {
+        let (mut done, mut left): (_, Vec<_>) = (Ok(()), parts.iter_mut().enumerate().collect());
+        for _ in 0..MOST_LOOKS {
+            if held.is_none() && !only_one {
+                disk.look_again(left.iter().flat_map(|(_, (_, ranges))| ranges.clone()));
+            }
+            if done.is_err() || left.is_empty() || !is_near() {
+                break;
+            }
             let far = Mutex::new(Vec::new());
-            done = in_parallel(
-                threads,
-                parts.iter_mut().enumerate().collect(),
-                |(i, (part, ranges))| {
-                    if let Some(held) = held {
-                        return with_bytes(part, held);
-                    }
-                    if only_one {
-                        return with_bytes(part, &self.store.read(ranges.clone())?);
-                    }
-                    if is_near()
-                        && let Some(bytes) = self.store.read_if_near(ranges.clone())?
-                    {
-                        return with_bytes(part, &bytes);
-                    }
-                    far.lock().unwrap().push(i);
-                    Ok(())
-                },
-            );
+            done = in_parallel(threads, left, |(i, part)| {
+                let (what, ranges) = &mut *part;
+                if let Some(held) = held {
+                    return with_bytes(what, held);
+                }
+                if only_one {
+                    return with_bytes(what, &self.store.read(ranges.clone())?);
+                }
+                if is_near()
+                    && let Some(bytes) = self.store.read_if_near(ranges.clone())?
+                {
+                    return with_bytes(what, &bytes);
+                }
+                far.lock().unwrap().push((i, part));
+                Ok(())
+            });
             left = far.into_inner().unwrap();
-            left.sort_unstable();
+            left.sort_unstable_by_key(|(i, _)| *i);
         }
         if done.is_ok() && !left.is_empty() {
-            let is_left = |(i, _): &(usize, _)| left.binary_search(i).is_ok();
-            let parts = parts.iter_mut().enumerate().filter(is_left);
+            let parts = left.into_iter();
             let parts = parts.map(|(_, (part, ranges))| (part, std::mem::take(ranges)));
             done = disk.read_ahead(threads, parts.collect(), |part| prepare(part), with_bytes);
         }

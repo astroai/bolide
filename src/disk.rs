@@ -472,6 +472,15 @@ impl Disk {
         self.is_near_in(&span, middle_of(&span), |at| self.read_one(at, &mut [0]))
     }
 
+    /// If the last reads have taken as long as from a disk, ask the system whether the page cache has these ranges after
+    /// all. On a busy machine, a thread may have waited for something else, and somebody may have read them since.
+    pub fn look_again(&self, ranges: impl Iterator<Item = Range<u64>>) {
+        let is_cached = |file| direct::seems_cached(file, &merge(ranges.collect(), 0)) == Some(true);
+        if !self.seems_near() && self.file().is_some_and(is_cached) {
+            self.source.store(NEAR, Relaxed);
+        }
+    }
+
     /// The way past the page cache for these ranges, which are in the order of the file, if it is the best one.
     fn way(&self, ranges: &[Range<u64>]) -> Option<Way<'_>> {
         self.direct.way(self.file_up_to(ranges.last()?.end)?, ranges)
@@ -731,6 +740,7 @@ impl Disk {
                     None => self.read_through(group, numbers.write),
                 },
             )?;
+            self.look_again(jobs.iter().map(|(place, _)| place.clone()));
         }
         Ok(true)
     }
@@ -1471,6 +1481,23 @@ mod tests {
         );
         // Even if they were quick.
         assert_eq!([source(1, 1, 90), source(80, 11, 90), source(1, 1, 90_000)], [1, 1, 3]);
+    }
+
+    #[test]
+    fn the_page_cache_knows_better_than_a_clock() {
+        let path = std::env::temp_dir().join(format!("bolide-again-{}", std::process::id()));
+        std::fs::write(&path, vec![7; 1 << 20]).unwrap();
+        let disk = Disk::open(&path, Reading::default()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // The system does not have to say what it has.
+        let all = 0..1 << 20;
+        let has_all = direct::seems_cached(disk.file().unwrap(), std::slice::from_ref(&all)) == Some(true);
+        disk.source.store(FAR_AWAY, Relaxed);
+        disk.look_again(std::iter::empty());
+        assert!(disk.is_far());
+        // The parts of an image are not always in the order of the file.
+        disk.look_again([5 << 17..6 << 17, 0..1 << 17].into_iter());
+        assert_eq!(disk.seems_near(), has_all);
     }
 
     #[test]

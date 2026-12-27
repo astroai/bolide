@@ -166,7 +166,8 @@ thread_local! {
 }
 
 /// How often this thread has waited for something, such as a disk, or None if the system does not tell. It does not
-/// count when another one took its processor.
+/// count when another one took its processor. The pool asks before a thread begins to work and after it has slept, so that
+/// [`last_waits`] knows about that.
 pub fn waits() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -219,6 +220,7 @@ unsafe impl Sync for Batch {}
 
 impl Batch {
     fn take_part(&self) {
+        waits();
         loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             if i >= self.n {
@@ -351,6 +353,7 @@ impl Pool {
         });
         self.offer(&batch, helpers.min(self.workers.load(Ordering::Relaxed)));
         batch.take_part();
+        let mut has_slept = false;
         for look in 0.. {
             if batch.left.load(Ordering::Acquire) == 0 {
                 break;
@@ -359,7 +362,11 @@ impl Pool {
                 thread::yield_now();
             } else {
                 thread::park();
+                has_slept = true;
             }
+        }
+        if has_slept {
+            waits();
         }
         let panic = batch.panic.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(panic) = panic {
@@ -489,6 +496,24 @@ mod tests {
         })
         .unwrap();
         assert!(numbers.iter().enumerate().all(|(i, &number)| number == i / 9));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sleep_before_a_call_is_known() {
+        thread_local!(static LAST_CALL: Cell<usize> = const { Cell::new(0) });
+        set_size(8);
+        for call in 1..20 {
+            // Longer than the threads look for work.
+            thread::sleep(LOOKS_FOR * 2);
+            run(64, 8, |_| {
+                let before = last_waits();
+                assert!(before == waits() || LAST_CALL.get() == call);
+                LAST_CALL.set(call);
+                thread::yield_now();
+            });
+            assert_eq!(last_waits(), waits());
+        }
     }
 
     #[test]
