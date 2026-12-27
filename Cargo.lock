@@ -160,6 +160,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "look"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "bolide-fits",
+]
+
+[[package]]
+name = "npy_reader"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "pyo3",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

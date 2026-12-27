@@ -5,6 +5,7 @@ graft include
 graft engines
 graft compat
 graft crates
+graft examples
 prune tests
 prune compat/tests
 prune crates/bolide-base/tests

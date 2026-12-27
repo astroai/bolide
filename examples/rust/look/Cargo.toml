@@ -1,0 +1,11 @@
+[package]
+name = "look"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Outside of the repository of bolide, name a commit of it instead of a path, and the same one for all of its crates:
+# bolide-fits = { git = "https://github.com/astroai/bolide", rev = "…" }
+[dependencies]
+bolide-base = { path = "../../../crates/bolide-base" }
+bolide-fits = { path = "../../../crates/bolide-fits" }

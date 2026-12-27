@@ -1,0 +1,14 @@
+[package]
+name = "npy_reader"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Outside of the repository of bolide, name a commit of it instead of a path:
+# bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features = ["python"] }
+[dependencies]
+bolide-base = { path = "../../crates/bolide-base", features = ["python"] }
+pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
