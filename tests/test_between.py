@@ -427,6 +427,34 @@ def test_a_message_that_is_damaged_is_an_error():
         os._exit(1)
 
 
+def test_a_message_can_be_read_only_once():
+    pid = os.fork()
+    if pid:
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+        return
+    try:
+        answered()
+        for number in (1.0, 2.0):
+            batch = _native.shared_room((1000,), "float32").fill_(number)
+            place = batch.data_ptr()
+            message = dumps(_native.leaving({"a": batch}))
+            del batch
+            assert pickle.loads(message)["a"].unique().tolist() == [number]
+            # Neither before nor after somebody has filled the memory again.
+            for _ in range(2):
+                with pytest.raises(OSError, match="read only once"):
+                    pickle.loads(message)
+                again = _native.shared_room((1000,), "float32").fill_(7)
+                assert again.data_ptr() == place
+                del again
+        os._exit(0)
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        os._exit(1)
+
+
 def test_make_gets_the_parts():
     answer = pickle.loads(dumps(_native.leaving((1, [2]), Pair)))
     assert answer == Pair(1, [2]) and type(answer) is Pair

@@ -8,7 +8,8 @@
 //! it. So there is no [`room`] until another process has answered a [`knock`].
 //!
 //! Only one of them has the numbers at a time. A block that was [sent](Block::send) is not filled again before it is back,
-//! and it only comes back when the other process has dropped the [`Loan`]. If either process forks while it has the numbers,
+//! and it only comes back when the other process has dropped the [`Loan`]. After that, other numbers are in it. So each
+//! sending has a number, and nobody can open the same one twice. If either process forks while it has the numbers,
 //! its child has them as well, for as long as it wants. So nobody fills such a block again.
 
 use std::fs::{File, OpenOptions};
@@ -47,6 +48,25 @@ struct Head {
     back: AtomicU32,
     /// A child process may still use the numbers.
     is_over: AtomicU32,
+    /// The last sending that somebody has opened, counted from 1, among all whose numbers have the same place here. The
+    /// rest of the page is for them. Those of one block arrive nearly in the order in which they were sent, so a later
+    /// one with the same place never comes first.
+    opened: [AtomicU32; SENDINGS],
+}
+
+const SENDINGS: usize = 1000;
+const _: () = assert!(size_of::<Head>() <= HEAD);
+
+impl Head {
+    /// Whether this sending has not been opened before. Now it has.
+    fn open(&self, sending: u32) -> bool {
+        let now = sending.wrapping_add(1);
+        // The count begins again at some time.
+        let is_later = |last: u32| (now.wrapping_sub(last) as i32 > 0).then_some(now);
+        let last = &self.opened[sending as usize % SENDINGS];
+        last.fetch_update(Ordering::Relaxed, Ordering::Relaxed, is_later)
+            .is_ok()
+    }
 }
 
 /// All of a block in the memory of this process.
@@ -134,11 +154,13 @@ impl Block {
         self.map.numbers()
     }
 
-    /// Let another process have the numbers, which finds them with this token. Nobody here may write to them any more.
+    /// Let another process have the numbers, which finds them once with this token. Nobody here may write to them any
+    /// more.
     pub fn send(&self) -> Token {
-        self.sent.fetch_add(1, Ordering::Relaxed);
+        let sending = self.sent.fetch_add(1, Ordering::Relaxed);
         Token {
-            process: std::process::id().into(),
+            process: std::process::id(),
+            sending,
             file: self.file.as_raw_fd() as u64,
             size: self.map.size as u64,
             name: self.name,
@@ -391,10 +413,12 @@ fn watch() {
     }
 }
 
-/// How another process finds a block.
+/// How another process finds a block, once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
-    process: u64,
+    process: u32,
+    /// How often the block had been sent before.
+    sending: u32,
     file: u64,
     size: u64,
     name: [u64; 2],
@@ -404,18 +428,21 @@ impl From<Token> for [u64; 5] {
     fn from(token: Token) -> [u64; 5] {
         let Token {
             process,
+            sending,
             file,
             size,
             name: [first, second],
         } = token;
-        [process, file, size, first, second]
+        let both = u64::from(sending) << 32 | u64::from(process);
+        [both, file, size, first, second]
     }
 }
 
 impl From<[u64; 5]> for Token {
-    fn from([process, file, size, first, second]: [u64; 5]) -> Token {
+    fn from([both, file, size, first, second]: [u64; 5]) -> Token {
         Token {
-            process,
+            process: both as u32,
+            sending: (both >> 32) as u32,
             file,
             size,
             name: [first, second],
@@ -440,6 +467,7 @@ unsafe impl Send for Place {}
 static HERE: Lock<Vec<Place>> = Lock::new(Vec::new());
 
 impl Token {
+    /// The numbers, for the first one who asks. After that it is an error, because the block can have other ones in it.
     pub fn open(self) -> Result<Loan> {
         see_forks();
         let failed = |error: io::Error| {
@@ -461,6 +489,10 @@ impl Token {
             .any(|(name, known)| name.load(Ordering::Relaxed) != known)
         {
             return Err(is_other());
+        }
+        if !head.open(self.sending) {
+            let text = "a message of another process can be read only once, and somebody has read this one before";
+            return Err(Error::File(text.into()));
         }
         HERE.lock().push(map.place());
         head.arrived.fetch_add(1, Ordering::Release);
@@ -599,6 +631,42 @@ mod tests {
         assert!(is_back(first));
         clear();
         assert!(OURS.lock().blocks.is_empty());
+    }
+
+    #[test]
+    fn each_sending_can_be_opened_once() {
+        let _alone = alone();
+        let block = room(5000).unwrap();
+        let start = place(&block);
+        let tokens = [(); 3].map(|()| block.send());
+        drop(block);
+        // They can arrive in any order.
+        for token in [tokens[1], tokens[0], tokens[2]] {
+            assert!(!is_back(start));
+            assert_eq!(Token::from(<[u64; 5]>::from(token)), token);
+            let loan = token.open().unwrap();
+            assert!(token.open().is_err());
+            drop(loan);
+            let error = token.open().err().unwrap().to_string();
+            assert!(error.contains("only once"), "{error}");
+        }
+        // Those who came in vain do not count.
+        assert!(is_back(start));
+        let block = room(5000).unwrap();
+        assert_eq!(place(&block), start);
+        // Also after the count has begun again.
+        let count = SENDINGS as u32;
+        let before = 0u32.wrapping_sub(count);
+        block.sent.store(before, Ordering::Relaxed);
+        let opened = &block.map.head().opened;
+        opened.iter().for_each(|last| last.store(before, Ordering::Relaxed));
+        for _ in 0..2 * count {
+            let token = block.send();
+            assert!(token.open().is_ok() && token.open().is_err());
+        }
+        drop(block);
+        // This one says that it was sent far more often than it was.
+        OURS.lock().blocks.clear();
     }
 
     #[test]

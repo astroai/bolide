@@ -38,8 +38,9 @@ fn shared_room<'py>(py: Python<'py>, shape: Vec<usize>, dtype: &str) -> PyResult
     }
 }
 
-/// A batch on its way to another process. It is only there to be pickled, once, and what the other process gets is the
-/// batch itself, or what `make` makes of its parts.
+/// A batch on its way to another process. It is only there to be pickled, and what the other process gets is the batch
+/// itself, or what `make` makes of its parts. The message can be unpickled only once, because the memory of the numbers
+/// goes to another batch after that. It is an `OSError` the second time.
 #[pyfunction]
 #[pyo3(signature = (batch, make=None))]
 fn leaving(batch: Py<PyAny>, make: Option<Py<PyAny>>) -> Leaving {
