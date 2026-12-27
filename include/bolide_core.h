@@ -136,7 +136,9 @@ int32_t bl_explain(const bl_image *image, const int64_t *starts, int64_t n, cons
 /* What the built-in kernels for this processor are made for: "avx512", "avx2", "neon" or "scalar". */
 const char *bl_built_in_kernels(void);
 
-/* Use other kernels, or the built-in ones again with NULL. They must stay loaded as long as the image is open. */
+/* Use other kernels, or the built-in ones again with NULL. They must stay loaded as long as the image is open. While
+ * there are others, every request decodes what it needs, and no rows stay unpacked for the next one.
+ */
 int32_t bl_use_rice_cells(bl_image *image, bl_rice_cells kernel);
 int32_t bl_use_to_float32(bl_image *image, bl_to_float32 kernel);
 int32_t bl_use_hcompress_boxes(bl_image *image, bl_hcompress_boxes kernel);

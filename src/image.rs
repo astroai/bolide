@@ -368,16 +368,18 @@ impl Image {
         VISITS_AT_ONCE.min(MOST_PIXELS / self.index.cell_px)
     }
 
-    /// Change the kernels for all requests that start later. From then on, all of them decode what they need.
+    /// Change the kernels for all requests that start later. As long as one of them is no built-in one, all requests
+    /// decode what they need.
     pub fn set_kernels(&self, change: impl FnOnce(&mut Kernels)) {
-        change(&mut self.kernels.lock());
-        self.has_guests.store(true, Relaxed);
+        let mut kernels = self.kernels.lock();
+        change(&mut kernels);
+        self.has_guests.store(kernels.has_guests(), Relaxed);
     }
 
-    /// Take the kernels of another image, and whether somebody has put kernels of his own there.
+    /// Take the kernels of another image.
     pub(crate) fn take_kernels_of(&self, other: &Image) {
-        *self.kernels.lock() = *other.kernels.lock();
-        self.has_guests.store(other.has_guests.load(Relaxed), Relaxed);
+        let new = *other.kernels.lock();
+        self.set_kernels(|kernels| *kernels = new);
     }
 
     /// The compressed bytes of a tile.

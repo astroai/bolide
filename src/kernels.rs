@@ -153,10 +153,17 @@ pub struct Kernels {
     /// What the built-in ones are made for.
     pub name: &'static CStr,
     rice_cells: RiceCells,
-    /// Whether that one belongs to somebody else, who wants to see it at work.
-    is_guest: bool,
     to_float32: ToFloat32,
     hcompress_boxes: HcompressBoxes,
+    guests: Guests,
+}
+
+/// Which kernels belong to somebody else, who wants to see them at work.
+#[derive(Clone, Copy, Default)]
+struct Guests {
+    rice_cells: bool,
+    to_float32: bool,
+    hcompress_boxes: bool,
 }
 
 impl Default for Kernels {
@@ -165,9 +172,9 @@ impl Default for Kernels {
         let choose = |name, rice_cells, to_float32, hcompress_boxes| Kernels {
             name,
             rice_cells,
-            is_guest: false,
             to_float32,
             hcompress_boxes,
+            guests: Guests::default(),
         };
         #[cfg(target_arch = "x86_64")]
         {
@@ -219,7 +226,7 @@ impl Kernels {
     /// The kernel keeps every rule of `docs/contract.md`.
     pub unsafe fn use_rice_cells(&mut self, kernel: Option<RiceCells>) {
         self.rice_cells = kernel.unwrap_or(Kernels::default().rice_cells);
-        self.is_guest = kernel.is_some();
+        self.guests.rice_cells = kernel.is_some();
     }
 
     /// Use another kernel, or the built-in one again.
@@ -228,6 +235,7 @@ impl Kernels {
     /// The kernel keeps every rule of `docs/contract.md`.
     pub unsafe fn use_to_float32(&mut self, kernel: Option<ToFloat32>) {
         self.to_float32 = kernel.unwrap_or(Kernels::default().to_float32);
+        self.guests.to_float32 = kernel.is_some();
     }
 
     /// Use another kernel, or the built-in one again.
@@ -236,6 +244,17 @@ impl Kernels {
     /// The kernel keeps every rule of `docs/contract.md`.
     pub unsafe fn use_hcompress_boxes(&mut self, kernel: Option<HcompressBoxes>) {
         self.hcompress_boxes = kernel.unwrap_or(Kernels::default().hcompress_boxes);
+        self.guests.hcompress_boxes = kernel.is_some();
+    }
+
+    /// Whether any of them belongs to somebody else.
+    pub fn has_guests(&self) -> bool {
+        let Guests {
+            rice_cells,
+            to_float32,
+            hcompress_boxes,
+        } = self.guests;
+        rice_cells || to_float32 || hcompress_boxes
     }
 
     /// Decode cells of `n_px` pixels each. Returns whether the kernel reported damage.
@@ -243,7 +262,7 @@ impl Kernels {
         assert!(n_px > 0 && cells.len().checked_mul(n_px) == Some(out.len()) && cells.len() == to.len());
         assert!(out.as_ptr().align_offset(ALIGNMENT * size_of::<i32>()) == 0);
         let n_px = n_px.try_into().expect("a cell is shorter than 2^31 pixels");
-        let kernel = if cells.len() < FEW_CELLS && !self.is_guest {
+        let kernel = if cells.len() < FEW_CELLS && !self.guests.rice_cells {
             bl_rice_cells_scalar
         } else {
             self.rice_cells
@@ -275,7 +294,7 @@ impl Kernels {
         to: &mut [State],
     ) -> bool {
         assert!(n_px > 0 && out.len().div_ceil(n_px) == to.len());
-        if !self.is_guest {
+        if !self.guests.rice_cells {
             let stream = &padded[..padded.len() - PADDING];
             rice::decode_cells(stream, from, rice, n_px, out, to);
             return false;
@@ -465,4 +484,28 @@ pub unsafe extern "C" fn bl_hcompress_boxes_scalar(
         status |= -i32::from(decoded.is_none());
     }
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_is_a_guest_after_the_built_in_kernels_are_back() {
+        let mut kernels = Kernels::default();
+        assert!(!kernels.has_guests());
+        for i in 0..3 {
+            for is_guest in [true, false] {
+                // SAFETY: nobody calls them.
+                unsafe {
+                    match i {
+                        0 => kernels.use_rice_cells(is_guest.then_some(bl_rice_cells_scalar)),
+                        1 => kernels.use_to_float32(is_guest.then_some(bl_to_float32_scalar)),
+                        _ => kernels.use_hcompress_boxes(is_guest.then_some(bl_hcompress_boxes_scalar)),
+                    }
+                }
+                assert_eq!(kernels.has_guests(), is_guest, "{i}");
+            }
+        }
+    }
 }
