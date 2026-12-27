@@ -216,6 +216,14 @@ def test_blanks_at_the_end_of_a_text_do_not_count(tmp_path):
     assert made.find(("cmp", "A", "==", "ab"), strip=False).tolist() == [1]
 
 
+def test_row_numbers_in_either_order_of_bytes(tmp_path):
+    made = table(tmp_path / "a.fits", [("A", "I", {})], cut(np.arange(300, dtype=">i2")))
+    for kind in ("<i8", ">i8", ">i4", "<u2"):
+        rows = np.array([[299, 0], [7, 0], [256, 0]], kind)[:, 0]
+        assert made.read(rows=rows)["A"].tolist() == [299, 7, 256]
+        assert made.find(("cmp", "A", ">", 9), rows=rows).tolist() == [299, 256]
+
+
 def test_scales_are_rounded_once(tmp_path):
     """CFITSIO computes with 64 bits."""
     rows = [f"{text:>14}".encode() for text in ("1.100000E+00", "3.300000E+00", "-7.7")]
