@@ -203,7 +203,7 @@ class Image:
         """Complete the index and write it to a file. With `open(..., index=path)`, no tile is ever decoded as a whole.
 
         Unless `cell_px` was given to `open`, the file has larger cells where that is needed to keep it below a tenth
-        of the image.
+        of the image. It may replace another index, but no other file.
         """
         self._lib.bl_save_index(self._handle, os.fsencode(path))
 

@@ -5,13 +5,15 @@
 //! index when it is first touched, or without one when it is decoded for the second time. Those of a long tile are found
 //! by a [`scan`], which takes less time than to decode it from its start. `docs/index-format.md` describes the file.
 
+use std::fmt::Display;
 use std::fs;
-use std::hash::{BuildHasher, RandomState};
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use bolide_base::lock::Once;
+use bolide_base::publish::Draft;
 
 use crate::disk::{Disk, Reading};
 use crate::kernels::{Cell, FEW_CELLS, Kernels, PADDING, aligned, prefetch};
@@ -19,7 +21,7 @@ use crate::layout::{Coding, Layout};
 use crate::rice::{State, unzigzag, wrap, zigzag};
 use crate::{Error, Result, file_error, hash, scan};
 
-/// The name of the format and its version.
+/// The name of the format, and its version in the last byte.
 const MAGIC: [u8; 8] = *b"BLCELLS\x02";
 const HEAD: usize = 64;
 /// Bytes that the directory has for each tile.
@@ -463,16 +465,33 @@ impl Index {
             hdu: layout.hdu,
             cell_px: found.0,
         };
-        // Nobody should ever find half an index, so it only gets its name when it is complete. Before that it has a random
-        // one, because many threads and machines can write the same index, and containers have the same process numbers.
-        let mut draft = path.as_os_str().to_owned();
-        draft.push(format!(".{:016x}.tmp", RandomState::new().hash_one(())));
-        let bytes = [head.to_bytes(), found.1].concat();
-        let written = fs::write(&draft, bytes).and_then(|()| fs::rename(&draft, path));
-        written.map_err(|error| {
-            fs::remove_file(&draft).ok();
-            file_error!("writing the index {}: {error}", path.display())
-        })
+        // Many threads, processes and machines can write the same index, and nobody should ever find half of one.
+        let write = || {
+            let (draft, mut file) = Draft::new(path, true, ".tmp")?;
+            file.write_all(&[head.to_bytes(), found.1].concat())?;
+            draft.publish(false)
+        };
+        write().map_err(|error| not_written(path, error))
+    }
+
+    /// Whether an index may be written here. A slip like `save_index("image.fits")` should cost nobody the image, so
+    /// what is there already has to be an index, of any version, that somebody may write.
+    pub fn check_place(path: &Path) -> Result<()> {
+        // When nothing is there, or no file, `save` finds out.
+        let Some(about) = fs::metadata(path).ok().filter(fs::Metadata::is_file) else {
+            return Ok(());
+        };
+        let name = &MAGIC[..MAGIC.len() - 1];
+        let mut start = Vec::new();
+        let read = fs::File::open(path).and_then(|file| file.take(name.len() as u64).read_to_end(&mut start));
+        read.map_err(|error| not_written(path, error))?;
+        if start != name {
+            return Err(not_written(path, "this file is no index, and stays as it is"));
+        }
+        if about.permissions().readonly() {
+            return Err(not_written(path, "nobody may write this file, and it stays as it is"));
+        }
+        Ok(())
     }
 
     /// The directory and the states of all tiles, for cells that are `step` times as large as those of this index.
@@ -521,6 +540,10 @@ impl Index {
         }
         (is_possible && u64::from(state.bit) <= most_bits && packed.is_empty()).then_some(states)
     }
+}
+
+fn not_written(path: &Path, why: impl Display) -> Error {
+    file_error!("writing the index {}: {why}", path.display())
 }
 
 /// Seven bits per byte, the lowest first. The highest bit says that more follow.

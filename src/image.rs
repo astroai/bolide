@@ -286,8 +286,9 @@ impl Image {
         self.complete(&tiles, threads)
     }
 
-    /// Complete the index and write it to a file.
+    /// Complete the index and write it to a file, which may replace another index and nothing else.
     pub fn save_index(&self, path: &Path) -> Result<()> {
+        Index::check_place(path)?;
         self.build_index(1)?;
         self.index.save(&self.layout, self.store.disk(), path)
     }

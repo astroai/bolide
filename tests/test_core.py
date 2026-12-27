@@ -279,6 +279,64 @@ def test_many_can_save_the_same_index(path, tmp_path):
     assert sorted(tmp_path.iterdir()) == [path, index]
 
 
+FORK = """
+import os, sys, time, bolide
+path, index = sys.argv[1:]
+image = bolide.open(path, framework="numpy")
+image.build_index()
+for _ in range(40):
+    start, children = time.monotonic() + 0.005, []
+    for _ in range(3):
+        children.append(os.fork())
+        if children[-1] == 0:
+            try:
+                while time.monotonic() < start:
+                    pass
+                image.save_index(index)
+                os._exit(0)
+            finally:
+                os._exit(1)
+    assert [os.waitpid(child, 0)[1] for child in children] == [0, 0, 0]
+    bolide.open(path, framework="numpy", index=index)
+"""
+
+
+def test_processes_can_save_the_same_index(tmp_path):
+    """The workers of a DataLoader are copies of one process, and even what is random there is the same in all."""
+    path, index = tmp_path / "image.fits", tmp_path / "index"
+    fitsio.write(path, np.random.default_rng(1).integers(0, 999, (1000, 1000), "i2"), compress="RICE_1")
+    subprocess.run([sys.executable, "-P", "-c", FORK, path, index], check=True, timeout=60)
+    assert sorted(tmp_path.iterdir()) == [path, index]
+
+
+def test_an_index_replaces_nothing_but_an_index(path, tmp_path):
+    """A slip like `save_index("image.fits")` would destroy the image."""
+    image, index = open_image(path), tmp_path / "index"
+    link, second, notes, empty = (tmp_path / name for name in ("link", "second", "notes.txt", "empty"))
+    link.symlink_to(path)
+    second.hardlink_to(path)
+    notes.write_text("my catalogue")
+    empty.touch()
+    for other in path, link, second, notes, empty:
+        before = other.read_bytes()
+        with pytest.raises(OSError, match=f"{other.name}: this file is no index, and stays as it is"):
+            image.save_index(other)
+        assert other.read_bytes() == before
+    image.save_index(index)
+    good = index.read_bytes()
+    old = good.replace(b"\x02", b"\x01", 1)[:-1]  # of another version, and damaged
+    index.write_bytes(old)
+    index.chmod(0o444)
+    with pytest.raises(OSError, match="nobody may write this file"):
+        image.save_index(index)
+    assert index.read_bytes() == old
+    index.chmod(0o640)
+    image.save_index(index)
+    assert index.read_bytes() == good and index.stat().st_mode & 0o777 == 0o640
+    with pytest.raises(OSError, match="writing the index"):
+        image.save_index(tmp_path)
+
+
 def test_a_wrong_index_is_an_error(path, tmp_path):
     index, other = tmp_path / "index", tmp_path / "other.fits"
     open_image(path).save_index(index)

@@ -78,7 +78,8 @@ int64_t bl_memory(const bl_image *image);
 void bl_keep_unpacked(int64_t bytes);
 
 /* Complete the index at once, on so many threads. bl_save_index does this too, before it writes. If the caller did not
- * choose cell_px, the file gets larger cells where that is needed to stay below a tenth of the image.
+ * choose cell_px, the file gets larger cells where that is needed to stay below a tenth of the image. It may replace
+ * another index. Any other file at this path is an error, and stays as it is.
  */
 int32_t bl_build_index(const bl_image *image, int32_t threads);
 int32_t bl_save_index(const bl_image *image, const char *path);

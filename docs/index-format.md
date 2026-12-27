@@ -19,6 +19,9 @@ can share the work, as they share the tile afterwards.
 `bolide.open(..., index=path)`, a request reads the states of the tiles that it touches, and no tile is ever decoded
 as a whole.
 
+The file gets its name once it is complete, so any number of processes can save the same index. It may replace another
+index, and no other file: `save_index("image.fits")` is an error, and the image stays as it is.
+
 ## What it holds
 
 Every tile is cut into cells of `cell_px` pixels, and its last cell can be shorter. The index has one state for the
