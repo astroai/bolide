@@ -1,6 +1,10 @@
 /* bolide as a C library: open a FITS image, compressed or not, read all or parts of it, and choose the kernels.
  * compat/include/fitsio.h is for everything else, such as headers, tables, and writing.
  *
+ * `cargo build --release` in the folder above makes the library, target/release/libbolide.so, or .dylib on macOS:
+ *
+ *     cc -Iinclude program.c -Ltarget/release -lbolide -Wl,-rpath,$PWD/target/release
+ *
  * Every function that returns an int32_t returns one of the codes below, and bl_error() describes the last failure in
  * the calling thread. Any number of threads may use an image at the same time, until one of them closes it.
  *

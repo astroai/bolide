@@ -30,8 +30,8 @@ corners = [(3000, 2000), (10, 4500)]  # the lowest pixel (y, x) of each cutout, 
 cutouts = image.cutouts(corners, 64, 64)  # a torch.Tensor of float32 [2, 64, 64]
 ```
 
-A corner is (y, x), the row and then the column, as in `image.shape` and in NumPy. Rows and columns that come as two
-arrays, `(rows, columns)`, have to become one with `np.stack((rows, columns), axis=1)`.
+A corner is (y, x), the row and then the column, as in `image.shape` and in NumPy. In torchfits it is (x, y). Rows and
+columns that come as two arrays, `(rows, columns)`, have to become one with `np.stack((rows, columns), axis=1)`.
 
 `cutouts[0]` holds the pixels `data[3000:3064, 2000:2064]` of the image that astropy reads. Their last digits can
 differ, because astropy scales 16-bit integers in float32, and CFITSIO and bolide in float64. Missing pixels are NaN.
