@@ -71,6 +71,18 @@ def test_pixels_become_tensors(library, path):
     assert image.cutouts([], 10, 7).shape == (0, 10, 7)
 
 
+def test_an_import_loads_what_opens_images_only_when_it_is_needed():
+    program = """
+import sys, bolide
+from bolide import _native
+assert "bolide.core" not in sys.modules
+assert {"Image", "open"} <= {*dir(bolide)} and not hasattr(bolide, "close")
+from bolide import *
+assert Image is bolide.Image is sys.modules["bolide.core"].Image and open is bolide.open
+"""
+    subprocess.run([sys.executable, "-c", program], check=True)
+
+
 def test_pytorch_is_the_default(path):
     torch = pytest.importorskip("torch")
     assert isinstance(bolide.open(path).read(), torch.Tensor)
