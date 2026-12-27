@@ -17,7 +17,7 @@ use std::time::Duration;
 /// Another number in each process that comes from a fork than in all before it, from 1.
 static PROCESS: AtomicU32 = AtomicU32::new(1);
 
-/// Another number in a child process than in its parent, once anybody has used a [`Lock`].
+/// Another number in a child process than in its parent.
 ///
 /// What has a lock of the standard library in it cannot be used in the child, because a thread of the parent may have
 /// had it. So whoever keeps such things compares this number, and leaves the old ones where they are.
@@ -28,15 +28,22 @@ pub fn process() -> u32 {
 /// The number of this process, now that each child gets another one.
 #[inline]
 fn counted() -> u32 {
+    count_forks();
+    process()
+}
+
+#[inline]
+extern "C" fn count_forks() {
     static IS_KNOWN: AtomicBool = AtomicBool::new(false);
     extern "C" fn count() {
         PROCESS.fetch_add(1, Ordering::Relaxed);
     }
     at_fork(&IS_KNOWN, None, Some(count));
-    process()
 }
+at_load!(count_forks);
 
-/// Let `before` be called before each fork from now on, and `child` in the child, if they are not `known` yet.
+/// Let `before` be called before each fork from now on, and `child` in the child, if they are not `known` yet. Whoever
+/// comes here at the first use of something also does so with [`at_load`].
 ///
 /// Two threads can come here at the same time, and a child again if its parent was here when it forked. Then both
 /// functions are called twice, which must do no harm. They must do nothing that a child may not do before it has
@@ -54,6 +61,25 @@ pub(crate) fn at_fork(known: &AtomicBool, before: Option<extern "C" fn()>, child
         register(known, before, child);
     }
 }
+
+/// Has a function called as soon as the library is in memory, before any thread can use it. All that it may do is to
+/// call [`at_fork`], because the standard library does not promise to work that early.
+///
+/// The first use of the library can be too late for that. What other libraries do before a fork can take a while, and
+/// the system does not call a function in the child that another thread has registered since. Then the child would take
+/// itself for its parent. But the first use still has to come to [`at_fork`], because whoever links the library can
+/// leave out what is in this section.
+macro_rules! at_load {
+    ($function:ident) => {
+        // SAFETY: the system calls each function in this section once, and ignores what it returns. It may give it
+        // arguments, which a function of C does not have to take.
+        #[used]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
+        static AT_LOAD: extern "C" fn() = $function;
+    };
+}
+pub(crate) use at_load;
 
 /// A lock for work that takes less than a microsecond, such as a look at a map. Whoever has to wait for longer sees up
 /// to 50 microseconds too late that it is open.

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::lock::{Lock, at_fork, process};
+use crate::lock::{Lock, at_fork, at_load, process};
 use crate::{Error, Result, memory};
 
 /// The numbers begin so many bytes behind the [`Head`], which is at the beginning of a block.
@@ -523,10 +523,11 @@ impl Drop for Loan {
 }
 
 /// From now on, no block is filled again whose numbers a child process has as well.
-fn see_forks() {
+extern "C" fn see_forks() {
     static IS_KNOWN: AtomicBool = AtomicBool::new(false);
     at_fork(&IS_KNOWN, Some(keep), None);
 }
+at_load!(see_forks);
 
 /// Before a fork: the child process gets all numbers that somebody has here now, and nobody knows for how long it needs
 /// them. It may be called twice.

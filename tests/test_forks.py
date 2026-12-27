@@ -10,7 +10,7 @@ from astropy.io import fits
 pytest.importorskip("torch")
 
 START = """
-import os, random, signal, sys, threading, time
+import ctypes, os, random, signal, sys, threading, time
 import torch, bolide
 from bolide import _native
 
@@ -89,7 +89,38 @@ def time_of(begin):
     assert child_ends_well(work)
     return float(os.read(ours, 100))
 
+# What another library does before a fork can take a while. Here, a thread uses bolide for the first time meanwhile.
+def forks_late():
+    register = getattr(ctypes.CDLL(None), "__register_atfork", None)
+    if register is None:  # only the C library of GNU has it
+        return True
+    _native.set_threads(4)
+    stacks = ALL["stack"]()
+    has_begun, is_used, is_over = threading.Event(), threading.Event(), threading.Event()
+
+    def use():
+        has_begun.wait()
+        stacks()
+        is_used.set()
+        is_over.wait()
+
+    def wait():
+        has_begun.set()
+        is_used.wait()
+
+    handler = ctypes.CFUNCTYPE(None)(wait)
+    register(handler, None, None, None)
+    other = threading.Thread(target=use)
+    other.start()
+    # The child does not have the threads of its parent, and gets some of its own.
+    is_fine = child_ends_well(lambda: stacks() and len(os.listdir("/proc/self/task")) > 1)
+    is_over.set()
+    other.join()
+    return is_fine
+
 # Nothing of bolide is used in this process, so whatever a child does is the first time.
+if not child_ends_well(forks_late):
+    print("late failed")
 for name, begin in ALL.items():
     most = 1.2 * max(time_of(begin) for _ in range(3))
     delays = [most * random.Random(i).random() for i in range(40)]

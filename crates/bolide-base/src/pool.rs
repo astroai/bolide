@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use crate::lock::{Once, at_fork};
+use crate::lock::{Once, at_fork, at_load};
 use crate::{memory, steady};
 
 #[path = "pool/near.rs"]
@@ -404,13 +404,8 @@ impl Pools {
     }
 }
 
-/// The pools of this process. They stay until the process ends, because threads of other libraries may run until then.
-fn pools() -> &'static Pools {
-    let known = POOLS.load(Ordering::Acquire);
-    if !known.is_null() {
-        // SAFETY: it was leaked below.
-        return unsafe { &*known };
-    }
+/// From now on, a child process begins without threads.
+extern "C" fn see_forks() {
     static IS_KNOWN: AtomicBool = AtomicBool::new(false);
     extern "C" fn forget() {
         // The child has none of the threads. What they have locked, nobody opens again, so all of it is left behind.
@@ -420,6 +415,17 @@ fn pools() -> &'static Pools {
         IS_WATCHED.store(false, Ordering::Relaxed);
     }
     at_fork(&IS_KNOWN, None, Some(forget));
+}
+at_load!(see_forks);
+
+/// The pools of this process. They stay until the process ends, because threads of other libraries may run until then.
+fn pools() -> &'static Pools {
+    let known = POOLS.load(Ordering::Acquire);
+    if !known.is_null() {
+        // SAFETY: it was leaked below.
+        return unsafe { &*known };
+    }
+    see_forks();
     let new: *mut Pools = Box::leak(Box::new(Pools {
         anywhere: Pool::default(),
         near: Default::default(),
