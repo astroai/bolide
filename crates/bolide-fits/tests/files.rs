@@ -395,7 +395,7 @@ fn what_somebody_closes_stays_closed() {
     for i in 0..2000 {
         let held = Held::new(Fits::open(temporary.name()).unwrap(), temporary.name());
         // The file has changed, so whoever asks for it opens it again, and that takes a while.
-        writer.write_all_at(&[b' '], 79).unwrap();
+        writer.write_all_at(b" ", 79).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..i % 64 * 50 {

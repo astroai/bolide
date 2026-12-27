@@ -1,4 +1,4 @@
-//! `bolide._native`: arrays, threads and FITS files for Python.
+//! `bolide._native`: arrays, threads, FITS files and work on images for Python.
 
 use std::path::PathBuf;
 
@@ -99,6 +99,8 @@ fn set_thread_limit(threads: usize) {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bolide_base::python::register(module)?;
     bolide_fits::python::register(module)?;
+    bolide_image::python::register(module)?;
+    bolide_text::python::register(module)?;
     module.add_function(wrap_pyfunction!(open_files, module)?)?;
     module.add_function(wrap_pyfunction!(forget_file, module)?)?;
     module.add_function(wrap_pyfunction!(forget_all_files, module)?)?;

@@ -1,4 +1,4 @@
-//! Texts of any length for columns whose texts all have the same.
+//! Columns whose texts all have the same length, for Python's texts of any length.
 
 use std::ops::Range;
 
@@ -9,8 +9,36 @@ use pyo3::types::{PyList, PyString, PyTuple};
 use pyo3::wrap_pyfunction;
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(list_texts, module)?)?;
     module.add_function(wrap_pyfunction!(pad_texts, module)?)?;
     module.add_function(wrap_pyfunction!(pad_arrow_texts, module)?)
+}
+
+/// The rows of a column of bytes as a list of `str`. With `strip`, they end before the spaces and zeros behind them. It is
+/// None if not all bytes are ASCII, because the other ones depend on the encoding.
+#[pyfunction]
+#[pyo3(signature = (cells, *, strip = true))]
+fn list_texts<'py>(cells: &Bound<'py, PyAny>, strip: bool) -> PyResult<Option<Bound<'py, PyList>>> {
+    let view = View::of(cells)?;
+    let width = match (view.dtype(), view.shape()) {
+        (DType::UInt8, &[_, width]) if width > 0 => width,
+        _ => return Ok(None),
+    };
+    let Ok(text) = str::from_utf8(view.bytes()?) else {
+        return Ok(None);
+    };
+    if !text.is_ascii() {
+        return Ok(None);
+    }
+    let texts = (0..text.len() / width).map(|row| {
+        let text = &text[row * width..][..width];
+        if strip {
+            text.trim_end_matches([' ', '\0'])
+        } else {
+            text
+        }
+    });
+    PyList::new(cells.py(), texts).map(Some)
 }
 
 /// The texts of a list or tuple as an array of bytes, with one row for each and zeros behind the shorter ones. It is
