@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use bolide_base::python::os_error;
+use bolide_base::python::{gpu, os_error};
 use bolide_base::{direct, files, memory, pool, publish, recent};
 use bolide_fits::guess;
 use pyo3::prelude::*;
@@ -27,9 +27,10 @@ fn forget_all_files() {
     direct::forget();
 }
 
-/// Give back what was unpacked last, and the memory that has waited too long for the next array.
+/// Give back what was unpacked last, the memory that has waited too long for the next array, and that on the way to a GPU.
 #[pyfunction]
 fn give_memory_back() {
+    gpu::give_back();
     recent::clear();
     memory::trim();
 }

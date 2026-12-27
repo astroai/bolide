@@ -243,6 +243,12 @@ impl Image {
         is_plain.then_some(first.start)
     }
 
+    /// Whether the system seems to have all bytes of this image in memory. Then it does not matter in how many parts
+    /// somebody reads it.
+    pub fn is_near(&self) -> Result<bool> {
+        self.store.disk().is_near(slice::from_ref(&self.layout.span))
+    }
+
     /// About how many bytes of memory the image takes, without what is in [`Kept`] and [`Bands`], which have a limit of
     /// their own.
     pub fn memory(&self) -> usize {

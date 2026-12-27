@@ -136,3 +136,72 @@ fn every_wanted_pixel_comes_from_the_smallest_set_of_cells() {
         );
     }
 }
+
+#[test]
+fn parts_of_an_image_follow_each_other_in_memory() {
+    let mut are_parts = [0; 2];
+    for seed in 0..3000 {
+        let random = &mut Random(seed);
+        let axes = random.pick(&[1, 2, 2, 3, 4]);
+        let most = [3000, 60, 15, 8][axes - 1];
+        let shape: Vec<usize> = (0..axes).map(|_| 1 + random.below(most)).collect();
+        let n: usize = shape.iter().product();
+        let most_px = random.pick(&[10, 200, 4000]);
+        let of_part = 1 + random.below(most_px);
+        let grid = if random.below(3) == 0 {
+            Grid::plain(shape.clone())
+        } else {
+            // Mostly one row in a tile, or some of them, and seldom more than one plane.
+            let tile = (0..axes).map(|axis| match (axes - axis, random.below(4)) {
+                (1, 1..) => shape[axis],
+                (2, 2..) => 1 + random.below(shape[axis]),
+                (1.., 1..) => 1,
+                _ => 1 + random.below(shape[axis]),
+            });
+            Grid::compressed(shape.clone(), tile.collect())
+        };
+        let tiles: Vec<_> = shape
+            .iter()
+            .zip(&grid.tile)
+            .map(|(&side, &tile)| tiles_of(side, tile))
+            .collect();
+        let mut tile_of = vec![0; n];
+        for (tile, wanted) in boxes(&tiles).iter().enumerate() {
+            pixels_of(wanted, &shape)
+                .into_iter()
+                .for_each(|pixel| tile_of[pixel] = tile);
+        }
+
+        let parts = grid.parts(of_part);
+        are_parts[usize::from(parts.is_empty())] += 1;
+        let (mut next, mut done) = (0, HashSet::new());
+        for (start, sides) in &parts {
+            let wanted: Vec<_> = start
+                .iter()
+                .zip(sides)
+                .map(|(&at, side)| at as usize..at as usize + side)
+                .collect();
+            let pixels = pixels_of(&wanted, &shape);
+            assert!(
+                pixels.len() <= of_part,
+                "seed {seed}: a part of {} pixels",
+                pixels.len()
+            );
+            assert!(
+                pixels.iter().copied().eq(next..next + pixels.len()),
+                "seed {seed}: {start:?} {sides:?}"
+            );
+            next += pixels.len();
+            let tiles: HashSet<_> = pixels.iter().map(|&pixel| tile_of[pixel]).collect();
+            assert!(tiles.is_disjoint(&done), "seed {seed}: a tile is in two parts");
+            done.extend(tiles);
+        }
+        let is_possible = (0..axes).any(|axis| {
+            let row = grid.tile[axis] * shape[axis + 1..].iter().product::<usize>();
+            row <= of_part && grid.tile[..axis].iter().all(|&side| side == 1)
+        });
+        assert_eq!(!parts.is_empty(), is_possible, "seed {seed}: {grid:?} {of_part}");
+        assert!(parts.is_empty() || next == n, "seed {seed}: pixels are missing");
+    }
+    assert!(are_parts.iter().all(|&count| count > 500), "{are_parts:?}");
+}

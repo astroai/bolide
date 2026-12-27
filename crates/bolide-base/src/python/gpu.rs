@@ -1,0 +1,263 @@
+//! Numbers for a GPU, piece by piece.
+//!
+//! A GPU can fetch numbers by itself from memory that is promised to stay in its place, which PyTorch calls pinned. That is
+//! many times as quick as from any other memory, and the processor can do something else meanwhile. But such memory takes
+//! long to get, and is lost for everybody else. So there are a few pieces of it, which are used again and again: while the
+//! GPU fetches what is in one of them, the next one is filled.
+
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
+use pyo3::{IntoPyObjectExt, intern};
+
+use super::View;
+use crate::lock::Lock;
+use crate::{Array, DType, Error, pool};
+
+/// The most bytes of a piece.
+pub const PIECE: usize = 4 << 20;
+/// One is fetched while another one is filled. The third lets either of them be late.
+const PIECES: usize = 3;
+/// What PyTorch does with fewer bytes takes as long.
+pub const LEAST: usize = 1 << 20;
+/// So many readers at the same time find their pieces again. Those of others are given back.
+const KEPT: usize = 4;
+/// A thread copies so many bytes at a time.
+const COPIED: usize = 256 << 10;
+
+struct Piece {
+    /// Bytes for PyTorch, and the same ones for us.
+    tensor: Py<PyAny>,
+    memory: View,
+    /// It has passed when the GPU has got all that was in this piece.
+    event: Py<PyAny>,
+}
+
+/// The pieces for one reader and one GPU.
+struct Pieces {
+    gpu: usize,
+    /// The GPU fetches on a stream of its own, so that it does not have to finish first what the caller has asked for.
+    stream: Py<PyAny>,
+    all: Vec<Piece>,
+    next: usize,
+}
+
+/// Those that nobody uses now. The GPU can still be fetching from them.
+static IDLE: Lock<Vec<Pieces>> = Lock::new(Vec::new());
+
+/// Give the pieces back that nobody uses now.
+pub fn give_back() {
+    let idle = std::mem::take(&mut *IDLE.lock());
+    drop(idle);
+}
+
+impl Pieces {
+    fn take(torch: &Bound<'_, PyModule>, gpu: usize) -> PyResult<Pieces> {
+        let mut idle = IDLE.lock();
+        let found = idle.iter().position(|pieces| pieces.gpu == gpu);
+        let found = found.map(|at| idle.swap_remove(at));
+        drop(idle);
+        if let Some(pieces) = found {
+            return Ok(pieces);
+        }
+        let py = torch.py();
+        let settings = PyDict::new(py);
+        settings.set_item("dtype", torch.getattr("uint8")?)?;
+        settings.set_item("device", "cpu")?;
+        settings.set_item("pin_memory", true)?;
+        let cuda = torch.getattr("cuda")?;
+        let event = cuda.getattr("Event")?;
+        let piece = || {
+            let tensor = torch.call_method("empty", (PIECE,), Some(&settings))?;
+            Ok(Piece {
+                memory: View::of(&tensor)?,
+                tensor: tensor.unbind(),
+                event: event.call0()?.unbind(),
+            })
+        };
+        Ok(Pieces {
+            gpu,
+            stream: cuda.call_method1("Stream", (gpu,))?.unbind(),
+            all: (0..PIECES).map(|_| piece()).collect::<PyResult<_>>()?,
+            next: 0,
+        })
+    }
+
+    /// Wait until the GPU has got everything from the piece that is used next, and with it all that was sent before.
+    fn wait(&self, py: Python<'_>, piece: usize) -> PyResult<()> {
+        // PyTorch lets other threads of Python go on meanwhile.
+        self.all[piece].event.call_method0(py, intern!(py, "synchronize"))?;
+        Ok(())
+    }
+}
+
+/// Until this goes away, what the thread asks of a GPU is done on this stream.
+struct On<'py>(Bound<'py, PyAny>);
+
+impl<'py> On<'py> {
+    fn new(cuda: &Bound<'py, PyAny>, stream: &Py<PyAny>) -> PyResult<On<'py>> {
+        let py = cuda.py();
+        let context = cuda.call_method1(intern!(py, "stream"), (stream,))?;
+        context.call_method0(intern!(py, "__enter__"))?;
+        Ok(On(context))
+    }
+}
+
+impl Drop for On<'_> {
+    fn drop(&mut self) {
+        let py = self.0.py();
+        // Nobody could do anything about an error here.
+        let _ = self
+            .0
+            .call_method1(intern!(py, "__exit__"), (py.None(), py.None(), py.None()));
+    }
+}
+
+/// A GPU that gets numbers from us.
+///
+/// What [`Gpu::bring`] and [`Gpu::send`] return is only complete after [`Gpu::finish`].
+pub struct Gpu<'py> {
+    torch: Bound<'py, PyModule>,
+    cuda: Bound<'py, PyAny>,
+    device: Bound<'py, PyAny>,
+    /// The one on which the caller will use the numbers.
+    stream: Bound<'py, PyAny>,
+    /// They go back to where they came from in the end.
+    pieces: Option<Pieces>,
+    has_sent: bool,
+}
+
+impl Drop for Gpu<'_> {
+    fn drop(&mut self) {
+        let Some(pieces) = self.pieces.take() else { return };
+        let mut idle = IDLE.lock();
+        let rest = if idle.len() < KEPT {
+            idle.push(pieces);
+            None
+        } else {
+            Some(pieces)
+        };
+        drop(idle);
+        drop(rest);
+    }
+}
+
+impl<'py> Gpu<'py> {
+    /// The GPU that PyTorch knows as `device`, which is "cuda" or "cuda:1", also if AMD made it. It is None for any other
+    /// device, and if there is no memory to be had that stays in its place. Then PyTorch has to find a way.
+    pub fn of(device: &Bound<'py, PyAny>) -> PyResult<Option<Gpu<'py>>> {
+        let py = device.py();
+        let name = device.str()?;
+        let Some(number) = name.to_str()?.strip_prefix("cuda") else {
+            return Ok(None);
+        };
+        let torch = py.import(intern!(py, "torch"))?;
+        let cuda = torch.getattr(intern!(py, "cuda"))?;
+        let gpu = match number.strip_prefix(':').map(str::parse) {
+            Some(Ok(gpu)) => gpu,
+            Some(Err(_)) => return Ok(None),
+            None => cuda.call_method0(intern!(py, "current_device"))?.extract()?,
+        };
+        let Ok(pieces) = Pieces::take(&torch, gpu) else {
+            return Ok(None);
+        };
+        let stream = cuda.call_method1(intern!(py, "current_stream"), (gpu,))?;
+        Ok(Some(Gpu {
+            torch,
+            cuda,
+            device: device.clone(),
+            stream,
+            pieces: Some(pieces),
+            has_sent: false,
+        }))
+    }
+
+    pub fn py(&self) -> Python<'py> {
+        self.device.py()
+    }
+
+    /// A tensor whose numbers follow each other in pieces. `lengths` has the number of bytes in each of them, which is up
+    /// to [`PIECE`], and `fill` gets the number of the piece and the memory for it, one after the other. The inner error is
+    /// one of `fill`, and the outer one says that PyTorch or the GPU has failed.
+    pub fn bring<E: Send>(
+        &mut self,
+        dtype: DType,
+        shape: &[usize],
+        lengths: impl IntoIterator<Item = usize>,
+        mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), E> + Send,
+    ) -> PyResult<Result<Bound<'py, PyAny>, E>> {
+        let py = self.device.py();
+        let narrow = intern!(py, "narrow");
+        let pieces = self.pieces.as_mut().expect("they stay until the end");
+        let _on = On::new(&self.cuda, &pieces.stream)?;
+        let settings = PyDict::new(py);
+        settings.set_item(intern!(py, "dtype"), self.torch.getattr(dtype.name())?)?;
+        settings.set_item(intern!(py, "device"), &self.device)?;
+        let made = self
+            .torch
+            .call_method(intern!(py, "empty"), (PyTuple::new(py, shape)?,), Some(&settings))?;
+        let bytes = made.call_method1(intern!(py, "view"), (-1,))?;
+        let bytes = bytes.call_method1(intern!(py, "view"), (self.torch.getattr(intern!(py, "uint8"))?,))?;
+        let later = PyDict::new(py);
+        later.set_item(intern!(py, "non_blocking"), true)?;
+        // This memory belongs to our stream. Nobody else may get it before the caller's stream is done with it.
+        made.call_method1(intern!(py, "record_stream"), (&self.stream,))?;
+        let mut at = 0;
+        for (i, length) in lengths.into_iter().enumerate() {
+            pieces.wait(py, pieces.next)?;
+            let piece = &mut pieces.all[pieces.next];
+            let memory = &mut piece.memory.bytes_mut()?[..length];
+            if let Err(error) = py.detach(|| fill(i, memory)) {
+                return Ok(Err(error));
+            }
+            let from = piece.tensor.bind(py).call_method1(narrow, (0, 0, length))?;
+            let to = bytes.call_method1(narrow, (0, at, length))?;
+            to.call_method(intern!(py, "copy_"), (from,), Some(&later))?;
+            piece.event.call_method1(py, intern!(py, "record"), (&pieces.stream,))?;
+            (pieces.next, self.has_sent) = ((pieces.next + 1) % PIECES, true);
+            at += length;
+        }
+        if at != dtype.size() * shape.iter().product::<usize>() {
+            return Err(Error::Internal(format!("{at} bytes are not {shape:?} numbers")).into());
+        }
+        Ok(Ok(made))
+    }
+
+    /// The same for numbers that are in memory already.
+    pub fn send(&mut self, dtype: DType, shape: &[usize], bytes: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+        let lengths = bytes.chunks(PIECE).map(<[u8]>::len);
+        let copy = |i: usize, piece: &mut [u8]| {
+            let parts = piece.chunks_mut(COPIED).zip(bytes[i * PIECE..].chunks(COPIED));
+            pool::run_each(parts.collect(), pool::available(), |(to, from)| {
+                to.copy_from_slice(from);
+                Ok::<_, Error>(())
+            })
+        };
+        Ok(self.bring(dtype, shape, lengths, copy)??)
+    }
+
+    /// Wait until the GPU has everything.
+    pub fn finish(self) -> PyResult<()> {
+        let pieces = self.pieces.as_ref().expect("they stay until the end");
+        if self.has_sent {
+            pieces.wait(self.device.py(), (pieces.next + PIECES - 1) % PIECES)?;
+        }
+        Ok(())
+    }
+}
+
+impl Array {
+    /// The numbers as a tensor of PyTorch on this device.
+    pub fn into_torch_on<'py>(self, device: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let bytes = self.bytes();
+        if bytes.len() >= LEAST
+            && let Some(mut gpu) = Gpu::of(device)?
+        {
+            let made = gpu.send(self.dtype(), self.shape(), bytes)?;
+            gpu.finish()?;
+            return Ok(made);
+        }
+        let py = device.py();
+        let tensor = self.into_python(py, super::Library::PyTorch)?;
+        tensor.call_method1(intern!(py, "to"), (device,))?.into_bound_py_any(py)
+    }
+}

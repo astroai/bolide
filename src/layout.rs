@@ -167,6 +167,38 @@ impl Grid {
         (0..self.depths.len()).flat_map(of_layer).collect()
     }
 
+    /// The image in boxes whose pixels follow each other in memory, for somebody who has no room for all of it at once: the
+    /// first pixel of each, and its sides. They have up to so many pixels, and hold whole tiles. There are none if a tile
+    /// has more, or if no box of whole tiles has all of its pixels next to each other.
+    pub fn parts(&self, pixels: usize) -> Vec<(Vec<i64>, Vec<usize>)> {
+        let after = |axis: usize| self.shape[axis + 1..].iter().product::<usize>();
+        let fits = |&axis: &usize| self.tile[axis] * after(axis) <= pixels;
+        let Some(axis) = (0..self.shape.len()).find(fits) else {
+            return Vec::new();
+        };
+        // On the axes before that one, a box has a single place.
+        let (outer, side) = (&self.shape[..axis], self.shape[axis]);
+        if self.size() == 0 || self.tile[..axis].iter().any(|&side| side > 1) {
+            return Vec::new();
+        }
+        let step = pixels / (self.tile[axis] * after(axis)) * self.tile[axis];
+        let mut parts = Vec::new();
+        for mut place in 0..outer.iter().product() {
+            let mut start = vec![0; self.shape.len()];
+            for (at, &side) in start.iter_mut().zip(outer).rev() {
+                (*at, place) = ((place % side) as i64, place / side);
+            }
+            for first in (0..side).step_by(step) {
+                start[axis] = first as i64;
+                let mut sides = self.shape.clone();
+                sides[..axis].fill(1);
+                sides[axis] = step.min(side - first);
+                parts.push((start.clone(), sides));
+            }
+        }
+        parts
+    }
+
     /// The number of tiles that hold some of these rows and columns.
     pub fn touched(&self, rows: Range<usize>, columns: Range<usize>) -> usize {
         let count = |range: Range<usize>, tile: usize| range.end.div_ceil(tile) - range.start / tile;

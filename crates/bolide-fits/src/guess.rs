@@ -358,7 +358,8 @@ mod tests {
         for (i, (blocks, shape)) in shapes.into_iter().cycle().take(20).enumerate() {
             let name = folder.image(&format!("{i}.fits"), blocks, shape, i);
             forget_pages(&std::fs::File::open(&name).unwrap());
-            let cutout = images::cut_if_there(&name, &Which::Number(0), &[10, 20], 30, 2, 1).unwrap();
+            let cutouts = images::cutouts_if_there(&name, &Which::Number(0), &[10, 20], 30, 2).unwrap();
+            let cutout = cutouts.read(1).unwrap();
             let pixel = |row: usize, column: usize| (i + (20 + row) * shape[1] + 10 + column) as i16;
             let pixels: Vec<i16> = (0..60).map(|k| pixel(k / 30, k % 30)).collect();
             assert_eq!(cutout.numbers::<i16>(), pixels);

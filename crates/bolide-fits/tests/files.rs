@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bolide_base::Error;
-use bolide_fits::images::{self, Cutouts};
+use bolide_fits::images::{self, Cutouts, Stack};
 use bolide_fits::{Fits, Held, Kind, Needs, Which, about, cards};
 use common::{BLOCK, Random, Temporary, hdu};
 
@@ -163,10 +163,47 @@ fn windows_and_cutouts() {
 }
 
 #[test]
+fn images_of_many_files_become_one_array() {
+    let files = [Temporary::new("stack-1", &file()), Temporary::new("stack-2", &file())];
+    let names = files.each_ref().map(|file| file.name().to_string());
+    let stack = |hdus: &[Which]| {
+        let stack = Stack::of(&names, hdus)?;
+        let mut bytes = vec![0; stack.dtype().size() * stack.shape().iter().product::<usize>()];
+        let read = stack.read_into(&mut bytes).map_err(|error| error.to_string());
+        let numbers = bytes.as_chunks().0.iter().map(|two| i16::from_ne_bytes(*two));
+        Some((stack.shape(), read.map(|()| numbers.collect::<Vec<_>>())))
+    };
+    let (shape, numbers) = stack(&[Which::Number(3), name("one")]).unwrap();
+    assert_eq!(shape, [2, 2, 3, 4]);
+    let of_file = (200..212).chain(0..12);
+    assert_eq!(numbers.unwrap(), of_file.clone().chain(of_file).collect::<Vec<i16>>());
+    // An HDU without pixels, a table, one that is not there, and none at all.
+    for hdus in [
+        vec![Which::Number(0)],
+        vec![Which::Number(4)],
+        vec![Which::Number(9)],
+        vec![],
+    ] {
+        assert!(stack(&hdus).is_none());
+    }
+    // What comes later has to be like the first one, and to be there.
+    for hdus in [
+        [Which::Number(1), Which::Number(4)],
+        [Which::Number(1), name("nothing")],
+    ] {
+        assert!(stack(&hdus).unwrap().1.is_err());
+    }
+    let one = Stack::of(&names, &[Which::Number(1)]);
+    assert!(matches!(one.unwrap().read_into(&mut [0; 47]), Err(Error::Argument(_))));
+}
+
+#[test]
 fn cutouts_come_from_images_that_are_there() {
     let temporary = Temporary::new("cut", &file());
     let cut = |name: &str, hdu: &Which, corners: &[i64], width, height| {
-        images::cut_if_there(name, hdu, corners, width, height, 1)
+        images::cutouts_if_there(name, hdu, corners, width, height)?
+            .read(1)
+            .ok()
             .map(|array| (array.shape().to_vec(), array.numbers::<i16>().to_vec()))
     };
     let two = (vec![2, 1, 2], vec![100, 101, 110, 111]);

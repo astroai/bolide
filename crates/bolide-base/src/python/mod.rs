@@ -3,6 +3,7 @@
 
 pub mod arrow;
 mod dlpack;
+pub mod gpu;
 mod join;
 mod view;
 
@@ -21,6 +22,7 @@ use pyo3::{ffi, intern};
 
 use crate::{Array, DType, Error};
 use dlpack::Exchange;
+pub use gpu::Gpu;
 pub use join::join;
 pub use view::View;
 
