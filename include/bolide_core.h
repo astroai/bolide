@@ -162,9 +162,10 @@ int32_t bl_read_tile(const bl_image *image, int64_t tile, uint8_t *stream);
 /* The codecs of compressed tables, for one block of bytes at a time. The bytes are those of the file, so the numbers in
  * them are big-endian, and RICE_1 has blocks of 32 numbers of 1, 2 or 4 bytes.
  *
- * Unpacking fills `out`, and it is an error (BL_FILE) when fewer bytes come out, or more in the case of gzip. A zlib
- * stream is fine for bl_gunzip as well. Packing needs room, of which BL_PACKED_ROOM is always enough, and says how much
- * of it is in use then.
+ * Unpacking fills `out`, and it is an error (BL_FILE) when fewer bytes come out, or more in the case of gzip. For
+ * bl_gunzip, several gzip streams in a row count as one, other bytes behind the last of them do not count, and a zlib
+ * stream is fine as well. For no numbers, bl_rice_encode makes no bytes. Packing needs room, of which BL_PACKED_ROOM is
+ * always enough, and says how much of it is in use then.
  */
 #define BL_PACKED_ROOM(n) ((n) + (n) / 7 + 64)
 

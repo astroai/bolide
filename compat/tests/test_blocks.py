@@ -74,6 +74,9 @@ def test_rice(cfitsio, ours, size):
         failed = decode(bytes(damaged), len(damaged), out.ctypes.data_as(ctypes.c_void_p), n, 32)
         decoded = unpack(ours, "bl_rice_decode", bytes(damaged), size, n=len(data))
         assert (size == 4 and not is_cut) or decoded == (2 if failed else out.astype(f">u{size}").tobytes())
+    assert pack(ours, "bl_rice_encode", b"", size) == b""
+    assert unpack(ours, "bl_rice_decode", b"", size, n=0) == b""
+    assert unpack(ours, "bl_rice_decode", b"", size, n=size) == 2
 
 
 def test_gzip(ours):
@@ -85,6 +88,21 @@ def test_gzip(ours):
             assert gzip.decompress(packed) == data
             for stream in (packed, gzip.compress(data, 9), zlib.compress(data), packed + b"something else"):
                 assert unpack(ours, "bl_gunzip", stream, n=n) == data
+
+
+def test_several_gzip_streams_are_one(ours):
+    data, more, none = (gzip.compress(bytes) for bytes in (b"data", b"more", b""))
+    for stream, expected in (
+        (data + more, b"datamore"),
+        (none + data + none + more + none, b"datamore"),
+        (data + none + b"something else", b"data"),
+    ):
+        n = len(expected)
+        assert unpack(ours, "bl_gunzip", stream, n=n) == expected
+        for other, text in (n - 1, f"more than {n - 1}"), (n + 1, f"only {n} of {n + 1}"), (4, "more than 4"):
+            if other != n:
+                assert unpack(ours, "bl_gunzip", stream, n=other) == 2
+                assert text in ours.bl_error().decode()
 
 
 def test_errors(ours):
@@ -105,4 +123,3 @@ def test_errors(ours):
     assert pack(ours, "bl_rice_encode", data, 4, room=20) == 1
     assert pack(ours, "bl_rice_encode", data, 3) == 1
     assert pack(ours, "bl_rice_encode", data[:199], 2) == 1
-    assert unpack(ours, "bl_rice_decode", b"", 4, n=0) == 2

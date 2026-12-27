@@ -20,7 +20,8 @@ thread_local! {
     static UNPACKER: RefCell<Unpacker> = RefCell::default();
 }
 
-/// Unpack gzip or zlib into exactly this room. Several streams of gzip in a row count as one, until the room is full.
+/// Unpack gzip or zlib into exactly this room. Several streams of gzip in a row count as one. Other bytes behind them
+/// do not count, as for the program gzip and for CFITSIO.
 pub fn gunzip(packed: &[u8], out: &mut [u8]) -> Result<()> {
     let is_gzip = packed.starts_with(GZIP);
     let wrapper = if is_gzip { Wrapper::Gzip } else { Wrapper::Zlib };
@@ -35,12 +36,13 @@ pub fn gunzip(packed: &[u8], out: &mut [u8]) -> Result<()> {
         })?;
         read += bytes_read;
         written += bytes_written;
-        if written == room {
-            return Ok(());
+        if is_gzip && packed[bytes_read..].starts_with(GZIP) {
+            continue; // Even if the room is full. When more comes out, that is an error.
         }
-        if !(is_gzip && packed[bytes_read..].starts_with(GZIP)) {
+        if written < room {
             return Err(file_error!("only {written} of {room} bytes came out"));
         }
+        return Ok(());
     }
 }
 
@@ -90,15 +92,19 @@ impl<'a, I: Iterator<Item = (usize, (&'a [u8], &'a mut [u8]))>> Jobs<'a> for Blo
     }
 
     fn done(&mut self, job: Job<'a, usize>, result: Result<(usize, usize), Trouble>) {
-        let is_done = result.is_ok_and(|(_, written)| written == job.out.len());
+        let is_done =
+            result.is_ok_and(|(read, written)| written == job.out.len() && !job.packed[read..].starts_with(GZIP));
         if !is_done {
             self.alone(job.label, job.packed, job.out);
         }
     }
 }
 
-/// Decode as many numbers as `out` has room for. They have a `size` of 1, 2 or 4 bytes.
+/// Decode as many numbers as `out` has room for. They have a `size` of 1, 2 or 4 bytes. No numbers are no bytes.
 pub fn rice_decode(mut stream: &[u8], size: usize, out: &mut [u8]) -> Result<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
     let rice = Rice {
         bytepix: size as i32,
         block: encode::rice::BLOCK as i32,
@@ -172,8 +178,10 @@ mod tests {
             (two.clone(), 3000),
             // What follows is not a stream, and nobody looks at it.
             ([&gzip[..], b"more"].concat(), 3000),
+            ([&two[..], &nothing].concat(), 3000),
             (nothing, 0),
             // From here on they are wrong.
+            (two.clone(), 1000),
             (gzip.clone(), 2999),
             (gzip, 3001),
             (two[..two.len() - 9].to_vec(), 3000),
