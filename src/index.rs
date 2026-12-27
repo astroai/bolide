@@ -385,8 +385,10 @@ impl Saved {
 
     /// Whether this index was made from this image. When it was, header and table are now in the window of `disk`.
     pub fn check(&self, disk: &Disk, hdu: Option<usize>) -> Result<()> {
+        if let Some(hdu) = hdu.filter(|&hdu| hdu != self.head.hdu) {
+            return Err(self.error(&format!("it is about HDU {}, and not HDU {hdu}", self.head.hdu)));
+        }
         let is_same = disk.size == self.head.file_size
-            && hdu.is_none_or(|hdu| hdu == self.head.hdu)
             && disk
                 .read(self.head.range.clone())
                 .is_ok_and(|bytes| hash(0, &bytes) == self.head.fingerprint);

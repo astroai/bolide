@@ -1,13 +1,13 @@
 //! The core of bolide: from a FITS image, compressed or not, to the pixels of any boxes, as fast as the kernels
 //! allow.
 //!
-//! Read the modules in this order: [`fits`] and [`layout`] understand the file, [`index`] remembers where decoding can
-//! start, and [`scan`] finds that out for long tiles. [`plan`] finds the cells that a request needs, and [`image`]
-//! carries the plan out. [`kernels`] is the border to the code that decodes, and [`rice`] is the built-in decoder.
-//! [`tiles`] reads tiles that have no cells, with the codecs [`plio`] and [`hcompress`], and [`numbers`] turns stored
-//! numbers into values of any type. [`bands`] keeps the rows of a compressed image that were wanted often. [`plain`]
-//! finds the rows of boxes in images that are not compressed, and `edges` is for boxes that reach out of an image.
-//! [`encode`] compresses images, and [`blocks`] has the codecs of compressed tables. The crate `bolide-pack` has
+//! Read the modules in this order: [`fits`], `hdus` and [`layout`] understand the file, [`index`] remembers where
+//! decoding can start, and [`scan`] finds that out for long tiles. [`plan`] finds the cells that a request needs, and
+//! [`image`] carries the plan out. [`kernels`] is the border to the code that decodes, and [`rice`] is the built-in
+//! decoder. [`tiles`] reads tiles that have no cells, with the codecs [`plio`] and [`hcompress`], and [`numbers`] turns
+//! stored numbers into values of any type. [`bands`] keeps the rows of a compressed image that were wanted often.
+//! [`plain`] finds the rows of boxes in images that are not compressed, and `edges` is for boxes that reach out of an
+//! image. [`encode`] compresses images, and [`blocks`] has the codecs of compressed tables. The crate `bolide-pack` has
 //! DEFLATE and BZIP2 for all of them. [`disk`] reads bytes from a file or from memory, [`dither`] holds the random
 //! numbers of dithered images, and `c_api` is the way in from C, with `held` for images that stay open while other
 //! programs write to their files.
@@ -25,6 +25,7 @@ mod edges;
 pub mod encode;
 pub mod fits;
 pub mod hcompress;
+mod hdus;
 mod held;
 pub mod image;
 pub mod index;

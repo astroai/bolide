@@ -8,6 +8,7 @@ import functools
 import importlib
 import math
 import os
+import reprlib
 import sys
 import weakref
 from pathlib import Path
@@ -25,7 +26,9 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
 
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody should
         change the bytes as long as the image exists.
-    hdu: counted from 0. None takes the one that the index is about, or the first HDU that holds pixels of an image.
+    hdu: the number of the HDU, counted from 0, or its name, which is EXTNAME or HDUNAME in letters of any size, or its
+        name and its EXTVER as in ("SCI", 2). The first image that fits counts. None takes the one that the index is
+        about, or the first HDU that holds pixels of an image.
     index: a file that `Image.save_index` wrote. Without it, a tile is decoded from its start when it is needed, as any
         other reader does all the time. The second time puts it into the index, and later ones are fast.
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
@@ -57,24 +60,27 @@ class Image:
     shape, tile: the sides of the image and of its tiles, the fastest axis last
     dtype: the type that can hold all values, as the framework calls it
     stored: the type of the numbers in the file, before BSCALE and BZERO are applied
+    compression: the codec of its tiles, as ZCMPTYPE calls it, such as "RICE_1", or None
     """
 
     def __init__(self, path, hdu, index, cell_px, keep, readers, gap, header=None, framework="torch"):
-        for name, number in (("hdu", hdu), ("header", header)):
-            if number is not None and not (is_integer(number) and number >= 0):
-                raise ValueError(f"{name} should be a number counted from 0, not {number!r}")
+        number, name, version = (-1, None, 0) if hdu is None else which(hdu)
+        if header is not None and not (is_integer(header) and header >= 0):
+            raise ValueError(f"header should be a number counted from 0, not {header!r}")
         self._lib, self._handle, about = library(), C.c_void_p(), About()
         path, index = in_any_folder(path), None if index is None else in_any_folder(index)
         framework = framework if framework is None or isinstance(framework, str) else framework.__name__
         self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
         options = Options(
-            hdu=-1 if hdu is None else hdu,
+            hdu=number,
             header=-1 if header is None else header,
             index=None if index is None else os.fsencode(index),
             cell_px=cell_px or 0,
             keep=keep,
             readers=readers or 0,
             gap=-1 if gap is None else gap,
+            name=name,
+            version=version,
         )
         where = C.byref(options), C.byref(self._handle)
         self._bytes = None if hasattr(path, "fileno") else bytes_of(path)
@@ -94,6 +100,7 @@ class Image:
         weakref.finalize(self, self._lib.bl_close, self._handle).atexit = False
         self._lib.bl_describe(self._handle, C.byref(about))
         self.hdu, self.is_compressed = about.hdu, bool(about.is_compressed)
+        self.compression = about.compression.decode() if self.is_compressed else None
         self.shape, self.tile = tuple(about.shape[: about.axes]), tuple(about.tile[: about.axes])
         self._values, self._stored = TYPES[about.values], TYPES[about.stored]
         # float32 has 24 bits for whole numbers, and a mask often uses all of its 32.
@@ -237,6 +244,18 @@ class Image:
         self._lib[f"bl_use_{operation}"](self._handle, C.cast(kernel, C.c_void_p))
 
 
+def which(hdu):
+    """An HDU as the core wants it: its number, its name and its EXTVER, or -1, None and 0 where it is not given."""
+    name, version = hdu if isinstance(hdu, (tuple, list)) and len(hdu) == 2 else (hdu, 0)
+    if isinstance(name, str):
+        return -1, name.encode(), whole(version, "the version of an HDU")
+    try:
+        return whole(hdu, "hdu"), None, 0
+    except ValueError:
+        needed = 'hdu should be a number counted from 0, a name, or a name and a version as in ("SCI", 2)'
+        raise ValueError(f"{needed}, and not {reprlib.repr(hdu)}") from None
+
+
 def in_any_folder(path):
     """The name of a file, from the root, so that it is right wherever the process goes. Whatever else it is stays."""
     if not isinstance(path, str):
@@ -261,6 +280,8 @@ class Options(C.Structure):
         ("keep", C.c_int32),
         ("readers", C.c_int32),
         ("gap", C.c_int64),
+        ("name", C.c_char_p),
+        ("version", C.c_int64),
     ]
 
 
@@ -272,6 +293,7 @@ class About(C.Structure):
         ("shape", C.c_int64 * 9),
         ("tile", C.c_int64 * 9),
         ("is_whole", C.c_int32),
+        ("compression", C.c_char_p),
     ]
 
 

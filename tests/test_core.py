@@ -246,7 +246,7 @@ def test_an_index_leads_to_its_image(tmp_path):
     open_image(path, hdu=2).save_index(index)
     image = open_image(path, index=index)
     assert image.hdu == 2 and (image.cutouts([[0, 0]], 50, 60) == images[1]).all()
-    with pytest.raises(OSError, match="another image"):
+    with pytest.raises(OSError, match="it is about HDU 2, and not HDU 1$"):
         open_image(path, hdu=1, index=index)
 
 
@@ -840,7 +840,7 @@ def test_mistakes_have_clear_errors(path, tmp_path):
         open_image(path, cell_px=50)
     with pytest.raises(FileNotFoundError):
         open_image(tmp_path / "nothing.fits")
-    for hdu in -1, "SCI":
+    for hdu in -1, 1.5, (1, 2):
         with pytest.raises(ValueError, match="hdu should be"):
             open_image(path, hdu=hdu)
     assert open_image(path, hdu=0).read().shape == (0,)

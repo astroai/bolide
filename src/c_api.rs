@@ -20,6 +20,7 @@ use bolide_pack::deflate::{Packer, Wrapper};
 use crate::blocks;
 use crate::disk::{Keep, Reading};
 use crate::encode::rice::Writer;
+use crate::hdus::Name;
 use crate::held::Held;
 use crate::image::{Cost, Image, Options};
 use crate::kernels::{HcompressBoxes, Kernels, RiceCells, ToFloat32};
@@ -47,6 +48,8 @@ pub struct RawOptions {
     keep: i32,
     readers: i32,
     gap: i64,
+    name: *const c_char,
+    version: i64,
 }
 
 /// `bl_about`
@@ -65,6 +68,7 @@ pub struct About {
     shape: [i64; MOST_AXES],
     tile: [i64; MOST_AXES],
     is_whole: i32,
+    compression: *const c_char,
 }
 
 /// `bl_tile`
@@ -140,11 +144,11 @@ pub extern "C" fn bl_error() -> *const c_char {
 /// Open an image, and write where it is.
 ///
 /// # Safety
-/// `index` is null or a C string.
+/// `index` and `name` of the options are null or C strings.
 unsafe fn open(
     options: Option<&RawOptions>,
     image: Option<&mut MaybeUninit<*mut Held>>,
-    open: impl FnOnce(&Options) -> Result<Held>,
+    open: impl FnOnce(Option<Name>, &Options) -> Result<Held>,
 ) -> i32 {
     run(|| {
         let image = given(image, "the place for the image")?;
@@ -157,6 +161,8 @@ unsafe fn open(
             keep: 1,
             readers: 0,
             gap: -1,
+            name: ptr::null(),
+            version: 0,
         };
         let options = options.unwrap_or(&default);
         // -1 stands for nothing, and so does 0 where a number has to be positive.
@@ -167,6 +173,11 @@ unsafe fn open(
                 size(name, number).map(Some)
             }
         };
+        let name = (!options.name.is_null()).then(|| {
+            // SAFETY: the caller says so.
+            let name = unsafe { CStr::from_ptr(options.name) }.to_string_lossy();
+            Name::new(&name, Some(options.version).filter(|&version| version != 0))
+        });
         let options = Options {
             hdu: or_none("hdu", options.hdu, -1)?,
             header: or_none("header", options.header, -1)?.map(|start| start as u64),
@@ -183,13 +194,13 @@ unsafe fn open(
                 gap: or_none("gap", options.gap, -1)?.map(|gap| gap as u64),
             },
         };
-        image.write(Box::into_raw(Box::new(open(&options)?)));
+        image.write(Box::into_raw(Box::new(open(name.transpose()?, &options)?)));
         Ok(())
     })
 }
 
 /// # Safety
-/// `file` and `index` are null or C strings.
+/// `file` is null or a C string, and `options` are as for `open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_open(
     file: *const c_char,
@@ -198,15 +209,15 @@ pub unsafe extern "C" fn bl_open(
 ) -> i32 {
     // SAFETY: the caller says so.
     unsafe {
-        open(options, image, |options| {
+        open(options, image, |hdu, options| {
             let file = given(path(file), "the path")?;
-            Held::open(file, options)
+            Held::open(file, hdu, options)
         })
     }
 }
 
 /// # Safety
-/// `file` is an open descriptor, and `index` is null or a C string.
+/// `file` is an open descriptor, and `options` are as for `open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_open_file(
     file: RawFd,
@@ -215,13 +226,13 @@ pub unsafe extern "C" fn bl_open_file(
 ) -> i32 {
     // SAFETY: the caller says so.
     unsafe {
-        open(options, image, |options| {
+        open(options, image, |hdu, options| {
             if file < 0 {
                 return Err(Error::Argument(format!("{file} is no descriptor")));
             }
             let own = BorrowedFd::borrow_raw(file).try_clone_to_owned();
             let own = own.map_err(|error| file_error!("the descriptor {file}: {error}"))?;
-            Held::from_file(own.into(), options)
+            Held::from_file(own.into(), hdu, options)
         })
     }
 }
@@ -236,8 +247,8 @@ impl AsRef<[u8]> for Foreign {
 }
 
 /// # Safety
-/// `bytes` points to `n` of them, which nobody changes or frees before the image is closed, and `index` is null or a C
-/// string.
+/// `bytes` points to `n` of them, which nobody changes or frees before the image is closed, and `options` are as for
+/// `open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_open_memory(
     bytes: *const u8,
@@ -247,10 +258,10 @@ pub unsafe extern "C" fn bl_open_memory(
 ) -> i32 {
     // SAFETY: the caller says so.
     unsafe {
-        open(options, image, |options| {
+        open(options, image, |hdu, options| {
             let n = size("the size of the file", n)?;
             given(NonNull::new(bytes.cast_mut()), "the memory of the file")?;
-            Held::from_memory(Arc::new(Foreign(slice::from_raw_parts(bytes, n))), options)
+            Held::from_memory(Arc::new(Foreign(slice::from_raw_parts(bytes, n))), hdu, options)
         })
     }
 }
@@ -341,6 +352,7 @@ fn describe(image: &Image) -> About {
         shape: sides(&layout.grid.shape),
         tile: sides(&layout.grid.tile),
         is_whole: layout.is_whole().into(),
+        compression: layout.codec.map_or(ptr::null(), CStr::as_ptr),
     }
 }
 

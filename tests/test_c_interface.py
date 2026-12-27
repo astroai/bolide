@@ -54,7 +54,8 @@ def run(request, tmp_path_factory):
 def path(tmp_path_factory):
     path = tmp_path_factory.mktemp("images") / "image.fits"
     pixels = np.arange(600, dtype="i2").reshape(20, 30)
-    images = [fits.CompImageHDU(pixels, compression_type=codec) for codec in ("RICE_1", "GZIP_1")]
+    names = {"packed": "RICE_1", "other": "GZIP_1"}
+    images = [fits.CompImageHDU(pixels, name=name, compression_type=codec) for name, codec in names.items()]
     fits.HDUList([fits.PrimaryHDU(), *images]).writeto(path)
     return path
 
@@ -85,6 +86,34 @@ def test_a_program_reads_cutouts(run, path):
             path,
         )
         == "1 20 30 3 66 599 -1"
+    )
+
+
+def test_an_image_has_a_name_and_a_codec(run, path):
+    run(
+        """
+    bl_options options = BL_OPTIONS_DEFAULT;
+    bl_image *image;
+    bl_about about;
+    options.name = "packed";
+    CHECK(bl_open(path, &options, &image), BL_OK, "");
+    CHECK(bl_describe(image, &about), BL_OK, "");
+    CHECK((int)about.hdu, 1, "");
+    CHECK(strcmp(about.compression, "RICE_1"), 0, "");
+    bl_close(image);
+    options.version = 2;
+    CHECK(bl_open(path, &options, &image), BL_FILE, "there is no image \\"packed\\" of version 2. The HDUs are 0: ");
+    CHECK(image == NULL, 1, "");
+    options.hdu = 1;
+    CHECK(bl_open(path, &options, &image), BL_ARGUMENT, "give neither its number nor its header");
+    options.name = NULL;
+    options.hdu = 0;
+    CHECK(bl_open(path, &options, &image), BL_OK, "");
+    CHECK(bl_describe(image, &about), BL_OK, "");
+    CHECK(about.compression == NULL, 1, "");
+    bl_close(image);
+    """,
+        path,
     )
 
 

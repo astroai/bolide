@@ -11,6 +11,8 @@ use bolide_base::lock::Latest;
 use bolide_base::steady::{print, steady, steady_by};
 
 use crate::disk::{Disk, Shared};
+use crate::fits::Header;
+use crate::hdus::Name;
 use crate::image::{Image, Options};
 use crate::kernels::Kernels;
 use crate::{Error, Result, file_error};
@@ -21,8 +23,8 @@ pub struct Held {
     image: Latest<Image>,
     /// Whether the caller knows something that is only true for this version of the file.
     is_pinned: AtomicBool,
-    /// What the caller has called the file, for errors.
-    name: Option<PathBuf>,
+    /// As the caller has given it, for errors.
+    path: Option<PathBuf>,
     /// How to open the image once more. None if its bytes are in the memory of the caller, who does not change them.
     again: Option<Again>,
 }
@@ -31,38 +33,49 @@ struct Again {
     file: Arc<File>,
     /// Its name from the root, because the process can go to another folder.
     index: Option<PathBuf>,
+    hdu: Option<Name>,
     /// Without the index.
     options: Options<'static>,
 }
 
 impl Held {
-    /// Open an image in the file with this name.
-    pub fn open(path: &Path, options: &Options) -> Result<Held> {
-        let mut held = Held::new(options, || Image::open(path, options))?;
-        held.name = Some(path.to_owned());
+    /// Open an image in the file at this path. `hdu` is its name, unless the options have its number.
+    pub fn open(path: &Path, hdu: Option<Name>, options: &Options) -> Result<Held> {
+        let open = || named(Disk::open(path, options.reading)?, hdu.as_ref(), options);
+        let held = Held::new(hdu.clone(), options, open);
+        let mut held = held.map_err(|error| match error {
+            Error::File(text) => file_error!("{}: {text}", path.display()),
+            error => error,
+        })?;
+        held.path = Some(path.to_owned());
         Ok(held)
     }
 
     /// The same for a file that is open already.
-    pub fn from_file(file: File, options: &Options) -> Result<Held> {
+    pub fn from_file(file: File, hdu: Option<Name>, options: &Options) -> Result<Held> {
         let file = Arc::new(file);
-        Held::new(options, || {
-            Image::from(Disk::from_file(file.clone(), options.reading)?, options)
-        })
+        let open = || named(Disk::from_file(file.clone(), options.reading)?, hdu.as_ref(), options);
+        Held::new(hdu.clone(), options, open)
     }
 
     /// The same for the bytes of a file, which nobody changes.
-    pub fn from_memory(bytes: Shared, options: &Options) -> Result<Held> {
-        Held::new(options, || Image::from(Disk::from_memory(bytes.clone()), options))
+    pub fn from_memory(bytes: Shared, hdu: Option<Name>, options: &Options) -> Result<Held> {
+        let open = || named(Disk::from_memory(bytes.clone()), hdu.as_ref(), options);
+        Held::new(hdu.clone(), options, open)
     }
 
-    fn new(options: &Options, open: impl FnMut() -> Result<Image>) -> Result<Held> {
+    fn new(hdu: Option<Name>, options: &Options, open: impl FnMut() -> Result<Image>) -> Result<Held> {
+        if hdu.is_some() && (options.hdu.is_some() || options.header.is_some()) {
+            let text = "the name of an HDU leaves no choice, so give neither its number nor its header";
+            return Err(Error::Argument(text.to_owned()));
+        }
         let image = Arc::new(at_rest(open)?);
         let again = image.disk().shared_file().map(|file| Again {
             file: file.clone(),
             index: options
                 .index
                 .map(|index| path::absolute(index).unwrap_or(index.to_owned())),
+            hdu,
             options: Options {
                 index: None,
                 hdu: options.hdu,
@@ -76,7 +89,7 @@ impl Held {
         Ok(Held {
             image: Latest::new(image),
             is_pinned: AtomicBool::new(false),
-            name: None,
+            path: None,
             again,
         })
     }
@@ -86,8 +99,8 @@ impl Held {
     fn about(&self, error: Error) -> Error {
         let Error::File(text) = error else { return error };
         let hdu = self.last().layout().hdu;
-        let name = self.name.iter().map(|name| format!("{}, ", name.display()));
-        file_error!("{}HDU {hdu}: {text}", name.collect::<String>())
+        let path = self.path.iter().map(|path| format!("{}, ", path.display()));
+        file_error!("{}HDU {hdu}: {text}", path.collect::<String>())
     }
 
     /// The image as the last request has found it. All that `bl_describe` says is true for every version.
@@ -164,8 +177,41 @@ impl Again {
             ..self.options
         };
         let disk = Disk::from_file(self.file.clone(), options.reading);
-        let image = disk.and_then(|disk| Image::from(disk, &options));
+        let image = disk.and_then(|disk| named(disk, self.hdu.as_ref(), &options));
         image.map_err(|error| file_error!("another program has written to the file since it was opened: {error}"))
+    }
+}
+
+/// The image with this name if there is one, and else the one that the options ask for.
+fn named(disk: Disk, name: Option<&Name>, options: &Options) -> Result<Image> {
+    let Some(name) = name else {
+        return Image::from(disk, options);
+    };
+    if options.index.is_none() {
+        let hdu = name.find(&disk).inspect_err(|_| {
+            // Another program may write the file right now.
+            disk.look_at_file();
+        })?;
+        let (hdu, header) = (Some(hdu.number), Some(hdu.start));
+        return Image::from(
+            disk,
+            &Options {
+                hdu,
+                header,
+                ..*options
+            },
+        );
+    }
+    // The index knows where its image is. So nobody has to look at the HDUs in front of it.
+    let image = Image::from(disk, options)?;
+    let layout = image.layout();
+    if name.is_of(&Header::read(image.disk(), layout.head.start)?) {
+        Ok(image)
+    } else {
+        Err(file_error!(
+            "the index is about HDU {}, which is not {name}",
+            layout.hdu
+        ))
     }
 }
 
@@ -246,7 +292,7 @@ mod tests {
     fn a_caller_gets_each_version_until_they_know_the_tiles() {
         let path = std::env::temp_dir().join(format!("bolide-held-{}", std::process::id()));
         std::fs::write(&path, row(&[1, 2, 3])).unwrap();
-        let held = Held::open(&path, &SEEN).unwrap();
+        let held = Held::open(&path, None, &SEEN).unwrap();
         for version in [[1, 2, 3], [4, 5, 6]] {
             std::fs::write(&path, row(&version)).unwrap();
             assert_eq!(numbers(&held).unwrap(), version);
@@ -261,7 +307,7 @@ mod tests {
         std::fs::write(&path, row(&[1, 1, 1])).unwrap();
         assert!(numbers(&held).unwrap_err().to_string().contains("its tiles"));
         assert!(held.with_tiles(|_| Ok(())).is_err());
-        assert_eq!(numbers(&Held::open(&path, &SEEN).unwrap()).unwrap(), [1; 3]);
+        assert_eq!(numbers(&Held::open(&path, None, &SEEN).unwrap()).unwrap(), [1; 3]);
         std::fs::remove_file(&path).unwrap();
     }
 }

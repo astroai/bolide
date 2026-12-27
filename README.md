@@ -23,7 +23,7 @@ an emulator.
 ```python
 import bolide
 
-image = bolide.open("stk-r.fits")  # the first HDU that holds pixels, or for example hdu=1, counted from 0
+image = bolide.open("stk-r.fits")  # the first HDU that holds pixels, or for example hdu=1 or hdu="SCI"
 image.shape  # (height, width)
 
 corners = [(3000, 2000), (10, 4500)]  # the lowest pixel (y, x) of each cutout, counted from 0

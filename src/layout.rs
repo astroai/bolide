@@ -3,12 +3,14 @@
 //! A plain image is cut into tiles too, for those who ask for tiles. Where files differ from the standard, this follows
 //! CFITSIO.
 
+use std::ffi::CStr;
 use std::hash::Hash;
 use std::ops::Range;
 
 use crate::disk::{Disk, Piece, merge};
 use crate::fits::{Column, Header, Numbered};
 use crate::hcompress;
+use crate::hdus::{Hdu, hdus, listed};
 use crate::kernels::Scaling;
 use crate::numbers::{Kind, Type, UNSIGNED};
 use crate::plan::{Place, places, walk};
@@ -36,6 +38,16 @@ const PLAIN_TILE: usize = 1 << 18;
 /// The most axes that an image can have, and one that is compressed.
 pub const MOST_AXES: usize = 9;
 const MOST_COMPRESSED_AXES: usize = 6;
+/// The values of ZCMPTYPE.
+const CODECS: [&CStr; 7] = [
+    c"RICE_1",
+    c"GZIP_1",
+    c"GZIP_2",
+    c"BZIP2_1",
+    c"PLIO_1",
+    c"HCOMPRESS_1",
+    c"NOCOMPRESS",
+];
 
 /// How an image is cut into tiles. Tiles at the far edges can be smaller.
 ///
@@ -350,6 +362,8 @@ pub struct Layout {
     pub hdu: usize,
     pub grid: Grid,
     pub is_compressed: bool,
+    /// What ZCMPTYPE says, if the image is compressed.
+    pub codec: Option<&'static CStr>,
     /// The type of the stored numbers, which BITPIX or ZBITPIX names, and the one that can hold their values.
     pub kind: Kind,
     pub values: Type,
@@ -384,40 +398,39 @@ impl Layout {
     pub(crate) fn face(&self) -> impl Hash + PartialEq {
         let shapes = (&self.grid.shape, &self.grid.tile, self.tiles.len());
         let types = (self.kind, self.values, self.values_or_nan);
-        (self.hdu, shapes, self.is_compressed, types, self.is_whole(), self.rice)
+        (self.hdu, shapes, self.codec, types, self.is_whole(), self.rice)
     }
 
     /// Read the description of one HDU, counted from 0, or of the first one that holds pixels of an image. The search
     /// begins with the HDU number `first`, whose header is at byte `start`.
-    pub fn read(disk: &Disk, wanted: Option<usize>, first: usize, mut start: u64) -> Result<Layout> {
-        for hdu in first.. {
-            if start >= disk.size {
-                let wanted = wanted.map_or("an image".to_string(), |wanted| format!("HDU {wanted}"));
-                return Err(file_error!("the file ends after {hdu} HDUs, without {wanted}"));
+    pub fn read(disk: &Disk, wanted: Option<usize>, first: usize, start: u64) -> Result<Layout> {
+        let mut count = first;
+        for hdu in hdus(disk, first, start) {
+            let hdu = hdu?;
+            count += 1;
+            if wanted.is_some_and(|wanted| wanted != hdu.number) {
+                continue;
             }
-            let header = Header::read(disk, start)?;
-            let data = start + header.size;
-            let end = data.saturating_add(header.data_size()?);
-            if wanted.is_none_or(|wanted| wanted == hdu) {
-                let is_plain = !header.is_table();
-                if is_plain || header.is_true("ZIMAGE") {
-                    let (name, most) = if is_plain {
-                        ("NAXIS", MOST_AXES)
+            match shape_of(&hdu)? {
+                Some(shape) if wanted.is_some() || !shape.contains(&0) => {
+                    let read = if hdu.header.is_table() {
+                        Layout::compressed
                     } else {
-                        ("ZNAXIS", MOST_COMPRESSED_AXES)
+                        Layout::plain
                     };
-                    let shape = shape(&header, name, most)?;
-                    if wanted.is_some() || !shape.contains(&0) {
-                        let read = if is_plain { Layout::plain } else { Layout::compressed };
-                        return read(disk, hdu, &header, data, shape);
-                    }
-                } else if wanted.is_some() {
-                    return Err(file_error!("HDU {hdu} is not an image"));
+                    return read(disk, hdu.number, &hdu.header, hdu.start + hdu.header.size, shape);
                 }
+                None if wanted.is_some() => {
+                    return Err(file_error!("HDU {} is not an image{}", hdu.number, listed(disk)));
+                }
+                _ => {}
             }
-            start = end;
         }
-        unreachable!("every HDU takes room in the file")
+        let wanted = wanted.map_or("an image".to_owned(), |wanted| format!("HDU {wanted}"));
+        let listed = listed(disk);
+        Err(file_error!(
+            "the file ends after {count} HDUs, without {wanted}{listed}"
+        ))
     }
 
     fn plain(disk: &Disk, hdu: usize, header: &Header, start: u64, shape: Vec<usize>) -> Result<Layout> {
@@ -449,6 +462,7 @@ impl Layout {
         Ok(Layout {
             hdu,
             is_compressed: false,
+            codec: None,
             kind,
             values,
             values_or_nan: values,
@@ -525,6 +539,7 @@ impl Layout {
             hdu,
             grid,
             is_compressed: true,
+            codec: Some(columns.codec),
             kind: columns.kind,
             values: type_of_values(columns.kind, scale, has_blank),
             values_or_nan: type_of_values(columns.kind, scale, can_miss),
@@ -675,7 +690,17 @@ fn check_end(disk: &Disk, grid: &Grid, end: u64) -> Result<()> {
     Ok(())
 }
 
-/// The axes of an image, the fastest one last. An image without any has one that is empty.
+/// The axes of the image in an HDU, the fastest one last, or None if there is no image.
+pub(crate) fn shape_of(hdu: &Hdu) -> Result<Option<Vec<usize>>> {
+    let (name, most) = match (hdu.is_image(), hdu.header.is_table()) {
+        (false, _) => return Ok(None),
+        (true, false) => ("NAXIS", MOST_AXES),
+        (true, true) => ("ZNAXIS", MOST_COMPRESSED_AXES),
+    };
+    shape(&hdu.header, name, most).map(Some)
+}
+
+/// The same from keywords that begin with this name. An image without any axes has one that is empty.
 fn shape(header: &Header, name: &str, most: usize) -> Result<Vec<usize>> {
     let axes = header.size(name, None)?;
     if axes > most as u64 {
@@ -745,6 +770,8 @@ fn rice(header: &Header) -> Result<Rice> {
 
 /// How to read a tile from its row of the table.
 struct Columns {
+    /// One of [`CODECS`].
+    codec: &'static CStr,
     heap: u64,
     /// The column COMPRESSED_DATA, and how the tiles in it are stored.
     compressed: Option<(Column, Coding)>,
@@ -828,11 +855,16 @@ impl Columns {
         let (kind, scale) = (Kind::of_header(header, "ZBITPIX")?, number("ZSCALE"));
         let is_quantized = kind.is_float() && scale.is_some() && header.text("ZQUANTIZ") != Some("NONE");
         let floats = kind.is_float() && !is_quantized;
-        let codec = header.text("ZCMPTYPE").unwrap_or("a missing ZCMPTYPE");
-        let coding = match codec {
-            "RICE_1" | "RICE_ONE" => Coding::Rice,
+        let name = match header.text("ZCMPTYPE") {
+            Some("RICE_ONE") => "RICE_1",
+            name => name.unwrap_or("a missing ZCMPTYPE"),
+        };
+        let codec = CODECS.into_iter().find(|codec| codec.to_bytes() == name.as_bytes());
+        let codec = codec.ok_or_else(|| file_error!("{name} is not supported"))?;
+        let coding = match name {
+            "RICE_1" => Coding::Rice,
             "GZIP_1" | "GZIP_2" => Coding::Gzip {
-                shuffled: codec == "GZIP_2",
+                shuffled: name == "GZIP_2",
                 floats,
             },
             "BZIP2_1" => Coding::Bzip2(if is_quantized { Kind::I32 } else { kind }),
@@ -846,8 +878,7 @@ impl Columns {
                 wide: !matches!(kind, Kind::U8 | Kind::I16),
                 smooth: parameter(header, "SMOOTH", 2)?.unwrap_or(0) != 0,
             },
-            "NOCOMPRESS" => Coding::Plain(if is_quantized { Kind::I32 } else { kind }),
-            _ => return Err(file_error!("{codec} is not supported")),
+            _ => Coding::Plain(if is_quantized { Kind::I32 } else { kind }),
         };
         let can_hold = match coding {
             Coding::Gzip { .. } | Coding::Plain(_) => true,
@@ -856,7 +887,7 @@ impl Columns {
         };
         if !can_hold {
             let bitpix = header.text("ZBITPIX").unwrap_or_default();
-            return Err(file_error!("{codec} cannot hold the numbers of ZBITPIX = {bitpix}"));
+            return Err(file_error!("{name} cannot hold the numbers of ZBITPIX = {bitpix}"));
         }
         let int_size = match coding {
             Coding::Rice => rice.bytepix as usize,
@@ -877,6 +908,7 @@ impl Columns {
                 .or_else(|| Some(header.first_number(name)? as i64))
         };
         let columns = Columns {
+            codec,
             heap,
             compressed: column("COMPRESSED_DATA").map(|column| (column, coding)),
             other: plain.or(packed.filter(|_| kind.is_float())),
@@ -1021,7 +1053,7 @@ impl Columns {
 }
 
 /// The sides of a box or an image, for people.
-fn by(shape: &[usize]) -> String {
+pub(crate) fn by(shape: &[usize]) -> String {
     let sides: Vec<String> = shape.iter().map(usize::to_string).collect();
     sides.join(" x ")
 }

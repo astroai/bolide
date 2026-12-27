@@ -49,6 +49,9 @@ const char *bl_error(void);
  *           cache has the file, up to 8 on a disk, and 64 on shared storage (0)
  * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 2 KB, and for 256 KB
  *           from shared storage (-1)
+ * name      the EXTNAME or HDUNAME of the image, in letters of any size, instead of `hdu` and `header`. The first image
+ *           with this name counts, and tables that have it do not. NULL for none (NULL)
+ * version   EXTVER of the image with this name, or 0 for any. A header without EXTVER has 1 (0)
  */
 typedef struct {
     int64_t hdu;
@@ -58,9 +61,11 @@ typedef struct {
     int32_t keep;
     int32_t readers;
     int64_t gap;
+    const char *name;
+    int64_t version;
 } bl_options;
 
-#define BL_OPTIONS_DEFAULT {-1, -1, NULL, 0, 1, 0, -1}
+#define BL_OPTIONS_DEFAULT {-1, -1, NULL, 0, 1, 0, -1, NULL, 0}
 
 /* Open an image. This reads the header and the table, and everything else is read when it is first needed.
  *
@@ -120,6 +125,8 @@ typedef struct {
     int64_t tile[BL_MOST_AXES];  /* tiles at the far edges can be smaller */
     int32_t is_whole; /* whether the values are whole numbers, also where BLANK makes `values` a float. BL_F32 has 24
                          bits for them, and changes larger ones */
+    const char *compression; /* "RICE_1", "GZIP_1", "GZIP_2", "BZIP2_1", "PLIO_1", "HCOMPRESS_1", or "NOCOMPRESS" for
+                                tiles as they are, and NULL without tiles. It stays valid for ever */
 } bl_about;
 
 int32_t bl_describe(const bl_image *image, bl_about *about);

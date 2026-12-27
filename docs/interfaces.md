@@ -77,6 +77,7 @@ image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers
                     framework="torch")                          # a name, a file that is open, or the bytes of one
 image.shape, image.tile                                         # one number per axis, the fastest axis last
 image.dtype, image.stored                                       # the types of the values and of the stored numbers
+image.hdu, image.compression                                    # its number, counted from 0, and "RICE_1", .. or None
 image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=None, fill=None)  # a box, or n for n starts
 image.cutouts(corners, height, width, out=None, threads=None, dtype=None, fill=None)  # [n, ..., height, width]
 image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
@@ -112,6 +113,11 @@ A label says in words what is special about a problem. For a real file it starts
 `open` reads the header and the table, and hardly anything else. Without a saved index, a tile is decoded from its start
 until its second visit, and from then on the index has its states. [index-format.md](index-format.md) has the details
 and the times.
+
+`hdu` is a number, counted from 0, or a name, which is EXTNAME or HDUNAME in letters of any size, or a pair of a name
+and its EXTVER, such as `("SCI", 2)`. The first image that fits counts, also when a table in front of it has the same
+name. Whenever another program has changed the file, the name counts again. With a saved index, it only has to fit the
+HDU that the index is about.
 
 Without `dtype`, `read` has the type that can hold every value, and `cutouts` have float32. Whole numbers of 32 or 64
 bits do not all fit into that, and keep the type of `read`.
