@@ -12,7 +12,6 @@ a file of its own, add a column `mask` to the list.
 import argparse
 import csv
 import functools
-import itertools
 import math
 
 import torch
@@ -26,8 +25,8 @@ SIZE = 32
 
 @functools.lru_cache(maxsize=256)
 def opened(path, hdu):
-    """An image that stays open for the next batches. Each of them takes a descriptor, of which a process may have 1,024
-    on many systems, and so each worker keeps the last 256."""
+    """An image that stays open for the next batches. A process may only have so many files open, often 1,024, and so each
+    worker keeps the last 256."""
     return bolide.open(path, hdu=hdu)
 
 
@@ -52,19 +51,16 @@ class Stamps(Dataset):
     def __getitems__(self, numbers):
         """A whole batch at once, for which the DataLoader asks if a Dataset has this method."""
         numbers = torch.tensor(numbers)
-        numbers = numbers[self.image[numbers].argsort()]  # one call for all objects of an image
         pixels = torch.empty(len(numbers), SIZE, SIZE)
         is_good = torch.empty(len(numbers), SIZE, SIZE, dtype=torch.bool)
-        first = 0
-        for image, same in itertools.groupby(self.image[numbers].tolist()):
-            end = first + len(list(same))
+        for image in self.image[numbers].unique().tolist():  # one call for all objects of an image
+            here = self.image[numbers] == image
+            corners = self.corners[numbers[here]]
             path, mask_path = self.files[image]
-            corners = self.corners[numbers[first:end]]
-            opened(path, self.hdu).cutouts(corners, SIZE, SIZE, out=pixels[first:end], fill=math.nan)
+            pixels[here] = opened(path, self.hdu).cutouts(corners, SIZE, SIZE, fill=math.nan)
             mask = opened(mask_path, self.mask_hdu)
             # In the type of the mask, so that no bit gets lost. Outside of the image, all pixels are bad.
-            is_good[first:end] = mask.cutouts(corners, SIZE, SIZE, dtype=mask.dtype, fill=1) == 0
-            first = end
+            is_good[here] = mask.cutouts(corners, SIZE, SIZE, dtype=mask.dtype, fill=1) == 0
         is_good &= pixels.isfinite()
         return torch.stack((normalized(pixels, is_good), is_good.float()), dim=1), self.labels[numbers]
 

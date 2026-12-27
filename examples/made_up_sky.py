@@ -79,21 +79,26 @@ def add(pixels, x, y, width, flux):
 
 
 def write_fits(path, *images):
-    """A FITS file with images that are not compressed, each of them its pixels, or None, and more cards."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as file:
-        for number, (pixels, more) in enumerate(images):
-            kind = {"XTENSION": "IMAGE"} if number else {"SIMPLE": True}
-            if pixels is None:
-                pixels, sides = np.zeros(0, "u1"), {}
-            else:
-                sides = {f"NAXIS{axis}": side for axis, side in enumerate(reversed(pixels.shape), 1)}
-            bitpix = 8 * pixels.itemsize * (-1 if pixels.dtype.kind == "f" else 1)
-            count = {"PCOUNT": 0, "GCOUNT": 1} if number else {}
-            cards = {**kind, "BITPIX": bitpix, "NAXIS": len(sides), **sides, **count, **more}
-            header = "".join(f"{name:8}= {value_of(value)}".ljust(80) for name, value in cards.items()) + "END"
-            file.write(blocks(header.encode(), b" "))
-            file.write(blocks(pixels.astype(pixels.dtype.newbyteorder(">")).tobytes(), b"\0"))
+    Path(path).write_bytes(fits_of(*images))
+
+
+def fits_of(*images):
+    """The bytes of a FITS file with images that are not compressed, each of them its pixels, or None, and more cards."""
+    parts = []
+    for number, (pixels, more) in enumerate(images):
+        kind = {"XTENSION": "IMAGE"} if number else {"SIMPLE": True}
+        if pixels is None:
+            pixels, sides = np.zeros(0, "u1"), {}
+        else:
+            sides = {f"NAXIS{axis}": side for axis, side in enumerate(reversed(pixels.shape), 1)}
+        bitpix = 8 * pixels.itemsize * (-1 if pixels.dtype.kind == "f" else 1)
+        count = {"PCOUNT": 0, "GCOUNT": 1} if number else {}
+        cards = {**kind, "BITPIX": bitpix, "NAXIS": len(sides), **sides, **count, **more}
+        header = "".join(f"{name:8}= {value_of(value)}".ljust(80) for name, value in cards.items()) + "END"
+        parts.append(blocks(header.encode(), b" "))
+        parts.append(blocks(pixels.astype(pixels.dtype.newbyteorder(">")).tobytes(), b"\0"))
+    return b"".join(parts)
 
 
 def blocks(data, filler):
