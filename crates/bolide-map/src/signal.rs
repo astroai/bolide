@@ -71,10 +71,25 @@ pub fn page_size() -> usize {
 type Action = libc::sigaction;
 type Handler = extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
 
-/// What was there before our handler. Nothing here is ever freed, because a handler can be using it.
-static BEFORE: AtomicPtr<Action> = AtomicPtr::new(ptr::null_mut());
-/// All that were, so that two libraries that take turns do not fill the memory.
-static SEEN: [AtomicPtr<Action>; 16] = [const { AtomicPtr::new(ptr::null_mut()) }; 16];
+/// A handler that ours took the place of.
+struct Other {
+    /// This is never freed, because a handler can be using it.
+    action: AtomicPtr<Action>,
+    /// The number of the last time that this happened, which is higher for later ones, or 0.
+    last: AtomicUsize,
+}
+
+/// All that were there, and not only the last one. Two copies of this library, in two modules of a process, put their
+/// handlers in front of each other again and again. So each finds the other one there, and what was there before both is
+/// farther back.
+static OTHERS: [Other; 16] = [const {
+    Other {
+        action: AtomicPtr::new(ptr::null_mut()),
+        last: AtomicUsize::new(0),
+    }
+}; 16];
+/// How often ours has taken the place of another one.
+static TIMES: AtomicUsize = AtomicUsize::new(0);
 
 fn address(handler: Handler) -> libc::sighandler_t {
     handler as *const () as libc::sighandler_t
@@ -146,30 +161,50 @@ pub fn be_first() {
     };
     // Another thread can have been faster.
     if before.sa_sigaction != address(on_bus_error) {
-        BEFORE.store(keep(before), SeqCst);
+        keep(before);
     }
 }
 
-/// Give an action a place that stays.
-fn keep(action: Action) -> *mut Action {
-    let is_same = |other: *mut Action| {
+/// Remember a handler that was there until now.
+fn keep(action: Action) {
+    let now = TIMES.fetch_add(1, SeqCst) + 1;
+    let is_same = |place: &&Other| {
         // SAFETY: what is in the list is never freed, and nobody writes to it.
-        let other = unsafe { &*other };
-        other.sa_sigaction == action.sa_sigaction && other.sa_flags == action.sa_flags
+        let other = unsafe { place.action.load(SeqCst).as_ref() };
+        other.is_some_and(|other| other.sa_sigaction == action.sa_sigaction && other.sa_flags == action.sa_flags)
     };
-    let new = Box::into_raw(Box::new(action));
-    for seen in &SEEN {
-        match seen.compare_exchange(ptr::null_mut(), new, SeqCst, SeqCst) {
-            Ok(_) => return new,
-            Err(other) if is_same(other) => {
-                // SAFETY: nobody else knows of it yet.
-                drop(unsafe { Box::from_raw(new) });
-                return other;
-            }
-            Err(_) => {}
-        }
+    let place = OTHERS.iter().find(is_same).unwrap_or_else(|| {
+        let new = Box::into_raw(Box::new(action));
+        let claim = |place: &&Other| {
+            let done = place.action.compare_exchange(ptr::null_mut(), new, SeqCst, SeqCst);
+            done.is_ok()
+        };
+        OTHERS.iter().find(claim).unwrap_or_else(|| {
+            // Nobody has so many. The oldest one is the least likely to be missed.
+            let oldest = OTHERS.iter().min_by_key(|place| place.last.load(SeqCst));
+            let oldest = oldest.expect("there are places");
+            oldest.action.store(new, SeqCst);
+            oldest
+        })
+    });
+    place.last.store(now, SeqCst);
+}
+
+/// Who gets a signal that so many others have got already and given back to us: the last handler that was there before
+/// ours, then the one before that, and so on. After the first of all, that one comes again. If it is another copy of this
+/// library, it goes on in the same way, until one of them gets to what was there before all copies.
+fn before_us(tried: usize) -> Option<&'static Action> {
+    let (mut found, mut end) = (ptr::null_mut::<Action>(), usize::MAX);
+    for _ in 0..=tried {
+        let others = OTHERS.iter().map(|place| (place.last.load(SeqCst), place));
+        let earlier = others.filter(|(last, _)| (1..end).contains(last));
+        let Some((last, place)) = earlier.max_by_key(|(last, _)| *last) else {
+            break;
+        };
+        (found, end) = (place.action.load(SeqCst), last);
     }
-    new
+    // SAFETY: what is there was made by `keep`, which never frees it.
+    unsafe { found.as_ref() }
 }
 
 extern "C" fn on_bus_error(signal: libc::c_int, about: *mut libc::siginfo_t, context: *mut libc::c_void) {
@@ -220,17 +255,15 @@ fn put_empty_pages(at: usize) -> bool {
 ///
 /// Only for the handler, with what the system gave it.
 unsafe fn pass_on(signal: libc::c_int, about: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    /// The threads that are in the handler of somebody else now. If that one passes the signal on to us, we have been
-    /// before it and behind it, and nobody is left.
+    /// The threads that are in the handler of somebody else now, once for each of them. If that one passes the signal on to
+    /// us, the next one gets it.
     static PASSING: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
     // SAFETY: it has no conditions.
     let thread = unsafe { libc::pthread_self() } as usize;
-    let before = BEFORE.load(SeqCst);
-    // SAFETY: what is there was made by `keep`, which never frees it.
-    let before = unsafe { before.as_ref() }.filter(|before| {
-        before.sa_sigaction != libc::SIG_DFL
-            && before.sa_sigaction != libc::SIG_IGN
-            && PASSING.iter().all(|other| other.load(SeqCst) != thread)
+    let tried = PASSING.iter().filter(|other| other.load(SeqCst) == thread).count();
+    // Whoever has got back to us so often will do so for ever.
+    let before = before_us(tried).filter(|before| {
+        tried < PASSING.len() && before.sa_sigaction != libc::SIG_DFL && before.sa_sigaction != libc::SIG_IGN
     });
     let Some(before) = before else {
         // SAFETY: the default action is always possible. After an error of the program, it is repeated at once and ends the

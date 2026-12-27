@@ -6,7 +6,14 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use bolide_map::Map;
+
+/// The library once more, as another module in the same process has it.
+#[path = "../src/lib.rs"]
+#[allow(dead_code)]
+mod other;
 
 const SIZE: usize = 5_000_000;
 
@@ -102,6 +109,29 @@ fn there_are_only_so_many() {
     assert!(map(&file, 0..10).is_whole());
 }
 
+/// Two copies of the library put their handlers in front of each other all the time. Each gives the other one what is not
+/// about its own maps.
+#[test]
+fn two_copies_get_along() {
+    let (file, bytes) = file("copies");
+    // SAFETY: the bytes are only compared.
+    let theirs = unsafe { other::Map::new(file.clone(), 0..SIZE as u64) }.unwrap();
+    let ours = map(&file, 0..SIZE as u64);
+    file.set_len(100_000).unwrap();
+    for at in (200_000..SIZE).step_by(500_000).rev() {
+        ours.prepare();
+        assert_eq!((theirs.bytes()[at], ours.bytes()[at]), (0, 0));
+        std::thread::sleep(A_TICK);
+        theirs.prepare();
+        assert_eq!((ours.bytes()[at - 9000], theirs.bytes()[at - 9000]), (0, 0));
+        std::thread::sleep(A_TICK);
+    }
+    assert!(!ours.is_whole() && !theirs.is_whole() && ours.bytes()[..100_000] == bytes[..100_000]);
+}
+
+/// The clock of the system goes on meanwhile. [`Map::prepare`] looks for the handler once in each of these steps.
+const A_TICK: Duration = Duration::from_millis(11);
+
 /// Errors that are not about a map end the process, after the handler that was there before.
 #[test]
 fn others_get_their_errors() {
@@ -120,8 +150,13 @@ fn others_get_their_errors() {
         let (status, _) = run(what);
         assert_eq!(status.signal(), Some(libc::SIGBUS), "{what}: {status}");
     }
-    let (status, said) = run("handler");
-    assert!(status.code() == Some(7) && said.contains("ours"), "{status}: {said}");
+    for what in ["handler", "two copies", "two copies in turns"] {
+        let (status, said) = run(what);
+        assert!(
+            status.code() == Some(7) && said.contains("ours"),
+            "{what}: {status}: {said}"
+        );
+    }
 }
 
 fn set(action: libc::sighandler_t) {
@@ -157,7 +192,25 @@ static BEFORE: std::sync::atomic::AtomicPtr<libc::sigaction> = std::sync::atomic
 fn die(what: &str) {
     let (file, _) = file(what);
     let good = map(&file, 0..100);
+    // SAFETY: nobody looks at the bytes.
+    let theirs = || unsafe { other::Map::new(file.clone(), 0..100) }.unwrap();
     match what {
+        "two copies" => {
+            set(say_and_exit as *const () as libc::sighandler_t);
+            good.prepare();
+            theirs();
+        }
+        "two copies in turns" => {
+            let theirs = theirs();
+            // Ours was there before this one, and comes again, and so does the other one.
+            set(say_and_exit as *const () as libc::sighandler_t);
+            for _ in 0..5 {
+                good.prepare();
+                std::thread::sleep(A_TICK);
+                theirs.prepare();
+                std::thread::sleep(A_TICK);
+            }
+        }
         "ignored" => set(libc::SIG_IGN),
         "handler" => set(say_and_exit as *const () as libc::sighandler_t),
         "loop" => {

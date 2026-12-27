@@ -13,7 +13,9 @@
 //!
 //! All other errors on the bus go to the handler that was there before, and else end the process as they always did.
 //! Others can put their handler in front of this one. PyTorch does so in the workers of its `DataLoader`. So
-//! [`Map::prepare`] looks whether ours is still the first one, once in some milliseconds.
+//! [`Map::prepare`] looks whether ours is still the first one, once in some milliseconds. Two modules of a process can each
+//! have a copy of this library, and then the two take turns in being the first one. Each gives the other one what is not
+//! about its own maps, and what is about none of them still gets to the handler that was there before both.
 
 mod signal;
 
