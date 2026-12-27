@@ -513,6 +513,24 @@ def test_an_open_image_follows_its_file(versions, tmp_path):
     check_cutouts(rng, image, expected, n=3)
 
 
+def test_an_image_can_move_within_its_file(tmp_path):
+    """Somebody gives an HDU before it more cards."""
+    path, images = tmp_path / "images.fits", np.random.default_rng(5).integers(0, 99, (3, 50, 60), "i2")
+    contents = []
+    for cards in 0, 50:
+        with fitsio.FITS(path, "rw", clobber=True) as file:
+            for image in images:
+                file.write(image, header=[{"name": f"KEY{i}", "value": i} for i in range(cards)])
+        contents.append(path.read_bytes())
+    path.write_bytes(contents[0])
+    with fits.open(path) as file:
+        header = file[2].fileinfo()["hdrLoc"]
+    image = open_image(path, hdu=2, header=header)
+    for content in contents[::-1]:
+        path.write_bytes(content)
+        assert (image.read() == images[2]).all()
+
+
 def test_an_index_is_about_one_version_of_a_file(versions, tmp_path):
     rng, path, index = np.random.default_rng(6), tmp_path / "image.fits", tmp_path / "index"
     path.write_bytes(versions[0][1])

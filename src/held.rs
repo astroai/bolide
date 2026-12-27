@@ -60,7 +60,8 @@ impl Held {
             options: Options {
                 index: None,
                 hdu: options.hdu,
-                header: options.header,
+                // Other HDUs can have moved it.
+                header: options.header.filter(|_| options.hdu.is_none()),
                 cell_px: options.cell_px,
                 keep: options.keep,
                 reading: options.reading,
