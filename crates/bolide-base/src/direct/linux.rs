@@ -17,7 +17,7 @@ use std::{io, slice, thread};
 use super::pace::{Counts, ENOUGH_TO_TELL, FIRST, Reading};
 use super::{Direct, PAGE, SHOWN_FIRST, Way, shown};
 use crate::lock::{Lock, process};
-use crate::memory::{self, Spare};
+use crate::memory::{self, ALIGNED, Spare};
 use crate::{Error, Result, clock, file, pool};
 
 mod writing;
@@ -484,8 +484,9 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
     }
     let (size, all) = (out.len(), NonNull::from(&mut *out).cast::<u8>());
     // Each part ends where one would end if somebody read all of the file. Servers keep long files in pieces of such a
-    // size, and need two of them for a part that ends elsewhere.
-    let first = deep.read - (at % deep.read as u64) as usize;
+    // size, and need two of them for a part that ends elsewhere. But no part may end within a number, wherever the first
+    // one begins in the file.
+    let first = (deep.read - (at % deep.read as u64) as usize) / ALIGNED * ALIGNED;
     let ends = (0..).map(|i| size.min(first + i * deep.read));
     let count = 1 + size.saturating_sub(first).div_ceil(deep.read);
     let mut start = 0;

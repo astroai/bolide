@@ -416,6 +416,47 @@ fn a_long_range_can_come_with_hints_or_without() {
 }
 
 #[test]
+fn no_part_begins_or_ends_within_a_number() {
+    let _alone = ALONE.lock();
+    let sample = Sample::new("numbers", (9 << 20) + 1234);
+    let Some(direct) = system::open(&sample.file) else {
+        return;
+    };
+    let mut room = vec![0; sample.bytes.len() + 8];
+    // Files of other formats have their numbers anywhere, and no number has more than 64 bytes.
+    for (start, is_usual) in [1, 100, 2049, 2880, 4096, (1 << 20) - 8]
+        .into_iter()
+        .flat_map(|at| [(at, false), (at, true)])
+    {
+        for reading in [Reading::WithHints, Reading::Alone] {
+            let mut way = sample.way(&direct, QUICK);
+            way.is_usual = is_usual;
+            way.disk.note_alone(reading == Reading::Alone, || Some([1.0, 0.5]));
+            let size = (sample.bytes.len() - start) / 8 * 8;
+            let out = &mut room[..size];
+            let first = out.as_ptr().addr();
+            let turn = |part: &mut [u8]| {
+                let place = part.as_ptr().addr() - first;
+                assert!(place.is_multiple_of(ALIGNED), "a part begins at {place}");
+                part.as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .for_each(|number| number.reverse());
+            };
+            way.read_into(start as u64, out, 2, turn).unwrap();
+            let numbers = sample.bytes[start..][..size].as_chunks::<8>().0;
+            let wrong = out
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(numbers)
+                .filter(|(new, old)| !new.iter().eq(old.iter().rev()));
+            assert_eq!(wrong.count(), 0, "from {start}, {is_usual} {reading:?}");
+        }
+    }
+}
+
+#[test]
 fn what_comes_often_goes_through_the_page_cache() {
     let _alone = ALONE.lock();
     let sample = Sample::new("often", 12 << 20);

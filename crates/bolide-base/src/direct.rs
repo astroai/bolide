@@ -293,8 +293,9 @@ impl Direct {
 
 impl Way<'_> {
     /// Fill `out` with the bytes from `at` on, and give each part of them to `work` as soon as it is there, on up to
-    /// `threads` threads. The parts have a multiple of 64 bytes, apart from the last one. If they do not
-    /// [fit](Direct::fits), it takes another copy.
+    /// `threads` threads. Each part begins at a multiple of 64 bytes from the start of `out`, so that numbers which begin
+    /// there are never cut in two, wherever `at` is. If the bytes do not [fit](Direct::fits), that is as right, but it can
+    /// take another copy.
     pub fn read_into(&self, at: u64, out: &mut [u8], threads: usize, work: impl Fn(&mut [u8]) + Sync) -> Result<()> {
         system::read_into(self, at, out, threads, work)
     }
