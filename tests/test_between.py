@@ -15,7 +15,7 @@ import pytest
 from bolide import _native
 
 torch = pytest.importorskip("torch")
-import torch.multiprocessing  # noqa: E402  teaches pickle how to send tensors
+pytest.importorskip("torch.multiprocessing")  # teaches pickle how to send tensors
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="only Linux has such memory")
 Pair = collections.namedtuple("Pair", "x y")
