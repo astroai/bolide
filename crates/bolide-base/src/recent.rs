@@ -5,10 +5,11 @@
 //! it, what nobody has used for the longest time makes room, whichever of them has it.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 
+use crate::hash::Quick;
 use crate::lock::{Lock, process};
 
 /// All values together take no more bytes than this, unless somebody sets another limit.
@@ -108,13 +109,23 @@ where
     /// How often somebody has asked this or [`was_seen`](Recent::was_seen) about the same key before, for values that
     /// take a while to keep.
     pub fn times(&self, key: K) -> u32 {
+        let mut times = 0;
+        self.times_of_each([(key, &mut times)]);
+        times
+    }
+
+    /// The same for several keys, which is written behind each of them. Threads that ask for one key after the other
+    /// would mostly wait for each other.
+    pub fn times_of_each<'a>(&self, keys: impl IntoIterator<Item = (K, &'a mut u32)>) {
         let mut values = self.0.values.lock();
         if values.seen.len() >= MOST_SEEN {
             values.seen.clear();
         }
-        let times = values.seen.entry(key).or_default();
-        *times = times.saturating_add(1);
-        *times - 1
+        for (key, before) in keys {
+            let times = values.seen.entry(key).or_default();
+            *before = *times;
+            *times = times.saturating_add(1);
+        }
     }
 
     /// Keep a value that takes so many bytes. When there is no room for it, older ones have to go, but only if it
@@ -288,39 +299,6 @@ impl<K, V> Drop for Shelf<K, V> {
     fn drop(&mut self) {
         let values = std::mem::take(&mut *self.values.lock());
         give_back(values.kept.values().map(|kept| kept.bytes).sum());
-    }
-}
-
-/// Keys are small numbers that nobody can choose to do harm, so this does little.
-#[derive(Default)]
-struct Mixer(u64);
-
-type Quick = BuildHasherDefault<Mixer>;
-
-impl Hasher for Mixer {
-    fn write(&mut self, bytes: &[u8]) {
-        for bytes in bytes.chunks(8) {
-            let mut number = [0; 8];
-            number[..bytes.len()].copy_from_slice(bytes);
-            self.write_u64(u64::from_le_bytes(number));
-        }
-    }
-
-    fn write_u64(&mut self, number: u64) {
-        self.0 = (self.0.rotate_left(26) ^ number).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-
-    fn write_u32(&mut self, number: u32) {
-        self.write_u64(number.into());
-    }
-
-    fn write_usize(&mut self, number: usize) {
-        self.write_u64(number as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        // The best bits are the highest ones, and the map takes some of both ends.
-        self.0 ^ self.0 >> 32
     }
 }
 

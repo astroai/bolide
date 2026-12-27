@@ -26,6 +26,7 @@ mod error;
 pub mod file;
 #[allow(unsafe_code)]
 pub mod files;
+mod hash;
 #[allow(unsafe_code)]
 pub mod lock;
 #[allow(unsafe_code)]

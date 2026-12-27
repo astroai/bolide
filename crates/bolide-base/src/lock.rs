@@ -54,26 +54,46 @@ impl<T: Default> Lock<T> {
             unsafe { libc::pthread_atfork(None, None, Some(count)) };
         });
         let us = process();
+        let mut other = 0;
         for look in 1u32.. {
-            match self.owner.compare_exchange(0, us, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(other) if other != us => {
-                    let taken = self
-                        .owner
-                        .compare_exchange(other, us, Ordering::Acquire, Ordering::Relaxed);
-                    if taken.is_ok() {
-                        // SAFETY: the thread that had it is not in this process, and we have it now. What is there may
-                        // be half changed, so nobody looks at it any more, not even to drop it.
-                        unsafe { self.value.get().write(T::default()) };
-                        break;
-                    }
+            match self
+                .owner
+                .compare_exchange(other, us, Ordering::Acquire, Ordering::Relaxed)
+            {
+                Ok(0) => break,
+                Ok(_) => {
+                    // SAFETY: the thread that had it is not in this process, and we have it now. What is there may be half
+                    // changed, so nobody looks at it any more, not even to drop it.
+                    unsafe { self.value.get().write(T::default()) };
+                    break;
                 }
-                Err(_) if look % 128 == 0 => std::thread::sleep(Duration::from_micros(50)),
-                Err(_) if look % 16 == 0 => std::thread::yield_now(),
-                Err(_) => std::hint::spin_loop(),
+                Err(now) => other = now,
+            }
+            if other == us {
+                other = self.wait(us, look);
             }
         }
         Locked(self)
+    }
+
+    /// Wait until another thread of this process may have opened it, and return what is there then. `look` is how often
+    /// somebody else was quicker.
+    #[cold]
+    fn wait(&self, us: u32, look: u32) -> u32 {
+        // Only a look that writes nothing can be done by many at once. If all of them tried to lock it all the time, each
+        // would take its cache line away from the one who wants to open it.
+        for look in look.. {
+            match look {
+                _ if look % 128 == 0 => std::thread::sleep(Duration::from_micros(50)),
+                _ if look % 16 == 0 => std::thread::yield_now(),
+                _ => std::hint::spin_loop(),
+            }
+            let now = self.owner.load(Ordering::Relaxed);
+            if now != us {
+                return now;
+            }
+        }
+        us
     }
 }
 

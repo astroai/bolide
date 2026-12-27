@@ -37,9 +37,18 @@ pub struct Room {
     deflate: deflate::Unpacker,
     /// Room for the tiles that DEFLATE is busy with.
     rooms: Vec<u8>,
-    /// Tiles that GZIP packed, and which of the segments behind this are wanted from each.
-    gzipped: Vec<(usize, Range<usize>)>,
+    gzipped: Vec<Gzipped>,
+    /// What is wanted from them.
     wanted: Vec<Segment>,
+}
+
+/// A tile that GZIP packed.
+struct Gzipped {
+    tile: usize,
+    /// Which segments are wanted from it.
+    wanted: Range<usize>,
+    /// How often somebody has read it before.
+    readings: u32,
 }
 
 impl Room {
@@ -149,7 +158,11 @@ pub fn read(
         Coding::Gzip { .. } => {
             let first = room.wanted.len();
             room.wanted.extend_from_slice(segments);
-            room.gzipped.push((tile, first..room.wanted.len()));
+            room.gzipped.push(Gzipped {
+                tile,
+                wanted: first..room.wanted.len(),
+                readings: 0,
+            });
             if room.gzipped.len() == GZIPPED_AT_ONCE {
                 finish(request, bytes, outputs, room)?;
             }
@@ -160,15 +173,9 @@ pub fn read(
             room.bzip2
                 .unpack(bytes.get(place.range()), pixels * size_of::<f64>(), data)
                 .ok_or_else(|| damaged(tile))?;
-            write(
-                request,
-                tile,
-                data,
-                segments,
-                outputs,
-                &mut room.sorted,
-                &mut Same::of(1),
-            )?;
+            let readings = request.kept.map_or(0, |kept| kept.times(tile));
+            let whole = Whole { tile, readings, data };
+            write(request, &whole, segments, outputs, &mut room.sorted, &mut Same::of(1))?;
         }
         Coding::Plio { shift } => {
             let mut stored = plio::decode(bytes.get(place.range()), pixels).ok_or_else(|| damaged(tile))?;
@@ -217,6 +224,10 @@ pub fn read(
     Ok(())
 }
 
+fn pixels_of(segments: &[Segment]) -> usize {
+    segments.iter().map(|segment| segment.n).sum()
+}
+
 fn damaged(tile: usize) -> Error {
     file_error!("tile {tile}: the compressed data are damaged")
 }
@@ -232,7 +243,18 @@ pub fn finish(request: &Request, bytes: &Bytes, outputs: &mut [&mut [u8]], room:
         // New memory costs nothing where nobody uses it, other than zeros that somebody writes.
         room.rooms = vec![0; rooms * size];
     }
-    let mut gzipped = Gzipped {
+    if let Some(kept) = request.kept {
+        let is_whole = |one: &Gzipped| pixels_of(&room.wanted[one.wanted.clone()]) >= layout.grid.pixels(one.tile);
+        if room.gzipped.iter().all(is_whole) {
+            // Somebody who reads whole images gets the same tiles together each time, so one of them counts for all. Threads
+            // that count every tile take the numbers away from each other.
+            let readings = kept.times(room.gzipped[0].tile);
+            room.gzipped.iter_mut().for_each(|one| one.readings = readings);
+        } else {
+            kept.times_of_each(room.gzipped.iter_mut().map(|one| (one.tile, &mut one.readings)));
+        }
+    }
+    let mut unpacking = Unpacking {
         request,
         bytes,
         tiles: &room.gzipped,
@@ -242,19 +264,19 @@ pub fn finish(request: &Request, bytes: &Bytes, outputs: &mut [&mut [u8]], room:
         sorted: &mut room.sorted,
         result: Ok(()),
     };
-    room.deflate.unpack_each(Wrapper::Gzip, &mut gzipped);
-    let result = gzipped.result;
+    room.deflate.unpack_each(Wrapper::Gzip, &mut unpacking);
+    let result = unpacking.result;
     room.gzipped.clear();
     room.wanted.clear();
     result
 }
 
 /// Tiles that GZIP packed, one after the other.
-struct Gzipped<'a, 'r, 'o> {
+struct Unpacking<'a, 'r, 'o> {
     request: &'r Request<'r>,
     bytes: &'a Bytes,
     /// Those that are left.
-    tiles: &'r [(usize, Range<usize>)],
+    tiles: &'r [Gzipped],
     wanted: &'r [Segment],
     outputs: &'r mut [&'o mut [u8]],
     rooms: Vec<&'a mut [u8]>,
@@ -263,28 +285,28 @@ struct Gzipped<'a, 'r, 'o> {
     result: Result<()>,
 }
 
-impl<'a, 'r> Jobs<'a> for Gzipped<'a, 'r, '_> {
+impl<'a, 'r> Jobs<'a> for Unpacking<'a, 'r, '_> {
     /// Tiles that are the same in the file, one after the other. In a mask every second one can be like the one before.
-    type Label = &'r [(usize, Range<usize>)];
+    type Label = &'r [Gzipped];
 
     fn next(&mut self) -> Option<Job<'a, Self::Label>> {
         let (first, others) = self.tiles.split_first().filter(|_| self.result.is_ok())?;
         let layout = self.request.layout;
-        let packed = |tile: usize| self.bytes.get(layout.tiles[tile].range());
-        let is_same =
-            |tile: usize| layout.grid.pixels(tile) == layout.grid.pixels(first.0) && packed(tile) == packed(first.0);
-        let n = others.iter().take_while(|(tile, _)| is_same(*tile)).count();
+        let packed = |one: &Gzipped| self.bytes.get(layout.tiles[one.tile].range());
+        let pixels = |one: &Gzipped| layout.grid.pixels(one.tile);
+        let is_same = |one: &&Gzipped| pixels(one) == pixels(first) && packed(one) == packed(first);
+        let n = others.iter().take_while(is_same).count();
         let (label, rest) = self.tiles.split_at(1 + n);
         self.tiles = rest;
         Some(Job {
-            packed: packed(first.0),
+            packed: packed(first),
             out: self.rooms.pop().expect("there is one for each that is under way"),
             label,
         })
     }
 
     fn done(&mut self, job: Job<'a, Self::Label>, result: Result<(usize, usize), Trouble>) {
-        let tile = job.label[0].0;
+        let tile = job.label[0].tile;
         let mut more = Vec::new();
         let data = match result {
             Ok((_, size)) => Ok(&job.out[..size]),
@@ -297,17 +319,14 @@ impl<'a, 'r> Jobs<'a> for Gzipped<'a, 'r, '_> {
         };
         let written = data.map_err(|_| damaged(tile)).and_then(|data| {
             let mut same = Same::of(job.label.len());
-            job.label.iter().try_for_each(|(tile, wanted)| {
-                let segments = &self.wanted[wanted.clone()];
-                write(
-                    self.request,
-                    *tile,
+            job.label.iter().try_for_each(|one| {
+                let segments = &self.wanted[one.wanted.clone()];
+                let whole = Whole {
+                    tile: one.tile,
+                    readings: one.readings,
                     data,
-                    segments,
-                    self.outputs,
-                    self.sorted,
-                    &mut same,
-                )
+                };
+                write(self.request, &whole, segments, self.outputs, self.sorted, &mut same)
             })
         });
         self.result = std::mem::replace(&mut self.result, Ok(())).and(written);
@@ -328,11 +347,19 @@ impl Same {
     }
 }
 
-/// Put the numbers of these segments into the outputs. `data` are the big-endian numbers of a whole tile.
+/// All of a tile, unpacked.
+struct Whole<'a> {
+    tile: usize,
+    /// How often it was read before.
+    readings: u32,
+    /// Its numbers, big-endian.
+    data: &'a [u8],
+}
+
+/// Put the numbers of these segments into the outputs.
 fn write(
     request: &Request,
-    tile: usize,
-    data: &[u8],
+    &Whole { tile, readings, data }: &Whole,
     segments: &[Segment],
     outputs: &mut [&mut [u8]],
     sorted: &mut Vec<u8>,
@@ -353,16 +380,16 @@ fn write(
     };
     let kind = kind.ok_or_else(|| damaged(tile))?;
     let is_shuffled = matches!(coding, Coding::Gzip { shuffled: true, .. }) && kind.size() > 1;
-    let is_whole = segments.iter().map(|segment| segment.n).sum::<usize>() >= pixels;
+    let is_whole = pixels_of(segments) >= pixels;
     // It takes about as long to keep a tile as to unpack it again. That pays off soon for somebody who wants a part of it,
     // but whoever reads whole images has to come more often. They often read all tiles, so none of these drives out others.
     let is_short = (request.layout.tiles[tile].len as usize).saturating_mul(SHORT_STREAM) < data.len();
-    let readings = if is_short { READINGS_OF_SHORT } else { READINGS };
-    let pays = |kept: &Kept| match is_whole {
-        true => kept.times(tile) >= readings && recent::has_room(data.len()),
-        false => kept.times(tile) > 0,
+    let enough = if is_short { READINGS_OF_SHORT } else { READINGS };
+    let pays = match is_whole {
+        true => readings >= enough && recent::has_room(data.len()),
+        false => readings > 0,
     };
-    if let Some(kept) = request.kept.filter(|kept| pays(kept)) {
+    if let Some(kept) = request.kept.filter(|_| pays) {
         let unpacked = same.unpacked.get_or_insert_with(|| {
             let mut numbers = Vec::new();
             if is_shuffled {
