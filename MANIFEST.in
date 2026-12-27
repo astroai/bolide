@@ -1,5 +1,4 @@
-# What a build from the source archive needs. The tests and the gate need the repository. The package does not need
-# compat, but cargo wants all members of the workspace.
+# What a build from the source archive needs. The tests and the gate need the repository.
 include Cargo.toml Cargo.lock build.rs
 graft src
 graft include

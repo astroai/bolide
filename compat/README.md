@@ -1,13 +1,14 @@
-# The functions of CFITSIO that torchfits calls, without CFITSIO
+# The functions of CFITSIO that torchfits called, without CFITSIO
 
-torchfits 1.x is written in C++ on top of CFITSIO. torchfits 2.0 keeps this C++ and its Python interface, but links to
-this library instead. It has the same names and types ([include/fitsio.h](include/fitsio.h)), reads and writes the same
-bytes, and is written in Rust on top of bolide. In the library itself, each name begins with `bolide_`, so that a
-program can have CFITSIO too.
+torchfits 1.x is written in C++ on top of CFITSIO. This library has the functions that it called, with the same names
+and types ([include/fitsio.h](include/fitsio.h)). It reads and writes the same bytes, and is written in Rust on top of
+bolide. In the library itself, each name begins with `bolide_`, so that a program can have CFITSIO too.
 
-It is a bridge, and it should get shorter. Whatever torchfits does often goes to bolide directly, without this
-interface: reading images and cutouts, and compressing images. When nothing in torchfits calls a function any more, the
-function goes away.
+torchfits 2.0 has no C++ any more, and nothing but the tests calls these functions. They stay because they can be
+compared with CFITSIO itself, call by call and byte by byte. The Rust modules below them are what counts:
+[`bolide-fits`](../crates/bolide-fits/src/lib.rs) asks them what a header means, and has them write headers, tables and
+images. So a file from torchfits 2.0 has the cards and the layout that CFITSIO would have given it. Reading goes other
+ways, for speed.
 
 ## What must hold
 

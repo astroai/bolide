@@ -4,8 +4,10 @@
 include/bolide.h           the kernel contract
 src/                       the Rust core: tile tables, codecs, cell index, planner, C API
 src/encode/                the other direction: from pixels to the compressed tiles of CFITSIO
-compat/                    the library under torchfits 2.0: files, headers, tables and images, with CFITSIO's functions
+compat/                    headers, tables and new images as CFITSIO makes them, and its functions for comparing
+crates/                    what torchfits 2.0 and readers of other formats stand on. crates.md is about them
 python/bolide/
+  _native.pyi              the compiled module that torchfits 2.0 calls. The rest of this page is about bolide.open
   __init__.py, core.py     open an image, read cutouts, save an index, explain a request
   batches.py               a problem with its answer, one class per operation
   corpus.py, corpus.toml   the real files: where they come from, their checksum, what each one tests

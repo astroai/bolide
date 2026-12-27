@@ -141,8 +141,10 @@ to 21.2), and 6.0 times as fast as torchfits 1.4.1 (5.2 to 6.4). torchfits 2.0 w
 ## When to use something else
 
 - **To write files, or to read tables and headers:** torchfits 2.0, which has them as tensors, also on a GPU, or
-  astropy. What torchfits calls is the Rust library [compat](compat/README.md) in this repository. It reads and writes
-  headers, tables and images, compressed ones too, and has the functions of CFITSIO for that, with the same bits.
+  astropy. torchfits 2.0 is Python on top of this package: everything that it does with files is in the
+  [crates](docs/crates.md) of this repository.
+- **To read another format:** torchhdf5 for HDF5, and torchvisibility for radio visibilities. They use the same crates
+  for arrays, threads, files and codecs, and so can a reader of your own.
 
 bolide reads images with up to 9 axes, and compressed ones with up to 6, from tiles that are packed with RICE_1,
 GZIP_1, GZIP_2, BZIP2_1, HCOMPRESS_1 or PLIO_1, or not at all (NOCOMPRESS). A file that gzip has packed as a whole
@@ -164,6 +166,7 @@ Whoever changes files in such a way while others read them has to write a new fi
 - [The contract](docs/contract.md): what an engine has to do, and where CFITSIO and bolide differ
 - [The gate](docs/gate.md), [the test images](docs/corpus.md) and [the limits of the machine](docs/limits.md)
 - [How the parts fit](docs/interfaces.md) and [the format of the index](docs/index-format.md)
+- [The crates](docs/crates.md) under torchfits 2.0, torchhdf5 and torchvisibility
 
 ## Licence
 

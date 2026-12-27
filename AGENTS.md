@@ -7,6 +7,8 @@ for both.
 - **What must hold** is in [docs/contract.md](docs/contract.md). Read it before you write an engine.
 - **How the parts fit** is in [docs/interfaces.md](docs/interfaces.md).
 - **How an engine is judged** is in [docs/gate.md](docs/gate.md).
+- **What torchfits 2.0, torchhdf5 and torchvisibility stand on** is in [docs/crates.md](docs/crates.md): files, threads,
+  memory, tables and headers. Read it before you change something in `crates/`.
 
 ## Set up
 

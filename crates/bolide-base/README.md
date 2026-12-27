@@ -33,8 +33,16 @@ Files:
 - `direct`: long reads and writes that go past the page cache, where a disk is quicker than that, or where the page
   cache could not keep the bytes. It measures the disk, and leaves the way to the page cache where that is better.
 - `publish`: a new file gets its name once it is complete, and takes the place of an old one in one step.
+- `steady`: does a piece of work again if another program has written to its files meanwhile, so that no result mixes
+  two versions of a file.
+
+On the way to somebody else:
+
+- `between`: memory for a batch that goes to another process, and that comes back for the next one. Only on Linux.
+- `python::gpu`: numbers go to a GPU in pieces, through pinned memory that is used again and again.
 
 And `Error`: what goes wrong. In Python each kind is the built-in exception that fits.
+[docs/crates.md](../../docs/crates.md) says when to use what, and what we have learnt on the way.
 
 The feature `python` turns on everything that needs Python. A crate for a format has the same feature, and a function
 that adds what it has to a module:

@@ -1,0 +1,131 @@
+# The crates, and how to build a reader on them
+
+bolide began as a reader of cutouts. It is also the foundation of three libraries, and what they share is in crates that
+know nothing about astronomy:
+
+| Crate | What it is for | Stands on |
+| --- | --- | --- |
+| [`bolide-map`](../crates/bolide-map/src/lib.rs) | files in memory without a copy, and an error instead of a crash when somebody cuts them off | |
+| [`bolide-base`](../crates/bolide-base/README.md) | arrays for PyTorch, JAX and NumPy, open files, threads, memory, batches for other processes and GPUs, errors | `bolide-map` |
+| [`bolide-pack`](../crates/bolide-pack/src/lib.rs) | DEFLATE and BZIP2 for blocks of numbers, and loops for wide registers | |
+| [`bolide`](interfaces.md), in `src/` | pixels of FITS images: which bytes to read, which cells to decode, and the encoders | all above |
+| [`bolide-compat`](../compat/README.md), in `compat/` | what the header of a FITS file means, and how to write one. It follows CFITSIO to the bit | `bolide` |
+| [`bolide-fits`](../crates/bolide-fits/src/lib.rs) | FITS files as a whole: headers, images, tables, checksums, writing and changing | all above |
+| [`bolide-image`](../crates/bolide-image/src/lib.rs) | statistics, clips, stretches and colours of images in memory | `bolide-base`, `bolide-pack` |
+| [`bolide-text`](../crates/bolide-text/src/lib.rs) | columns as CSV and as VOTables | `bolide-base` |
+| `bolide-python` | the module `bolide._native`, which has the functions of the last three | all |
+
+- **torchfits 2.0** is Python only, and calls `bolide._native`. That module is no interface for others: it changes with
+  torchfits, and [`_native.pyi`](../python/bolide/_native.pyi) has its functions. `bolide.open` is for everybody.
+- **torchhdf5** compiles `bolide-base` and `bolide-pack` into a module of its own, and **torchvisibility** `bolide-base`
+  and the crates of torchhdf5. Neither needs the wheel of bolide.
+
+A crate is a dependency like any other. None is on crates.io yet, so name a commit:
+
+```toml
+bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features = ["python"] }
+```
+
+## Rules for the crate of a format
+
+- It works without Python. With its feature `python` it has a function `register(module)`, which adds its functions to
+  any module. The README of `bolide-base` shows one.
+- Two modules in one process each have their own copy of `bolide-base`. That does no harm, because arrays travel by
+  DLPack. But all crates of one module have to name the same commit of bolide, or their arrays are of different types.
+- No C or C++ library for a format, except to compare with it in tests.
+- What is in a file is untrusted. It may lead to an error, and never to a panic, a crash, an endless loop, a wrong
+  number, or memory that the size of the file does not explain. Every reader has a test that damages files.
+- Numbers never change silently. JAX makes int32 of int64 without a word, unless `jax_enable_x64` is on, so
+  `bolide-base` raises an error.
+- `unsafe` is an error, except in modules that say why they need it, and each block says why it is sound.
+
+## Files
+
+`files::open(path)` gives the version of the file that the path leads to now. If it is open already, that takes one
+question to the system, and `file.known::<YourFacts>()` still has what somebody found out about it. Never ask about a
+path before you open it: on shared storage every question is a round trip.
+
+`files::open_with(path, first, start, more)` tells a disk at once which ranges come next. A header and the pixels behind
+it then arrive together. What one file has told about its layout helps with the next one of its kind
+([`guess.rs`](../crates/bolide-fits/src/guess.rs)). A training that takes one piece of each file gains most.
+
+**Read or map?** `file.look()` shows the file without a copy. That is quickest for many small parts, and for some
+columns of a wide table. The first look at a page takes a quarter of a microsecond, and `look.bytes()` is plain memory
+after that. The result is None where the system cannot do it, and at first also for a file on storage that is far away.
+
+**A disk** wants many requests at once. One thread that gives hints for what comes next, and decodes behind them, needs
+no others. **A server** wants many requests at once as well, but large ones: put together what is less than 256 KB
+apart. `slow` does both, and begins only once reads turn out to be slow. `slow::expect_very_slow()` turns it on for a
+test.
+
+**Past the page cache.** `direct` lets a disk write straight into the memory of the caller. It pays for what would not
+stay in the page cache, and for disks that are quicker than the page cache is. `direct` measures that by itself, and
+gives None where the ordinary way is better.
+
+## Files that another program writes to
+
+No answer may mix two versions of a file. `steady(|| ..)` runs the work again if a file has changed meanwhile, until
+nothing changes, or until the same comes out often enough. After two seconds it is an error.
+
+- Everything from the opening of the file to the last look at it belongs into the closure. The last thing that it does
+  is `file.check()`.
+- `check()` is Ok after a change, too. It leaves a note for `steady`, and nobody else reads it. Outside of `steady`, ask
+  `file.is_unchanged()` instead, or work in `steady::once`, which gives None after a change.
+- Who fills memory of somebody else returns `steady::filled(out)`, so that two tries can be compared.
+- `steady::watch(files, work)` is for files that stay open, and `steady::version_at_rest(file)` for whoever keeps
+  something of a file for later.
+- What threads of the pool notice counts for whoever waits for them. Threads that you start yourself tell nobody.
+- The time of a file says when a write began, and not when it ended. So `File::open` waits for a write that is under
+  way, if the file has changed in the last ten seconds.
+- Bytes of a mapped file can change between two looks. Turn them into numbers first, and check these.
+
+Two kinds of writes do not always change the time of a file, and nobody can notice them: those to memory to which a
+program has mapped the file, and `O_DIRECT` over old bytes. Say so wherever you promise whole versions.
+
+## Threads
+
+`pool::run(n, threads, work)` hands out the numbers from 0 to `n` in rising order. There is one pool for the process. It
+works after a `fork`, and a call never gets more threads than there are cores that it may use now.
+
+- An idle core of a large machine takes 100 to 200 µs to begin. Whoever has less work than that for each thread should
+  use fewer of them.
+- Threads that need new pages close to each other wait for the same lock of the system. `pool::far_apart` puts their
+  parts in an order in which they do not.
+- Let the thread that has allocated something free it. Others wait for its arena in the C library.
+- Release the GIL for everything that takes longer than about a microsecond, and never wait for a lock while you hold
+  it.
+
+## Memory
+
+- The system clears every new page, and that costs as much as a copy. So freed memory waits for the next result: up to
+  256 MB, and larger blocks for at most ten seconds. `Array::new` and `Buffer` use it.
+- `stores::fill` writes a long result past the caches. Ask `stores::pays(out)` before anybody has written to it.
+- `recent` keeps tiles and chunks that somebody has unpacked, up to 256 MB for the whole process. Keep something from
+  the second use on, and not from the first, or a single pass over a large file drives out all that is useful.
+- For the workers of a `DataLoader`, `between` has memory that goes to the main process with a batch and comes back.
+- `python::gpu` brings numbers to a GPU through a few pinned blocks: the GPU fetches one while threads fill the next.
+
+## Loops
+
+- `with_widest_vectors(work)` of `bolide-pack` compiles a loop for AVX2 and for AVX-512, and takes what the processor
+  has. A closure in such a loop loses the wide instructions when it goes through a generic function. Look at the machine
+  code, or at the time.
+- `deflate::Unpacker::unpack_each` unpacks three streams in turns, 1.2 times as fast as one after the other. So give it
+  all chunks that one thread has. `deflate::Parts` unpacks one long stream with several threads.
+- Masks often have the same tile many times in a row. Compare the packed bytes with those before, and unpack them once.
+
+## Tests
+
+    cargo test -p bolide-base            # or any other crate: some seconds to a minute
+    pytest tests/test_images.py          # what Python sees, after pip install -e .
+
+- Tests of a crate run at the same time in one process, and some look at things that all of it shares. In `bolide-base`,
+  a test that makes large arrays takes `memory::tests::ALONE` first. `direct::forget()` puts a process into a known
+  state.
+- Compare a new reader with a slow and simple one on random files, for example random headers with random names. Three
+  wrong versions of a quicker search in headers have passed all other tests and failed there.
+- A new function in `bolide._native` needs its line in `_native.pyi`. `tests/test_native_types.py` compares the two.
+- Ask for the same thing again and again, in any order and from several threads. What a library remembers from one call
+  for the next is where the rare wrong answers were.
+- The harness, [io-harness](https://github.com/astroai/io-harness), compares what users call with other libraries, on
+  real public files, and also races them.
