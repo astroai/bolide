@@ -158,6 +158,7 @@ class Table:
         where: _Where | None = None,
         nulls: bool = True,
         strip: bool = True,
+        device: Any = None,
     ) -> dict[str, _Array | tuple[_Array, _Array]]: ...
     def read_arrow(
         self,

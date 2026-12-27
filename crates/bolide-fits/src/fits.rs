@@ -360,6 +360,12 @@ impl Fits {
         }
     }
 
+    /// Whether another program has written to the file since it was opened, or whether [nobody can know](File::is_young).
+    /// This is for those who cannot do all of their work within [`steady`].
+    pub fn has_changed(&self) -> bool {
+        self.file.as_ref().is_some_and(|file| !file.is_unchanged())
+    }
+
     /// The image in one of the first two HDUs, if that is quickly found. One read takes the header, and also shows
     /// whether the file is packed. That can be the one that brought the `start` of the file.
     fn open_first_image(&mut self, index: usize, start: Option<Buffer>, was_seen: bool) -> Option<Arc<Image>> {

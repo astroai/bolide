@@ -278,6 +278,140 @@ def test_images_side_by_side_while_a_program_writes(gpu, tmp_path):
     assert found == {(1.0,), (2.0,)}
 
 
+def write_table(path, rows):
+    """A table with columns of many kinds, and one whose rows have different numbers of values."""
+    from astropy.io import fits
+
+    random = np.random.default_rng(0)
+    text = np.array(["", "M31", "NGC 5194"])[random.integers(0, 3, rows)]
+    columns = [
+        fits.Column("RA", "D", array=random.random(rows)),
+        fits.Column("FLUX", "5E", array=random.normal(size=(rows, 5)).astype("f4")),
+        fits.Column("ID", "K", array=random.integers(-(2**60), 2**60, rows)),
+        fits.Column("COUNT", "J", bzero=2**31, array=random.integers(0, 2**32, rows, np.uint32)),
+        fits.Column("GOOD", "L", array=random.random(rows) < 0.5),
+        fits.Column("BITS", "11X", array=random.random((rows, 11)) < 0.5),
+        fits.Column("NAME", "12A", array=text),
+        fits.Column("SCALED", "I", array=random.integers(-100, 100, rows, np.int16)),
+        fits.Column("NOTHING", "0E", array=np.empty((rows, 0), "f4")),
+    ]
+    fits.BinTableHDU.from_columns(columns).writeto(path)
+    for key, value in (("TSCAL8", 0.5), ("TZERO8", 3.0)):
+        fits.setval(path, key, value=value, ext=1)
+    return [column.name for column in columns]
+
+
+@pytest.mark.parametrize("rows", [60_000, 100_000, 400_000])
+def test_a_table_is_the_same_on_a_gpu(gpu, tmp_path, rows):
+    path = str(tmp_path / "table.fits")
+    names = write_table(path, rows)
+    table = _native.Table(path, 1)
+    some = np.random.default_rng(3).integers(0, rows, rows)
+    for options in (
+        {},
+        {"columns": ["SCALED", "RA", "FLUX"]},
+        {"start": 1000, "stop": rows - 777},
+        {"columns": names[::-1], "start": 5},
+        {"rows": torch.from_numpy(some)},
+        {"rows": some[: rows // 2].tolist(), "columns": ["ID", "FLUX", "NAME"]},
+    ):
+        here, there = table.read(**options), table.read(**options, device="cuda")
+        assert list(there) == list(here)
+        for name, tensor in here.items():
+            check(there[name], tensor)
+    assert all(tensor.device.type == "cpu" for tensor in table.read(device="cpu").values())
+
+
+def test_rows_that_match_and_arrays_of_different_lengths_on_a_gpu(gpu, tmp_path):
+    from astropy.io import fits
+
+    path = str(tmp_path / "table.fits")
+    write_table(path, 400_000)
+    test = ("cmp", "RA", "<", 0.7)
+    options = {"columns": ["RA", "FLUX", "ID"], "where": test}
+    table = _native.Table(path, 1)
+    here, there = table.read(**options), table.read(**options, device="cuda")
+    assert len(here["RA"]) < 300_000
+    for name, tensor in here.items():
+        check(there[name], tensor)
+    arrays = np.empty(3000, object)
+    arrays[:] = [np.arange(i % 500, dtype=np.float32) for i in range(3000)]
+    columns = [
+        fits.Column("SPECTRUM", "PE()", array=arrays),
+        fits.Column("WAVE", "300D", array=np.random.default_rng(0).random((3000, 300))),
+    ]
+    fits.BinTableHDU.from_columns(columns).writeto(tmp_path / "ragged.fits")
+    table = _native.Table(str(tmp_path / "ragged.fits"), 1)
+    here, there = table.read(), table.read(device="cuda")
+    check(there["WAVE"], here["WAVE"])
+    check(there["SPECTRUM"][0], here["SPECTRUM"][0])
+    assert there["SPECTRUM"][1].device.type == "cpu"
+    assert torch.equal(there["SPECTRUM"][1], here["SPECTRUM"][1])
+
+
+def test_a_table_with_very_long_rows_on_a_gpu(gpu, tmp_path):
+    """Not a single row goes into a piece of the pinned memory."""
+    from astropy.io import fits
+
+    path = str(tmp_path / "table.fits")
+    values = np.random.default_rng(0).random((2, 700_000))
+    fits.BinTableHDU.from_columns([fits.Column("WAVE", "700000D", array=values)]).writeto(path)
+    table = _native.Table(path, 1)
+    check(table.read(device="cuda")["WAVE"], table.read()["WAVE"])
+
+
+def test_a_table_on_a_gpu_while_a_program_writes(gpu, tmp_path):
+    from astropy.io import fits
+
+    path, is_done, versions = tmp_path / "table.fits", threading.Event(), []
+    for value in (1, 2):
+        columns = [fits.Column(name, "E", array=np.full(500_000, value, "f4")) for name in "ABC"]
+        fits.BinTableHDU.from_columns(columns).writeto(tmp_path / f"{value}.fits")
+        versions.append((tmp_path / f"{value}.fits").read_bytes())
+    path.write_bytes(versions[0])
+
+    def change():
+        with path.open("r+b", buffering=0) as file:
+            while not is_done.is_set():
+                for version in versions:
+                    file.seek(0)
+                    file.write(version)
+                    is_done.wait(0.003)
+
+    table = _native.Table(str(path), 1)
+    writer = threading.Thread(target=change)
+    writer.start()
+    try:
+        found = set()
+        for _ in range(60):
+            values = np.concatenate([np.frombuffer(bytes_of(x), "f4") for x in table.read(device="cuda").values()])
+            assert len(values) == 1_500_000
+            found.add(tuple(np.unique(values).tolist()))
+    finally:
+        is_done.set()
+        writer.join()
+    assert found == {(1.0,), (2.0,)}
+
+
+def test_the_same_errors_for_a_table_as_without_a_gpu(gpu, tmp_path):
+    path = tmp_path / "table.fits"
+    write_table(path, 100_000)
+    table = _native.Table(str(path), 1)
+    with pytest.raises(ValueError) as here:
+        table.read(["RA", "DEC"])
+    with pytest.raises(ValueError) as there:
+        table.read(["RA", "DEC"], device="cuda")
+    assert str(here.value) == str(there.value)
+    with pytest.raises((ValueError, IndexError)) as here:
+        table.read(rows=[*range(99_999), 100_000])
+    with pytest.raises((ValueError, IndexError)) as there:
+        table.read(rows=[*range(99_999), 100_000], device="cuda")
+    assert str(here.value) == str(there.value)
+    table.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        table.read(device="cuda")
+
+
 def test_several_threads_at_the_same_time(gpu, tmp_path):
     paths, here = [], []
     for i in range(6):

@@ -103,6 +103,14 @@ impl Choice<'_> {
         }
     }
 
+    /// Some of these rows, which are counted from the first one of them.
+    fn part(&self, rows: Range<usize>) -> Choice<'_> {
+        match self {
+            Choice::Span(start, _) => Choice::Span(start + rows.start, start + rows.end),
+            Choice::List(all) => Choice::List(&all[rows]),
+        }
+    }
+
     /// The first and the last row of the file among them.
     fn extent(&self) -> Option<(usize, usize)> {
         match self {
@@ -570,6 +578,61 @@ fn fetch_row(cells: &[u8], stride: usize, rows: &[usize], at: usize) {
     }
 }
 
+/// Columns for somebody who has room for the values and takes some rows at a time. Each row has the same number of them.
+pub struct Parts<'a> {
+    reader: Reader<'a>,
+    choice: Choice<'a>,
+    columns: Vec<&'a Column>,
+    jobs: Vec<Job>,
+}
+
+impl Parts<'_> {
+    /// All rows.
+    pub fn rows(&self) -> usize {
+        self.choice.len()
+    }
+
+    /// The type of the values of each column, and the shape that they have in all rows.
+    pub fn kinds(&self) -> Vec<(DType, Vec<usize>)> {
+        let rows = self.rows();
+        let kind = |column: &&Column| (column.dtype(), column.shape(rows));
+        self.columns.iter().map(kind).collect()
+    }
+
+    /// Fill the bytes for each column with its values in some of the rows, which are counted from the first one.
+    pub fn read(&self, rows: Range<usize>, out: Vec<&mut [u8]>) -> Result<()> {
+        let done = self.reader.fill(self.choice.part(rows), &self.jobs, out);
+        done.map_err(|(index, error)| of_column(index.map(|index| self.columns[index]), error))
+    }
+}
+
+/// An error that says in which column it was, if that is known.
+fn of_column(column: Option<&Column>, error: Error) -> Error {
+    match column {
+        Some(column) => error.at(format_args!("Failed to read column {}", column.name)),
+        None => error,
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// The same columns and rows as [`Reader::read`] has them, in parts. The result is None if the table has to be unpacked
+    /// first, or if rows of a column have different numbers of values.
+    pub fn parts(&self, choice: Choice<'a>, indexes: &[usize]) -> Result<Option<Parts<'a>>> {
+        let columns: Vec<_> = indexes.iter().map(|&index| &self.table.columns[index]).collect();
+        columns.iter().try_for_each(|column| column.check())?;
+        self.check(&choice)?;
+        if self.table.packed.is_some() || columns.iter().any(|column| column.is_ragged()) {
+            return Ok(None);
+        }
+        Ok(Some(Parts {
+            reader: *self,
+            choice,
+            jobs: columns.iter().map(|column| Job::new(column)).collect(),
+            columns,
+        }))
+    }
+}
+
 impl Reader<'_> {
     /// The values of some columns in some rows, in the order in which both are given.
     pub fn read(&self, choice: Choice<'_>, indexes: &[usize]) -> Result<Vec<Values>> {
@@ -589,11 +652,8 @@ impl Reader<'_> {
         };
         let mut arrays = columns.iter().map(room).collect::<Result<Vec<_>>>()?;
         let jobs: Vec<_> = columns.iter().map(|column| Job::new(column)).collect();
-        self.fill(choice, &jobs, &mut arrays)
-            .map_err(|(index, error)| match index {
-                Some(index) => error.at(format_args!("Failed to read column {}", columns[index].name)),
-                None => error,
-            })?;
+        self.fill(choice, &jobs, arrays.iter_mut().map(Array::bytes_mut))
+            .map_err(|(index, error)| of_column(index.map(|index| columns[index]), error))?;
         let finish = |(array, column): (Array, &&Column)| {
             if column.is_ragged() {
                 self.arrays(column, array.numbers::<i64>().as_chunks().0)
@@ -619,11 +679,16 @@ impl Reader<'_> {
         }
     }
 
-    /// Fill an array for each job.
-    fn fill(&self, choice: Choice<'_>, jobs: &[Job], arrays: &mut [Array]) -> Result<(), (Option<usize>, Error)> {
+    /// Fill the bytes for each job.
+    fn fill<'b>(
+        &self,
+        choice: Choice<'_>,
+        jobs: &[Job],
+        out: impl IntoIterator<Item = &'b mut [u8]>,
+    ) -> Result<(), (Option<usize>, Error)> {
         let mut near = Near::new(*self, choice, jobs).map_err(|error| (None, error))?;
         let way = near.way();
-        let rows = Rows::new(arrays.iter_mut().map(Array::bytes_mut), choice.len(), near.at_once);
+        let rows = Rows::new(out, choice.len(), near.at_once);
         if let Some(way) = way {
             let range = |piece| {
                 let mut range = 0..0;

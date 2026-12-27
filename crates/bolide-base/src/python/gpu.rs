@@ -46,14 +46,32 @@ struct Pieces {
     gpu: usize,
     /// The bytes of each of them.
     size: usize,
-    /// The GPU fetches on a stream of its own, so that it does not have to finish first what the caller has asked for.
-    stream: Py<PyAny>,
     all: Vec<Piece>,
     next: usize,
 }
 
 /// Those that nobody uses now. The GPU can still be fetching from them.
 static IDLE: Lock<Vec<Pieces>> = Lock::new(Vec::new());
+
+/// A stream for each GPU, on which it fetches from us, so that it does not have to finish first what the caller has asked
+/// for. All readers share it, because memory of a GPU that was used on one stream is not used again on another one.
+static STREAMS: Lock<Vec<(usize, Py<PyAny>)>> = Lock::new(Vec::new());
+
+fn our_stream<'py>(cuda: &Bound<'py, PyAny>, gpu: usize) -> PyResult<Bound<'py, PyAny>> {
+    let py = cuda.py();
+    let find = || {
+        let streams = STREAMS.lock();
+        let found = streams.iter().find(|(of, _)| *of == gpu);
+        found.map(|(_, stream)| stream.clone_ref(py).into_bound(py))
+    };
+    if let Some(stream) = find() {
+        return Ok(stream);
+    }
+    let made = cuda.call_method1(intern!(py, "Stream"), (gpu,))?.unbind();
+    STREAMS.lock().push((gpu, made));
+    // Another thread can have been quicker, and then everybody uses that one.
+    Ok(find().expect("there is one now"))
+}
 
 /// Give the pieces back that nobody uses now.
 pub fn give_back() {
@@ -88,7 +106,6 @@ impl Pieces {
         Ok(Pieces {
             gpu,
             size,
-            stream: cuda.call_method1("Stream", (gpu,))?.unbind(),
             all: (0..count).map(|_| piece()).collect::<PyResult<_>>()?,
             next: 0,
         })
@@ -111,7 +128,7 @@ impl Pieces {
 struct On<'py>(Bound<'py, PyAny>);
 
 impl<'py> On<'py> {
-    fn new(cuda: &Bound<'py, PyAny>, stream: &Py<PyAny>) -> PyResult<On<'py>> {
+    fn new(cuda: &Bound<'py, PyAny>, stream: &Bound<'py, PyAny>) -> PyResult<On<'py>> {
         let py = cuda.py();
         let context = cuda.call_method1(intern!(py, "stream"), (stream,))?;
         context.call_method0(intern!(py, "__enter__"))?;
@@ -136,8 +153,9 @@ pub struct Gpu<'py> {
     torch: Bound<'py, PyModule>,
     cuda: Bound<'py, PyAny>,
     device: Bound<'py, PyAny>,
-    /// The one on which the caller will use the numbers.
+    /// The one on which the caller will use the numbers, and the one on which they come.
     stream: Bound<'py, PyAny>,
+    ours: Bound<'py, PyAny>,
     /// They go back to where they came from in the end.
     pieces: Option<Pieces>,
     has_sent: bool,
@@ -187,12 +205,12 @@ impl<'py> Gpu<'py> {
         let Ok(pieces) = Pieces::take(&torch, gpu, kind) else {
             return Ok(None);
         };
-        let stream = cuda.call_method1(intern!(py, "current_stream"), (gpu,))?;
         Ok(Some(Gpu {
+            stream: cuda.call_method1(intern!(py, "current_stream"), (gpu,))?,
+            ours: our_stream(&cuda, gpu)?,
             torch,
             cuda,
             device: device.clone(),
-            stream,
             pieces: Some(pieces),
             has_sent: false,
         }))
@@ -232,10 +250,7 @@ impl<'py> Gpu<'py> {
         mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), E> + Send,
     ) -> PyResult<Result<Bound<'py, PyAny>, E>> {
         let py = self.device.py();
-        let _on = On::new(
-            &self.cuda,
-            &self.pieces.as_ref().expect("they stay until the end").stream,
-        )?;
+        let _on = On::new(&self.cuda, &self.ours)?;
         let [made, bytes] = self.room(dtype, shape)?;
         let mut at = 0;
         for (i, length) in lengths.into_iter().enumerate() {
@@ -260,10 +275,7 @@ impl<'py> Gpu<'py> {
         kinds: &[(DType, &[usize])],
         mut fill: impl FnMut(usize, Vec<&mut [u8]>) -> Result<(), E> + Send,
     ) -> PyResult<Result<Vec<Bound<'py, PyAny>>, E>> {
-        let _on = On::new(
-            &self.cuda,
-            &self.pieces.as_ref().expect("they stay until the end").stream,
-        )?;
+        let _on = On::new(&self.cuda, &self.ours)?;
         let mut made = Vec::with_capacity(kinds.len());
         while made.len() < kinds.len() {
             let (first, mut end, mut together) = (made.len(), 0, Vec::new());
@@ -281,6 +293,48 @@ impl<'py> Gpu<'py> {
                 return Err(Error::Internal("there is no room in a piece for this tensor".into()).into());
             }
             if let Err(error) = self.fill_next(&together, |memory| fill(first, memory))? {
+                return Ok(Err(error));
+            }
+        }
+        Ok(Ok(made))
+    }
+
+    /// So many rows go into a piece if somebody brings `rows` of them, which have so many bytes in each tensor. It is 0 if
+    /// there is no room for a single one.
+    pub fn rows_at_once(&self, rows: usize, bytes_of_row: &[usize]) -> usize {
+        let bytes: usize = bytes_of_row.iter().sum();
+        let room = (rows * bytes / 4).clamp(PIECE, self.piece());
+        room.saturating_sub(APART * bytes_of_row.len()) / bytes.max(1)
+    }
+
+    /// Several tensors with the same number of rows, which is the first axis of each. There are some rows of all of them in
+    /// each piece, and `fill` gets which ones and the memory for each tensor. A piece has room for `at_once` of them, as
+    /// [`Gpu::rows_at_once`] says.
+    pub fn bring_rows<E: Send>(
+        &mut self,
+        rows: usize,
+        at_once: usize,
+        kinds: &[(DType, Vec<usize>)],
+        mut fill: impl FnMut(Range<usize>, Vec<&mut [u8]>) -> Result<(), E> + Send,
+    ) -> PyResult<Result<Vec<Bound<'py, PyAny>>, E>> {
+        let py = self.device.py();
+        let _on = On::new(&self.cuda, &self.ours)?;
+        let (mut made, mut rooms) = (Vec::with_capacity(kinds.len()), Vec::with_capacity(kinds.len()));
+        for (dtype, shape) in kinds {
+            let [tensor, room] = self.room(*dtype, shape)?;
+            made.push(tensor);
+            rooms.push((room, dtype.size() * shape[1..].iter().product::<usize>()));
+        }
+        for start in (0..rows).step_by(at_once.max(1)) {
+            let these = start..rows.min(start.saturating_add(at_once));
+            let (mut end, mut ranges) = (0, Vec::with_capacity(rooms.len()));
+            for (room, bytes) in &rooms {
+                let (at, length) = (end, these.len() * bytes);
+                let to = room.call_method1(intern!(py, "narrow"), (0, start * bytes, length))?;
+                ranges.push((at..at + length, to));
+                end = (at + length).next_multiple_of(APART);
+            }
+            if let Err(error) = self.fill_next(&ranges, |memory| fill(these, memory))? {
                 return Ok(Err(error));
             }
         }
@@ -314,7 +368,7 @@ impl<'py> Gpu<'py> {
             let from = piece.tensor.bind(py).call_method1(intern!(py, "narrow"), place)?;
             to.call_method(intern!(py, "copy_"), (from,), Some(&later))?;
         }
-        piece.event.call_method1(py, intern!(py, "record"), (&pieces.stream,))?;
+        piece.event.call_method1(py, intern!(py, "record"), (&self.ours,))?;
         (pieces.next, self.has_sent) = ((pieces.next + 1) % pieces.all.len(), true);
         Ok(Ok(()))
     }

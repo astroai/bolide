@@ -3,6 +3,7 @@
 use std::hash::Hash;
 
 use bolide_base::arrow::Column;
+use bolide_base::python::gpu::{self, Gpu};
 use bolide_base::python::{View, arrow::capsules};
 use bolide_base::{Array, DType, Error, pool};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -318,6 +319,48 @@ impl Table {
         let work = |fits: &Fits| work(fits, &*fits.table(self.hdu)?);
         away(py, || self.held.make("the table is closed", work))
     }
+
+    /// The columns on a GPU, which gets some of the rows while threads read the next ones. The result is None if this is no
+    /// GPU, if the table is too small, or if anything goes wrong. Then the usual way does it, or finds out what is wrong.
+    fn bring<'py>(&self, request: &Request<'_>, device: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(fits) = self.held.last().filter(|_| request.test.is_none()) else {
+            return Ok(None);
+        };
+        let Ok(table) = fits.table(self.hdu) else {
+            return Ok(None);
+        };
+        let reader = fits.reader(&table, pool::available());
+        let parts = table
+            .find(request.columns)
+            .and_then(|wanted| Ok((reader.parts(request.choice(&table), &wanted)?, wanted)));
+        let Ok((Some(parts), wanted)) = parts else {
+            return Ok(None);
+        };
+        let (rows, kinds) = (parts.rows(), parts.kinds());
+        let of_row = |(dtype, shape): &(DType, Vec<usize>)| dtype.size() * shape[1..].iter().product::<usize>();
+        let of_row: Vec<_> = kinds.iter().map(of_row).collect();
+        let bytes = rows * of_row.iter().sum::<usize>();
+        if bytes < gpu::LEAST {
+            return Ok(None);
+        }
+        let Some(mut gpu) = Gpu::for_bytes(device, bytes)? else {
+            return Ok(None);
+        };
+        let at_once = gpu.rows_at_once(rows, &of_row);
+        if at_once == 0 {
+            return Ok(None);
+        }
+        let made = gpu.bring_rows(rows, at_once, &kinds, |rows, out| parts.read(rows, out))?;
+        let (Ok(made), false) = (made, fits.has_changed()) else {
+            return Ok(None);
+        };
+        gpu.finish()?;
+        let found = PyDict::new(device.py());
+        for (index, tensor) in wanted.into_iter().zip(made) {
+            found.set_item(&table.columns[index].name, tensor)?;
+        }
+        Ok(Some(found))
+    }
 }
 
 #[pymethods]
@@ -367,8 +410,11 @@ impl Table {
     }
 
     /// The columns with these names, or all, as a dict. An entry is a tensor, or for a column with arrays of different
-    /// lengths a pair of tensors: all values, and where those of each row begin and the last ones end.
-    #[pyo3(signature = (columns=None, start=0, stop=None, *, rows=None, r#where=None, nulls=true, strip=true))]
+    /// lengths a pair of tensors: all values, and where those of each row begin and the last ones end. The values are on
+    /// the `device`, and these places never are.
+    #[pyo3(signature = (
+        columns=None, start=0, stop=None, *, rows=None, r#where=None, nulls=true, strip=true, device=None
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn read<'py>(
         &self,
@@ -380,6 +426,7 @@ impl Table {
         r#where: Option<&Bound<'py, PyTuple>>,
         nulls: bool,
         strip: bool,
+        device: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let terms = Terms {
             strips: strip,
@@ -387,6 +434,11 @@ impl Table {
             encoding: None,
         };
         let request = Request::new(&columns, start, stop, rows, r#where, terms)?;
+        if let Some(device) = device
+            && let Some(found) = self.bring(&request, device)?
+        {
+            return Ok(found);
+        }
         let found = self.with(py, |fits, table| {
             let wanted = table.find(request.columns)?;
             let reader = fits.reader(table, pool::available());
@@ -394,12 +446,16 @@ impl Table {
             let names = wanted.iter().map(|&index| table.columns[index].name.clone());
             Ok(names.zip(values).collect::<Vec<_>>())
         })?;
+        let give_there = |array: Array| match device {
+            Some(device) => array.into_torch_on(device),
+            None => give(py, array),
+        };
         let out = PyDict::new(py);
         for (name, values) in found {
             match values {
-                Values::Same(array) => out.set_item(name, give(py, array)?)?,
+                Values::Same(array) => out.set_item(name, give_there(array)?)?,
                 Values::Ragged { values, offsets } => {
-                    out.set_item(name, (give(py, values)?, give(py, offsets)?))?;
+                    out.set_item(name, (give_there(values)?, give(py, offsets)?))?;
                 }
             }
         }
