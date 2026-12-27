@@ -8,7 +8,7 @@
 use bolide_pack::wide::{Work, with_wide_vectors};
 
 /// How the tiles of an image were compressed: bytes per stored pixel, and pixels per block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rice {
     pub bytepix: i32,
     pub block: i32,

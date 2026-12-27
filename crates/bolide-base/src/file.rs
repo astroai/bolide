@@ -71,8 +71,9 @@ impl Version {
 
 /// See [`steady::version_at_rest`].
 pub(crate) fn version_at_rest(file: &std::fs::File) -> Option<Version> {
+    let now = clock::now();
     let about = About::now(file).ok()?;
-    if is_far_away(about.block, about.version.device) {
+    if is_far_away(about.block, about.version.device) || !clock::is_recent(&about.version, now) {
         return Some(about.version);
     }
     let (version, is_young) = clock::after_write(file, about.version);

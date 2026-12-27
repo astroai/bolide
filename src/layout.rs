@@ -3,6 +3,7 @@
 //! A plain image is cut into tiles too, for those who ask for tiles. Where files differ from the standard, this follows
 //! CFITSIO.
 
+use std::hash::Hash;
 use std::ops::Range;
 
 use crate::disk::{Disk, Piece, merge};
@@ -371,6 +372,12 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// What a caller knows about the image and its tiles, but not where they are.
+    pub(crate) fn face(&self) -> impl Hash + PartialEq {
+        let shapes = (&self.grid.shape, &self.grid.tile, self.tiles.len());
+        (self.hdu, shapes, self.is_compressed, self.kind, self.values, self.rice)
+    }
+
     /// Read the description of one HDU, counted from 0, or of the first one that holds pixels of an image. The search
     /// begins with the HDU number `first`, whose header is at byte `start`.
     pub fn read(disk: &Disk, wanted: Option<usize>, first: usize, mut start: u64) -> Result<Layout> {

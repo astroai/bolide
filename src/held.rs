@@ -1,0 +1,256 @@
+//! An image that stays open for a caller, who gets one version of its file with every request, although other programs
+//! can write to it at any time.
+
+use std::fs::File;
+use std::hash::Hash;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use bolide_base::steady::{print, steady, steady_by};
+
+use crate::disk::{Disk, Shared};
+use crate::image::{Image, Options};
+use crate::kernels::Kernels;
+use crate::{Error, Result, file_error};
+
+/// `bl_image`
+pub struct Held {
+    state: Mutex<State>,
+    /// How to open the image once more. None if its bytes are in the memory of the caller, who does not change them.
+    again: Option<Again>,
+}
+
+struct State {
+    image: Arc<Image>,
+    /// Whether the caller knows something that is only true for this version of the file.
+    is_pinned: bool,
+}
+
+struct Again {
+    file: Arc<File>,
+    index: Option<PathBuf>,
+    /// Without the index.
+    options: Options<'static>,
+}
+
+impl Held {
+    /// Open an image in the file with this name.
+    pub fn open(path: &Path, options: &Options) -> Result<Held> {
+        Held::new(options, || Image::open(path, options))
+    }
+
+    /// The same for a file that is open already.
+    pub fn from_file(file: File, options: &Options) -> Result<Held> {
+        let file = Arc::new(file);
+        Held::new(options, || {
+            Image::from(Disk::from_file(file.clone(), options.reading)?, options)
+        })
+    }
+
+    /// The same for the bytes of a file, which nobody changes.
+    pub fn from_memory(bytes: Shared, options: &Options) -> Result<Held> {
+        Held::new(options, || Image::from(Disk::from_memory(bytes.clone()), options))
+    }
+
+    fn new(options: &Options, open: impl FnMut() -> Result<Image>) -> Result<Held> {
+        let image = Arc::new(at_rest(open)?);
+        let again = image.disk().shared_file().map(|file| Again {
+            file: file.clone(),
+            index: options.index.map(Path::to_owned),
+            options: Options {
+                index: None,
+                hdu: options.hdu,
+                header: options.header,
+                cell_px: options.cell_px,
+                keep: options.keep,
+                reading: options.reading,
+            },
+        });
+        let state = State {
+            image,
+            is_pinned: false,
+        };
+        Ok(Held {
+            state: Mutex::new(state),
+            again,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// The image as the last request has found it. All that `bl_describe` says is true for every version.
+    pub fn last(&self) -> Arc<Image> {
+        self.state().image.clone()
+    }
+
+    /// Make something of the image as it is now, and make it again if another program writes to the file meanwhile.
+    /// `work` ends with a [look at the file](Image::look_at_file), as [`Image::read`] does, unless it fails.
+    pub fn with<T: Hash>(&self, mut work: impl FnMut(&Image) -> Result<T>) -> Result<T> {
+        // If nobody has written to the file until the end, nobody had before, and one question to the system is enough.
+        let mut last = Some(self.last());
+        let mut work = || {
+            let image = last.take().map_or_else(|| self.now(), Ok)?;
+            let made = work(&image);
+            if made.is_err() {
+                // What seems damaged can be a new version, whose tiles are elsewhere.
+                image.look_at_file()?;
+            }
+            made
+        };
+        Ok(steady(|| work().map_err(below))?)
+    }
+
+    /// The same for somebody who learns something about the tiles of the image, or relies on that. From then on, a
+    /// change of the file is an error, because that would not be true any more.
+    pub fn with_tiles<T>(&self, work: impl FnOnce(&Image) -> Result<T>) -> Result<T> {
+        // An earlier change concerns nobody, unless somebody has been here before.
+        self.with(Image::look_at_file)?;
+        let image = {
+            let mut state = self.state();
+            state.is_pinned = true;
+            state.image.clone()
+        };
+        let made = work(&image);
+        image.look_at_file()?;
+        if image.has_changed() { Err(is_pinned()) } else { made }
+    }
+
+    /// The image in the file as it is after a change.
+    fn now(&self) -> Result<Arc<Image>> {
+        let image = self.last();
+        // Another thread may have been here already.
+        let Some(again) = self.again.as_ref().filter(|_| image.has_changed()) else {
+            return Ok(image);
+        };
+        let new = Arc::new(again.open()?);
+        let is_same = new.layout().face() == image.layout().face() && new.index().cell_px == image.index().cell_px;
+        if !is_same {
+            let text = "another program has put another image into the file since it was opened, so open it again";
+            return Err(Error::File(text.to_owned()));
+        }
+        let mut state = self.state();
+        if state.is_pinned {
+            return Err(is_pinned());
+        }
+        new.take_kernels_of(&state.image);
+        let _old = std::mem::replace(&mut state.image, new.clone());
+        drop(state);
+        Ok(new)
+    }
+
+    /// Change the kernels for all requests that start later.
+    pub fn set_kernels(&self, change: impl FnOnce(&mut Kernels)) {
+        self.state().image.set_kernels(change);
+    }
+}
+
+impl Again {
+    fn open(&self) -> Result<Image> {
+        let options = Options {
+            index: self.index.as_deref(),
+            ..self.options
+        };
+        let disk = Disk::from_file(self.file.clone(), options.reading);
+        let image = disk.and_then(|disk| Image::from(disk, &options));
+        image.map_err(|error| file_error!("another program has written to the file since it was opened: {error}"))
+    }
+}
+
+fn is_pinned() -> Error {
+    file_error!("another program has written to the file since somebody asked for its tiles, so open it again")
+}
+
+/// Open an image when nobody writes to its file.
+fn at_rest(mut open: impl FnMut() -> Result<Image>) -> Result<Image> {
+    let mut open = || {
+        let image = open()?;
+        image.look_at_file()?;
+        Ok(image)
+    };
+    Ok(steady_by(
+        || open().map_err(below),
+        |image| print(&image.layout().face()),
+    )?)
+}
+
+/// The same error for [`steady`], which belongs to the crate below.
+fn below(error: Error) -> bolide_base::Error {
+    match error {
+        Error::Argument(text) => bolide_base::Error::Argument(text),
+        Error::File(text) => bolide_base::Error::File(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::{Keep, Reading};
+    use crate::numbers::Type;
+
+    const SEEN: Options = Options {
+        hdu: None,
+        header: None,
+        index: None,
+        cell_px: None,
+        keep: Keep::Mapped,
+        reading: Reading {
+            readers: None,
+            gap: None,
+        },
+    };
+
+    /// A FITS file with one row of numbers.
+    fn row(numbers: &[u8]) -> Vec<u8> {
+        let sides = format!("NAXIS1  = {:>20}", numbers.len());
+        let mut file = String::new();
+        for card in [
+            "SIMPLE  = T",
+            "BITPIX  = 8",
+            "NAXIS   = 2",
+            &sides,
+            "NAXIS2  = 1",
+            "END",
+        ] {
+            file += &format!("{card:80}");
+        }
+        let mut file = file.into_bytes();
+        file.resize(2880, b' ');
+        file.extend(numbers);
+        file.resize(5760, 0);
+        file
+    }
+
+    fn numbers(held: &Held) -> Result<Vec<u8>> {
+        held.with(|image| {
+            let shape = image.layout().grid.shape.clone();
+            let mut out = vec![0; shape.iter().product()];
+            image.read(Type::U8, false, &[0, 0], &shape, 1, &mut out)?;
+            Ok(out)
+        })
+    }
+
+    #[test]
+    fn a_caller_gets_each_version_until_they_know_the_tiles() {
+        let path = std::env::temp_dir().join(format!("bolide-held-{}", std::process::id()));
+        std::fs::write(&path, row(&[1, 2, 3])).unwrap();
+        let held = Held::open(&path, &SEEN).unwrap();
+        for version in [[1, 2, 3], [4, 5, 6]] {
+            std::fs::write(&path, row(&version)).unwrap();
+            assert_eq!(numbers(&held).unwrap(), version);
+        }
+        std::fs::write(&path, row(&[7, 8])).unwrap();
+        let error = numbers(&held).unwrap_err().to_string();
+        assert!(error.contains("another image"), "{error}");
+        std::fs::write(&path, row(&[9, 9, 9])).unwrap();
+        // It is the new version whose tiles they know.
+        assert_eq!(held.with_tiles(|image| Ok(image.layout().tiles.len())).unwrap(), 1);
+        assert_eq!(numbers(&held).unwrap(), [9; 3]);
+        std::fs::write(&path, row(&[1, 1, 1])).unwrap();
+        assert!(numbers(&held).unwrap_err().to_string().contains("its tiles"));
+        assert!(held.with_tiles(|_| Ok(())).is_err());
+        assert_eq!(numbers(&Held::open(&path, &SEEN).unwrap()).unwrap(), [1; 3]);
+        std::fs::remove_file(&path).unwrap();
+    }
+}

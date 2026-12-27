@@ -364,7 +364,8 @@ SLOW_READS = """
     #include <unistd.h>
     ssize_t pread64(int file, void *to, size_t n, off64_t at) {
         ssize_t (*read)(int, void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pread64");
-        if (getenv("SLOW")) usleep(100000);
+        /* With a single byte, bolide waits for whoever writes to a new file. The page cache has it then. */
+        if (getenv("SLOW") && n > 1) usleep(100000);
         return read(file, to, n, at);
     }
     /* The page cache has nothing of the file, whoever asks, and with whatever call, and there is no way past it. */
@@ -465,7 +466,7 @@ def test_an_image_in_the_page_cache_is_mapped(compress, tmp_path):
         pytest.fail("it is never mapped")
     check_cutouts(rng, image, expected, n=3)
     os.truncate(path, os.path.getsize(path) - 2880)
-    with pytest.raises(OSError, match="is gone since it was opened"):
+    with pytest.raises(OSError, match="another program has written to the file"):
         image.cutouts([[0, 0]], 64, 64)
 
 
@@ -484,6 +485,100 @@ def test_an_image_can_be_sent_to_another_process(path):
     copy = pickle.loads(pickle.dumps(image))
     assert (copy.hdu, copy.shape, copy.cell_px) == (image.hdu, image.shape, 128)
     check_cutouts(np.random.default_rng(1), copy, cfitsio(path, 1), n=2)
+
+
+@pytest.fixture(params=[None, "RICE", "GZIP"])
+def versions(request, tmp_path):
+    """The pixels and the bytes of three files. If they are compressed, their tiles have other sizes and places."""
+    rng, path, made = np.random.default_rng(5), tmp_path / "version.fits", []
+    for spread in 3, 300, 30:
+        pixels = rng.normal(0, spread, (200, 300)).astype("i2")
+        fitsio.write(path, pixels, compress=request.param, clobber=True)
+        made.append((pixels.astype("f4"), path.read_bytes()))
+    return made
+
+
+def test_an_open_image_follows_its_file(versions, tmp_path):
+    rng, path, image = np.random.default_rng(6), tmp_path / "image.fits", None
+    for expected, content in versions:
+        path.write_bytes(content)
+        image = image or open_image(path)
+        for _ in range(3):
+            check_cutouts(rng, image, expected, n=3)
+        path.chmod(0o600)  # the system tells of this in the same way
+        check_cutouts(rng, image, expected, n=3)
+    # A new file that gets the name of the old one does not concern whoever has the old one open.
+    (tmp_path / "new.fits").write_bytes(versions[0][1])
+    (tmp_path / "new.fits").replace(path)
+    check_cutouts(rng, image, expected, n=3)
+
+
+def test_an_index_is_about_one_version_of_a_file(versions, tmp_path):
+    rng, path, index = np.random.default_rng(6), tmp_path / "image.fits", tmp_path / "index"
+    path.write_bytes(versions[0][1])
+    image = open_image(path)
+    for expected, content in versions[1:]:
+        path.write_bytes(content)
+        image.save_index(index)
+        fast = open_image(path, index=index)
+        check_cutouts(rng, fast, expected, n=3)
+    path.write_bytes(versions[0][1])
+    if len(versions[0][1]) != len(content):  # without compression, the index holds nothing that could be wrong
+        with pytest.raises(OSError, match="belongs to another image"):
+            fast.read()
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"shape": (61, 50)},
+        {"dtype": "i4"},
+        {"tile_dims": (10, 60)},
+        {"compress": None},
+        {"header": {"BSCALE": 2.5}},
+    ],
+    ids=lambda other: next(iter(other)),
+)
+def test_an_image_of_another_kind_is_an_error(other, tmp_path):
+    """Whoever has opened the image knows its shape, its type and its tiles."""
+    path, usual = tmp_path / "image.fits", {"shape": (50, 61), "dtype": "i2", "tile_dims": (1, 61), "compress": "RICE"}
+    contents = []
+    for how in usual | other, usual:
+        how, header = {name: value for name, value in how.items() if name != "header"}, how.get("header")
+        pixels = np.arange(3050).reshape(how.pop("shape")).astype(how.pop("dtype"))
+        if how["compress"] is None:
+            how = {}
+            fitsio.write(path, None, clobber=True)
+        fitsio.write(path, pixels, header=header, clobber=bool(how), **how)
+        contents.append(path.read_bytes())
+    image, others = open_image(path), None
+    for _ in range(2):
+        path.write_bytes(contents[0])
+        for read in image.read, lambda: image.cutouts([[2, 3]], 9, 9), image.build_index:
+            with pytest.raises(OSError, match="put another image into the file"):
+                read()
+        others = others or open_image(path)
+        assert others.read().size == 3050
+        path.write_bytes(contents[1])
+        assert (image.read() == pixels).all()
+
+
+def test_who_knows_the_tiles_of_an_image_hears_of_changes(path):
+    image, times = open_image(path), iter(range(1, 100))
+
+    def touch():
+        os.utime(path, (0, next(times)))
+
+    touch()
+    known = a_tile(image, 3)
+    expected = image.read()
+    touch()
+    for ask in lambda: a_tile(image, 3), image.read, lambda: a_tile(image, 4):
+        with pytest.raises(OSError, match="its tiles"):
+            ask()
+    again = open_image(path)
+    assert same_bits(again.read(), expected).all()
+    assert all(np.array_equal(old, new) for old, new in zip(known, a_tile(again, 3)))
 
 
 def test_damage_in_a_tile_concerns_nobody_else(path, tmp_path):
@@ -659,7 +754,9 @@ def test_other_kernels(path, tmp_path):
             fresh.cutouts([[8, 128]], 64, 64)
     image.use("rice_cells", library, "good")
     image.use("to_float32", library, "one")
-    assert (image.cutouts([[10, 100]], 64, 64) == 1).all()
+    for _ in range(3):
+        assert (image.cutouts([[10, 100]], 64, 64) == 1).all()
+        path.touch()  # whoever writes to the file does not change the kernels
 
     fitsio.write(tmp_path / "mask.fits", np.zeros((50, 60), "i2"), compress="HCOMPRESS", tile_dims=(50, 60))
     mask = open_image(tmp_path / "mask.fits")

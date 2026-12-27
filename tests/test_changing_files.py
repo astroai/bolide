@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+import bolide
 from bolide import _native
 
 torch = pytest.importorskip("torch")
@@ -84,34 +85,74 @@ TABLES = [
     for more in (0, 100_000)
 ]
 RAGGED = [torch.arange(int((torch.arange(ROWS) % LONGEST).sum()), dtype=torch.int32) + more for more in (0, 1 << 24)]
-# What opens the file or takes its name, what reads, and what comes out of each version.
+# Compressed, their tiles have other sizes.
+COUNTS = [(torch.randn(HEIGHT, WIDTH, generator=draw) * spread).to(torch.int16) for spread in (3, 300)]
+FILES = {
+    "image": lambda path, number: path.write_bytes(image_file(IMAGES[number])),
+    "counts": lambda path, number: _native.write_file(
+        str(path), [{"data": COUNTS[number], "header": {}}], algorithm="RICE_1"
+    ),
+    "table": lambda path, number: path.write_bytes(table_file(*TABLES[number].values())),
+    "ragged": lambda path, number: path.write_bytes(ragged_file(RAGGED[number])),
+}
+SAME_CORNERS = [(y, x) for x, y in CORNERS]  # as the core takes them
+# What is in the file, what opens it or takes its name, what reads, and what comes out of each version.
 KEPT = {
-    "an image": (_native.FitsFile, lambda file: file.read_image(0), IMAGES),
+    "an image": ("image", _native.FitsFile, lambda file: file.read_image(0), IMAGES),
     "cutouts": (
+        "image",
         lambda path: _native.ImageReader(path, 0),
         lambda image: image.read_cutouts(CORNERS, 40, 30),
         [cut(image) for image in IMAGES],
     ),
-    "a table": (lambda path: _native.Table(path, 1), lambda table: table.read(), TABLES),
+    "an image of the core": ("image", bolide.open, lambda image: image.read(), IMAGES),
+    "cutouts of the core": (
+        "image",
+        bolide.open,
+        lambda image: image.cutouts(SAME_CORNERS, 30, 40),
+        [cut(image) for image in IMAGES],
+    ),
+    "a compressed image of the core": ("counts", bolide.open, lambda image: image.read(), COUNTS),
+    "compressed cutouts of the core": (
+        "counts",
+        bolide.open,
+        lambda image: image.cutouts(SAME_CORNERS, 30, 40),
+        [cut(image).float() for image in COUNTS],
+    ),
+    "a table": ("table", lambda path: _native.Table(path, 1), lambda table: table.read(), TABLES),
     "some rows": (
+        "table",
         lambda path: _native.Table(path, 1),
         lambda table: table.read(rows=FEW),
         [{name: column[FEW] for name, column in table.items()} for table in TABLES],
     ),
     "rows where": (
+        "table",
         lambda path: _native.Table(path, 1),
         lambda table: table.read(["A"], where=SOME),
         [{"A": table["A"][(table["B"] > 2990) & (table["B"] < 50000)]} for table in TABLES],
     ),
-    "rows of different lengths": (lambda path: _native.Table(path, 1), lambda table: table.read()["C"][0], RAGGED),
+    "rows of different lengths": (
+        "ragged",
+        lambda path: _native.Table(path, 1),
+        lambda table: table.read()["C"][0],
+        RAGGED,
+    ),
 }
 BY_NAME = {
-    "an image": (lambda path: _native.read_image(path, 0), IMAGES),
-    "a stack": (lambda path: _native.read_stack([path], 0), [image[None] for image in IMAGES]),
-    "cutouts": (lambda path: _native.read_cutouts(path, 0, CORNERS, 40, 30), [cut(image) for image in IMAGES]),
-    "a table": (lambda path: _native.Table(path, 1).read(), TABLES),
-    "rows of different lengths": (lambda path: _native.Table(path, 1).read()["C"][0], RAGGED),
-    "how many": (lambda path: torch.tensor(_native.read_num_hdus(path)), [torch.tensor(1)] * 2),
+    "an image": ("image", lambda path: _native.read_image(path, 0), IMAGES),
+    "an image of the core": ("image", lambda path: bolide.open(path).read(), IMAGES),
+    "a compressed image": ("counts", lambda path: _native.read_image(path, 1), COUNTS),
+    "a compressed image of the core": ("counts", lambda path: bolide.open(path).read(), COUNTS),
+    "a stack": ("image", lambda path: _native.read_stack([path], 0), [image[None] for image in IMAGES]),
+    "cutouts": (
+        "image",
+        lambda path: _native.read_cutouts(path, 0, CORNERS, 40, 30),
+        [cut(image) for image in IMAGES],
+    ),
+    "a table": ("table", lambda path: _native.Table(path, 1).read(), TABLES),
+    "rows of different lengths": ("ragged", lambda path: _native.Table(path, 1).read()["C"][0], RAGGED),
+    "how many": ("image", lambda path: torch.tensor(_native.read_num_hdus(path)), [torch.tensor(1)] * 2),
 }
 
 
@@ -121,18 +162,11 @@ def is_same(made, wanted):
     return torch.equal(made, wanted)
 
 
-def read_while_it_changes(folder, how, wanted, start, read):
+def read_while_it_changes(folder, how, kind, start, read, wanted):
     """Read many times while a program writes all the time."""
-    versions = []
-    for number in range(2):
-        if wanted is RAGGED:
-            content = ragged_file(RAGGED[number])
-        elif isinstance(wanted[0], dict):
-            content = table_file(*TABLES[number].values())
-        else:
-            content = image_file(IMAGES[number])
-        versions.append(folder / f"version{number}.fits")
-        versions[-1].write_bytes(content)
+    versions = [folder / f"version{number}.fits" for number in range(2)]
+    for number, version in enumerate(versions):
+        FILES[kind](version, number)
     path = folder / "file.fits"
     path.write_bytes(versions[0].read_bytes())
     file = start(str(path))
@@ -158,15 +192,14 @@ def read_while_it_changes(folder, how, wanted, start, read):
 @pytest.mark.parametrize("how", ["cut", "over"])
 @pytest.mark.parametrize("what", KEPT)
 def test_an_open_file_gives_one_of_the_versions(what, how, tmp_path):
-    start, read, wanted = KEPT[what]
-    read_while_it_changes(tmp_path, how, wanted, start, read)
+    read_while_it_changes(tmp_path, how, *KEPT[what])
 
 
 @pytest.mark.parametrize("how", ["cut", "over"])
 @pytest.mark.parametrize("what", BY_NAME)
 def test_a_file_by_name_gives_one_of_the_versions(what, how, tmp_path):
-    read, wanted = BY_NAME[what]
-    read_while_it_changes(tmp_path, how, wanted, str, read)
+    kind, read, wanted = BY_NAME[what]
+    read_while_it_changes(tmp_path, how, kind, str, read, wanted)
 
 
 @pytest.mark.parametrize("stays_open", [False, True])

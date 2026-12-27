@@ -357,8 +357,12 @@ impl Disk {
         if !about.is_file() {
             return Err(file_error!("not a file"));
         }
-        let origin = Origin::File(file, Version::of(&about));
-        Ok(Disk::new(origin, about.len(), file::is_far(&about), reading))
+        let at_rest = steady::version_at_rest(&file);
+        let version = at_rest.unwrap_or_else(|| Version::of(&about));
+        Ok(Disk {
+            is_young: at_rest.is_none(),
+            ..Disk::new(Origin::File(file, version), version.size, file::is_far(&about), reading)
+        })
     }
 
     /// The same for a file about which somebody knows more.
@@ -407,6 +411,11 @@ impl Disk {
 
     /// The file, unless its bytes are in the memory of the caller.
     pub fn file(&self) -> Option<&File> {
+        self.shared_file().map(|file| &**file)
+    }
+
+    /// The same for somebody who keeps it open.
+    pub fn shared_file(&self) -> Option<&Arc<File>> {
         match &self.origin {
             Origin::File(file, _) => Some(file),
             Origin::Memory(_) => None,
@@ -415,7 +424,7 @@ impl Disk {
 
     /// Ask the system about the file, which other programs can write to at any time. The result is false from the moment on
     /// when a part of it was gone. Every other change is only remembered, and [`steady`] gets to know of it.
-    fn look_at_file(&self) -> bool {
+    pub fn look_at_file(&self) -> bool {
         let Origin::File(file, opened) = &self.origin else {
             return true;
         };

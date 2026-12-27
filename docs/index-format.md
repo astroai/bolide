@@ -132,19 +132,19 @@ to drop before, on a local disk.
 
 | One cutout from a file that is not open, ms | Pan-STARRS | MegaCam | Legacy Survey | DES | ZTF |
 | --- | --- | --- | --- | --- | --- |
-| with a saved index | 0.25 / 1.1 | 0.17 / 0.5 | 0.08 / 0.45 | 0.38 / 1.4 | 0.73 / 1.1 |
-| without one | 0.42 / 1.1 | 0.21 / 0.9 | 0.12 / 0.36 | 0.59 / 1.5 | 16 / 20 |
-| torchfits 1.4.1 | 1.9 / 2.4 | 0.81 / 1.4 | 0.22 / 0.6 | 2.9 / 3.4 | 72 / 71 |
-| fitsio 1.4.2 | 16 / 17 | 25 / 28 | 3.9 / 4.4 | 12 / 13 | 175 / 176 |
+| with a saved index | 0.13 / 0.9 | 0.10 / 0.4 | 0.07 / 0.35 | 0.24 / 1.3 | 0.67 / 1.2 |
+| without one | 0.20 / 0.9 | 0.12 / 0.8 | 0.09 / 0.29 | 0.32 / 1.1 | 7.9 / 11 |
+| torchfits 1.4.1 | 1.9 / 2.4 | 0.80 / 1.4 | 0.22 / 0.57 | 2.9 / 3.5 | 71 / 76 |
+| fitsio 1.4.2 | 16 / 16 | 25 / 29 | 3.9 / 4.3 | 13 / 14 | 177 / 181 |
 
 | With a saved index, µs | Pan-STARRS | MegaCam | Legacy Survey | DES | ZTF |
 | --- | --- | --- | --- | --- | --- |
-| `open` | 147 | 115 | 47 | 253 | 21 |
-| the first cutout | 93 | 46 | 28 | 108 | 664 |
-| a later one, when the image is in memory | 17 | 14 | 17 | 18 | 17 |
-| one of 2,000 in a call | 8 | 5 | 8 | 10 | 10 |
-| a later one, torchfits | 1,717 | 514 | 95 | 2,774 | 9,097 |
-| a later one, fitsio | 6,181 | 1,959 | 396 | 10,613 | 9,007 |
+| `open` | 42 | 38 | 24 | 76 | 18 |
+| the first cutout | 86 | 55 | 36 | 121 | 607 |
+| one after many, when much of the image is unpacked | 7.8 | 8.0 | 7.7 | 18 | 6.8 |
+| one of 2,000 in a call after that | 2.8 | 2.4 | 2.1 | 9.6 | 1.3 |
+| one after many, torchfits | 1,724 | 519 | 97 | 2,794 | 2,647 |
+| one after many, fitsio | 6,139 | 1,967 | 401 | 10,700 | 2,656 |
 
 The image of ZTF is a single tile of 9.5 million pixels. The first cutout has to check and unpack all of its states, and
 other readers have to decode all of its pixels.

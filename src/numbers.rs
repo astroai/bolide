@@ -16,7 +16,7 @@ use crate::{Result, dither, file_error};
 const LEAST_LONG: usize = 1 << 10;
 
 /// The type of a stored number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     U8,
     I16,

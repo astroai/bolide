@@ -13,12 +13,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::{ptr, slice};
 
-use bolide_base::recent;
+use bolide_base::{recent, steady};
 use bolide_pack::deflate::{Packer, Wrapper};
 
 use crate::blocks;
-use crate::disk::{Disk, Keep, Reading};
+use crate::disk::{Keep, Reading};
 use crate::encode::rice::Writer;
+use crate::held::Held;
 use crate::image::{Cost, Image, Options};
 use crate::kernels::{HcompressBoxes, Kernels, RiceCells, ToFloat32};
 use crate::layout::MOST_AXES;
@@ -103,8 +104,8 @@ unsafe fn path<'a>(text: *const c_char) -> Option<&'a Path> {
 ///
 /// # Safety
 /// `starts` points to `n` times as many numbers as the image has axes, and `shape` to one for each axis.
-unsafe fn boxes<'a>(image: &Image, starts: *const i64, n: i64, shape: *const i64) -> Result<(&'a [i64], Vec<usize>)> {
-    let axes = image.layout().grid.shape.len();
+unsafe fn boxes<'a>(image: &Held, starts: *const i64, n: i64, shape: *const i64) -> Result<(&'a [i64], Vec<usize>)> {
+    let axes = image.last().layout().grid.shape.len();
     if shape.is_null() || (starts.is_null() && n != 0) {
         return Err(Error::Argument("the boxes are missing".to_string()));
     }
@@ -132,14 +133,14 @@ pub extern "C" fn bl_error() -> *const c_char {
     ERROR.with_borrow(|text| text.as_ptr())
 }
 
-/// Open an image from what `disk` returns, and write where it is.
+/// Open an image, and write where it is.
 ///
 /// # Safety
-/// `index` is null or a C string, and `disk` is called once.
+/// `index` is null or a C string.
 unsafe fn open(
     options: Option<&RawOptions>,
-    image: &mut MaybeUninit<*mut Image>,
-    open: impl FnOnce(&Options) -> Result<Image>,
+    image: &mut MaybeUninit<*mut Held>,
+    open: impl FnOnce(&Options) -> Result<Held>,
 ) -> i32 {
     image.write(ptr::null_mut());
     run(|| {
@@ -188,13 +189,13 @@ unsafe fn open(
 pub unsafe extern "C" fn bl_open(
     file: *const c_char,
     options: Option<&RawOptions>,
-    image: &mut MaybeUninit<*mut Image>,
+    image: &mut MaybeUninit<*mut Held>,
 ) -> i32 {
     // SAFETY: the caller says so.
     unsafe {
         open(options, image, |options| {
             let file = path(file).ok_or_else(|| Error::Argument("the path is missing".to_string()))?;
-            Image::open(file, options)
+            Held::open(file, options)
         })
     }
 }
@@ -205,7 +206,7 @@ pub unsafe extern "C" fn bl_open(
 pub unsafe extern "C" fn bl_open_file(
     file: RawFd,
     options: Option<&RawOptions>,
-    image: &mut MaybeUninit<*mut Image>,
+    image: &mut MaybeUninit<*mut Held>,
 ) -> i32 {
     // SAFETY: the caller says so.
     unsafe {
@@ -215,7 +216,7 @@ pub unsafe extern "C" fn bl_open_file(
             }
             let own = BorrowedFd::borrow_raw(file).try_clone_to_owned();
             let own = own.map_err(|error| file_error!("the descriptor {file}: {error}"))?;
-            Image::from(Disk::from_file(Arc::new(own.into()), options.reading)?, options)
+            Held::from_file(own.into(), options)
         })
     }
 }
@@ -237,7 +238,7 @@ pub unsafe extern "C" fn bl_open_memory(
     bytes: *const u8,
     n: i64,
     options: Option<&RawOptions>,
-    image: &mut MaybeUninit<*mut Image>,
+    image: &mut MaybeUninit<*mut Held>,
 ) -> i32 {
     // SAFETY: the caller says so.
     unsafe {
@@ -246,14 +247,13 @@ pub unsafe extern "C" fn bl_open_memory(
             if bytes.is_null() {
                 return Err(Error::Argument("the bytes are missing".to_string()));
             }
-            let bytes = Arc::new(Foreign(slice::from_raw_parts(bytes, n)));
-            Image::from(Disk::from_memory(bytes), options)
+            Held::from_memory(Arc::new(Foreign(slice::from_raw_parts(bytes, n))), options)
         })
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bl_close(image: Option<Box<Image>>) {
+pub extern "C" fn bl_close(image: Option<Box<Held>>) {
     run(|| {
         drop(image);
         Ok(())
@@ -261,13 +261,13 @@ pub extern "C" fn bl_close(image: Option<Box<Image>>) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bl_descriptor(image: &Image) -> RawFd {
-    image.file().map_or(-1, AsRawFd::as_raw_fd)
+pub extern "C" fn bl_descriptor(image: &Held) -> RawFd {
+    image.last().file().map_or(-1, AsRawFd::as_raw_fd)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bl_memory(image: &Image) -> i64 {
-    image.memory() as i64
+pub extern "C" fn bl_memory(image: &Held) -> i64 {
+    image.last().memory() as i64
 }
 
 #[unsafe(no_mangle)]
@@ -276,21 +276,39 @@ pub extern "C" fn bl_keep_unpacked(bytes: i64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bl_build_index(image: &Image, threads: i32) -> i32 {
-    run(|| image.build_index(size("threads", threads.into())?))
+pub extern "C" fn bl_build_index(image: &Held, threads: i32) -> i32 {
+    run(|| {
+        let threads = size("threads", threads.into())?;
+        image.with(|image| {
+            image.build_index(threads)?;
+            image.look_at_file()
+        })
+    })
 }
 
 /// # Safety
 /// `file` is null or a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_save_index(image: &Image, file: *const c_char) -> i32 {
+pub unsafe extern "C" fn bl_save_index(image: &Held, file: *const c_char) -> i32 {
     // SAFETY: the caller says so.
     let file = unsafe { path(file) };
-    run(|| image.save_index(file.ok_or_else(|| Error::Argument("the path is missing".to_string()))?))
+    run(|| {
+        let file = file.ok_or_else(|| Error::Argument("the path is missing".to_string()))?;
+        let mut tries = 0;
+        image.with(|image| {
+            image.save_index(file)?;
+            image.look_at_file()?;
+            // No try is the same as another one, because this one has not looked at what it has written.
+            tries += 1;
+            Ok(tries)
+        })?;
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bl_describe(image: &Image, about: &mut MaybeUninit<About>) {
+pub extern "C" fn bl_describe(image: &Held, about: &mut MaybeUninit<About>) {
+    let image = image.last();
     let layout = image.layout();
     let sides = |sides: &[usize]| {
         let mut all = [0; MOST_AXES];
@@ -318,7 +336,7 @@ pub extern "C" fn bl_describe(image: &Image, about: &mut MaybeUninit<About>) {
 /// `starts` and `shape` are as for `boxes`, and `out` points to room for all pixels that nobody else uses.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_read(
-    image: &Image,
+    image: &Held,
     to: i32,
     is_raw: i32,
     starts: *const i64,
@@ -348,7 +366,11 @@ pub unsafe extern "C" fn bl_read(
                 ));
             }
         };
-        image.read(to, is_raw != 0, starts, &shape, threads, out)
+        image.with(|image| {
+            image.read(to, is_raw != 0, starts, &shape, threads, out)?;
+            Ok(steady::filled(out))
+        })?;
+        Ok(())
     })
 }
 
@@ -356,7 +378,7 @@ pub unsafe extern "C" fn bl_read(
 /// `starts` and `shape` are as for `boxes`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bl_explain(
-    image: &Image,
+    image: &Held,
     starts: *const i64,
     n: i64,
     shape: *const i64,
@@ -365,7 +387,11 @@ pub unsafe extern "C" fn bl_explain(
     run(|| {
         // SAFETY: the caller says so.
         let (starts, shape) = unsafe { boxes(image, starts, n, shape) }?;
-        cost.write(image.explain(starts, &shape)?);
+        cost.write(image.with(|image| {
+            let cost = image.explain(starts, &shape)?;
+            image.look_at_file()?;
+            Ok(cost)
+        })?);
         Ok(())
     })
 }
@@ -378,7 +404,7 @@ pub extern "C" fn bl_built_in_kernels() -> *const c_char {
 /// # Safety
 /// The kernel keeps every rule of `docs/contract.md`, and stays loaded.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_use_rice_cells(image: &Image, kernel: Option<RiceCells>) -> i32 {
+pub unsafe extern "C" fn bl_use_rice_cells(image: &Held, kernel: Option<RiceCells>) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
         image.set_kernels(|kernels| unsafe { kernels.use_rice_cells(kernel) });
@@ -389,7 +415,7 @@ pub unsafe extern "C" fn bl_use_rice_cells(image: &Image, kernel: Option<RiceCel
 /// # Safety
 /// The kernel keeps every rule of `docs/contract.md`, and stays loaded.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_use_to_float32(image: &Image, kernel: Option<ToFloat32>) -> i32 {
+pub unsafe extern "C" fn bl_use_to_float32(image: &Held, kernel: Option<ToFloat32>) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
         image.set_kernels(|kernels| unsafe { kernels.use_to_float32(kernel) });
@@ -400,7 +426,7 @@ pub unsafe extern "C" fn bl_use_to_float32(image: &Image, kernel: Option<ToFloat
 /// # Safety
 /// The kernel keeps every rule of `docs/contract.md`, and stays loaded.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_use_hcompress_boxes(image: &Image, kernel: Option<HcompressBoxes>) -> i32 {
+pub unsafe extern "C" fn bl_use_hcompress_boxes(image: &Held, kernel: Option<HcompressBoxes>) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
         image.set_kernels(|kernels| unsafe { kernels.use_hcompress_boxes(kernel) });
@@ -415,16 +441,20 @@ fn tile_number(image: &Image, tile: i64) -> Result<usize> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bl_describe_tile(image: &Image, tile: i64, description: &mut MaybeUninit<RawTile>) -> i32 {
+pub extern "C" fn bl_describe_tile(image: &Held, tile: i64, description: &mut MaybeUninit<RawTile>) -> i32 {
     run(|| {
-        let tile = tile_number(image, tile)?;
-        let states = image.states(tile)?.unwrap_or_default();
-        description.write(RawTile {
-            pixels: image.layout().grid.pixels(tile) as i64,
-            bytes: image.layout().tiles[tile].len.into(),
-            cells: states.len().saturating_sub(1) as i64,
-            states: states.as_ptr(),
+        let tile = image.with_tiles(|image| {
+            let tile = tile_number(image, tile)?;
+            // They stay where they are until the image is closed, because it is this one from now on.
+            let states = image.states(tile)?.unwrap_or_default();
+            Ok(RawTile {
+                pixels: image.layout().grid.pixels(tile) as i64,
+                bytes: image.layout().tiles[tile].len.into(),
+                cells: states.len().saturating_sub(1) as i64,
+                states: states.as_ptr(),
+            })
         });
+        description.write(tile?);
         Ok(())
     })
 }
@@ -432,9 +462,9 @@ pub extern "C" fn bl_describe_tile(image: &Image, tile: i64, description: &mut M
 /// # Safety
 /// `stream` has room for all bytes of the tile.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bl_read_tile(image: &Image, tile: i64, stream: *mut u8) -> i32 {
+pub unsafe extern "C" fn bl_read_tile(image: &Held, tile: i64, stream: *mut u8) -> i32 {
     run(|| {
-        let bytes = image.stream(tile_number(image, tile)?)?;
+        let bytes = image.with_tiles(|image| image.stream(tile_number(image, tile)?))?;
         // SAFETY: the caller says so.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), stream, bytes.len()) };
         Ok(())

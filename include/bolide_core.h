@@ -37,8 +37,8 @@ const char *bl_error(void);
  *           was wanted often stays unpacked (see bl_keep_unpacked) (1)
  * readers   the number of reads at the same time, or 0 to let the last reads decide: one for every thread when the page
  *           cache has the file, up to 8 on a disk, and 64 on shared storage (0)
- * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 2 KB, and for 256 KB from
- *           shared storage (-1)
+ * gap       ranges of the file that are closer than this many bytes are read as one, or -1 for 2 KB, and for 256 KB
+ *           from shared storage (-1)
  */
 typedef struct {
     int64_t hdu;
@@ -50,9 +50,12 @@ typedef struct {
     int64_t gap;
 } bl_options;
 
-/* Open an image. This reads the header and the table, and everything else is read when it is first needed. The files
- * must not change while the image is open. Many changes would go unnoticed and give wrong pixels. When a file is cut
- * off, requests for what is gone are errors.
+/* Open an image. This reads the header and the table, and everything else is read when it is first needed.
+ *
+ * Other programs may write to the file meanwhile. Each request gives one version of it as a whole, and later ones give
+ * the new version, as long as everything that `bl_describe` says is true for it. If it is not, or if the file never
+ * rests for 2 seconds, they are errors. bolide sees changes in the times of the file. Two ways of writing do not always
+ * show there, and would give wrong pixels: to memory to which the file is mapped, and with O_DIRECT.
  *
  * The file is given by its name, by a descriptor, or by all of its bytes. bolide has a descriptor of its own
  * afterwards, and never moves the position in the file. The bytes stay with the caller, who must not change or free
@@ -141,8 +144,9 @@ int32_t bl_rice_cells_scalar(const bl_cell *cells, int64_t n_cells, int32_t byte
                              int32_t *out, bl_state *to);
 int32_t bl_to_float32_scalar(const int32_t *in, int64_t n, const bl_scaling *how, float *out);
 
-/* One compressed tile. Cell i starts in states[i] and ends in states[i + 1]. A tile that the index does
- * not know yet is added to it. */
+/* One compressed tile. Cell i starts in states[i] and ends in states[i + 1]. A tile that the index does not know yet is
+ * added to it. Once somebody has asked for a tile, every request is an error after another program has written to the
+ * file, because this would not be true any more. */
 typedef struct {
     int64_t pixels;
     int64_t bytes;

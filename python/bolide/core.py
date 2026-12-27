@@ -19,6 +19,10 @@ from bolide.tensors import CODES, TYPES, bytes_of, integers, is_integer, type_na
 def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None, framework="torch"):
     """Open an image with any number of axes. This reads its header and its table, and the rest when it is first needed.
 
+    Other programs may write to the file meanwhile. Each request gives one version of it as a whole, and later ones give
+    the new version, or an error if its shape, type or tiles are others. README.md names two ways of writing that nobody
+    can see.
+
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody should
         change the bytes as long as the image exists.
     hdu: counted from 0. None takes the one that the index is about, or the first HDU that holds pixels of an image.
@@ -27,11 +31,12 @@ def open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.
     keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as much,
         so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
-        cache is mapped instead. When another program cuts it off meanwhile, the next request is an error. Pixels of
-        compressed images that were wanted often stay unpacked, 256 MB of them for all images together.
+        cache is mapped instead. Pixels of compressed images that were wanted often stay unpacked, 256 MB of them for
+        all images together.
     readers: how many reads there are at the same time. None lets the last reads decide: one for every thread when the
         page cache has the file, up to 8 on a disk, and 64 on shared storage.
-    gap: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from shared storage.
+    gap: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from shared
+        storage.
     header: the first byte of the header of this HDU, if that is known. Then no other header is read.
     framework: whose tensors the pixels become: "torch", "jax", "numpy", or the name of any other module that has
         `from_dlpack`. None returns `bolide.tensors.Numbers`, for which this function of any library makes a tensor.

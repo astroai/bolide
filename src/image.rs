@@ -99,7 +99,7 @@ pub struct Options<'a> {
 
 /// `bl_cost`: what a request takes when the index is complete and the image is not in memory.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Cost {
     /// Compressed bytes, and the number of ranges in which they are read.
     pub bytes: u64,
@@ -180,6 +180,29 @@ impl Scratch {
     }
 }
 
+/// Read the header and the table of an image, and its saved index if there is one.
+fn find(disk: &Disk, options: &Options) -> Result<(Layout, Index)> {
+    // On shared storage, one round trip brings the index and the start of the image, where the header often is.
+    // The next one brings the header and the states, or whatever is still missing.
+    let saved = options
+        .index
+        .map(|path| disk.while_reading(1, || Saved::open(path, options.reading)))
+        .transpose()?;
+    let layout = match (&saved, options.header) {
+        (Some(saved), _) => saved.disk.while_reading(WHOLE_INDEX, || {
+            saved.check(disk, options.hdu)?;
+            Layout::read(disk, Some(saved.head.hdu), saved.head.hdu, saved.head.range.start)
+        })?,
+        (None, Some(start)) => {
+            let hdu = options.hdu.unwrap_or(0);
+            Layout::read(disk, Some(hdu), hdu, start)?
+        }
+        (None, None) => Layout::read(disk, options.hdu, 0, 0)?,
+    };
+    let index = Index::new(&layout, options.cell_px, saved)?;
+    Ok((layout, index))
+}
+
 impl Image {
     /// Open an image in the file with this name.
     pub fn open(path: &Path, options: &Options) -> Result<Image> {
@@ -192,24 +215,12 @@ impl Image {
 
     /// Read the header and the table. Everything else is read when it is first needed.
     pub fn from(disk: Disk, options: &Options) -> Result<Image> {
-        // On shared storage, one round trip brings the index and the start of the image, where the header often is.
-        // The next one brings the header and the states, or whatever is still missing.
-        let saved = options
-            .index
-            .map(|path| disk.while_reading(1, || Saved::open(path, options.reading)))
-            .transpose()?;
-        let layout = match (&saved, options.header) {
-            (Some(saved), _) => saved.disk.while_reading(WHOLE_INDEX, || {
-                saved.check(&disk, options.hdu)?;
-                Layout::read(&disk, Some(saved.head.hdu), saved.head.hdu, saved.head.range.start)
-            })?,
-            (None, Some(start)) => {
-                let hdu = options.hdu.unwrap_or(0);
-                Layout::read(&disk, Some(hdu), hdu, start)?
-            }
-            (None, None) => Layout::read(&disk, options.hdu, 0, 0)?,
-        };
-        let index = Index::new(&layout, options.cell_px, saved)?;
+        let found = find(&disk, options);
+        if found.is_err() {
+            // Another program may write the file right now.
+            disk.look_at_file();
+        }
+        let (layout, index) = found?;
         let kept = (layout.is_compressed && options.keep != Keep::Nothing).then(Kept::default);
         let store = Store::new(disk, layout.span.clone(), options.keep, layout.is_compressed);
         Ok(Image {
@@ -233,7 +244,11 @@ impl Image {
 
     /// The file, unless its bytes are in the memory of the caller.
     pub fn file(&self) -> Option<&File> {
-        self.store.disk().file()
+        self.disk().file()
+    }
+
+    pub fn disk(&self) -> &Disk {
+        self.store.disk()
     }
 
     /// Where the numbers are in the file, if [`Image::read`] has nothing to do but to turn their bytes. A disk can write
@@ -354,6 +369,12 @@ impl Image {
     pub fn set_kernels(&self, change: impl FnOnce(&mut Kernels)) {
         change(&mut self.kernels.lock().unwrap());
         self.has_guests.store(true, Relaxed);
+    }
+
+    /// Take the kernels of another image, and whether somebody has put kernels of his own there.
+    pub(crate) fn take_kernels_of(&self, other: &Image) {
+        *self.kernels.lock().unwrap() = *other.kernels.lock().unwrap();
+        self.has_guests.store(other.has_guests.load(Relaxed), Relaxed);
     }
 
     /// The compressed bytes of a tile.
