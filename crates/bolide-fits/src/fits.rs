@@ -22,10 +22,12 @@ use bolide_base::{Error, File, Result, Source, Version};
 use bolide_compat::cards::Card;
 use bolide_compat::errors::{self, Done, Fail};
 use bolide_compat::header::Header;
+use bolide_compat::packed::{self, Unpacked};
 use bolide_compat::structure::{self, ASCII_TBL, Column, IMAGE_HDU};
-use bolide_compat::{cards, names as compat_names, open, packed, status};
+use bolide_compat::{cards, names as compat_names, open, status};
 
 use crate::about::{self, Columns};
+use crate::cut;
 use crate::guess::Guess;
 use crate::names;
 use crate::skim::Skim;
@@ -129,6 +131,8 @@ struct Facts {
     was_seen: bool,
     /// The whole file, if it was packed with gzip or something else.
     unpacked: Option<Arc<dyn Source>>,
+    /// Whether the end of the packed file was missing.
+    is_cut: bool,
     /// Where the HDUs begin, and what the headers say that somebody has read.
     hdus: Vec<(u64, Option<Arc<Hdu>>)>,
     /// Where the one behind them begins.
@@ -255,15 +259,17 @@ impl Fits {
             let text = name;
             let name = compat_names::Existing::parse(in_folder.as_bytes()).map_err(failed)?;
             let cut = || {
-                let mut file = open::begin(&name, open::find(&name, false)?, false)?;
+                let storage = open::find(&name, false)?;
+                let is_cut = storage.is_cut;
+                let mut file = open::begin(&name, storage, false)?;
                 if let Some(extension) = &name.extension {
                     open::go_to(&mut file, extension)?;
                 }
                 let file = open::copy_section(&mut file, &name, name.section.as_deref().unwrap_or_default())?;
                 let first = file.current() as usize;
-                Ok((file.storage().bytes().unwrap_or_default().to_vec(), first))
+                Ok((file.storage().bytes().unwrap_or_default().to_vec(), first, is_cut))
             };
-            let (bytes, first) = match cut() {
+            let (bytes, first, is_cut) = match cut() {
                 Err(Fail(status::NOT_IMAGE)) => {
                     return names::refuse(
                         text,
@@ -273,6 +279,9 @@ impl Fits {
                 }
                 cut => cut.map_err(failed)?,
             };
+            if is_cut {
+                cut::found(&find_file(parts.path, text, &[], 0, |_| Vec::new())?.0);
+            }
             let fits = Fits {
                 first,
                 ..Fits::in_memory(bytes)
@@ -425,7 +434,7 @@ impl Fits {
                 let mut first = [0; 2];
                 file.read_at(&mut first, 0).ok().map(|()| first)
             };
-            let mut source = None;
+            let mut unpacked = None;
             if known
                 .first_chunk()
                 .copied()
@@ -433,14 +442,13 @@ impl Fits {
                 .is_some_and(packed::is_packed)
             {
                 known = &[];
-                let unpacked = packed::unpack(&file.read_all()?);
-                let bytes = unpacked.map_err(|_| {
+                let all = packed::unpack(&file.read_all()?);
+                unpacked = Some(all.map_err(|_| {
                     let why = "failed to uncompress file into memory (compress_open)";
                     Error::File(format!("Could not open FITS file: {name} ({why})"))
-                })?;
-                source = Some(Arc::new(Bytes(Arc::new(bytes))) as Arc<dyn Source>);
+                })?);
             }
-            fits.keep_source(source);
+            fits.keep_source(unpacked);
         }
         fits.check(name, known)?;
         Ok(fits)
@@ -450,10 +458,13 @@ impl Fits {
     /// is.
     fn begin(file: Arc<File>) -> (Fits, bool) {
         let known = file.known::<Known>();
-        let (was_seen, unpacked) = {
+        let (was_seen, unpacked, is_cut) = {
             let facts = known.facts.lock();
-            (facts.was_seen, facts.unpacked.clone())
+            (facts.was_seen, facts.unpacked.clone(), facts.is_cut)
         };
+        if is_cut {
+            cut::found(&file);
+        }
         let fits = Fits {
             source: unpacked.unwrap_or_else(|| file.clone()),
             file: Some(file),
@@ -465,11 +476,16 @@ impl Fits {
     }
 
     /// Remember that somebody has looked, and the whole file if it was packed.
-    fn keep_source(&mut self, unpacked: Option<Arc<dyn Source>>) {
+    fn keep_source(&mut self, unpacked: Option<Unpacked>) {
+        let is_cut = unpacked.as_ref().is_some_and(|unpacked| unpacked.is_cut);
+        if let Some(file) = self.file.as_ref().filter(|_| is_cut) {
+            cut::found(file);
+        }
+        let source = unpacked.map(|Unpacked { bytes, .. }| Arc::new(Bytes(Arc::new(bytes))) as Arc<dyn Source>);
         let mut facts = self.known.facts.lock();
-        (facts.was_seen, facts.unpacked) = (true, unpacked.clone());
+        (facts.was_seen, facts.unpacked, facts.is_cut) = (true, source.clone(), is_cut);
         drop(facts);
-        if let Some(bytes) = unpacked {
+        if let Some(bytes) = source {
             self.source = bytes;
         }
     }

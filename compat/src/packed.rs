@@ -1,16 +1,17 @@
 //! Files that are packed as a whole, with gzip, bzip2 or compress. They are unpacked into memory when they are opened,
 //! and packed with gzip when they are closed.
 //!
-//! A packed file that ends too early is like any other file that does: what is there can be read. Memory grows with
-//! what comes out. The size that somebody wrote into the file only says for how much there should be room, and room takes
+//! A packed file that ends too early is like any other file that does: what is there can be read. Whoever opens it should
+//! tell the user, because a single wrong bit can also look like that. Memory grows with what comes out. The size that somebody wrote into the file only says for how much there should be room, and room takes
 //! no memory before something is written there.
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 
+use ::bzip2::bufread::BzDecoder;
 use bolide_base::{memory, pool};
-use bolide_pack::deflate::{self, Packer, Parts, Trouble, Wrapper};
-use bzip2::bufread::BzDecoder;
+use bolide_pack::bzip2;
+use bolide_pack::deflate::{self, Packer, Parts, Trouble, Unpacker, Wrapper};
 
 const GZIP: &[u8] = &[0x1f, 0x8b];
 const BZIP2: &[u8] = b"BZ";
@@ -23,41 +24,55 @@ pub fn is_packed(start: [u8; 2]) -> bool {
     [GZIP, BZIP2, COMPRESS].contains(&&start[..]) || OTHERS.contains(&&start[..])
 }
 
+/// What came out of a packed file.
+pub struct Unpacked {
+    pub bytes: Vec<u8>,
+    /// Whether the end of the packed file is missing. Its checksum stood there, so nobody could check these bytes. What
+    /// `compress` wrote has none, and does not show it.
+    pub is_cut: bool,
+}
+
 /// All that was packed. It is an error when there is nothing.
-pub fn unpack(packed: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    match packed.get(..2) {
-        Some(GZIP) => unpack_members(packed, GZIP, &mut out, |packed, out| {
-            // Most files have a single one. Of several, those behind the first come one after the other.
-            if out.is_empty() {
-                if let Some((bytes, read)) = unpack_together(packed) {
-                    *out = bytes;
-                    return Ok(&packed[read..]);
-                }
-                if let Some(size) = deflate::size_of_all(packed)
-                    && out.try_reserve_exact(size + deflate::ROOM_BEHIND).is_ok()
-                {
-                    memory::prefer_large_pages(out.spare_capacity_mut());
-                }
-            }
-            match deflate::unpack_more(packed, Wrapper::Gzip, usize::MAX, out) {
-                Ok(read) => Ok(&packed[read..]),
-                Err(Trouble::Cut) => Err(ErrorKind::UnexpectedEof.into()),
-                Err(Trouble::Invalid) => Err(ErrorKind::InvalidData.into()),
-                Err(Trouble::TooLong) => Err(ErrorKind::OutOfMemory.into()),
-            }
-        }),
-        Some(BZIP2) => unpack_members(packed, BZIP2, &mut out, |packed, out| {
-            let mut member = BzDecoder::new(packed);
-            member.read_to_end(out).map(|_| member.into_inner())
-        }),
-        Some(COMPRESS) => unpack_codes(packed, &mut out),
+pub fn unpack(packed: &[u8]) -> io::Result<Unpacked> {
+    let mut bytes = Vec::new();
+    let is_cut = match packed.get(..2) {
+        Some(GZIP) => unpack_gzip(packed, &mut bytes),
+        Some(BZIP2) => unpack_bzip2(packed, &mut bytes),
+        Some(COMPRESS) => unpack_codes(packed, &mut bytes).map(|()| false),
         _ => Err(ErrorKind::Unsupported.into()),
     }?;
-    if out.is_empty() {
+    if bytes.is_empty() {
         return Err(ErrorKind::UnexpectedEof.into());
     }
-    Ok(out)
+    // There was a guess for how much there should be room.
+    if bytes.capacity() / 2 > bytes.len() {
+        bytes.shrink_to_fit();
+    }
+    Ok(Unpacked { bytes, is_cut })
+}
+
+/// Unpack all members of a gzip file, and say whether the last one is cut. Most files have a single one. Tools that use
+/// several threads write several, one after the other. Something else behind them does not count.
+fn unpack_gzip(packed: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
+    let mut rest = packed;
+    if let Some((bytes, read)) = unpack_together(packed) {
+        *out = bytes;
+        rest = &packed[read..];
+    } else if let Some(size) = deflate::size_of_all(packed)
+        && out.try_reserve_exact(size + deflate::ROOM_BEHIND).is_ok()
+    {
+        memory::prefer_large_pages(out.spare_capacity_mut());
+    }
+    let mut unpacker = Unpacker::default();
+    while rest.starts_with(GZIP) {
+        match unpacker.unpack_more(rest, Wrapper::Gzip, usize::MAX, out) {
+            Ok(read) => rest = &rest[read..],
+            Err(Trouble::Cut) => return Ok(true),
+            Err(Trouble::Invalid) => return Err(ErrorKind::InvalidData.into()),
+            Err(Trouble::TooLong) => return Err(ErrorKind::OutOfMemory.into()),
+        }
+    }
+    Ok(false)
 }
 
 /// Unpack a long stream of gzip on several threads, if that works. Returns how many bytes it has as well.
@@ -69,21 +84,29 @@ fn unpack_together(packed: &[u8]) -> Option<(Vec<u8>, usize)> {
     parts.finish()
 }
 
-/// Tools that use several threads write several members, one after the other. Something else behind them does not
-/// count.
-fn unpack_members<'a>(
-    mut packed: &'a [u8],
-    start: &[u8],
-    out: &mut Vec<u8>,
-    unpack: impl Fn(&'a [u8], &mut Vec<u8>) -> io::Result<&'a [u8]>,
-) -> io::Result<()> {
-    while packed.starts_with(start) {
-        packed = match unpack(packed, out) {
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(()),
-            rest => rest?,
-        };
+/// The same as [`unpack_gzip`] for bzip2, whose blocks have checksums of their own.
+fn unpack_bzip2(packed: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
+    /// So many blocks for each thread, because some take longer than others.
+    const FOR_EACH_THREAD: usize = 2;
+    let threads = pool::available();
+    let mut at_once = if threads > 1 { FOR_EACH_THREAD * threads } else { 1 };
+    let mut rest = packed;
+    while rest.starts_with(BZIP2) {
+        let run = |n: usize, work: &(dyn Fn(usize) + Sync)| pool::run(n, threads, work);
+        rest = &rest[bzip2::unpack_together(rest, at_once, &run, out)..];
+        if !rest.starts_with(BZIP2) {
+            break;
+        }
+        // The next one is damaged, or cut, or from before 1997. The library knows which, and so do the others behind it.
+        let mut member = BzDecoder::new(rest);
+        match member.read_to_end(out) {
+            Ok(_) => rest = member.into_inner(),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(true),
+            Err(error) => return Err(error),
+        }
+        at_once = 1;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// What `compress` wrote: numbers of 9 bits and more, lowest bits first. Each one is a byte, or something that was
@@ -173,20 +196,68 @@ mod tests {
             out
         };
         let (mut long, short) = (packed(&bytes), packed(b"short"));
-        assert!(unpack(&long).unwrap() == bytes);
-        for (behind, more) in [
-            (&short[..], &b"short"[..]),
-            (b"something else", b""),
-            (b"\x1f\x8b", b""),
-        ] {
-            assert!(unpack(&[&long, behind].concat()).unwrap() == [&bytes, more].concat());
+        let whole = |packed: &[u8]| unpack(packed).ok().filter(|unpacked| !unpacked.is_cut).unwrap().bytes;
+        assert!(whole(&long) == bytes);
+        for (behind, more) in [(&short[..], &b"short"[..]), (b"something else", b"")] {
+            assert!(whole(&[&long, behind].concat()) == [&bytes, more].concat());
         }
-        assert!(unpack(&[&short[..], &long].concat()).unwrap() == [b"short", &bytes[..]].concat());
+        assert!(whole(&[&short[..], &long].concat()) == [b"short", &bytes[..]].concat());
 
         let part = unpack(&long[..long.len() / 2]).unwrap();
-        assert!(part.len() > bytes.len() / 3 && bytes.starts_with(&part));
+        assert!(part.is_cut && part.bytes.len() > bytes.len() / 3 && bytes.starts_with(&part.bytes));
+        let begun = unpack(&[&long[..], b"\x1f\x8b"].concat()).unwrap();
+        assert!(begun.is_cut && begun.bytes == bytes);
         let middle = long.len() / 2;
         long[middle] ^= 1;
         assert!(unpack(&long).is_err());
+    }
+
+    fn members(kind: &[u8], contents: &[&[u8]]) -> Vec<Vec<u8>> {
+        let pack = |content: &&[u8]| {
+            let mut out = Vec::new();
+            if kind == GZIP {
+                Packer::default().pack_into(content, Wrapper::Gzip, &mut out).unwrap();
+            } else {
+                bzip2::Packer::default().pack(content, &mut out);
+            }
+            out
+        };
+        contents.iter().map(pack).collect()
+    }
+
+    #[test]
+    fn what_is_missing_is_said() {
+        let content: Vec<u8> = (0..100_u32).flat_map(|i| (i * i).to_be_bytes()).collect();
+        for kind in [GZIP, BZIP2] {
+            let two = members(kind, &[&content, b"more"]);
+            let all = two.concat();
+            for size in 2..all.len() {
+                let unpacked = unpack(&all[..size]);
+                let Ok(Unpacked { bytes, is_cut }) = unpacked else {
+                    // Nothing has come out yet.
+                    assert!(size < two[0].len(), "{size}");
+                    continue;
+                };
+                assert!([&content[..], b"more"].concat().starts_with(&bytes), "{size}");
+                // One byte of the next one does not say what it is.
+                assert_eq!(is_cut, size != two[0].len() && size != two[0].len() + 1, "{size}");
+                assert!(size < two[0].len() || bytes.len() >= content.len(), "{size}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_members_take_no_time() {
+        for kind in [GZIP, BZIP2] {
+            let one = members(kind, &[b"", b"content"]);
+            let file = [one[0].repeat(250_000), one[1].clone()].concat();
+            let begin = std::time::Instant::now();
+            let unpacked = unpack(&file).unwrap();
+            assert!(unpacked.bytes == b"content" && !unpacked.is_cut);
+            // It would take minutes to look for the best way again for each of them.
+            assert!(begin.elapsed().as_secs() < 5, "{:?}", begin.elapsed());
+            // They have no room that was only a guess.
+            assert!(unpacked.bytes.capacity() < 1000);
+        }
     }
 }

@@ -63,11 +63,16 @@ pub fn find(name: &Existing, is_writable: bool) -> Done<Storage> {
 fn unpack(storage: &Storage) -> Done<Storage> {
     let read = |mut file: &fs::File| {
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.read_to_end(&mut bytes)
+            .inspect_err(|error| push(error.to_string()))?;
         packed::unpack(&bytes)
     };
     match storage.file().map(read) {
-        Some(Ok(bytes)) => Ok(Storage::memory(bytes)),
+        Some(Ok(unpacked)) => {
+            let mut storage = Storage::memory(unpacked.bytes);
+            storage.is_cut = unpacked.is_cut;
+            Ok(storage)
+        }
         _ => fail(
             status::DATA_DECOMPRESSION_ERR,
             "failed to uncompress file into memory (compress_open)",

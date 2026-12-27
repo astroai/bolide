@@ -20,7 +20,7 @@ use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, Py
 use pyo3::wrap_pyfunction;
 
 use super::progress::Progress;
-use super::{away, from_file, from_files, raised};
+use super::{away, detached, from_file, from_files, raised};
 use crate::checksums::{self, Answer};
 use crate::writing::boxes;
 use crate::writing::cards::{self, Entry, Header, Value};
@@ -750,7 +750,7 @@ fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<PyPlace<'py>>> 
         }),
         Err(error) => Err(error),
     };
-    let places = py.detach(|| steady(places)).map_err(|error| match error {
+    let places = detached(py, || steady(places))?.map_err(|error| match error {
         Error::Missing(_) | Error::Forbidden(_) => about_file(error),
         error => raised(error),
     })?;

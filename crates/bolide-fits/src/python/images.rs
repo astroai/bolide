@@ -13,7 +13,7 @@ use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::wrap_pyfunction;
 
 use super::headers::{Headers, header_by};
-use super::{VersionTuple, away, from_file, from_files, raised, version_tuple};
+use super::{VersionTuple, away, detached, from_file, from_files, raised, version_tuple};
 use crate::images::{self, Cutouts};
 use crate::stacks::{self, Hdus, Padded, Rows, Stack, Window};
 use crate::{Fits, Held, Kind, Needs, Which};
@@ -87,7 +87,7 @@ fn read_on<'py>(
     open: impl Fn() -> bolide_base::Result<Arc<Image>> + Sync,
 ) -> PyResult<bolide_base::Result<Bound<'py, PyAny>>> {
     let py = device.py();
-    let image = match open_first(py, &open) {
+    let image = match open_first(py, &open)? {
         Ok(image) => image,
         Err(error) => return Ok(Err(error)),
     };
@@ -118,7 +118,7 @@ fn read_through_memory<'py, T: Send>(
         Some(first) => read(&first),
         None => read(&open()?),
     };
-    match device.py().detach(|| steady(work)) {
+    match detached(device.py(), || steady(work))? {
         Ok(array) => array.into_torch_on(device).map(Ok),
         Err(error) => Ok(Err(error)),
     }
@@ -131,8 +131,11 @@ fn nothing() -> Error {
 
 /// Open something. If another program writes to the file meanwhile, that only matters if this fails, because whoever reads
 /// what was opened finds that out.
-fn open_first<T: Send>(py: Python<'_>, open: impl Fn() -> bolide_base::Result<T> + Send) -> bolide_base::Result<T> {
-    py.detach(|| steady_by(open, |_| 0))
+fn open_first<T: Send>(
+    py: Python<'_>,
+    open: impl Fn() -> bolide_base::Result<T> + Send,
+) -> PyResult<bolide_base::Result<T>> {
+    detached(py, || steady_by(open, |_| 0))
 }
 
 /// The same for a GPU, which gets the first pixels while the next ones are read. They are complete when it has finished.
@@ -175,7 +178,7 @@ fn bring_images<'py>(
     let Some(first) = paths.first() else {
         return Ok(None);
     };
-    let of_first = open_first(py, || open(first)).map_err(|error| wrong(first, error))?;
+    let of_first = open_first(py, || open(first))?.map_err(|error| wrong(first, error))?;
     let of_first = images::bytes_of(&of_first, false);
     if of_first < gpu::LEAST {
         return Ok(None);
@@ -185,7 +188,7 @@ fn bring_images<'py>(
     };
     let mut made = Vec::with_capacity(paths.len());
     for names in paths.chunks(stacks::OPEN) {
-        let opened = py.detach(|| stacks::open_files(names, hdu)).map_err(raised)?;
+        let opened = away(py, || stacks::open_files(names, hdu))?;
         let mut at = 0;
         while at < names.len() {
             // Threads read several images side by side, if more than one of them goes into a piece.
@@ -260,7 +263,7 @@ fn read_if_image<'py>(
         return read_on(device, raw, || Ok(open()?.2)).map(bolide_base::Result::ok);
     }
     let read = || images::read_whole(&open()?.2, raw, pool::available());
-    let array = py.detach(|| steady(read)).ok();
+    let array = detached(py, || steady(read))?.ok();
     array.map(|array| give(py, array)).transpose()
 }
 
@@ -288,7 +291,7 @@ fn read_image_and_header<'py>(
         let array = fits.ask(&image, |image| images::read_whole(image, false, pool::available()))?;
         Ok((fits, hdu, array))
     };
-    let Ok((fits, hdu, array)) = py.detach(|| steady(read)) else {
+    let Ok((fits, hdu, array)) = detached(py, || steady(read))? else {
         return Ok(None);
     };
     Ok(Some((give(py, array)?, header_by(make, &fits, &hdu)?)))
@@ -352,7 +355,7 @@ fn read_windows(
 ) -> PyResult<Option<Vec<Bound<'_, PyAny>>>> {
     let window = |(name, hdu, x1, y1, x2, y2)| -> Window { (name, hdu, [x1, y1, x2, y2]) };
     let windows: Vec<_> = windows.into_iter().map(window).collect();
-    let arrays = py.detach(|| stacks::read_windows(&windows)).ok();
+    let arrays = detached(py, || stacks::read_windows(&windows))?.ok();
     arrays.map(|arrays| give_all(py, arrays)).transpose()
 }
 
@@ -473,7 +476,7 @@ fn bring_cutouts<'py>(
     cut: impl Fn() -> bolide_base::Result<Cutouts> + Sync,
 ) -> PyResult<bolide_base::Result<Bound<'py, PyAny>>> {
     let threads = if threads > 0 { threads } else { pool::available() };
-    let cutouts = match open_first(device.py(), &cut) {
+    let cutouts = match open_first(device.py(), &cut)? {
         Ok(cutouts) => cutouts,
         Err(error) => return Ok(Err(error)),
     };
@@ -570,7 +573,7 @@ fn cut_if_there<'py>(
     if let Some(device) = device {
         return bring_cutouts(device, threads, cut).map(bolide_base::Result::ok);
     }
-    let array = py.detach(|| steady(|| cut()?.read(threads))).ok();
+    let array = detached(py, || steady(|| cut()?.read(threads)))?.ok();
     array.map(|array| give(py, array)).transpose()
 }
 
@@ -603,12 +606,12 @@ fn read_stack<'py>(
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let rows = rows.map(|(start, stop)| -> Rows { [start, stop] });
     if apart {
-        let Some(arrays) = py.detach(|| stacks::read_apart(&paths, &hdu, rows)) else {
+        let Some(arrays) = detached(py, || stacks::read_apart(&paths, &hdu, rows))? else {
             return Ok(None);
         };
         return Ok(Some(give_all(py, arrays)?.into_pyobject(py)?.into_any()));
     }
-    let Some(stack) = py.detach(|| Stack::of(&paths, &hdu, rows)) else {
+    let Some(stack) = detached(py, || Stack::of(&paths, &hdu, rows))? else {
         return Ok(None);
     };
     if let Some((made, mut view)) = python::room_for(py, room, stack.dtype(), &stack.shape())? {
@@ -636,7 +639,7 @@ fn read_padded<'py>(
     room: Option<&Bound<'py, PyAny>>,
     marks: bool,
 ) -> PyResult<Option<PaddedObjects<'py>>> {
-    let Some(padded) = py.detach(|| Padded::of(&paths, &hdu)) else {
+    let Some(padded) = detached(py, || Padded::of(&paths, &hdu))? else {
         return Ok(None);
     };
     let fill = |dtype: DType, work: &(dyn Fn(&mut [u8]) -> bolide_base::Result<()> + Sync)| {
@@ -765,7 +768,7 @@ impl ImageReader {
                 hdu: number,
             })
         };
-        open_first(py, open).map_err(raised)
+        open_first(py, open)?.map_err(raised)
     }
 
     #[getter]

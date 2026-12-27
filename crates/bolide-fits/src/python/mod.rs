@@ -9,15 +9,18 @@ mod tables;
 mod texts;
 mod writing;
 
+use std::ffi::CString;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use bolide_base::steady::steady;
 use bolide_base::{Error, Version};
-use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError, PyUnicodeError, PyValueError};
+use pyo3::exceptions::{
+    PyMemoryError, PyNotImplementedError, PyRuntimeError, PyUnicodeError, PyUserWarning, PyValueError,
+};
 use pyo3::prelude::*;
 
-use crate::{Fits, Hdu, Which};
+use crate::{Fits, Hdu, Which, cut};
 
 /// Adds the functions for FITS files to a module.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -44,9 +47,18 @@ pub fn raised(error: Error) -> PyErr {
     }
 }
 
-/// Do something without Python, so that other threads of the caller go on meanwhile.
+/// Do something without Python, so that other threads of the caller go on meanwhile. All work that opens files goes this
+/// way, because it ends with the warnings about those that are [`cut`].
+fn detached<T: Send>(py: Python<'_>, work: impl FnOnce() -> T + Send) -> PyResult<T> {
+    let done = py.detach(work);
+    let category = || py.get_type::<PyUserWarning>();
+    cut::tell(|text| PyErr::warn(py, &category(), &CString::new(text)?, 1))?;
+    Ok(done)
+}
+
+/// The same for what can go wrong.
 fn away<T: Send>(py: Python<'_>, work: impl FnOnce() -> bolide_base::Result<T> + Send) -> PyResult<T> {
-    py.detach(work).map_err(raised)
+    detached(py, work)?.map_err(raised)
 }
 
 /// The same for something that is made of files, which `work` opens. It is made again if another program writes to one of

@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{IntoPyObjectExt, ffi, wrap_pyfunction};
 
-use super::{VersionTuple, from_headers, hdu_of, raised, version_tuple};
+use super::{VersionTuple, detached, from_headers, hdu_of, raised, version_tuple};
 use crate::cards::{self, Entry, Value};
 use crate::{Fits, Hdu, Which, about, names, stacks};
 
@@ -481,7 +481,7 @@ fn read_keys_of_files<'py>(
     keys: Vec<String>,
 ) -> PyResult<Option<Vec<Bound<'py, PyDict>>>> {
     let of_file = |fits: &Fits| fits.hdu(fits.number(&hdu)?, "read_keys");
-    let hdus = py.detach(|| stacks::from_headers(&filenames, of_file));
+    let hdus = detached(py, || stacks::from_headers(&filenames, of_file))?;
     Ok(hdus.ok().and_then(|hdus| {
         let found = hdus.iter().map(|hdu| keywords(py, hdu, &keys, false).ok());
         found.collect()

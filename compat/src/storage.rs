@@ -63,6 +63,8 @@ impl Pieces {
 pub struct Storage {
     /// Whether these bytes are the only ones: a copy of a section, and not a file that is packed.
     pub is_scratch: bool,
+    /// Whether they were packed and the end is missing, so that nobody could check them.
+    pub is_cut: bool,
     place: Place,
     /// A file into which the bytes in memory are packed in the end.
     target: Option<File>,
@@ -203,6 +205,7 @@ impl Storage {
     fn new(place: Place, size: u64) -> Storage {
         Storage {
             is_scratch: false,
+            is_cut: false,
             place,
             target: None,
             stored: size,
