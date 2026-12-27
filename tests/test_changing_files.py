@@ -73,6 +73,16 @@ def ragged_file(values):
     return unit(True, [("BITPIX", 8), ("NAXIS", 0)], b"") + unit(False, cards, rows + heap)
 
 
+def named_file(order, rows):
+    """Some tables with names, in this order, and so many rows in each."""
+    made = unit(True, [("BITPIX", 8), ("NAXIS", 0)], b"")
+    for name in order:
+        cards = [("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 4), ("NAXIS2", rows[name]), ("PCOUNT", 0), ("GCOUNT", 1)]
+        cards += [("TFIELDS", 1), ("TTYPE1", f"'{name}'"), ("TFORM1", "'1J'"), ("EXTNAME", f"'{name}'")]
+        made += unit(False, cards, bytes(4 * rows[name]))
+    return made
+
+
 def cut(image):
     return torch.stack([image[y : y + 30, x : x + 40] for x, y in CORNERS])
 
@@ -85,6 +95,8 @@ TABLES = [
 ]
 RAGGED = [torch.arange(int((torch.arange(ROWS) % LONGEST).sum()), dtype=torch.int32) + more for more in (0, 1 << 24)]
 # What opens the file or takes its name, what reads, and what comes out of each version.
+# How many rows the table DATA has. The other one has 7, and in each file it is at another place.
+NAMED = [torch.tensor(3), torch.tensor(5)]
 KEPT = {
     "an image": (_native.FitsFile, lambda file: file.read_image(0), IMAGES),
     "cutouts": (
@@ -111,6 +123,11 @@ BY_NAME = {
     "cutouts": (lambda path: _native.read_cutouts(path, 0, CORNERS, 40, 30), [cut(image) for image in IMAGES]),
     "a table": (lambda path: _native.Table(path, 1).read(), TABLES),
     "rows of different lengths": (lambda path: _native.Table(path, 1).read()["C"][0], RAGGED),
+    "rows of a name": (lambda path: torch.tensor(_native.read_nrows(path, "DATA")), NAMED),
+    "columns of a name": (
+        lambda path: torch.tensor(_native.read_colnames(path, "DATA") == ["DATA"]),
+        [torch.tensor(1 > 0)] * 2,
+    ),
     "how many": (lambda path: torch.tensor(_native.read_num_hdus(path)), [torch.tensor(1)] * 2),
 }
 
@@ -121,12 +138,15 @@ def is_same(made, wanted):
     return torch.equal(made, wanted)
 
 
-def read_while_it_changes(folder, how, wanted, start, read):
+def read_while_it_changes(folder, how, what, wanted, start, read):
     """Read many times while a program writes all the time."""
     versions = []
     for number in range(2):
         if wanted is RAGGED:
             content = ragged_file(RAGGED[number])
+        elif what.endswith("of a name"):
+            order = ["DATA", "OTHER"] if number else ["OTHER", "DATA"]
+            content = named_file(order, {"DATA": int(NAMED[number]), "OTHER": 7})
         elif isinstance(wanted[0], dict):
             content = table_file(*TABLES[number].values())
         else:
@@ -159,14 +179,14 @@ def read_while_it_changes(folder, how, wanted, start, read):
 @pytest.mark.parametrize("what", KEPT)
 def test_an_open_file_gives_one_of_the_versions(what, how, tmp_path):
     start, read, wanted = KEPT[what]
-    read_while_it_changes(tmp_path, how, wanted, start, read)
+    read_while_it_changes(tmp_path, how, what, wanted, start, read)
 
 
 @pytest.mark.parametrize("how", ["cut", "over"])
 @pytest.mark.parametrize("what", BY_NAME)
 def test_a_file_by_name_gives_one_of_the_versions(what, how, tmp_path):
     read, wanted = BY_NAME[what]
-    read_while_it_changes(tmp_path, how, wanted, str, read)
+    read_while_it_changes(tmp_path, how, what, wanted, str, read)
 
 
 @pytest.mark.parametrize("stays_open", [False, True])

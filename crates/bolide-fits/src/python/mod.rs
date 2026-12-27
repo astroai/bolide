@@ -17,7 +17,7 @@ use bolide_base::{Error, Version};
 use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError, PyUnicodeError, PyValueError};
 use pyo3::prelude::*;
 
-use crate::{Fits, Hdu};
+use crate::{Fits, Hdu, Which};
 
 /// Adds the functions for FITS files to a module.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -73,8 +73,8 @@ fn from_headers<T: Hash + Send>(
     from_files(py, || Fits::open(name)?.make_from_headers(&mut work))
 }
 
-fn hdu_of(py: Python<'_>, path: &str, hdu: i64, reader: &str) -> PyResult<Arc<Hdu>> {
-    from_headers(py, path, |fits| fits.hdu(hdu, reader))
+fn hdu_of(py: Python<'_>, path: &str, hdu: &Which, reader: &str) -> PyResult<Arc<Hdu>> {
+    from_headers(py, path, |fits| fits.hdu(fits.number(hdu)?, reader))
 }
 
 /// (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), as `os.stat` gives them.
