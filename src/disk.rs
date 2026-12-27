@@ -14,12 +14,13 @@ use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bolide_base::direct::{self, Direct, Loaded, Way};
 use bolide_base::file::{self, Source as _, Version, look_up, read_from_afar, will_need, will_need_from_afar};
+use bolide_base::lock::{Lock, Once};
 use bolide_base::memory::{ALIGNED, Buffer};
 use bolide_base::{pool, steady};
 use bolide_map::Map;
@@ -274,7 +275,7 @@ pub struct Disk {
     is_remote: bool,
     reading: Reading,
     /// What [`Disk::read`] read last, as long as somebody may still need it.
-    window: Mutex<Option<Piece>>,
+    window: Lock<Option<Piece>>,
     /// Where the last reads came from.
     source: AtomicUsize,
     /// How sure it is that reads are round trips through a network.
@@ -377,7 +378,7 @@ impl Disk {
 
     /// The same for somebody who has the first bytes of the file already.
     pub fn with_start(self, start: Buffer) -> Disk {
-        let window = Mutex::new(Some(Piece {
+        let window = Lock::new(Some(Piece {
             part: 0..start.len(),
             data: Arc::new(start),
             start: 0,
@@ -607,7 +608,7 @@ impl Disk {
     /// many `soon`.
     fn read_with(&self, range: Range<u64>, least: u64, soon: u64) -> Result<Piece> {
         self.check(&range)?;
-        let mut window = self.window.lock().unwrap();
+        let mut window = self.window.lock();
         if let Some(piece) = window.as_ref().and_then(|window| window.part(&range)) {
             return Ok(piece);
         }
@@ -687,7 +688,7 @@ impl Disk {
 
     /// Read these ranges, or give up when that takes longer than it should, and there `has_other_plan`.
     fn read_as_planned(&self, ranges: &[Range<u64>], has_other_plan: impl Fn() -> bool) -> Result<Option<Bytes>> {
-        let window = self.window.lock().unwrap().clone();
+        let window = self.window.lock().clone();
         let mut buffer = self.room_for(ranges)?;
         let (mut jobs, mut rest) = (Vec::with_capacity(ranges.len()), &mut buffer[..]);
         for range in ranges {
@@ -728,7 +729,7 @@ impl Disk {
     /// and nothing has happened then.
     pub fn read_whole(&self, range: Range<u64>, out: &mut [u8], threads: usize, numbers: &Numbers) -> Result<bool> {
         self.check(&range)?;
-        let window = self.window.lock().unwrap().take();
+        let window = self.window.lock().take();
         if let Some(piece) = window.and_then(|window| window.part(&range)) {
             (numbers.write)(&piece, out);
             return Ok(true);
@@ -1208,8 +1209,8 @@ pub struct Store {
     keep: Keep,
     /// What the requests so far have cost.
     spent: AtomicU64,
-    all: OnceLock<Bytes>,
-    buying: Mutex<()>,
+    all: Once<Bytes>,
+    buying: Lock<()>,
 }
 
 impl Store {
@@ -1217,7 +1218,7 @@ impl Store {
         disk.direct = Direct::new(tiles.clone());
         let (spent, mut all, buying) = Default::default();
         if matches!(disk.origin, Origin::Memory(_)) && disk.can_map(&tiles) {
-            all = disk.map(&tiles).map_or_else(|_| OnceLock::new(), OnceLock::from);
+            all = disk.map(&tiles).map_or_else(|_| Once::new(), Once::from);
         }
         Store {
             disk,
@@ -1306,7 +1307,7 @@ impl Store {
             return Ok(None);
         }
         // While one thread buys, the others go on renting.
-        let Ok(_buying) = self.buying.try_lock() else {
+        let Some(_buying) = self.buying.try_lock() else {
             return Ok(None);
         };
         if self.all.get().is_none() {
@@ -1333,7 +1334,7 @@ impl Store {
     pub fn read(&self, ranges: Vec<Range<u64>>) -> Result<Bytes> {
         let bytes = self.disk.read_many(ranges)?;
         // Header and table are hardly ever needed again.
-        self.disk.window.lock().unwrap().take();
+        self.disk.window.lock().take();
         Ok(bytes)
     }
 
@@ -1341,7 +1342,7 @@ impl Store {
     pub fn read_if_near(&self, ranges: Vec<Range<u64>>) -> Result<Option<Bytes>> {
         let bytes = self.disk.read_if_near(ranges)?;
         if bytes.is_some() {
-            self.disk.window.lock().unwrap().take();
+            self.disk.window.lock().take();
         }
         Ok(bytes)
     }

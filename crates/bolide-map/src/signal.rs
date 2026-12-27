@@ -4,7 +4,6 @@
 
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 
 /// The most maps at the same time.
@@ -87,16 +86,18 @@ fn address(handler: Handler) -> libc::sighandler_t {
 pub fn stay_first() {
     /// The tick in which somebody has looked. A child process has not, because it often begins with a handler.
     static SEEN: AtomicI64 = AtomicI64::new(-1);
-    static FORKS: Once = Once::new();
+    /// Whether a child process forgets it. A `Once` would hold up a child for ever that begins while a thread is here.
+    static IS_KNOWN: AtomicBool = AtomicBool::new(false);
     extern "C" fn forget() {
         SEEN.store(-1, Relaxed);
     }
     let now = tick();
     if SEEN.load(Relaxed) != now {
-        FORKS.call_once(|| {
-            // SAFETY: `forget` only sets a number, which a child may do.
+        if !IS_KNOWN.load(SeqCst) {
+            // SAFETY: `forget` only sets a number, which a child may do, and it may do that twice.
             unsafe { libc::pthread_atfork(None, None, Some(forget)) };
-        });
+            IS_KNOWN.store(true, SeqCst);
+        }
         be_first();
         SEEN.store(now, Relaxed);
     }

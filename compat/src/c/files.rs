@@ -5,7 +5,8 @@ use std::ffi::{c_char, c_int};
 use std::fs;
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError, TryLockError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 
 use super::messages::{give, take};
 use super::{Handle, answer, caught, lock, run, with};
@@ -44,16 +45,20 @@ thread_local! {
 /// [`WRITTEN`], locked. The child of a fork has only the thread that forked, and a lock that another thread held at that
 /// moment would stay locked in it for ever. So a fork waits for this one.
 fn written() -> MutexGuard<'static, Vec<Written>> {
-    static AT_FORK: Once = Once::new();
-    AT_FORK.call_once(|| {
+    // Not a `Once`, for which the same holds. So two threads can be here at the same time, and all three functions are
+    // called twice then.
+    static IS_KNOWN: AtomicBool = AtomicBool::new(false);
+    if !IS_KNOWN.load(Ordering::Acquire) {
         // SAFETY: the three functions can be called at any time.
         unsafe { pthread_atfork(before_fork, parent_forked, child_forked) };
-    });
+        IS_KNOWN.store(true, Ordering::Release);
+    }
     lock(&WRITTEN)
 }
 
 extern "C" fn before_fork() {
-    HELD.set(Some(lock(&WRITTEN)));
+    let held = HELD.take().unwrap_or_else(|| lock(&WRITTEN));
+    HELD.set(Some(held));
 }
 
 extern "C" fn parent_forked() {

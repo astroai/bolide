@@ -5,13 +5,13 @@ use std::sync::{Mutex, PoisonError};
 use std::{ptr, slice};
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyTuple};
-use pyo3::{ffi, intern};
 
 use super::View;
 use crate::arrow::{self, Column, Lent, Starts, Texts, Values};
-use crate::{Array, DType};
+use crate::{Array, DType, intern};
 
 const NULLABLE: i64 = 2;
 /// The names of capsules.

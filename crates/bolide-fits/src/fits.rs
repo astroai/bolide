@@ -8,14 +8,14 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bolide::Image;
 use bolide::disk::{self, Disk, Keep, Reading};
 use bolide::image::Options;
 use bolide_base::file::Bytes;
 use bolide_base::files::{self, Fact};
-use bolide_base::lock::{Lock, process};
+use bolide_base::lock::{Lock, Once, process};
 use bolide_base::memory::Buffer;
 use bolide_base::steady::steady;
 use bolide_base::{Error, File, Result, Source, Version};
@@ -103,7 +103,7 @@ pub struct Hdu {
     pub scale: f64,
     pub zero: f64,
     /// What users call the columns, once somebody has asked.
-    pub(crate) names: OnceLock<Columns>,
+    pub(crate) names: Once<Columns>,
 }
 
 /// An HDU by its number, counted from 0, or by its name.
@@ -933,7 +933,7 @@ fn understand(cards: structure::Cards<'_>, index: usize, start: u64) -> Done<Hdu
         columns: hdu.columns,
         scale: layout.cn_bscale,
         zero: layout.cn_bzero,
-        names: OnceLock::new(),
+        names: Once::new(),
     };
     if is_compressed {
         hdu.axes = layout.znaxis[..layout.zndim as usize].to_vec();

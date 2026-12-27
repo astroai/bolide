@@ -36,12 +36,13 @@ use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::slice;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use bolide_map::Map;
 
+use crate::lock::Once;
 use crate::memory::ALIGNED;
 use crate::mounts::{self, Kind};
 use crate::{Error, Result, file};
@@ -95,7 +96,7 @@ pub struct Direct {
     /// Everything that belongs to it.
     whole: Range<u64>,
     /// The file, opened once more, if the system has a way past the page cache for it.
-    file: OnceLock<Option<File>>,
+    file: Once<Option<File>>,
 }
 
 /// The way past the page cache for a request. It takes the bytes through the page cache even so when that turns out to be

@@ -4,12 +4,12 @@ use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 
 use pyo3::exceptions::{PyBufferError, PyTypeError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use pyo3::{ffi, intern};
 
 use super::dlpack::{self, Exchange, Managed, Tensor, Versioned};
-use crate::{Array, DType, Element, Error, Numbers, Result};
+use crate::{Array, DType, Element, Error, Numbers, Result, intern};
 
 /// The memory of a tensor of PyTorch, JAX or NumPy, or of any other object that has the buffer protocol or DLPack. It
 /// stays there as long as this exists.

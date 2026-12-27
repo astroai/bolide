@@ -6,12 +6,11 @@
 //! them as long as they are there. So they do not need another call to go.
 
 use std::alloc::Layout;
-use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
 use super::{Block, LONGEST, MOST, Spare, available, free, has_large_pages, roughly_available};
-use crate::lock::{Lock, process};
+use crate::lock::{Lock, Once, process};
 
 /// The tests cannot wait for that long.
 const WHILE: Duration = if cfg!(test) {
@@ -142,7 +141,7 @@ fn watch() {
 
 /// Whether the system counts memory that nobody uses.
 fn is_limited() -> bool {
-    static ANSWER: OnceLock<bool> = OnceLock::new();
+    static ANSWER: Once<bool> = Once::new();
     *ANSWER.get_or_init(|| {
         let mut limit = libc::rlimit {
             rlim_cur: 0,

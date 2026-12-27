@@ -4,8 +4,9 @@
 #[cfg(target_os = "linux")]
 use std::ffi::{CStr, c_int, c_void};
 use std::ops::RangeInclusive;
+
 #[cfg(target_os = "linux")]
-use std::sync::OnceLock;
+use crate::lock::Once;
 
 /// Cores that are close to each other: those of a processor, or of a part of it with memory of its own.
 #[derive(Debug, Default, PartialEq)]
@@ -19,7 +20,7 @@ pub struct Group {
 /// The group of the core that this thread runs on now, with its number, if the machine has several groups.
 #[cfg(target_os = "linux")]
 pub fn here() -> Option<(usize, &'static Group)> {
-    static GROUPS: OnceLock<Vec<Group>> = OnceLock::new();
+    static GROUPS: Once<Vec<Group>> = Once::new();
     let groups = GROUPS.get_or_init(|| {
         let read = |path: &str| std::fs::read_to_string(format!("/sys/devices/system/{path}")).ok();
         groups(read, &allowed().unwrap_or_default())

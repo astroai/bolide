@@ -96,8 +96,8 @@ program has mapped the file, and `O_DIRECT` over old bytes. Say so wherever you 
 
 ## Threads
 
-`pool::run(n, threads, work)` hands out the numbers from 0 to `n` in rising order. There is one pool for the process. It
-works after a `fork`, and a call never gets more threads than there are cores that it may use now.
+`pool::run(n, threads, work)` hands out the numbers from 0 to `n` in rising order. There is one pool for the process,
+and a call never gets more threads than there are cores that it may use now.
 
 - An idle core of a large machine takes 100 to 200 µs to begin. Whoever has less work than that for each thread should
   use fewer of them.
@@ -106,6 +106,14 @@ works after a `fork`, and a call never gets more threads than there are cores th
 - Let the thread that has allocated something free it. Others wait for its arena in the C library.
 - Release the GIL for everything that takes longer than about a microsecond, and never wait for a lock while you hold
   it.
+
+**After a `fork`** a child process has only the thread that has called it. Each `DataLoader` forks, often while other
+threads read, and a child works at once, whatever these were doing. For that, everything that a child can meet has a
+`Lock`, a `Once` or a `Latest` of [`lock`](../crates/bolide-base/src/lock.rs): what is in a static, and what belongs to
+a file or to an object of Python. A `Mutex` or a `OnceLock` of the standard library that another thread had during the
+`fork` stays locked in the child for ever, so they are only for what belongs to a single call. The same goes for
+`intern!` and `PyOnceLock::get_or_init` of PyO3, because they let other threads run while they hold a lock. Clippy knows
+about most of this, and `tests/test_forks.py` forks at random moments of the first call.
 
 ## Memory
 

@@ -5,6 +5,7 @@
 //! `BOLIDE_FUZZ=100000 cargo test -p bolide-compat --test attack` tries more cases than usual, on as many threads
 //! as `BOLIDE_THREADS` says. Files in the folder `BOLIDE_SEEDS` are damaged too. `BOLIDE_FROM=12` begins with
 //! case 12, and `BOLIDE_TRACE=1` prints all calls.
+#![expect(clippy::disallowed_types, reason = "nothing forks here")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::{CStr, CString, c_char, c_double, c_float, c_int, c_uchar, c_ulong, c_void};

@@ -9,8 +9,9 @@ use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+use bolide_base::lock::Once;
 
 use crate::disk::{Disk, Reading};
 use crate::kernels::{Cell, FEW_CELLS, Kernels, PADDING, aligned, prefetch};
@@ -90,7 +91,7 @@ pub struct Index {
     /// Whether the caller chose the size of the cells.
     is_fixed: bool,
     /// Nothing at all for an image without any tiles that should have states.
-    tiles: Vec<OnceLock<Box<[State]>>>,
+    tiles: Vec<Once<Box<[State]>>>,
     /// The number of tiles that should have states and do not have them yet.
     missing: AtomicUsize,
     /// Which tiles were decoded before.
@@ -123,7 +124,7 @@ impl Index {
         Ok(Index {
             cell_px: cell_px.unwrap_or_else(automatic),
             is_fixed,
-            tiles: std::iter::repeat_with(OnceLock::new).take(tiles).collect(),
+            tiles: std::iter::repeat_with(Once::new).take(tiles).collect(),
             missing: AtomicUsize::new(layout.with_rice),
             visited: std::iter::repeat_with(AtomicBool::default).take(tiles).collect(),
             count: AtomicUsize::new(0),

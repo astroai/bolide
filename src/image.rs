@@ -5,9 +5,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use bolide_base::lock::Lock;
+use bolide_base::lock::{Lock, Once};
 use bolide_base::memory::populate;
 use bolide_base::{Array, DType, pool, recent, stores};
 
@@ -117,8 +117,8 @@ pub struct Image {
     /// Whole tiles that somebody has read more than once, unless nothing may stay.
     kept: Option<Kept>,
     /// The same for whole rows, since somebody has read a part of the image.
-    bands: OnceLock<Bands>,
-    kernels: Mutex<Kernels>,
+    bands: Once<Bands>,
+    kernels: Lock<Kernels>,
     /// Whether somebody has put kernels of his own there, and wants to see them at work.
     has_guests: AtomicBool,
 }
@@ -228,8 +228,8 @@ impl Image {
             index,
             store,
             kept,
-            bands: OnceLock::new(),
-            kernels: Mutex::default(),
+            bands: Once::new(),
+            kernels: Lock::default(),
             has_guests: AtomicBool::new(false),
         })
     }
@@ -258,7 +258,7 @@ impl Image {
         let first = layout.tiles.first()?;
         let request = Request {
             layout,
-            kernels: *self.kernels.lock().unwrap(),
+            kernels: *self.kernels.lock(),
             to,
             is_raw,
             is_long: false,
@@ -314,7 +314,7 @@ impl Image {
         let held = self
             .store
             .pay(&(all[0].start..all[all.len() - 1].end), &all, First::Buys)?;
-        let kernels = *self.kernels.lock().unwrap();
+        let kernels = *self.kernels.lock();
         let groups = (bytes / LARGEST_GROUP) as usize + 1;
         let parts = tiles.chunks(tiles.len().div_ceil(groups));
         let parts = parts.map(|tiles| (tiles, merge(ranges(tiles), self.store.disk().gap())));
@@ -367,13 +367,13 @@ impl Image {
 
     /// Change the kernels for all requests that start later. From then on, all of them decode what they need.
     pub fn set_kernels(&self, change: impl FnOnce(&mut Kernels)) {
-        change(&mut self.kernels.lock().unwrap());
+        change(&mut self.kernels.lock());
         self.has_guests.store(true, Relaxed);
     }
 
     /// Take the kernels of another image, and whether somebody has put kernels of his own there.
     pub(crate) fn take_kernels_of(&self, other: &Image) {
-        *self.kernels.lock().unwrap() = *other.kernels.lock().unwrap();
+        *self.kernels.lock() = *other.kernels.lock();
         self.has_guests.store(other.has_guests.load(Relaxed), Relaxed);
     }
 
@@ -448,7 +448,7 @@ impl Image {
         }
         let request = Request {
             layout,
-            kernels: *self.kernels.lock().unwrap(),
+            kernels: *self.kernels.lock(),
             to,
             is_raw,
             is_long,

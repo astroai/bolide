@@ -4,8 +4,10 @@
 use std::fs::File;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+use bolide_base::lock::Latest;
 use bolide_base::steady::{print, steady, steady_by};
 
 use crate::disk::{Disk, Shared};
@@ -15,15 +17,12 @@ use crate::{Error, Result, file_error};
 
 /// `bl_image`
 pub struct Held {
-    state: Mutex<State>,
+    /// As the last request has found it.
+    image: Latest<Image>,
+    /// Whether the caller knows something that is only true for this version of the file.
+    is_pinned: AtomicBool,
     /// How to open the image once more. None if its bytes are in the memory of the caller, who does not change them.
     again: Option<Again>,
-}
-
-struct State {
-    image: Arc<Image>,
-    /// Whether the caller knows something that is only true for this version of the file.
-    is_pinned: bool,
 }
 
 struct Again {
@@ -67,23 +66,16 @@ impl Held {
                 reading: options.reading,
             },
         });
-        let state = State {
-            image,
-            is_pinned: false,
-        };
         Ok(Held {
-            state: Mutex::new(state),
+            image: Latest::new(image),
+            is_pinned: AtomicBool::new(false),
             again,
         })
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap()
-    }
-
     /// The image as the last request has found it. All that `bl_describe` says is true for every version.
     pub fn last(&self) -> Arc<Image> {
-        self.state().image.clone()
+        self.image.get()
     }
 
     /// Make something of the image as it is now, and make it again if another program writes to the file meanwhile.
@@ -108,11 +100,9 @@ impl Held {
     pub fn with_tiles<T>(&self, work: impl FnOnce(&Image) -> Result<T>) -> Result<T> {
         // An earlier change concerns nobody, unless somebody has been here before.
         self.with(Image::look_at_file)?;
-        let image = {
-            let mut state = self.state();
-            state.is_pinned = true;
-            state.image.clone()
-        };
+        // If another thread takes the next version just now, the file has changed, and that is an error below.
+        self.is_pinned.store(true, SeqCst);
+        let image = self.last();
         let made = work(&image);
         image.look_at_file()?;
         if image.has_changed() { Err(is_pinned()) } else { made }
@@ -131,19 +121,17 @@ impl Held {
             let text = "another program has put another image into the file since it was opened, so open it again";
             return Err(Error::File(text.to_owned()));
         }
-        let mut state = self.state();
-        if state.is_pinned {
+        if self.is_pinned.load(SeqCst) {
             return Err(is_pinned());
         }
-        new.take_kernels_of(&state.image);
-        let _old = std::mem::replace(&mut state.image, new.clone());
-        drop(state);
+        new.take_kernels_of(&self.last());
+        self.image.replace(new.clone());
         Ok(new)
     }
 
     /// Change the kernels for all requests that start later.
     pub fn set_kernels(&self, change: impl FnOnce(&mut Kernels)) {
-        self.state().image.set_kernels(change);
+        self.last().set_kernels(change);
     }
 }
 

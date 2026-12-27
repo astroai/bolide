@@ -1,12 +1,20 @@
-//! A lock that a child process can open.
+//! What a child process can use, whatever the threads of its parent were doing when it was made.
+//!
+//! `fork` copies only the thread that calls it. A `Mutex`, a `Once` or a `OnceLock` of the standard library that
+//! another thread was using at that moment stays in use in the child, which then waits for ever for a thread that it
+//! does not have. A training forks for its loaders while other threads read, so this happens. So whatever a child can
+//! meet, in a static or in a file that is open, has a [`Lock`] or a [`Once`] of this module. Those of the standard
+//! library are for what belongs to a single call.
 
 use std::cell::UnsafeCell;
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
-use std::sync::Once;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::time::Duration;
 
-/// Counts the forks that led to this process, from 1.
+/// Another number in each process that comes from a fork than in all before it, from 1.
 static PROCESS: AtomicU32 = AtomicU32::new(1);
 
 /// Another number in a child process than in its parent, once anybody has used a [`Lock`].
@@ -17,11 +25,41 @@ pub fn process() -> u32 {
     PROCESS.load(Ordering::Relaxed)
 }
 
-/// A lock for work that takes less than a microsecond, such as a look at a map.
+/// The number of this process, now that each child gets another one.
+#[inline]
+fn counted() -> u32 {
+    static IS_KNOWN: AtomicBool = AtomicBool::new(false);
+    extern "C" fn count() {
+        PROCESS.fetch_add(1, Ordering::Relaxed);
+    }
+    at_fork(&IS_KNOWN, None, Some(count));
+    process()
+}
+
+/// Let `before` be called before each fork from now on, and `child` in the child, if they are not `known` yet.
 ///
-/// `fork` copies only the thread that calls it. What another thread has locked at this moment stays locked in the
-/// child for ever, and can be half changed. This lock notices that, and begins again with `T::default()`. So it is
-/// for what can be found out again.
+/// Two threads can come here at the same time, and a child again if its parent was here when it forked. Then both
+/// functions are called twice, which must do no harm. They must do nothing that a child may not do before it has
+/// started another program.
+#[inline]
+pub(crate) fn at_fork(known: &AtomicBool, before: Option<extern "C" fn()>, child: Option<extern "C" fn()>) {
+    #[cold]
+    fn register(known: &AtomicBool, before: Option<extern "C" fn()>, child: Option<extern "C" fn()>) {
+        let function = |function: extern "C" fn()| function as unsafe extern "C" fn();
+        // SAFETY: this only notes the functions, and what they may do is up to those who wrote them.
+        unsafe { libc::pthread_atfork(before.map(function), None, child.map(function)) };
+        known.store(true, Ordering::Release);
+    }
+    if !known.load(Ordering::Acquire) {
+        register(known, before, child);
+    }
+}
+
+/// A lock for work that takes less than a microsecond, such as a look at a map. Whoever has to wait for longer sees up
+/// to 50 microseconds too late that it is open.
+///
+/// What another thread has locked at the moment of a fork can be half changed in the child. This lock notices that, and
+/// begins again with `T::default()`. So it is for what can be found out again.
 #[derive(Default)]
 pub struct Lock<T> {
     /// 0, or the process whose thread has it.
@@ -34,6 +72,7 @@ unsafe impl<T: Send> Send for Lock<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send> Sync for Lock<T> {}
 
+/// The value of a [`Lock`], which opens when this is dropped.
 pub struct Locked<'a, T>(&'a Lock<T>);
 
 impl<T: Default> Lock<T> {
@@ -45,41 +84,40 @@ impl<T: Default> Lock<T> {
     }
 
     pub fn lock(&self) -> Locked<'_, T> {
-        static FORKS: Once = Once::new();
-        extern "C" fn count() {
-            PROCESS.fetch_add(1, Ordering::Relaxed);
-        }
-        FORKS.call_once(|| {
-            // SAFETY: `count` only adds to a number, which a child may do.
-            unsafe { libc::pthread_atfork(None, None, Some(count)) };
-        });
-        let us = process();
-        let mut other = 0;
-        for look in 1u32.. {
-            match self
-                .owner
-                .compare_exchange(other, us, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(0) => break,
-                Ok(_) => {
-                    // SAFETY: the thread that had it is not in this process, and we have it now. What is there may be half
-                    // changed, so nobody looks at it any more, not even to drop it.
-                    unsafe { self.value.get().write(T::default()) };
-                    break;
-                }
-                Err(now) => other = now,
+        let us = counted();
+        for look in 1.. {
+            if self.take(us) {
+                break;
             }
-            if other == us {
-                other = self.wait(us, look);
-            }
+            self.wait(us, look);
         }
         Locked(self)
     }
 
-    /// Wait until another thread of this process may have opened it, and return what is there then. `look` is how often
-    /// somebody else was quicker.
+    /// The same if no other thread has it now.
+    pub fn try_lock(&self) -> Option<Locked<'_, T>> {
+        self.take(counted()).then(|| Locked(self))
+    }
+
+    /// Whether this thread has it from now on.
+    fn take(&self, us: u32) -> bool {
+        let take_from = |owner| {
+            self.owner
+                .compare_exchange(owner, us, Ordering::Acquire, Ordering::Relaxed)
+        };
+        let Err(other) = take_from(0) else { return true };
+        let was_left = other != us && take_from(other).is_ok();
+        if was_left {
+            // SAFETY: the thread that had it is not in this process, and we have it now. What is there may be half
+            // changed, so nobody looks at it any more, not even to drop it.
+            unsafe { self.value.get().write(T::default()) };
+        }
+        was_left
+    }
+
+    /// Wait until another thread of this process may have opened it. `look` is how often somebody else was quicker.
     #[cold]
-    fn wait(&self, us: u32, look: u32) -> u32 {
+    fn wait(&self, us: u32, look: u32) {
         // Only a look that writes nothing can be done by many at once. If all of them tried to lock it all the time, each
         // would take its cache line away from the one who wants to open it.
         for look in look.. {
@@ -88,12 +126,10 @@ impl<T: Default> Lock<T> {
                 _ if look % 16 == 0 => std::thread::yield_now(),
                 _ => std::hint::spin_loop(),
             }
-            let now = self.owner.load(Ordering::Relaxed);
-            if now != us {
-                return now;
+            if self.owner.load(Ordering::Relaxed) != us {
+                return;
             }
         }
-        us
     }
 }
 
@@ -119,39 +155,250 @@ impl<T> Drop for Locked<'_, T> {
     }
 }
 
+/// Something that is found out once and then stays, for example how many processors there are. It is used like a
+/// [`OnceLock`](std::sync::OnceLock), and as quick once it is there.
+///
+/// A child process finds it out itself if a thread of its parent was about to. As with a [`Lock`], whoever waits for
+/// longer sees a little too late that it is there.
+pub struct Once<T> {
+    is_there: AtomicBool,
+    /// Whoever has this writes the value, if it is not there yet.
+    turn: Lock<()>,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+// SAFETY: one thread writes the value, and any other one can look at it after that, or drop it.
+unsafe impl<T: Send + Sync> Sync for Once<T> {}
+
+impl<T> Once<T> {
+    pub const fn new() -> Once<T> {
+        Once {
+            is_there: AtomicBool::new(false),
+            turn: Lock::new(()),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self) -> Option<&T> {
+        // SAFETY: it is there, and from then on nobody writes to it any more.
+        let get = || unsafe { (*self.value.get()).assume_init_ref() };
+        self.is_there.load(Ordering::Acquire).then(get)
+    }
+
+    /// The value, which `make` finds out if nobody has before. If several threads come at the same time, one of them
+    /// does it, and the others wait.
+    #[inline]
+    pub fn get_or_init(&self, make: impl FnOnce() -> T) -> &T {
+        self.get().unwrap_or_else(|| self.fill(make))
+    }
+
+    /// Put a value there, unless there is one. Then this one comes back.
+    pub fn set(&self, value: T) -> Result<(), T> {
+        let mut value = Some(value);
+        self.fill(|| value.take().expect("nobody has taken it yet"));
+        value.map_or(Ok(()), Err)
+    }
+
+    #[cold]
+    fn fill(&self, make: impl FnOnce() -> T) -> &T {
+        let _turn = self.turn.lock();
+        self.get().unwrap_or_else(|| {
+            let value = make();
+            // SAFETY: nobody looks at the place before the value is there, and nobody else has the turn. What a thread
+            // of the parent of this process may have left there is not dropped.
+            let value = unsafe { (*self.value.get()).write(value) };
+            self.is_there.store(true, Ordering::Release);
+            value
+        })
+    }
+}
+
+impl<T> Default for Once<T> {
+    fn default() -> Once<T> {
+        Once::new()
+    }
+}
+
+impl<T> From<T> for Once<T> {
+    fn from(value: T) -> Once<T> {
+        Once {
+            is_there: AtomicBool::new(true),
+            turn: Lock::new(()),
+            value: UnsafeCell::new(MaybeUninit::new(value)),
+        }
+    }
+}
+
+impl<T> Drop for Once<T> {
+    fn drop(&mut self) {
+        if *self.is_there.get_mut() {
+            // SAFETY: it is there, and nobody uses it after this.
+            unsafe { self.value.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+/// An `Arc` that others can take while somebody puts another one in its place.
+///
+/// It is never half changed. So a child process always finds one that its parent had, and nothing has to begin again.
+pub struct Latest<T> {
+    turn: Lock<()>,
+    /// This comes from an `Arc`, and counts as one.
+    now: AtomicPtr<T>,
+    of: PhantomData<Arc<T>>,
+}
+
+impl<T> Latest<T> {
+    pub fn new(first: Arc<T>) -> Latest<T> {
+        Latest {
+            turn: Lock::new(()),
+            now: AtomicPtr::new(Arc::into_raw(first).cast_mut()),
+            of: PhantomData,
+        }
+    }
+
+    pub fn get(&self) -> Arc<T> {
+        let _turn = self.turn.lock();
+        let now = self.now.load(Ordering::Acquire);
+        // SAFETY: it was an `Arc`, and as long as we have the turn, nobody takes it away.
+        unsafe {
+            Arc::increment_strong_count(now);
+            Arc::from_raw(now)
+        }
+    }
+
+    /// Put this one in the place of the one before, which comes back.
+    pub fn replace(&self, new: Arc<T>) -> Arc<T> {
+        let _turn = self.turn.lock();
+        let old = self.now.swap(Arc::into_raw(new).cast_mut(), Ordering::AcqRel);
+        // SAFETY: it was an `Arc`, which counted for this place, and nobody finds it here any more.
+        unsafe { Arc::from_raw(old) }
+    }
+}
+
+impl<T> Drop for Latest<T> {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        drop(unsafe { Arc::from_raw(*self.now.get_mut()) });
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::channel;
+
+    /// Whether `work` is true in a child process, which has some seconds for it.
+    pub fn holds_in_a_child(work: impl FnOnce() -> bool) -> bool {
+        // SAFETY: the child does `work` and ends. The parent waits for it.
+        unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                libc::alarm(5);
+                libc::_exit(work().into());
+            }
+            let mut status = 0;
+            libc::waitpid(child, &mut status, 0);
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1
+        }
+    }
 
     #[test]
     fn one_thread_at_a_time() {
         let lock = Lock::new(0);
         std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| (0..10_000).for_each(|_| *lock.lock() += 1));
+            for i in 0..8 {
+                let add = || *lock.lock() += 1;
+                let try_to_add = || while lock.try_lock().map(|mut locked| *locked += 1).is_none() {};
+                scope.spawn(move || (0..10_000).for_each(|_| if i % 2 == 0 { add() } else { try_to_add() }));
             }
         });
-        assert_eq!(*lock.lock(), 80_000);
+        let locked = lock.lock();
+        assert!(*locked == 80_000 && lock.try_lock().is_none());
+        drop(locked);
+        assert!(lock.try_lock().is_some());
     }
 
     #[test]
     fn a_child_opens_what_another_thread_had_locked() {
-        static LOCK: Lock<u32> = Lock::new(5);
-        let locked = LOCK.lock();
+        static LOCKS: [Lock<u32>; 2] = [const { Lock::new(5) }; 2];
+        let locked = LOCKS.each_ref().map(Lock::lock);
+        let (first, second) = (|| *LOCKS[0].lock() == 0, || LOCKS[1].try_lock().is_some());
+        std::thread::scope(|scope| scope.spawn(|| assert!(holds_in_a_child(|| first() && second()))).join()).unwrap();
+        assert_eq!(locked.map(|locked| *locked), [5; 2]);
+    }
+
+    #[test]
+    fn something_is_found_out_once() {
+        struct Counted<'a>(&'a AtomicUsize);
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let (made, gone) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let once = Once::new();
+        let make = || {
+            made.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+            Counted(&gone)
+        };
+        assert!(once.get().is_none());
+        std::thread::scope(|scope| (0..8).for_each(|_| _ = scope.spawn(|| once.get_or_init(make))));
+        assert!(once.get().is_some() && once.set(Counted(&gone)).is_err());
+        assert_eq!([&made, &gone].map(|count| count.load(Ordering::Relaxed)), [1, 1]);
+        drop(once);
+        assert_eq!(gone.load(Ordering::Relaxed), 2);
+        drop(Once::<Counted>::new());
+
+        // After a panic, the next one does it.
+        let once = Once::new();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| _ = once.get_or_init(|| panic!("no"))));
+        assert!(failed.is_err() && once.set(1).is_ok());
+        assert_eq!((once.get(), Once::from(2).get_or_init(|| 3)), (Some(&1), &2));
+    }
+
+    #[test]
+    fn a_child_finds_out_what_another_thread_was_about_to() {
+        static ONCE: Once<String> = Once::new();
+        let ((begun, has_begun), (go_on, may_go_on)) = (channel(), channel::<()>());
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                // SAFETY: the child only looks at the lock and ends.
-                unsafe {
-                    let child = libc::fork();
-                    if child == 0 {
-                        libc::_exit(*LOCK.lock() as i32);
-                    }
-                    let mut status = -1;
-                    libc::waitpid(child, &mut status, 0);
-                    assert_eq!(status, 0);
-                }
-            });
+            let slow = move || {
+                begun.send(()).unwrap();
+                may_go_on.recv().unwrap();
+                "parent".to_string()
+            };
+            scope.spawn(|| ONCE.get_or_init(slow));
+            has_begun.recv().unwrap();
+            assert!(holds_in_a_child(
+                || ONCE.get().is_none() && ONCE.get_or_init(|| "child".into()) == "child"
+            ));
+            go_on.send(()).unwrap();
         });
-        assert_eq!(*locked, 5);
+        assert_eq!(ONCE.get().unwrap(), "parent");
+        assert!(holds_in_a_child(|| ONCE.get_or_init(String::new) == "parent"));
+    }
+
+    #[test]
+    fn the_latest_is_one_that_somebody_has_put_there() {
+        let (first, latest) = (Arc::new(0), Latest::new(Arc::new(0)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| (1..=10_000).for_each(|i| assert_eq!(*latest.replace(Arc::new(i)), i - 1)));
+            let mut last = 0;
+            for _ in 0..10_000 {
+                let now = *latest.get();
+                assert!(now >= std::mem::replace(&mut last, now));
+            }
+        });
+        assert_eq!(*latest.replace(first.clone()), 10_000);
+        // Also if a thread of the parent had its turn.
+        let turn = latest.turn.lock();
+        std::thread::scope(|scope| scope.spawn(|| assert!(holds_in_a_child(|| *latest.get() == 0))).join()).unwrap();
+        drop(turn);
+        assert_eq!(Arc::strong_count(&first), 2);
+        drop(latest);
+        assert_eq!(Arc::strong_count(&first), 1);
     }
 }

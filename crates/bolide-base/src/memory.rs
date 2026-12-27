@@ -462,7 +462,7 @@ fn has_large_pages() -> bool {
 
 #[cfg(target_os = "linux")]
 fn has_large_pages() -> bool {
-    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ANSWER: crate::lock::Once<bool> = crate::lock::Once::new();
     *ANSWER.get_or_init(|| {
         let modes = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled");
         modes.is_ok_and(|modes| !modes.contains("[never]"))

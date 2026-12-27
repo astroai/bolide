@@ -10,6 +10,7 @@ mod copy;
 mod flat;
 mod lanes;
 mod pack;
+#[expect(clippy::disallowed_types, reason = "only the threads of one call have a stream")]
 mod parts;
 mod turns;
 mod unpack;

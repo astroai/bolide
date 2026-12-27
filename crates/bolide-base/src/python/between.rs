@@ -85,15 +85,14 @@ mod parcel {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use pyo3::intern;
     use pyo3::types::PyList;
 
     use super::super::stack::{Looks, class_of_pytorch, has_history, shape_of, sides, strides_of};
     use super::super::{Array, DType, Library, function, view};
     use super::*;
-    use crate::Error;
     use crate::array::{ALIGNED, bytes_for};
     use crate::between::{self, Block, Token};
+    use crate::{Error, intern};
 
     /// From so many bytes on, other Python code can run while they are copied.
     const LARGE: usize = 1 << 20;

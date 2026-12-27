@@ -8,14 +8,13 @@
 //! for work that also needs the threads of the pool.
 
 use std::ops::Range;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, Scope};
 use std::time::{Duration, Instant};
 
 use crate::array::Shared;
 use crate::clock::{busy, queued};
-use crate::lock::Lock;
+use crate::lock::{Lock, Once};
 use crate::pool::{self, Run};
 use crate::{Result, Source, Version, steady};
 
@@ -58,7 +57,7 @@ const FEW: usize = 4;
 const MARGIN: u128 = 2;
 
 fn now() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
+    static START: Once<Instant> = Once::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 

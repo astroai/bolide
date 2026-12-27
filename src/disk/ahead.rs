@@ -122,7 +122,7 @@ impl Disk {
         let (left, ready) = (jobs.len(), (0..jobs.len()).filter(without).map(Reverse).collect());
         let ahead = Ahead {
             disk: self,
-            window: self.window.lock().unwrap().take(),
+            window: self.window.lock().take(),
             effort: Mutex::default(),
             ranges: all_ranges,
             threads,
@@ -569,7 +569,7 @@ mod tests {
             (99_990..100_000, 1 << 20, 99_990..100_000),
         ] {
             assert_eq!(*disk.read_at_least(least, range.clone()).unwrap(), content(&range));
-            let last = disk.window.lock().unwrap().clone().unwrap();
+            let last = disk.window.lock().clone().unwrap();
             assert_eq!(last.start..last.start + last.data.len() as u64, window);
             assert_eq!(**last.data, *content(&window));
         }

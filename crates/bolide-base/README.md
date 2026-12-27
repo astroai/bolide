@@ -16,8 +16,10 @@ Numbers and memory:
 
 Threads:
 
-- `pool`: one pool of threads for the whole process. It works after a `fork`.
-- `lock::Lock`: a lock for facts about files that also opens in a child process after a `fork`.
+- `pool`: one pool of threads for the whole process. A child process that comes from `fork` gets its own.
+- `lock`: what a child process can use, whatever other threads were doing during the `fork`. `Lock` is for facts that
+  can be found out again, `Once` for what is found out once, and `Latest` for an `Arc` that somebody can replace. Those
+  of the standard library would stop a child for ever, and so would `intern!` of PyO3: `bolide_base::intern!` does not.
 
 Files:
 

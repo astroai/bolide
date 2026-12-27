@@ -15,12 +15,12 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Once};
 use std::thread;
 use std::time::Duration;
 
-use crate::lock::{Lock, process};
+use crate::lock::{Lock, at_fork, process};
 use crate::{Error, Result, memory};
 
 /// The numbers begin so many bytes behind the [`Head`], which is at the beginning of a block.
@@ -492,14 +492,12 @@ impl Drop for Loan {
 
 /// From now on, no block is filled again whose numbers a child process has as well.
 fn see_forks() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: `keep` can be called at any time.
-        unsafe { libc::pthread_atfork(Some(keep), None, None) };
-    });
+    static IS_KNOWN: AtomicBool = AtomicBool::new(false);
+    at_fork(&IS_KNOWN, Some(keep), None);
 }
 
-/// Before a fork: the child process gets all numbers that somebody has here now, and nobody knows for how long it needs them.
+/// Before a fork: the child process gets all numbers that somebody has here now, and nobody knows for how long it needs
+/// them. It may be called twice.
 extern "C" fn keep() {
     for place in HERE.lock().iter() {
         // SAFETY: a loan is in the list for as long as it is in memory.
@@ -518,6 +516,7 @@ extern "C" fn keep() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lock::tests::holds_in_a_child;
 
     /// All tests share the blocks of the process.
     static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -706,20 +705,6 @@ mod tests {
         clear();
     }
 
-    /// What a child process says of its own memory, with the exit code 1 if it is right.
-    fn child_finds(work: impl FnOnce() -> bool) -> bool {
-        // SAFETY: the child only looks at its memory and ends. The parent waits for it.
-        unsafe {
-            let child = libc::fork();
-            if child == 0 {
-                libc::_exit(work().into());
-            }
-            let mut status = 0;
-            libc::waitpid(child, &mut status, 0);
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1
-        }
-    }
-
     #[test]
     fn a_child_process_has_the_numbers_that_somebody_had_here() {
         let _alone = alone();
@@ -729,7 +714,7 @@ mod tests {
         drop(other);
         // SAFETY: nobody writes to it now.
         let is_right = || unsafe { block.numbers().as_ref() }.iter().all(|&byte| byte == 3);
-        assert!(child_finds(is_right));
+        assert!(holds_in_a_child(is_right));
         // It could still have them, so nobody fills this block again. It can go to another process even so.
         let loan = block.send().open().unwrap();
         drop(block);
@@ -748,7 +733,7 @@ mod tests {
         fill(&block, 5);
         // It is with somebody else when that process forks.
         let loan = block.send().open().unwrap();
-        assert!(child_finds(|| has(&loan, 5)));
+        assert!(holds_in_a_child(|| has(&loan, 5)));
         drop(loan);
         assert!(block.is_over());
         // Whoever has it here can send it once more, although others need room meanwhile.

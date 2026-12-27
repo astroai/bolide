@@ -7,10 +7,10 @@ use std::sync::Arc;
 use bolide::Image;
 use bolide_base::python::{self, Gpu, Library, View, gpu};
 use bolide_base::steady::{self, steady, steady_by};
-use bolide_base::{Array, DType, Error, pool};
+use bolide_base::{Array, DType, Error, intern, pool};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
-use pyo3::{intern, wrap_pyfunction};
+use pyo3::wrap_pyfunction;
 
 use super::headers::{Headers, header_by};
 use super::{VersionTuple, away, from_file, from_files, raised, version_tuple};

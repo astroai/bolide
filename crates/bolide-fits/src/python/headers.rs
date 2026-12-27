@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::ffi::c_int;
 
 use bolide_base::files::Fact;
+use bolide_base::intern;
 use bolide_base::lock::Lock;
 use bolide_compat::cards as raw;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
-use pyo3::{IntoPyObjectExt, ffi, intern, wrap_pyfunction};
+use pyo3::{IntoPyObjectExt, ffi, wrap_pyfunction};
 
 use super::{VersionTuple, from_headers, hdu_of, raised, version_tuple};
 use crate::cards::{self, Entry, Value};

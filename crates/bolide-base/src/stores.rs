@@ -6,7 +6,7 @@
 //! memory that nobody has used yet is in the caches anyway: the system fills each page with zeros when somebody writes to
 //! it for the first time, and to throw those out for each line takes longer than all the rest. [`pays`] knows.
 
-use std::sync::OnceLock;
+use crate::lock::Once;
 
 /// Results with fewer bytes than this stay in the caches of any processor.
 const SHORT: usize = 4 << 20;
@@ -17,7 +17,7 @@ const PART_OF_CACHE: usize = 5;
 /// writes. Other processors than those with this instruction see by themselves when a program writes one line after the
 /// other, and read nothing then.
 fn long() -> usize {
-    static LONG: OnceLock<usize> = OnceLock::new();
+    static LONG: Once<usize> = Once::new();
     match cfg!(target_arch = "x86_64") {
         true => *LONG.get_or_init(|| SHORT.max(last_cache() / PART_OF_CACHE)),
         false => usize::MAX,

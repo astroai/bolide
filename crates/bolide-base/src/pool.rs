@@ -20,10 +20,11 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use crate::lock::{Once, at_fork};
 use crate::{memory, steady};
 
 #[path = "pool/near.rs"]
@@ -196,7 +197,7 @@ pub fn cores() -> usize {
         }
     }
     // Other systems do not take any away.
-    static ALL: OnceLock<usize> = OnceLock::new();
+    static ALL: Once<usize> = Once::new();
     *ALL.get_or_init(|| thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
@@ -213,7 +214,7 @@ pub fn available() -> usize {
 
 /// The threads of a pool, and the caller.
 pub fn size() -> usize {
-    static DEFAULT: OnceLock<usize> = OnceLock::new();
+    static DEFAULT: Once<usize> = Once::new();
     match SIZE.load(Ordering::Relaxed) {
         0 => *DEFAULT.get_or_init(|| processors().min(MOST)),
         size => size,
@@ -361,16 +362,14 @@ fn pools() -> &'static Pools {
         // SAFETY: it was leaked below.
         return unsafe { &*known };
     }
-    static FORKS: Once = Once::new();
+    static IS_KNOWN: AtomicBool = AtomicBool::new(false);
     extern "C" fn forget() {
         // The child has none of the threads. What they have locked, nobody opens again, so all of it is left behind.
+        // This may be called twice.
         POOLS.store(std::ptr::null_mut(), Ordering::Release);
         AWAKE.store(0, Ordering::Relaxed);
     }
-    FORKS.call_once(|| {
-        // SAFETY: `forget` only stores a pointer and a number, which a child may do.
-        unsafe { libc::pthread_atfork(None, None, Some(forget)) };
-    });
+    at_fork(&IS_KNOWN, None, Some(forget));
     let new: *mut Pools = Box::leak(Box::new(Pools {
         anywhere: Pool::default(),
         near: Default::default(),

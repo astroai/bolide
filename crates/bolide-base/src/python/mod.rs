@@ -9,6 +9,7 @@ mod join;
 mod stack;
 mod view;
 
+use std::convert::Infallible;
 use std::ffi::{CStr, c_int, c_void};
 use std::io;
 use std::path::Path;
@@ -17,12 +18,13 @@ use pyo3::exceptions::{
     PyBufferError, PyFileNotFoundError, PyMemoryError, PyNotImplementedError, PyOSError, PyPermissionError,
     PyRuntimeError, PyTypeError, PyUnicodeError, PyValueError,
 };
+use pyo3::panic::PanicException;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyTuple;
-use pyo3::{ffi, intern};
+use pyo3::types::{PySequence, PyString, PyTuple};
+use pyo3::{PyTypeInfo, ffi};
 
-use crate::{Array, DType, Error};
+use crate::{Array, DType, Error, intern};
 use dlpack::Exchange;
 pub use gpu::Gpu;
 pub use join::join;
@@ -59,11 +61,21 @@ pub fn os_error(path: &Path, error: io::Error) -> PyErr {
 /// Adds the classes `Array` and `Batch` to a module, `room` for any tensor, `tensors_to_arrow`, and what the workers of a
 /// training loader need to hand over their batches: `shared_room`, `leaving` and `arrive`.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    find_types_of_python(module.py())?;
     between::register(module)?;
     module.add_class::<PyArray>()?;
     module.add_class::<arrow::Batch>()?;
     module.add_function(wrap_pyfunction!(arrow::tensors_to_arrow, module)?)?;
     module.add_function(wrap_pyfunction!(stack::room, module)?)
+}
+
+/// PyO3 looks these up at their first use, and holds a lock meanwhile, as [`known`] says. Nobody forks during an
+/// import.
+fn find_types_of_python(py: Python<'_>) -> PyResult<()> {
+    PySequence::type_object(py);
+    PanicException::type_object(py);
+    PyTuple::empty(py).try_iter()?.size_hint();
+    Ok(())
 }
 
 /// The library whose tensors somebody wants.
@@ -116,6 +128,45 @@ impl<'py> FromPyObject<'_, 'py> for Library {
     }
 }
 
+/// What `find` has found the first time. Other threads of Python can run meanwhile, and one of them may fork. If this
+/// one had a lock then, as with [`PyOnceLock::get_or_init`], the child would wait for it for ever. So nobody has one
+/// while they search, and two threads can do so at the same time.
+#[inline]
+fn known<'a, T, E>(py: Python<'_>, place: &'a PyOnceLock<T>, find: impl FnOnce() -> Result<T, E>) -> Result<&'a T, E> {
+    if place.get(py).is_none() {
+        // If another thread was quicker, it has found the same.
+        let _ = place.set(py, find()?);
+    }
+    Ok(place.get(py).expect("somebody has found it"))
+}
+
+/// A string of Python that is made once for each place in the code, for example the name of an attribute. It is used
+/// like the macro `intern` of PyO3, and unlike that, it does not get in the way of a child process.
+#[macro_export]
+macro_rules! intern {
+    ($py:expr, $text:expr) => {{
+        static NAME: $crate::python::Name = $crate::python::Name::new($text);
+        NAME.get($py)
+    }};
+}
+
+/// What the macro [`intern`](crate::intern) needs.
+#[doc(hidden)]
+pub struct Name(&'static str, PyOnceLock<Py<PyString>>);
+
+impl Name {
+    pub const fn new(text: &'static str) -> Name {
+        Name(text, PyOnceLock::new())
+    }
+
+    #[inline]
+    pub fn get<'py>(&self, py: Python<'py>) -> &Bound<'py, PyString> {
+        let make = || Ok::<_, Infallible>(PyString::intern(py, self.0).unbind());
+        let Ok(name) = known(py, &self.1, make);
+        name.bind(py)
+    }
+}
+
 /// A function of another library, which is looked up once.
 fn function<'py>(
     py: Python<'py>,
@@ -124,7 +175,7 @@ fn function<'py>(
     name: &str,
 ) -> PyResult<&'py Bound<'py, PyAny>> {
     let find = || PyResult::Ok(py.import(module)?.getattr(name)?.unbind());
-    Ok(place.get_or_try_init(py, find)?.bind(py))
+    Ok(known(py, place, find)?.bind(py))
 }
 
 impl Array {
@@ -138,8 +189,8 @@ impl Array {
         static NUMPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         if library == Library::PyTorch {
             static EXCHANGE: PyOnceLock<Option<&'static Exchange>> = PyOnceLock::new();
-            let exchange =
-                EXCHANGE.get_or_try_init(py, || Exchange::of(py.import("torch")?.getattr("Tensor")?.cast()?))?;
+            let find = || Exchange::of(py.import("torch")?.getattr("Tensor")?.cast()?);
+            let exchange = known(py, &EXCHANGE, find)?;
             if let Some(made) = exchange.and_then(|exchange| exchange.give(py, &self)) {
                 return made;
             }

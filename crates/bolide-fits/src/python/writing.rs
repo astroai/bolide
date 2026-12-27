@@ -11,13 +11,13 @@ use bolide::encode::Codec;
 use bolide_base::publish::Draft;
 use bolide_base::python::{View, os_error};
 use bolide_base::steady::steady;
-use bolide_base::{DType, Error, Numbers, files, pool};
+use bolide_base::{DType, Error, Numbers, files, intern, pool};
 use bolide_compat::compressed::Dithering;
 use bolide_compat::file::File;
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyPermissionError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
-use pyo3::{intern, wrap_pyfunction};
+use pyo3::wrap_pyfunction;
 
 use super::progress::Progress;
 use super::{away, from_file, from_files, raised};

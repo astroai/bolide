@@ -7,13 +7,13 @@
 
 use std::ops::Range;
 
+use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
-use pyo3::{IntoPyObjectExt, intern};
 
 use super::View;
 use crate::lock::Lock;
-use crate::{Array, DType, Error, pool};
+use crate::{Array, DType, Error, intern, pool};
 
 /// The bytes of a piece, or at least so many.
 pub const PIECE: usize = 4 << 20;

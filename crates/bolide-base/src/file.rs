@@ -5,14 +5,14 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
 
 use bolide_map::Map;
 
 use crate::array::Shared;
 use crate::files::{self, Fact, Known};
-use crate::lock::Lock;
+use crate::lock::{Lock, Once};
 use crate::memory::{self, Buffer};
 use crate::mounts::{self, Kind};
 use crate::{Error, Result, clock, direct, pool, steady};
@@ -274,7 +274,7 @@ pub struct File {
     is_young: bool,
     pub(crate) known: Known,
     /// All of it, or None if the system has no place for that.
-    map: OnceLock<Option<Map>>,
+    map: Once<Option<Map>>,
     /// How many wanted to look at it.
     looks: AtomicU32,
 }
@@ -362,7 +362,7 @@ impl File {
             version,
             opened: now,
             known: Known::default(),
-            map: OnceLock::new(),
+            map: Once::new(),
             looks: AtomicU32::new(0),
         }
     }

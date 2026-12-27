@@ -3,12 +3,12 @@
 use std::ffi::{CStr, c_int, c_void};
 use std::sync::Arc;
 
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
-use pyo3::{ffi, intern};
 
 use crate::array::Memory;
-use crate::{Array, DType};
+use crate::{Array, DType, intern};
 
 pub const CPU: i32 = 1;
 pub const READ_ONLY: u64 = 1;

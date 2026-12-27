@@ -1,15 +1,15 @@
 //! Many tensors as one, and some rows of many tensors: what a training loader does with its samples.
 
 use pyo3::exceptions::PyIndexError;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyTuple, PyType};
-use pyo3::{ffi, intern};
 
 use super::dlpack::{self, Exchange, Tensor};
 use super::view::{self, View};
 use super::{Library, function};
 use crate::padding::place;
-use crate::{Array, DType, Error, Result, pool, stores};
+use crate::{Array, DType, Error, Result, intern, pool, stores};
 
 /// From so many bytes on, other threads help, and other Python code can run meanwhile.
 const LARGE: usize = 1 << 20;
