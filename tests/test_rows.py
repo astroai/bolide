@@ -258,6 +258,19 @@ def test_rows_that_are_not_there():
     assert _native.take_rows([[column[:0]]], [])[0].shape == (0,)
 
 
+def test_rows_from_a_tensor():
+    table = [torch.arange(1000), numbers(torch.float32, 1000, 7)]
+    for rows in (torch.arange(999, -1, -3), torch.tensor([5, -1, 5]), torch.arange(20)[4:9], torch.arange(0)):
+        for one, column in zip(_native.take_rows([table], rows), table):
+            check(one, column[rows])
+    for row in (1000, -1001, 1 << 62, -(1 << 63)):
+        with pytest.raises(IndexError, match=f"^index {row} out of range for 1000 rows$"):
+            _native.take_rows([table], torch.tensor([0, row]))
+    whole = torch.arange(4)
+    for rows in (whole.int(), whole.double(), whole[None], whole[::2], torch.ones(1000, dtype=torch.bool)):
+        assert _native.take_rows([table], rows) is None
+
+
 def test_rows_that_are_left_to_pytorch():
     column, wide = torch.arange(10), torch.arange(60.0).reshape(10, 6)
     assert _native.take_rows([[column, wide]], [1, 2]) is not None

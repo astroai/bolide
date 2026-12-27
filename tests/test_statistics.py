@@ -183,4 +183,22 @@ def test_differences_are_counted(dtype):
         assert _native.count_differences(one, other, absolute=1.5) == 0
         assert _native.count_differences(one, other, relative=0.1) == (other[1, 500, 7:20] < 10).sum()
     assert _native.count_differences(one, other[:1]) is None
-    assert _native.count_differences(one, other.to(torch.int8)) is None
+
+
+def test_differences_between_types_are_counted():
+    whole = torch.arange(150_000).remainder(100).reshape(150, 1000)
+    kinds = [torch.uint8, torch.int16, torch.uint32, torch.int64, torch.uint64, torch.float32, torch.float64]
+    changed = whole.clone()
+    changed[140, 3:9] += 1
+    for one in kinds:
+        for other in kinds:
+            assert _native.count_differences(whole.to(one), changed.to(other)) == 6
+    # Integers are compared as they are, and others as `float64`.
+    large = torch.tensor([2**60, 2**60, -1])
+    near = torch.tensor([2**60 + 1, 2**60, 2**64 - 1], dtype=torch.uint64)
+    assert _native.count_differences(large, near) == 2
+    assert _native.count_differences(large, torch.tensor([2.0**60, 1.0, -1.0], dtype=torch.float32)) == 1
+    some = torch.tensor([1.0, NAN, 3.0])
+    assert _native.count_differences(some, torch.tensor([1.1, NAN, NAN], dtype=torch.float64), absolute=0.2) == 1
+    assert _native.count_differences(some, torch.tensor([1, 2, 4]), relative=0.5) == 1
+    assert _native.count_differences(some, some.half()) is None

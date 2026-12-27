@@ -118,12 +118,12 @@ fn mark_sizes<'py>(
 }
 
 /// Some rows of a table, whose columns are tensors of PyTorch, in memory that is used again. `parts` has the columns of
-/// each part of the table, one after the other. It is None if there is any reason to ask PyTorch: see
-/// `bolide_base::python::take`.
+/// each part of the table, one after the other, and `rows` is a list or a tensor of `int64`. It is None if there is any
+/// reason to ask PyTorch: see `bolide_base::python::take`.
 #[pyfunction]
 fn take_rows<'py>(
     parts: Vec<Vec<Bound<'py, PyAny>>>,
-    rows: &Bound<'py, PyList>,
+    rows: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
     python::take(&parts, rows)
 }

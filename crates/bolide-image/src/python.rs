@@ -8,6 +8,7 @@ use bolide_base::{Array, DType, Error, Numbers, Result, pool};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
+use crate::PIECE;
 use crate::clip;
 use crate::statistics::{self, Number, Partial, Quantile, Real, Summary};
 use crate::stretch::{self, Curve, Line};
@@ -528,8 +529,8 @@ fn of_kept<T: Real>(view: &View, keep: &View, limit: f64, passes: usize) -> Resu
 }
 
 /// At how many places two tensors differ (see [`statistics::count_differences`]). With a tolerance that is not 0, real
-/// numbers may be as far apart (see [`statistics::count_distant`]). The answer is None if they do not have the same type
-/// and shape, or if we do not know the type.
+/// numbers may be as far apart (see [`statistics::count_distant`]). Numbers of two types are compared as `float64`, or if
+/// both are integers, as they are. The answer is None for other shapes, and if we do not know a type.
 #[pyfunction]
 #[pyo3(signature = (one, other, *, relative=0.0, absolute=0.0))]
 fn count_differences(
@@ -540,8 +541,11 @@ fn count_differences(
 ) -> PyResult<Option<usize>> {
     let (a, b) = (View::of(one)?, View::of(other)?);
     let has_gaps = |view: &View| view.is_swapped() || !view.is_contiguous();
-    if has_gaps(&a) || has_gaps(&b) || a.dtype() != b.dtype() || a.shape() != b.shape() {
+    if has_gaps(&a) || has_gaps(&b) || a.shape() != b.shape() {
         return Ok(None);
+    } else if a.dtype() != b.dtype() {
+        let found = one.py().detach(|| count_between_types(&a, &b, relative, absolute));
+        return Ok(found?);
     }
     macro_rules! of_types {
         ($($dtype:ident = $type:ty),*; $($real:ident = $real_type:ty),*) => {
@@ -573,6 +577,67 @@ fn count_differences(
         Float64 = f64
     )
 }
+
+fn count_between_types(one: &View, other: &View, relative: f64, absolute: f64) -> Result<Option<usize>> {
+    let count = one.shape().iter().product::<usize>();
+    let parts = (0..count).step_by(PIECE).collect::<Vec<_>>();
+    let mut found = vec![Some(0); parts.len()];
+    let tasks = parts.into_iter().zip(&mut found).collect();
+    pool::run_each(tasks, pool::available(), |(from, found)| {
+        *found = match (integers(one, from)?, integers(other, from)?) {
+            (Some(one), Some(other)) => Some(one.iter().zip(&other).filter(|(a, b)| a != b).count()),
+            _ => match (reals(one, from)?, reals(other, from)?) {
+                (Some(one), Some(other)) => Some(statistics::count_distant(&one, &other, relative, absolute)),
+                _ => None,
+            },
+        };
+        Ok::<_, Error>(())
+    })?;
+    Ok(found.into_iter().sum())
+}
+
+/// A piece of the numbers in a type that has room for all of them, or None for types that this does not know.
+macro_rules! widened {
+    ($name:ident, $wide:ty, $convert:expr, $($dtype:ident = $type:ty),*) => {
+        fn $name(view: &View, from: usize) -> Result<Option<Vec<$wide>>> {
+            Ok(match view.dtype() {
+                $(DType::$dtype => {
+                    let numbers = view.numbers::<$type>()?.iter().skip(from).take(PIECE);
+                    Some(numbers.map(|&number| $convert(number)).collect())
+                })*
+                _ => None,
+            })
+        }
+    };
+}
+widened!(
+    integers,
+    i128,
+    i128::from,
+    UInt8 = u8,
+    Int8 = i8,
+    UInt16 = u16,
+    Int16 = i16,
+    UInt32 = u32,
+    Int32 = i32,
+    UInt64 = u64,
+    Int64 = i64
+);
+widened!(
+    reals,
+    f64,
+    Number::to_f64,
+    UInt8 = u8,
+    Int8 = i8,
+    UInt16 = u16,
+    Int16 = i16,
+    UInt32 = u32,
+    Int32 = i32,
+    UInt64 = u64,
+    Int64 = i64,
+    Float32 = f32,
+    Float64 = f64
+);
 
 /// How many numbers of an image are not finite, and of all others the least, the greatest, their mean, their standard
 /// deviation and their median, computed in 64 bits. The first two are as exact as the image. All five are None if no

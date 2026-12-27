@@ -404,10 +404,11 @@ fn fill(py: Python<'_>, all: &[Numbers], shape: &[usize], size: usize, out: &mut
 /// there is no such row.
 ///
 /// It is None if there is any reason to leave that to PyTorch: a column is not in the memory of the CPU, somebody wants
-/// gradients, the parts do not fit together, there are no columns, or `rows` has something else than whole numbers.
+/// gradients, the parts do not fit together, there are no columns, or `rows` is neither a list of whole numbers nor a
+/// tensor with one axis of `int64`.
 pub fn take<'py>(
     parts: &[Vec<Bound<'py, PyAny>>],
-    rows: &Bound<'py, PyList>,
+    rows: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
     let py = rows.py();
     let Some(columns) = parts.first().map(Vec::len).filter(|&columns| columns > 0) else {
@@ -508,23 +509,40 @@ pub fn split<'py>(tensor: &Bound<'py, PyAny>, first: usize, count: usize) -> PyR
     rows.collect::<PyResult<Vec<_>>>().map(Some)
 }
 
-/// Rows of a table with so many, or None if these are not all plain integers of Python.
-fn numbers_of(rows: &Bound<'_, PyList>, count: usize) -> PyResult<Option<Vec<usize>>> {
-    let mut numbers = Vec::with_capacity(rows.len());
-    for row in rows.iter() {
+/// Rows of a table with so many, or None if they are given in another way than [`take`] knows.
+fn numbers_of(rows: &Bound<'_, PyAny>, count: usize) -> PyResult<Option<Vec<usize>>> {
+    // Anything that has no room in 64 bits is out of range, too.
+    let place = |row: Option<i64>| {
+        let from_end = |row: i64| {
+            if row < 0 {
+                row.checked_add(count as i64)
+            } else {
+                Some(row)
+            }
+        };
+        let row = row.and_then(from_end).and_then(|row| usize::try_from(row).ok());
+        row.filter(|&row| row < count)
+    };
+    let missing = |row: &dyn std::fmt::Display| {
+        let text = format!("index {row} out of range for {count} rows");
+        PyIndexError::new_err(text)
+    };
+    let Ok(list) = rows.cast::<PyList>() else {
+        let view = View::of(rows).ok().filter(|view| view.shape().len() == 1);
+        let Some(rows) = view.as_ref().and_then(|view| view.numbers::<i64>().ok()) else {
+            return Ok(None);
+        };
+        let places = rows.iter().map(|&row| place(Some(row)).ok_or_else(|| missing(&row)));
+        return places.collect::<PyResult<_>>().map(Some);
+    };
+    let mut places = Vec::with_capacity(list.len());
+    for row in list.iter() {
         if !row.is_exact_instance_of::<PyInt>() {
             return Ok(None);
         }
-        // Anything that has no room in 64 bits is out of range, too.
-        let from_end = |row: i64| if row < 0 { row + count as i64 } else { row };
-        let number = row.extract().ok().and_then(|row| usize::try_from(from_end(row)).ok());
-        let Some(number) = number.filter(|&number| number < count) else {
-            let text = format!("index {row} out of range for {count} rows");
-            return Err(PyIndexError::new_err(text));
-        };
-        numbers.push(number);
+        places.push(place(row.extract().ok()).ok_or_else(|| missing(&row))?);
     }
-    Ok(Some(numbers))
+    Ok(Some(places))
 }
 
 /// A column, whose rows have no gaps in them.
