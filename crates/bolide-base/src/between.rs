@@ -8,8 +8,8 @@
 //! it. So there is no [`room`] until another process has answered a [`knock`].
 //!
 //! Only one of them has the numbers at a time. A block that was [sent](Block::send) is not filled again before it is back,
-//! and it only comes back when the other process has dropped the [`Loan`]. If that process forks meanwhile, its child has
-//! the numbers as well, for as long as it wants. So nobody fills such a block again.
+//! and it only comes back when the other process has dropped the [`Loan`]. If either process forks while it has the numbers,
+//! its child has them as well, for as long as it wants. So nobody fills such a block again.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -85,6 +85,13 @@ impl Map {
         // SAFETY: the map has so many more bytes.
         NonNull::slice_from_raw_parts(unsafe { self.start.add(HEAD) }, self.size)
     }
+
+    /// Whether those that this process forks from now on have it as well.
+    fn goes_to_children(&self, goes: bool) {
+        let advice = if goes { libc::MADV_DOFORK } else { libc::MADV_DONTFORK };
+        // SAFETY: the addresses are those of the map.
+        unsafe { libc::madvise(self.start.as_ptr().cast(), HEAD + self.size, advice) };
+    }
 }
 
 impl Drop for Map {
@@ -108,9 +115,8 @@ impl Block {
     fn new(size: usize) -> io::Result<Block> {
         let file = file(HEAD + size)?;
         let map = Map::of(&file, size)?;
-        // A child of this process has no use for it.
-        // SAFETY: the addresses are those of the map.
-        unsafe { libc::madvise(map.start.as_ptr().cast(), HEAD + size, libc::MADV_DONTFORK) };
+        // A child of this process has no use for it, unless somebody has the numbers when it begins.
+        map.goes_to_children(false);
         let name = [random()?, random()?];
         for (place, name) in map.head().name.iter().zip(name) {
             place.store(name, Ordering::Relaxed);
@@ -139,12 +145,14 @@ impl Block {
         }
     }
 
-    /// Whether every process to which it was sent has opened it. Then these no longer need the file of this one.
-    fn has_arrived(&self) -> bool {
-        self.map.head().arrived.load(Ordering::Acquire) == self.sent.load(Ordering::Relaxed)
+    /// Whether nobody here has it, and every process to which it was sent has opened it. Then nobody needs the file of this
+    /// one any more.
+    fn has_left(this: &mut Arc<Block>) -> bool {
+        let Some(block) = Arc::get_mut(this) else { return false };
+        block.map.head().arrived.load(Ordering::Acquire) == *block.sent.get_mut()
     }
 
-    /// Whether nobody has the numbers any more, neither here nor there.
+    /// Whether nobody has the numbers any more, neither here nor there, so that it can be filled again.
     fn is_free(this: &mut Arc<Block>) -> bool {
         let Some(block) = Arc::get_mut(this) else { return false };
         let head = block.map.head();
@@ -257,7 +265,7 @@ impl Ours {
     fn add(&mut self, new: Arc<Block>) -> Vec<Arc<Block>> {
         let mut old: Vec<_> = self
             .blocks
-            .extract_if(.., |block| block.is_over() && block.has_arrived())
+            .extract_if(.., |block| block.is_over() && Block::has_left(block))
             .collect();
         let size = |block: &Arc<Block>| block.map.size;
         let (mut free, mut used) = (0, size(&new));
@@ -274,7 +282,7 @@ impl Ours {
             goes
         }));
         old.extend(self.blocks.extract_if(.., |block| {
-            let goes = count >= MOST && Arc::strong_count(block) == 1 && block.has_arrived();
+            let goes = count >= MOST && Block::has_left(block);
             count -= usize::from(goes);
             goes
         }));
@@ -286,6 +294,7 @@ impl Ours {
 /// Room for so many bytes that another process can have later without a copy. What is in it can be anything. It is None as
 /// long as nobody has answered a [`knock`], if the system has no such memory, and if no memory is [kept](crate::memory::keep).
 pub fn room(size: usize) -> Option<Arc<Block>> {
+    see_forks();
     {
         let mut ours = OURS.lock();
         if !ours.is_answered() || memory::kept() == 0 {
@@ -368,7 +377,7 @@ fn watch() {
             let old: Vec<_> = ours
                 .blocks
                 .extract_if(.., |block| {
-                    let is_done = Block::is_free(block) || block.is_over() && block.has_arrived();
+                    let is_done = Block::is_free(block) || block.is_over() && Block::has_left(block);
                     is_done && !block.is_fresh.swap(false, Ordering::Relaxed)
                 })
                 .collect();
@@ -432,7 +441,7 @@ static HERE: Lock<Vec<Place>> = Lock::new(Vec::new());
 
 impl Token {
     pub fn open(self) -> Result<Loan> {
-        static FORKS: Once = Once::new();
+        see_forks();
         let failed = |error: io::Error| {
             let text = "the memory of another process cannot be opened";
             Error::File(format!("{text}: {error}"))
@@ -454,10 +463,6 @@ impl Token {
             return Err(is_other());
         }
         HERE.lock().push(map.place());
-        FORKS.call_once(|| {
-            // SAFETY: `keep` can be called at any time.
-            unsafe { libc::pthread_atfork(Some(keep), None, None) };
-        });
         head.arrived.fetch_add(1, Ordering::Release);
         let process = process();
         Ok(Loan { map, process })
@@ -485,11 +490,28 @@ impl Drop for Loan {
     }
 }
 
-/// Before a fork: the child process gets all numbers that are here now, and nobody knows for how long it needs them.
+/// From now on, no block is filled again whose numbers a child process has as well.
+fn see_forks() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: `keep` can be called at any time.
+        unsafe { libc::pthread_atfork(Some(keep), None, None) };
+    });
+}
+
+/// Before a fork: the child process gets all numbers that somebody has here now, and nobody knows for how long it needs them.
 extern "C" fn keep() {
     for place in HERE.lock().iter() {
         // SAFETY: a loan is in the list for as long as it is in memory.
         unsafe { &*place.0 }.is_over.store(1, Ordering::Release);
+    }
+    let ours = OURS.lock();
+    // Those of the parent of this process are not in its memory.
+    if ours.process == process() {
+        for block in ours.blocks.iter().filter(|block| Arc::strong_count(block) > 1) {
+            block.map.head().is_over.store(1, Ordering::Release);
+            block.map.goes_to_children(true);
+        }
     }
 }
 
@@ -681,6 +703,63 @@ mod tests {
             assert_eq!(libc::WEXITSTATUS(status), 1);
             assert_eq!(pipe.map(|end| libc::close(end)), [0; 2]);
         }
+        clear();
+    }
+
+    /// What a child process says of its own memory, with the exit code 1 if it is right.
+    fn child_finds(work: impl FnOnce() -> bool) -> bool {
+        // SAFETY: the child only looks at its memory and ends. The parent waits for it.
+        unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                libc::_exit(work().into());
+            }
+            let mut status = 0;
+            libc::waitpid(child, &mut status, 0);
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 1
+        }
+    }
+
+    #[test]
+    fn a_child_process_has_the_numbers_that_somebody_had_here() {
+        let _alone = alone();
+        let (block, other) = (room(5000).unwrap(), room(5000).unwrap());
+        fill(&block, 3);
+        let (first, second) = (block.name, other.name);
+        drop(other);
+        // SAFETY: nobody writes to it now.
+        let is_right = || unsafe { block.numbers().as_ref() }.iter().all(|&byte| byte == 3);
+        assert!(child_finds(is_right));
+        // It could still have them, so nobody fills this block again. It can go to another process even so.
+        let loan = block.send().open().unwrap();
+        drop(block);
+        let blocks = [(); 3].map(|()| room(5000).unwrap());
+        assert!(blocks.iter().all(|block| block.name != first) && blocks.iter().any(|block| block.name == second));
+        assert!(has(&loan, 3));
+        drop((blocks, loan));
+        assert!((0..5).all(|_| room(5000).unwrap().name != first));
+        clear();
+    }
+
+    #[test]
+    fn a_block_stays_until_nobody_here_needs_it() {
+        let _alone = alone();
+        let block = room(5000).unwrap();
+        fill(&block, 5);
+        // It is with somebody else when that process forks.
+        let loan = block.send().open().unwrap();
+        assert!(child_finds(|| has(&loan, 5)));
+        drop(loan);
+        assert!(block.is_over());
+        // Whoever has it here can send it once more, although others need room meanwhile.
+        let (found, _) = find(block.numbers().cast().as_ptr(), 5000).unwrap();
+        drop(block);
+        let others = [(); 3].map(|()| room(5000).unwrap());
+        let token = found.send();
+        drop(found);
+        drop(room(5000));
+        assert!(has(&token.open().unwrap(), 5));
+        drop(others);
         clear();
     }
 

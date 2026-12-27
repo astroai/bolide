@@ -251,6 +251,119 @@ def test_the_memory_of_a_worker_goes_when_nobody_needs_it():
         assert all((part == 77).all() for part in worker.get()[1])
 
 
+class Holder:
+    """An object that pickle makes again from something that looks like a part of the batch."""
+
+    def __init__(self, what):
+        self.what = what
+
+    def __reduce__(self):
+        return self.what.__class__, (list(self.what) if not isinstance(self.what, dict) else self.what,)
+
+
+class Labelled(Pair):
+    """A named tuple that has more than its parts."""
+
+
+class Batch(dict):
+    """What some libraries make of a batch."""
+
+
+class Points(list):
+    pass
+
+
+def unusual(number):
+    number %= 100
+    room = tensor(number, (50, 60))
+    pair = Labelled(torch.full((3,), number), room)
+    pair.weight = torch.full((2,), float(number))
+    batch, points = Batch(first=torch.full((5,), number)), Points([torch.full((6,), number)])
+    batch.meta, points.name = torch.full((7,), number), "points"
+    return {
+        "list": Holder([1, torch.arange(3), [2]]),
+        "dict": Holder({"a": 1, "b": torch.arange(4)}),
+        "tuple": Holder((1, (2, 3), 4)),
+        "pair": pair,
+        "batch": batch,
+        "points": points,
+        "room": room,
+        "again": [room, pair.x, pair.x],
+        ("a", "key"): torch.full((8,), number),
+    }
+
+
+@pytest.mark.parametrize("context", ["fork", "spawn"])
+def test_each_tensor_is_in_its_place_also_in_unusual_objects(context):
+    with Worker(unusual, context) as worker:
+        for number in range(8):
+            worker.ask(number)
+            _, found = worker.get()
+            assert found["list"][0] == 1 and torch.equal(found["list"][1], torch.arange(3)) and found["list"][2] == [2]
+            assert found["dict"]["a"] == 1 and torch.equal(found["dict"]["b"], torch.arange(4))
+            assert found["tuple"] == (1, (2, 3), 4)
+            pair, batch, points = found["pair"], found["batch"], found["points"]
+            assert (type(pair), type(batch), type(points)) == (Labelled, Batch, Points) and points.name == "points"
+            sizes = {3: pair.x, 3000: pair.y, 2: pair.weight, 5: batch["first"], 7: batch.meta, 6: points[0]}
+            sizes[8] = found["a", "key"]
+            for size, part in sizes.items():
+                assert part.numel() == size and (part == number).all()
+            # What was one tensor there is one here.
+            assert found["room"] is pair.y and all(a is b for a, b in zip(found["again"], [pair.y, pair.x, pair.x]))
+
+
+def test_a_batch_that_cannot_leave_keeps_no_memory():
+    """Its blocks are free again, because nobody has heard of them."""
+    pid = os.fork()
+    if pid:
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+        return
+    try:
+        answered()
+        places = set()
+        for number in range(100):
+            room = tensor(number, (100, 1000))
+            places.add(room.data_ptr())
+            other = torch.arange(1000)
+            for wrong in ({"room": room, "other": other, "wrong": lambda: 0},), ((room, other), lambda *parts: parts):
+                with pytest.raises((pickle.PicklingError, AttributeError)):
+                    dumps(_native.leaving(*wrong))
+            # The error holds on to what was in the batch.
+            del room, wrong
+        assert len(places) == 1
+        assert maps() <= 2
+        os._exit(0)
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        os._exit(1)
+
+
+def helped(number):
+    """A process that a worker forks while it makes a batch looks at a part of it."""
+    room = tensor(number, (300, 1000))
+    child = os.fork()
+    if child == 0:
+        os._exit(0 if (room == number % 100).all() and room[5].sum() == number % 100 * 1000 else 1)
+    is_right = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    return room, is_right
+
+
+def test_a_child_process_of_a_worker_sees_the_batch():
+    with Worker(helped) as worker:
+        kept = []
+        for number in range(30):
+            worker.ask(number)
+            _, (room, is_right) = worker.get()
+            assert is_right and (room == number).all()
+            if number % 3 == 0:
+                kept.append((number, room))
+        assert all((room == number).all() for number, room in kept)
+        # The child could still have them, so none was filled again. They are gone all the same.
+        assert files_of(worker.process) <= 5
+
+
 def nothing_kept(number):
     _native.keep_memory(0)
     return small_and_large(number)
@@ -290,9 +403,9 @@ def test_a_message_that_is_damaged_is_an_error():
     try:
         answered()
         value = _native.leaving({"a": tensor(5, (100, 1000)), "b": [torch.arange(9)]})
-        arrive, (message, rest, make) = value.__reduce__()
-        assert rest == {"a": None, "b": [None]} and make is None
-        found = arrive(message, rest, None)
+        arrive, (message, parcel) = value.__reduce__()
+        assert type(parcel) is bytes and len(parcel) < 100
+        found = arrive(message, parcel)
         same(found, {"a": torch.full((100, 1000), 5.0), "b": [torch.arange(9)]})
         draw = random.Random(4)
         for _ in range(3000):
@@ -302,8 +415,8 @@ def test_a_message_that_is_damaged_is_an_error():
             # Shapes and places can still be possible, but nothing outside of the blocks.
             for part in (bytes(wrong), message[: draw.randrange(len(message))]):
                 try:
-                    result = arrive(part, rest, None)
-                except (OSError, RuntimeError, ValueError, MemoryError):
+                    result = arrive(part, parcel)
+                except (OSError, RuntimeError, ValueError, MemoryError, LookupError, TypeError):
                     continue
                 str(result)
         os._exit(0)

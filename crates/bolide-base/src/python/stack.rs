@@ -27,17 +27,17 @@ const FEW: usize = 256 << 10;
 
 /// Looks at the memory of many tensors of one class. Nobody counts that it is in use, so what it says is true for as long
 /// as somebody has the tensor and does not change its size.
-pub(super) struct Looks<'py> {
-    class: Bound<'py, PyType>,
+pub(super) struct Looks {
+    class: Py<PyType>,
     look: unsafe extern "C" fn(*mut ffi::PyObject, *mut Tensor) -> std::ffi::c_int,
     /// PyTorch can keep signs in a flag, and DLPack does not tell.
-    is_neg: Option<Bound<'py, PyAny>>,
-    is_conj: Option<Bound<'py, PyAny>>,
+    is_neg: Option<Py<PyAny>>,
+    is_conj: Option<Py<PyAny>>,
 }
 
-impl<'py> Looks<'py> {
+impl Looks {
     /// For tensors of this class. It is None if their library has no function in C to look at them.
-    pub(super) fn of(class: Bound<'py, PyType>) -> PyResult<Option<Looks<'py>>> {
+    pub(super) fn of(class: Bound<'_, PyType>) -> PyResult<Option<Looks>> {
         let py = class.py();
         let Some(look) = Exchange::of(&class)?.and_then(|exchange| exchange.look) else {
             return Ok(None);
@@ -45,18 +45,19 @@ impl<'py> Looks<'py> {
         let is_neg = class.getattr_opt(intern!(py, "is_neg"))?;
         let is_conj = class.getattr_opt(intern!(py, "is_conj"))?;
         Ok(Some(Looks {
-            class,
+            class: class.unbind(),
             look,
-            is_neg,
-            is_conj,
+            is_neg: is_neg.map(Bound::unbind),
+            is_conj: is_conj.map(Bound::unbind),
         }))
     }
 
     /// Where the numbers of a tensor are, and of which type. It is None if the tensor is of another class or on another
     /// device, if a flag changes what its numbers mean, or if they are nowhere in memory.
-    pub(super) fn at(&self, object: &Bound<'py, PyAny>) -> PyResult<Option<(Tensor, DType)>> {
-        let has = |flag: &Option<Bound<'py, PyAny>>| match flag {
-            Some(flag) => flag.call1((object,))?.is_truthy(),
+    pub(super) fn at(&self, object: &Bound<'_, PyAny>) -> PyResult<Option<(Tensor, DType)>> {
+        let py = object.py();
+        let has = |flag: &Option<Py<PyAny>>| match flag {
+            Some(flag) => flag.bind(py).call1((object,))?.is_truthy(),
             None => Ok(false),
         };
         if !object.get_type().is(&self.class) || has(&self.is_neg)? {
@@ -72,7 +73,7 @@ impl<'py> Looks<'py> {
         Ok(if has(&self.is_conj)? { None } else { self.look(object) })
     }
 
-    fn look(&self, object: &Bound<'py, PyAny>) -> Option<(Tensor, DType)> {
+    fn look(&self, object: &Bound<'_, PyAny>) -> Option<(Tensor, DType)> {
         let mut tensor = Tensor::nothing();
         // SAFETY: this is the function for exactly this type.
         if unsafe { (self.look)(object.as_ptr(), &mut tensor) } != 0 {
