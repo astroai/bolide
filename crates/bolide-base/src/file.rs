@@ -69,6 +69,17 @@ impl Version {
     }
 }
 
+/// The version of an open file when nobody writes to it, after a write that is under way. None if another program could change
+/// it now and leave it with the same version, or if one writes to it all the time.
+pub(crate) fn version_at_rest(file: &std::fs::File) -> Option<Version> {
+    let about = About::now(file).ok()?;
+    if is_far_away(about.block, about.version.device) {
+        return Some(about.version);
+    }
+    let (version, is_young) = clock::after_write(file, about.version);
+    (!is_young).then_some(version)
+}
+
 /// What the system says about an open file.
 struct About {
     version: Version,
@@ -424,15 +435,12 @@ impl File {
     /// that whoever does all of this within it gets the right numbers.
     pub fn check(&self) -> Result<()> {
         let now = Version::now(&self.file).ok();
-        if now != Some(self.version) {
+        if self.is_young || now != Some(self.version) {
             self.wait_for_write();
             steady::note();
-            if now.is_none_or(|now| now.size < self.version.size) {
-                return Err(self.is_gone());
-            }
-        } else if self.is_young {
-            self.wait_for_write();
-            steady::doubt();
+        }
+        if now.is_none_or(|now| now.size < self.version.size) {
+            return Err(self.is_gone());
         }
         Ok(())
     }
