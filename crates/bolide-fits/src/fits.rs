@@ -4,6 +4,7 @@
 //! this version of the file, and nobody has to go there again.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::slice;
@@ -16,6 +17,7 @@ use bolide_base::file::Bytes;
 use bolide_base::files::{self, Fact};
 use bolide_base::lock::{Lock, process};
 use bolide_base::memory::Buffer;
+use bolide_base::steady::steady;
 use bolide_base::{Error, File, Result, Source, Version};
 use bolide_compat::cards::Card;
 use bolide_compat::errors::{self, Done, Fail};
@@ -134,11 +136,16 @@ struct Facts {
     /// How many there are, once somebody has looked for the last one.
     count: Option<usize>,
     numbers: HashMap<Vec<u8>, usize>,
+    /// How often somebody has added something that was in the file, and how much of that is from before somebody has seen
+    /// that nobody had written to the file.
+    added: usize,
+    sure: usize,
 }
 
 impl Facts {
     /// Remember an HDU. Another thread can have been here meanwhile.
     fn put(&mut self, index: usize, start: u64, next: u64, hdu: Option<Arc<Hdu>>) {
+        self.added += 1;
         if index == self.hdus.len() {
             self.hdus.push((start, hdu));
             self.next = next;
@@ -169,6 +176,13 @@ pub struct Fits {
     first: usize,
     /// Which copy of the tiles of an image stays.
     keep: Keep,
+}
+
+/// Two are the same if they are the same version of the same file, because everything else follows from that.
+impl Hash for Fits {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.version(), self.first).hash(state);
+    }
 }
 
 /// Why an HDU could not be read, as an exception says it.
@@ -273,7 +287,7 @@ impl Fits {
         if !parts.rest.is_empty() && !parts.has_section {
             let name = compat_names::Existing::parse(name.as_bytes()).map_err(failed)?;
             if let Some(extension) = name.extension {
-                fits.first = fits.go_to(&extension).map_err(failed)?;
+                fits.first = fits.make(|fits| fits.go_to(&extension).map_err(failed))?;
             }
         }
         Ok(fits)
@@ -308,7 +322,42 @@ impl Fits {
             }
         }
         let fits = Fits::open(name)?;
-        fits.image(fits.number(hdu)?)
+        let number = match hdu {
+            Which::Number(number) => *number,
+            Which::Name(name) => fits.make(|fits| fits.find(name))?,
+        };
+        fits.image(number)
+    }
+
+    /// Make something of this version of the file. Afterwards, this looks whether another program has written to it
+    /// meanwhile, so that whoever does this and opens the file within [`steady`] gets what is right.
+    pub fn make<T>(&self, work: impl FnOnce(&Fits) -> Result<T>) -> Result<T> {
+        let made = work(self);
+        let Some(file) = &self.file else {
+            return made;
+        };
+        let added = self.known.facts.lock().added;
+        if !file.is_unchanged() {
+            return file.check().and(made);
+        }
+        let mut facts = self.known.facts.lock();
+        facts.sure = facts.sure.max(added);
+        made
+    }
+
+    /// The same for what follows from headers alone. If somebody has read these before, and the file was still the same
+    /// afterwards, nobody has to look at it again.
+    pub fn make_from_headers<T>(&self, work: impl FnOnce(&Fits) -> Result<T>) -> Result<T> {
+        let made = work(self);
+        let is_sure = {
+            let facts = self.known.facts.lock();
+            facts.sure == facts.added
+        };
+        if made.is_ok() && is_sure {
+            made
+        } else {
+            self.make(|_| made)
+        }
     }
 
     /// The image in one of the first two HDUs, if that is quickly found. One read takes the header, and also shows
@@ -341,6 +390,12 @@ impl Fits {
     /// A file that is open already, and of which the first bytes may be here. CFITSIO reads the first header at once, so a
     /// file that is none does not open.
     fn new(file: Arc<File>, start: Option<Buffer>, name: &str) -> Result<Fits> {
+        let made = Fits::new_from(&file, start, name);
+        // An error can come from bytes of another version of the file.
+        made.inspect_err(|_| drop(file.check()))
+    }
+
+    fn new_from(file: &Arc<File>, start: Option<Buffer>, name: &str) -> Result<Fits> {
         let (mut fits, was_seen) = Fits::begin(file.clone());
         // If somebody has seen the file, it can be one that was unpacked.
         let mut known = start.as_deref().filter(|_| !was_seen).unwrap_or_default();
@@ -536,22 +591,25 @@ impl Fits {
         }
     }
 
-    /// The image in an HDU, counted from [`Fits::first`], ready to give its pixels.
+    /// The image in an HDU, counted from [`Fits::first`], ready to give its pixels. Each request to it looks at the file
+    /// when it is done, so nobody needs [`Fits::make`] for that.
     pub fn image(&self, number: i64) -> Result<Arc<Image>> {
         if let Some(image) = self.known_image(number) {
             return Ok(image);
         }
         errors::clear();
         let start = self.index(number).map(|index| (index, self.start(index)));
+        let no_image = |why: &str| self.make(|_| Err(Error::File(why.into())));
         let Some((index, Ok(Some(start)))) = start else {
-            return Err(Error::File("Could not move to HDU".into()));
+            return no_image("Could not move to HDU");
         };
         if self.known_hdu(index).is_some_and(|hdu| !hdu.is_image()) {
-            return Err(Error::File("Could not read image parameters".into()));
+            return no_image("Could not read image parameters");
         }
-        self.open_image(index, Some(start))
-            .map(|image| self.keep_image(index, image))
-            .map_err(|error| self.why_no_image(number, &error))
+        match self.open_image(index, Some(start)) {
+            Ok(image) => Ok(self.keep_image(index, image)),
+            Err(error) => self.make(|fits| Err(fits.why_no_image(number, &error))),
+        }
     }
 
     /// The table in an HDU, counted from [`Fits::first`], ready to give its rows.
@@ -736,7 +794,9 @@ impl Fits {
                 name.unwrap_or_default()
             )));
         }
-        self.known.facts.lock().count = Some(count);
+        let mut facts = self.known.facts.lock();
+        facts.count = Some(count);
+        facts.added += 1;
         Ok(count)
     }
 
@@ -918,6 +978,20 @@ impl Held {
         }
     }
 
+    /// Make something of the file as it is now, and make it again if another program writes to it meanwhile. `closed` is
+    /// what to say if somebody has closed it.
+    pub fn make<T: Hash>(&self, closed: &str, mut work: impl FnMut(&Fits) -> Result<T>) -> Result<T> {
+        // If nobody has written to the file until the end, nobody had before, and one question to the system is enough.
+        let mut last = self.last();
+        steady(|| {
+            let fits = match last.take() {
+                Some(fits) => fits,
+                None => self.now()?.ok_or_else(|| Error::File(closed.into()))?,
+            };
+            fits.make(&mut work)
+        })
+    }
+
     pub fn close(&self) {
         let old = std::mem::replace(&mut *self.state.lock(), State::Closed);
         if let State::Open(_, owner) = &old
@@ -938,6 +1012,14 @@ impl std::fmt::Display for Which {
             Which::Number(number) => write!(f, "{number}"),
             Which::Name(name) => write!(f, "'{name}'"),
         }
+    }
+}
+
+/// The place and the header, because everything else follows from these.
+impl Hash for Hdu {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.index, self.start).hash(state);
+        state.write(self.header.cards().as_flattened());
     }
 }
 

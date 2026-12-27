@@ -1,5 +1,6 @@
 //! A file that stays open.
 
+use std::hash::Hash;
 use std::sync::Arc;
 
 use bolide_base::{Error, pool};
@@ -10,7 +11,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use super::headers::{card_texts, keywords, table_info};
 use super::images::give;
 use super::tables::Table;
-use super::{VersionTuple, away, raised, version_tuple};
+use super::{VersionTuple, away, from_files, raised, version_tuple};
 use crate::{Fits, Hdu, Held, Kind, about, cards, images};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -28,12 +29,13 @@ struct PyFile {
 }
 
 impl PyFile {
-    /// Do something with the file as it is now, without Python.
-    fn with<T: Send>(&self, py: Python<'_>, work: impl FnOnce(&Fits) -> bolide_base::Result<T> + Send) -> PyResult<T> {
-        away(py, || {
-            let fits = self.held.now()?;
-            work(&fits.ok_or_else(|| Error::File("FITSFile is closed".into()))?)
-        })
+    /// Make something of the file as it is now, without Python.
+    fn with<T: Hash + Send>(
+        &self,
+        py: Python<'_>,
+        work: impl FnMut(&Fits) -> bolide_base::Result<T> + Send,
+    ) -> PyResult<T> {
+        away(py, || self.held.make("FITSFile is closed", work))
     }
 
     fn at(&self, py: Python<'_>, hdu: i64) -> PyResult<Arc<Hdu>> {
@@ -49,7 +51,7 @@ impl PyFile {
     #[new]
     fn new(py: Python<'_>, path: &str) -> PyResult<PyFile> {
         Ok(PyFile {
-            held: Held::new(away(py, || Fits::open(path))?, path),
+            held: Held::new(from_files(py, || Fits::open(path))?, path),
             name: path.to_owned(),
         })
     }

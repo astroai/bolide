@@ -97,7 +97,12 @@ fn images_by_number_and_by_name() {
     assert_eq!(pixels(&fits, &Which::Number(2)), (100..112).collect::<Vec<_>>());
     assert_eq!(pixels(&fits, &name("LAST")), (300..312).collect::<Vec<_>>());
 
-    let read = |hdu| images::read_if_there(temporary.name(), hdu, false).map(|array| array.numbers::<i16>()[0]);
+    let read = |hdu: Option<Which>| {
+        let image = images::open_if_there(temporary.name(), hdu.as_ref())?;
+        images::read_whole(&image, false, 1)
+            .ok()
+            .map(|array| array.numbers::<i16>()[0])
+    };
     assert_eq!(read(Some(Which::Number(1))), Some(0));
     assert_eq!(read(Some(name("two"))), Some(100));
     assert_eq!(read(None), Some(0));

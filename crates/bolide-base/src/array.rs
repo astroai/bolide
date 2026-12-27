@@ -1,5 +1,6 @@
 //! Numbers in memory that other libraries can take over.
 
+use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -187,6 +188,14 @@ pub struct Array {
     dtype: DType,
     shape: Vec<usize>,
     is_read_only: bool,
+}
+
+/// The type, the shape and all bytes, so this takes as long as to read them. [`crate::steady`] needs it.
+impl Hash for Array {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.dtype, &self.shape).hash(state);
+        state.write(self.bytes());
+    }
 }
 
 impl Array {

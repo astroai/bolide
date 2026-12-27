@@ -16,12 +16,12 @@ pub mod sums;
 pub mod tables;
 pub mod texts;
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::Instant;
 
-use bolide_base::{Error, Result, pool};
+use bolide_base::{Error, Result, Version, pool};
 use bolide_compat::errors::{Done, Fail};
 use bolide_compat::file::File;
 use bolide_compat::storage::Storage;
@@ -86,6 +86,16 @@ pub fn change_alone(path: &str, hdu: usize, what: &str) -> Result<File> {
     let mut file = open(path, hdu, what)?;
     file.is_alone = true;
     Ok(file)
+}
+
+/// An error if another program has written to a file while somebody has made a new one of it, unless both are the same.
+fn check_source(fits: &Fits, new: &fs::File) -> Result<()> {
+    let Some(file) = fits.file() else { return Ok(()) };
+    let place = |version: Version| (version.device, version.inode);
+    if Version::now(new).is_ok_and(|new| place(new) == place(file.opened())) {
+        return Ok(());
+    }
+    file.check_all()
 }
 
 fn open(path: &str, hdu: usize, what: &str) -> Result<File> {

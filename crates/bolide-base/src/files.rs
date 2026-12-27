@@ -201,13 +201,47 @@ pub fn open_with(
 /// because some file systems do not show every change at once.
 pub fn forget(path: impl AsRef<Path>) {
     let path = path.as_ref();
-    let version = Version::at(path).ok();
+    forget_version(path, Version::at(path).ok());
+}
+
+fn forget_version(path: &Path, version: Option<Version>) {
     let is_it = |name: &OsStr, file: &File| {
         let same = |version: Version| (version.device, version.inode) == (file.version.device, file.version.inode);
         name == path.as_os_str() || version.is_some_and(same)
     };
     let gone: Vec<_> = list().files.extract_if(|name, one| is_it(name, &one.file)).collect();
     drop(gone);
+}
+
+/// The same when this process has changed a file and is done with that. Whoever opens it next does not have to wonder
+/// whether another program is [still at work](File::is_young) on it.
+pub fn changed(path: impl AsRef<Path>) {
+    let path = path.as_ref();
+    let version = Version::at(path).ok();
+    forget_version(path, version);
+    if version.is_some() {
+        let mut ours = OURS.lock();
+        let next = ours.next;
+        ours.versions[next] = version;
+        ours.next = (next + 1) % ours.versions.len();
+    }
+}
+
+/// The last versions of files that this process has made.
+#[derive(Default)]
+struct Ours {
+    versions: [Option<Version>; 16],
+    /// The place of the oldest one.
+    next: usize,
+}
+
+static OURS: Lock<Ours> = Lock::new(Ours {
+    versions: [None; 16],
+    next: 0,
+});
+
+pub(crate) fn is_ours(version: &Version) -> bool {
+    OURS.lock().versions.contains(&Some(*version))
 }
 
 /// Close all files as soon as nobody uses them any more.

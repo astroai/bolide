@@ -1,17 +1,19 @@
 //! Images as tensors.
 
 use std::cell::Cell;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use bolide::Image;
 use bolide_base::python::{self, Gpu, Library, View, gpu};
+use bolide_base::steady::{self, steady, steady_by};
 use bolide_base::{Array, Error, pool};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{intern, wrap_pyfunction};
 
 use super::headers::Headers;
-use super::{away, raised};
+use super::{away, from_file, from_files, raised};
 use crate::images::{self, Cutouts, Stack};
 use crate::{Fits, Held, Needs, Which};
 
@@ -65,30 +67,64 @@ fn read_image<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let open = || Fits::open_image_of(filename, &hdu, Needs::All);
     if let Some(device) = device {
-        return read_on(device, &*away(py, open)?, raw)?.map_err(raised);
+        return read_on(device, raw, open)?.map_err(raised);
     }
-    let array = away(py, || images::read_whole(&*open()?, raw, pool::available()))?;
+    let array = from_files(py, || images::read_whole(&*open()?, raw, pool::available()))?;
     give(py, array)
 }
 
 /// All pixels of an image, on a device. The inner error is about the file, and the outer one about the device.
 fn read_on<'py>(
     device: &Bound<'py, PyAny>,
-    image: &Image,
     raw: bool,
+    open: impl Fn() -> bolide_base::Result<Arc<Image>> + Sync,
 ) -> PyResult<bolide_base::Result<Bound<'py, PyAny>>> {
-    if images::bytes_of(image, raw) >= gpu::LEAST
+    let py = device.py();
+    let image = match open_first(py, &open) {
+        Ok(image) => image,
+        Err(error) => return Ok(Err(error)),
+    };
+    if images::bytes_of(&image, raw) >= gpu::LEAST
         && let Some(mut gpu) = Gpu::of(device)?
     {
-        let made = bring(&mut gpu, image, raw)?;
+        let made = bring(&mut gpu, &image, raw)?;
         gpu.finish()?;
-        return Ok(made);
+        if !image.has_changed() {
+            return Ok(made);
+        }
     }
-    let read = || images::read_whole(image, raw, pool::available());
-    match device.py().detach(read) {
+    read_through_memory(device, open, Some(image), |image| {
+        images::read_whole(image, raw, pool::available())
+    })
+}
+
+/// What is read on its way to a GPU cannot be made again so easily, so a file that changes meanwhile takes the longer way
+/// through the memory of the processor, and so does what is too small for a GPU. `first` is what `open` has given before.
+fn read_through_memory<'py, T: Send>(
+    device: &Bound<'py, PyAny>,
+    open: impl Fn() -> bolide_base::Result<T> + Sync,
+    mut first: Option<T>,
+    read: impl Fn(&T) -> bolide_base::Result<Array> + Sync,
+) -> PyResult<bolide_base::Result<Bound<'py, PyAny>>> {
+    let work = || match first.take() {
+        Some(first) => read(&first),
+        None => read(&open()?),
+    };
+    match device.py().detach(|| steady(work)) {
         Ok(array) => array.into_torch_on(device).map(Ok),
         Err(error) => Ok(Err(error)),
     }
+}
+
+/// What is wrong, for somebody who only wants to know that there is nothing.
+fn nothing() -> Error {
+    Error::Argument(String::new())
+}
+
+/// Open something. If another program writes to the file meanwhile, that only matters if this fails, because whoever reads
+/// what was opened finds that out.
+fn open_first<T: Send>(py: Python<'_>, open: impl Fn() -> bolide_base::Result<T> + Send) -> bolide_base::Result<T> {
+    py.detach(|| steady_by(open, |_| 0))
 }
 
 /// The same for a GPU, which gets the first pixels while the next ones are read. They are complete when it has finished.
@@ -121,11 +157,10 @@ fn bring<'py>(gpu: &mut Gpu<'py>, image: &Image, raw: bool) -> PyResult<bolide_b
 #[pyfunction]
 fn bring_images<'py>(paths: Vec<String>, hdu: i64, device: &Bound<'py, PyAny>) -> PyResult<Option<Objects<'py>>> {
     let py = device.py();
-    let open = |path: &str| {
-        let image = py.detach(|| Fits::open_image_of(path, &Which::Number(hdu), Needs::All));
-        image.map_err(|error| raised(error.at(format_args!("Error reading {path}"))))
-    };
-    let is_small = |path: &String| Ok::<_, PyErr>(images::bytes_of(&*open(path)?, false) < gpu::LEAST);
+    let open = |path: &str| Fits::open_image_of(path, &Which::Number(hdu), Needs::All);
+    let wrong = |path: &str, error: Error| raised(error.at(format_args!("Error reading {path}")));
+    let open_one = |path: &str| open_first(py, || open(path)).map_err(|error| wrong(path, error));
+    let is_small = |path: &String| Ok::<_, PyErr>(images::bytes_of(&*open_one(path)?, false) < gpu::LEAST);
     if paths.first().map_or(Ok(true), is_small)? {
         return Ok(None);
     }
@@ -133,8 +168,15 @@ fn bring_images<'py>(paths: Vec<String>, hdu: i64, device: &Bound<'py, PyAny>) -
         return Ok(None);
     };
     let read = |path: &String| {
-        let made = bring(&mut gpu, &*open(path)?, false)?;
-        made.map_err(|error| raised(error.at(format_args!("Error reading {path}"))))
+        let image = open_one(path)?;
+        let made = bring(&mut gpu, &image, false)?;
+        let made = if image.has_changed() {
+            let read = |image: &Arc<Image>| images::read_whole(image, false, pool::available());
+            read_through_memory(device, || open(path), None, read)?
+        } else {
+            made
+        };
+        made.map_err(|error| wrong(path, error))
     };
     let made = paths.iter().map(read).collect::<PyResult<_>>()?;
     gpu.finish()?;
@@ -180,14 +222,12 @@ fn read_if_image<'py>(
         }
     };
     let py = filename.py();
+    let open = || images::open_if_there(name, which.as_ref()).ok_or_else(nothing);
     if let Some(device) = device {
-        let image = py.detach(|| images::open_if_there(name, which));
-        return Ok(match image {
-            Some(image) => read_on(device, &image, raw)?.ok(),
-            None => None,
-        });
+        return read_on(device, raw, open).map(bolide_base::Result::ok);
     }
-    let array = py.detach(|| images::read_if_there(name, which, raw));
+    let read = || images::read_whole(&*open()?, raw, pool::available());
+    let array = py.detach(|| steady(read)).ok();
     array.map(|array| give(py, array)).transpose()
 }
 
@@ -220,7 +260,7 @@ fn read_window<'py>(
     x2: i64,
     y2: i64,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let array = away(py, || {
+    let array = from_files(py, || {
         let (corners, size) = (&[x1, y1], [x2.saturating_sub(x1), y2.saturating_sub(y1)]);
         let image = images::open_with_two_axes(filename, &hdu, Needs::Boxes { corners, size })?;
         images::read_window(&image, [x1, y1, x2, y2])
@@ -265,8 +305,9 @@ impl Corners {
     }
 }
 
-/// What makes an array of an image, or None if it fills one that is there.
-type Work<'a> = dyn FnMut(Arc<Image>) -> bolide_base::Result<Option<Array>> + Send + 'a;
+/// Cutouts of an image: a new array, or what [`steady::filled`] says about the memory that they are in.
+type Made = (Option<Array>, Option<u64>);
+type Work<'a> = dyn FnMut(Arc<Image>) -> bolide_base::Result<Made> + Send + 'a;
 
 /// What a caller wants to have cut out. See [`Corners`].
 #[derive(Clone, Copy)]
@@ -279,18 +320,27 @@ struct Request<'a, 'py> {
 }
 
 impl<'py> Request<'_, 'py> {
-    /// The cutouts on a device, or None if they go somewhere else.
-    fn read_on(self, device: &Bound<'py, PyAny>, image: Arc<Image>) -> PyResult<Bound<'py, PyAny>> {
+    /// The cutouts on a device. `open` gives the image, and gets to know what they need of it.
+    fn read_on(
+        self,
+        device: &Bound<'py, PyAny>,
+        open: impl Fn(Needs) -> bolide_base::Result<Arc<Image>> + Sync,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let corners = Corners::of(self.corners)?;
-        let cutouts = Cutouts::new(image, corners.numbers().map_err(raised)?, self.width, self.height);
-        bring_cutouts(device, &cutouts.map_err(raised)?, self.threads)?.map_err(raised)
+        let (width, height) = (self.width, self.height);
+        let cut = || {
+            let corners = corners.numbers()?;
+            let size = [width, height];
+            Cutouts::new(open(Needs::Boxes { corners, size })?, corners, width, height)
+        };
+        bring_cutouts(device, self.threads, cut)?.map_err(raised)
     }
 
     /// Fills `out` and returns None, or returns a new tensor (n, ..., height, width), also when `out` has a type that
     /// the pixels have to be cast to. `with` gives the image to the work, and gets to know what that needs of it.
     fn read(
         self,
-        with: impl FnOnce(Needs, &mut Work) -> bolide_base::Result<Option<Array>> + Send,
+        with: impl FnOnce(Needs, &mut Work) -> bolide_base::Result<Made> + Send,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = self.corners.py();
         let corners = Corners::of(self.corners)?;
@@ -303,9 +353,8 @@ impl<'py> Request<'_, 'py> {
         };
         let mut work = |image| {
             let cutouts = Cutouts::new(image, corners.numbers()?, width, height)?;
-            let Some(out) = &mut out else {
-                return cutouts.read(threads).map(Some);
-            };
+            let new = || cutouts.read(threads).map(|array| (Some(array), None));
+            let Some(out) = &mut out else { return new() };
             if out.shape() != cutouts.shape {
                 return Err(Error::Argument(format!(
                     "out has the shape {}, but the cutouts have {}",
@@ -313,26 +362,33 @@ impl<'py> Request<'_, 'py> {
                     text(&cutouts.shape)
                 )));
             }
-            match cutouts.type_for(out.dtype()) {
-                Some(to) => cutouts.read_into(to, out.bytes_mut()?, threads).map(|()| None),
-                None => cutouts.read(threads).map(Some),
-            }
+            let Some(to) = cutouts.type_for(out.dtype()) else {
+                return new();
+            };
+            let out = out.bytes_mut()?;
+            cutouts.read_into(to, out, threads)?;
+            Ok((None, steady::filled(out)))
         };
         let size = [width, height];
         let needs = corners.numbers();
         let needs = needs.map_or(Needs::Some, |corners| Needs::Boxes { corners, size });
-        let array = away(py, || with(needs, &mut work))?;
+        let (array, _) = away(py, || with(needs, &mut work))?;
         array.map(|array| give(py, array)).transpose()
     }
 }
 
-/// Cutouts on a device, which gets the first ones while the next ones are read. The errors are as those of [`read_on`].
+/// Cutouts on a device, which gets the first ones while the next ones are read. `cut` finds out where they are. The errors
+/// are as those of [`read_on`].
 fn bring_cutouts<'py>(
     device: &Bound<'py, PyAny>,
-    cutouts: &Cutouts,
     threads: usize,
+    cut: impl Fn() -> bolide_base::Result<Cutouts> + Sync,
 ) -> PyResult<bolide_base::Result<Bound<'py, PyAny>>> {
     let threads = if threads > 0 { threads } else { pool::available() };
+    let cutouts = match open_first(device.py(), &cut) {
+        Ok(cutouts) => cutouts,
+        Err(error) => return Ok(Err(error)),
+    };
     let (to, shape) = (cutouts.values(), &cutouts.shape);
     let (dtype, count) = (images::dtype(to), shape[0]);
     let of_one = dtype.size() * shape[1..].iter().product::<usize>();
@@ -347,12 +403,11 @@ fn bring_cutouts<'py>(
             cutouts.read_some(some(i), to, out, threads)
         })?;
         gpu.finish()?;
-        return Ok(made);
+        if !cutouts.image.has_changed() {
+            return Ok(made);
+        }
     }
-    match device.py().detach(|| cutouts.read(threads)) {
-        Ok(array) => array.into_torch_on(device).map(Ok),
-        Err(error) => Ok(Err(error)),
-    }
+    read_through_memory(device, cut, Some(cutouts), |cutouts| cutouts.read(threads))
 }
 
 /// A shape as Python writes it.
@@ -382,16 +437,11 @@ fn read_cutouts<'py>(
         out,
         threads,
     };
+    let open = |needs: Needs| images::open_with_two_axes(filename, &hdu, needs);
     if let Some(device) = device {
-        let corners_of = Corners::of(corners)?;
-        let image = away(corners.py(), || {
-            let corners = corners_of.numbers()?;
-            let size = [width, height];
-            images::open_with_two_axes(filename, &hdu, Needs::Boxes { corners, size })
-        })?;
-        return request.read_on(device, image).map(Some);
+        return request.read_on(device, open).map(Some);
     }
-    request.read(|needs, work| work(images::open_with_two_axes(filename, &hdu, needs)?))
+    request.read(|needs, work| steady(|| work(open(needs)?)))
 }
 
 /// Cutouts from an image in a file on disk, or None if there are none or anything is not as usual, whatever the reason.
@@ -427,12 +477,11 @@ fn cut_if_there<'py>(
         return Ok(None);
     };
     let name = name.to_str()?;
-    let cutouts = py.detach(|| images::cutouts_if_there(name, &hdu, corners.as_flattened(), width, height));
-    let Some(cutouts) = cutouts else { return Ok(None) };
+    let cut = || images::cutouts_if_there(name, &hdu, corners.as_flattened(), width, height).ok_or_else(nothing);
     if let Some(device) = device {
-        return Ok(bring_cutouts(device, &cutouts, threads)?.ok());
+        return bring_cutouts(device, threads, cut).map(bolide_base::Result::ok);
     }
-    let array = py.detach(|| cutouts.read(threads)).ok();
+    let array = py.detach(|| steady(|| cut()?.read(threads))).ok();
     array.map(|array| give(py, array)).transpose()
 }
 
@@ -497,7 +546,7 @@ fn read_stack<'py>(
 /// The images in some HDUs of one version of a file.
 #[pyfunction]
 fn read_hdus<'py>(py: Python<'py>, path: &str, hdus: Vec<Which>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let arrays = away(py, || images::read_hdus(&Fits::open(path)?, path, &hdus, false))?;
+    let arrays = from_file(py, path, |fits| images::read_hdus(fits, path, &hdus, false))?;
     give_all(py, arrays)
 }
 
@@ -512,12 +561,11 @@ fn read_images_and_headers<'py>(
     card: &Bound<'py, PyType>,
     raw: bool,
 ) -> PyResult<(Objects<'py>, Objects<'py>)> {
-    let (fits, arrays, hdus) = away(py, || {
-        let fits = Fits::open(path)?;
-        let arrays = images::read_hdus(&fits, path, &hdus, raw)?;
+    let (fits, arrays, hdus) = from_file(py, path, |fits| {
+        let arrays = images::read_hdus(fits, path, &hdus, raw)?;
         let hdus = hdus.iter().map(|hdu| fits.hdu(fits.number(hdu)?, "read_header"));
         let hdus = hdus.collect::<bolide_base::Result<Vec<_>>>()?;
-        Ok((fits, arrays, hdus))
+        Ok((fits.clone(), arrays, hdus))
     })?;
     let headers = Headers::new(header, card)?;
     let headers = hdus.iter().map(|hdu| headers.of(&fits, hdu));
@@ -540,18 +588,16 @@ struct ImageReader {
 }
 
 impl ImageReader {
-    /// Do something with the image as it is now.
-    fn with<T>(&self, mut work: impl FnMut(Arc<Image>) -> bolide_base::Result<T>) -> bolide_base::Result<T> {
-        let last = self.held.last().and_then(|fits| fits.image(self.hdu).ok());
+    /// Make something of the image as it is now, and make it again if another program writes to the file meanwhile.
+    fn with<T: Hash>(&self, mut work: impl FnMut(Arc<Image>) -> bolide_base::Result<T>) -> bolide_base::Result<T> {
         // Each request looks at the file when it is done, unless that was unpacked. If nobody has written to it until
         // then, nobody had before, and one question to the system is enough.
-        if let Some(image) = last.filter(|image| image.file().is_some()) {
-            let result = work(image.clone());
-            if result.is_ok() && !image.has_changed() {
-                return result;
-            }
-        }
-        work(self.image()?)
+        let last = self.held.last().and_then(|fits| fits.image(self.hdu).ok());
+        let mut last = last.filter(|image| image.file().is_some());
+        steady(|| match last.take() {
+            Some(image) => work(image),
+            None => work(self.image()?),
+        })
     }
 
     fn image(&self) -> bolide_base::Result<Arc<Image>> {
@@ -570,9 +616,9 @@ impl ImageReader {
     #[new]
     #[pyo3(signature = (filename, hdu=Which::Number(0), shares=false))]
     fn new(py: Python<'_>, filename: &str, hdu: Which, shares: bool) -> PyResult<ImageReader> {
-        away(py, || {
+        let open = || {
             let mut fits = Fits::open(filename)?;
-            let hdu = fits.number(&hdu)?;
+            let hdu = fits.make(|fits| fits.number(&hdu))?;
             if !shares {
                 fits = fits.for_many_parts();
             }
@@ -586,7 +632,8 @@ impl ImageReader {
                 width: shape[axes - 1],
                 height: shape[axes - 2],
             })
-        })
+        };
+        open_first(py, open).map_err(raised)
     }
 
     /// As the function `read_window`.
@@ -617,14 +664,7 @@ impl ImageReader {
         let Some(device) = device else {
             return request.read(|_, work| self.with(work));
         };
-        let image = || away(corners.py(), || self.image());
-        let now = image()?;
-        let made = request.read_on(device, now.clone())?;
-        // Somebody may have written to the file meanwhile.
-        if !now.has_changed() {
-            return Ok(Some(made));
-        }
-        request.read_on(device, image()?).map(Some)
+        request.read_on(device, |_| self.image()).map(Some)
     }
 
     fn close(&self) {

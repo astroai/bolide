@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bolide::Image;
 use bolide::numbers::Type;
+use bolide_base::steady::{self, steady};
 use bolide_base::{Array, DType, Error, Result, pool, stores};
 
 use crate::{Fits, Needs, Which, about, names};
@@ -117,7 +118,7 @@ pub fn read_window(image: &Image, [x, y, right, bottom]: [i64; 4]) -> Result<Arr
 
 /// Parts of the same size, at any places of an image. Of an image with more than two axes, each has all planes.
 pub struct Cutouts {
-    image: Arc<Image>,
+    pub image: Arc<Image>,
     starts: Vec<i64>,
     /// The number of cutouts, and the size of each.
     pub shape: Vec<usize>,
@@ -210,20 +211,14 @@ pub fn open_with_two_axes(name: &str, hdu: &Which, needs: Needs) -> Result<Arc<I
 }
 
 /// An image if there is one, or else nothing. Without `hdu`, it is the first HDU with any data.
-pub fn open_if_there(name: &str, hdu: Option<Which>) -> Option<Arc<Image>> {
+pub fn open_if_there(name: &str, hdu: Option<&Which>) -> Option<Arc<Image>> {
     if !names::is_plain(name) {
         return None;
     }
-    let hdu = match hdu {
-        Some(hdu) => hdu,
-        None => Which::Number(about::first_with_data(&Fits::open(name).ok()?).ok()??),
-    };
-    Fits::open_image_of(name, &hdu, Needs::All).ok()
-}
-
-/// The pixels of such an image.
-pub fn read_if_there(name: &str, hdu: Option<Which>, is_raw: bool) -> Option<Array> {
-    read_whole(&*open_if_there(name, hdu)?, is_raw, pool::available()).ok()
+    let first = |fits: &Fits| about::first_with_data(fits);
+    let first = || Some(Which::Number(Fits::open(name).ok()?.make(first).ok()??));
+    let found = if hdu.is_none() { first() } else { None };
+    Fits::open_image_of(name, hdu.or(found.as_ref())?, Needs::All).ok()
 }
 
 /// Cutouts of an image if there is one that has them all, or else nothing.
@@ -241,8 +236,10 @@ pub fn read_files(names: &[String], hdu: i64) -> Result<Vec<Array>> {
     let (files, of_each) = threads_for(names.len());
     let mut arrays: Vec<Option<Array>> = names.iter().map(|_| None).collect();
     pool::run_each(names.iter().zip(&mut arrays).collect(), files, |(name, array)| {
-        let image = Fits::open_image_of(name, &Which::Number(hdu), Needs::All);
-        let read = image.and_then(|image| read_one_of(names.len(), &image, false, of_each));
+        let read = steady(|| {
+            let image = Fits::open_image_of(name, &Which::Number(hdu), Needs::All)?;
+            read_one_of(names.len(), &image, false, of_each)
+        });
         *array = Some(read.map_err(|error| error.at(format_args!("Error reading {name}")))?);
         Ok(())
     })?;
@@ -299,15 +296,19 @@ impl<'a> Stack<'a> {
             .flat_map(|name| self.hdus.iter().map(move |hdu| (name, hdu)));
         let parts = which.zip(out.chunks_exact_mut(of_each)).collect();
         pool::run_each(parts, images, |((name, hdu), out)| {
-            let image = Fits::open_image_of(name, hdu, Needs::All)?;
-            if type_of(&image, false) != self.to || image.layout().grid.shape != self.sides {
-                return Err(Error::File(format!(
-                    "{name} has an image that is not like the first one"
-                )));
-            }
-            let start = vec![0; self.sides.len()];
-            let done = image.read_with(self.to, false, &start, &self.sides, threads, is_long, out);
-            done.map_err(|error| failed(&image, &error))
+            steady(|| {
+                let image = Fits::open_image_of(name, hdu, Needs::All)?;
+                if type_of(&image, false) != self.to || image.layout().grid.shape != self.sides {
+                    return Err(Error::File(format!(
+                        "{name} has an image that is not like the first one"
+                    )));
+                }
+                let start = vec![0; self.sides.len()];
+                let done = image.read_with(self.to, false, &start, &self.sides, threads, is_long, out);
+                done.map_err(|error| failed(&image, &error))
+                    .map(|()| steady::filled(out))
+            })
+            .map(drop)
         })
     }
 }

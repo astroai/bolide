@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use bolide_base::{Error, Result, pool};
 
+use super::check_source;
 use crate::Fits;
 use crate::fits::BLOCK;
 use crate::tables::Table;
@@ -19,8 +20,10 @@ pub fn pack(path: &str, hdu: usize, out: &str, at: u64, codecs: &[String], rows:
         return Err(Error::Argument("only binary tables can be tile-compressed".into()));
     }
     let out = Out::open(out)?;
-    fits.reader(&table, pool::available())
-        .pack(codecs, rows, |bytes, place| out.write(bytes, at + place))
+    let reader = fits.reader(&table, pool::available());
+    let made = reader.pack(codecs, rows, |bytes, place| out.write(bytes, at + place))?;
+    check_source(&fits, &out.file)?;
+    Ok(made)
 }
 
 /// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and ends
@@ -40,6 +43,7 @@ pub fn unpack(path: &str, hdu: usize, out: &str, at: u64) -> Result<u64> {
     out.file.set_len(end).map_err(|error| out.failed(&error))?;
     fits.reader(&table, pool::available())
         .restore(packed, |bytes, place| out.write(bytes, at + place))?;
+    check_source(&fits, &out.file)?;
     Ok(end)
 }
 

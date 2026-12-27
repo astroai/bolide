@@ -8,9 +8,14 @@ use std::hash::BuildHasher;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::files;
 
 /// How many symbolic links may lead from one to another, as in Linux.
 const MOST_LINKS: usize = 40;
+/// A file that is made so quickly counts as new.
+const SOON: Duration = Duration::from_millis(40);
 
 /// A file that somebody writes for `target`. Without `publish`, it is gone when this is dropped.
 #[derive(Debug)]
@@ -18,6 +23,7 @@ pub struct Draft {
     path: PathBuf,
     target: PathBuf,
     replaces: bool,
+    begun: Instant,
 }
 
 impl Draft {
@@ -48,7 +54,12 @@ impl Draft {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 file => file?,
             };
-            let draft = Draft { path, target, replaces };
+            let draft = Draft {
+                path,
+                target,
+                replaces,
+                begun: Instant::now(),
+            };
             if let Some(old) = old.filter(|old| file.metadata().is_ok_and(|new| new.permissions() != *old)) {
                 file.set_permissions(old)?;
             }
@@ -64,7 +75,12 @@ impl Draft {
     /// Give the file its name, after everything is written. If it `lasts`, it is there after a power failure as well,
     /// which takes a lot longer.
     pub fn publish(self, lasts: bool) -> io::Result<()> {
-        publish(&self.path, &self.target, self.replaces, lasts)
+        publish(&self.path, &self.target, self.replaces, lasts)?;
+        // Whoever reads a file soon after its last change has a doubt if it took longer than usual to make it.
+        if self.begun.elapsed() > SOON {
+            files::changed(&self.target);
+        }
+        Ok(())
     }
 }
 

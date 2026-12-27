@@ -9,8 +9,10 @@ mod tables;
 mod texts;
 mod writing;
 
+use std::hash::Hash;
 use std::sync::Arc;
 
+use bolide_base::steady::steady;
 use bolide_base::{Error, Version};
 use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError, PyUnicodeError, PyValueError};
 use pyo3::prelude::*;
@@ -47,8 +49,32 @@ fn away<T: Send>(py: Python<'_>, work: impl FnOnce() -> bolide_base::Result<T> +
     py.detach(work).map_err(raised)
 }
 
+/// The same for something that is made of files, which `work` opens. It is made again if another program writes to one of
+/// them meanwhile.
+fn from_files<T: Hash + Send>(py: Python<'_>, work: impl FnMut() -> bolide_base::Result<T> + Send) -> PyResult<T> {
+    away(py, || steady(work))
+}
+
+/// The same for the file with this name.
+fn from_file<T: Hash + Send>(
+    py: Python<'_>,
+    name: &str,
+    mut work: impl FnMut(&Fits) -> bolide_base::Result<T> + Send,
+) -> PyResult<T> {
+    from_files(py, || Fits::open(name)?.make(&mut work))
+}
+
+/// The same for what follows from its headers alone.
+fn from_headers<T: Hash + Send>(
+    py: Python<'_>,
+    name: &str,
+    mut work: impl FnMut(&Fits) -> bolide_base::Result<T> + Send,
+) -> PyResult<T> {
+    from_files(py, || Fits::open(name)?.make_from_headers(&mut work))
+}
+
 fn hdu_of(py: Python<'_>, path: &str, hdu: i64, reader: &str) -> PyResult<Arc<Hdu>> {
-    away(py, || Fits::open(path)?.hdu(hdu, reader))
+    from_headers(py, path, |fits| fits.hdu(hdu, reader))
 }
 
 /// (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns), as `os.stat` gives them.

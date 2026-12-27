@@ -75,7 +75,7 @@ pub fn sum(
 }
 
 /// What a sum in a header says about the file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Answer {
     /// The header has none.
     Unknown,

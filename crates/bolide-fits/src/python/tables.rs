@@ -1,5 +1,7 @@
 //! Tables as tensors, or as columns for Arrow.
 
+use std::hash::Hash;
+
 use bolide_base::arrow::Column;
 use bolide_base::python::{View, arrow::capsules};
 use bolide_base::{Array, DType, Error, pool};
@@ -9,7 +11,7 @@ use pyo3::types::{PyCapsule, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use pyo3::wrap_pyfunction;
 
 use super::images::give;
-use super::{VersionTuple, away, raised, version_tuple};
+use super::{VersionTuple, away, from_file, raised, version_tuple};
 use crate::tables::arrow::{self, Encoding, Wishes};
 use crate::tables::filter::{self, InMemory};
 use crate::tables::{self, Choice, Literal, Op, Plan, Reader, Terms, Test, Values};
@@ -307,18 +309,14 @@ impl Table {
         }
     }
 
-    /// Do something with the table as it is now, without Python.
-    fn with<T: Send>(
+    /// Make something of the table as it is now, without Python.
+    fn with<T: Hash + Send>(
         &self,
         py: Python<'_>,
-        work: impl FnOnce(&Fits, &tables::Table) -> bolide_base::Result<T> + Send,
+        mut work: impl FnMut(&Fits, &tables::Table) -> bolide_base::Result<T> + Send,
     ) -> PyResult<T> {
-        away(py, || {
-            let fits = self.held.now()?;
-            let fits = fits.ok_or_else(|| Error::File("the table is closed".into()))?;
-            let table = fits.table(self.hdu)?;
-            work(&fits, &table)
-        })
+        let work = |fits: &Fits| work(fits, &*fits.table(self.hdu)?);
+        away(py, || self.held.make("the table is closed", work))
     }
 }
 
@@ -327,11 +325,10 @@ impl Table {
     #[new]
     #[pyo3(signature = (path, hdu=Which::Number(1)))]
     fn new(py: Python<'_>, path: &str, hdu: Which) -> PyResult<Table> {
-        let (fits, hdu) = away(py, || {
-            let fits = Fits::open(path)?;
+        let (fits, hdu) = from_file(py, path, |fits| {
             let hdu = fits.number_of_table(&hdu)?;
             fits.table(hdu)?;
-            Ok((fits, hdu))
+            Ok((fits.clone(), hdu))
         })?;
         Ok(Table::of(fits, path, hdu))
     }

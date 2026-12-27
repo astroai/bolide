@@ -15,7 +15,7 @@ use crate::files::{self, Fact, Known};
 use crate::lock::Lock;
 use crate::memory::{self, Buffer};
 use crate::mounts::{self, Kind};
-use crate::{Error, Result, clock, direct, pool};
+use crate::{Error, Result, clock, direct, pool, steady};
 
 /// Bytes that are copied at once.
 const COPIED: usize = 256 << 10;
@@ -261,6 +261,8 @@ pub struct File {
     pub(crate) version: Version,
     /// When that was, by [`clock::now`].
     opened: Option<i64>,
+    /// See [`File::is_young`].
+    is_young: bool,
     pub(crate) known: Known,
     /// All of it, or None if the system has no place for that.
     map: OnceLock<Option<Map>>,
@@ -340,6 +342,7 @@ impl File {
             read_nothing_else(&file);
         }
         File {
+            is_young: !is_far && clock::is_young(&about.version, now, &file),
             file: Arc::new(file),
             path,
             ahead: is_far.then(Lock::default),
@@ -389,23 +392,52 @@ impl File {
         self.known.get()
     }
 
-    /// Whether its path still leads to the version that was opened.
+    /// Whether its path still leads to the version that was opened. For a [young](File::is_young) one it is always false.
     pub fn is_current(&self) -> bool {
-        Version::at(&self.path).is_ok_and(|version| version == self.version)
+        !self.is_young && Version::at(&self.path).is_ok_and(|version| version == self.version)
     }
 
-    /// Whether nobody has written to the file since it was opened, whatever its path leads to now.
+    /// Whether another program could still be at work on the file, because its last change came just before it was opened, and
+    /// this process has not done it. Nobody can know then whether something from this version is right. Whoever opens the
+    /// file a little later knows more.
+    pub fn is_young(&self) -> bool {
+        self.is_young
+    }
+
+    /// Whether nobody has written to the file since it was opened, whatever its path leads to now. For a
+    /// [young](File::is_young) one it is always false.
     pub fn is_unchanged(&self) -> bool {
-        Version::now(&self.file).is_ok_and(|now| now == self.version)
+        !self.is_young && Version::now(&self.file).is_ok_and(|now| now == self.version)
     }
 
-    /// Ask this when bytes have been read, before the numbers go anywhere. If another program cuts the file off at that very
-    /// moment, the system can give zeros for its last bytes, without an error. This takes a tenth of a microsecond.
+    /// Ask this at the end of each request, when all bytes have been read, and before the numbers go anywhere. Another
+    /// program can write to the file at any moment. If it cuts the file off, the system can give zeros for its last bytes,
+    /// without an error. This takes a tenth of a microsecond.
+    ///
+    /// It is an error if the file is shorter now than it was. [`steady`](steady::steady) gets to know of every change, so
+    /// that whoever does all of this within it gets the right numbers.
     pub fn check(&self) -> Result<()> {
-        if Version::now(&self.file).is_ok_and(|now| now.size >= self.version.size) {
+        let now = Version::now(&self.file).ok();
+        if now != Some(self.version) {
+            steady::note();
+            if now.is_none_or(|now| now.size < self.version.size) {
+                return Err(self.is_gone());
+            }
+        } else if self.is_young {
+            steady::doubt();
+        }
+        Ok(())
+    }
+
+    /// The same for somebody who has made another file of this one, and cannot do that again. Any change is an error.
+    pub fn check_all(&self) -> Result<()> {
+        if Version::now(&self.file).is_ok_and(|now| now == self.version) {
             return Ok(());
         }
-        Err(self.is_gone())
+        Err(Error::File(format!(
+            "{}: another program has written to the file while it was read",
+            self.path.display()
+        )))
     }
 
     fn is_gone(&self) -> Error {
@@ -445,9 +477,11 @@ impl<'a> Look<'a> {
         self.map.bytes()
     }
 
-    /// Ask this before the numbers go anywhere. What is not in the file any more, or could not be read, is 0.
+    /// Ask this before the numbers go anywhere, as [`File::check`]. What is not in the file any more, or could not be
+    /// read, is 0.
     pub fn check(&self) -> Result<()> {
         if self.map.is_lost() {
+            steady::note();
             return Err(self.file.is_gone());
         }
         self.file.check()

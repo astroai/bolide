@@ -3,6 +3,7 @@
 use crate::{Array, DType, Result};
 
 /// A column, or the fields of one that has a type made of others.
+#[derive(Hash)]
 pub struct Column {
     pub name: String,
     /// The type, as the C data interface of Arrow writes it.

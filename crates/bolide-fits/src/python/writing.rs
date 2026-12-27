@@ -10,6 +10,7 @@ use std::time::Instant;
 use bolide::encode::Codec;
 use bolide_base::publish::Draft;
 use bolide_base::python::{View, os_error};
+use bolide_base::steady::steady;
 use bolide_base::{DType, Error, Numbers, files, pool};
 use bolide_compat::compressed::Dithering;
 use bolide_compat::file::File;
@@ -19,7 +20,7 @@ use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, Py
 use pyo3::{intern, wrap_pyfunction};
 
 use super::progress::Progress;
-use super::{away, raised};
+use super::{away, from_file, raised};
 use crate::Fits;
 use crate::checksums::{self, Answer};
 use crate::writing::boxes;
@@ -678,7 +679,7 @@ fn write_box(
     }
     let done = py.detach(|| {
         let done = boxes::write(path, &hdu, &start, &pixels, pool::available());
-        files::forget(path);
+        files::changed(path);
         done
     });
     done.map_err(about_file)
@@ -735,16 +736,16 @@ type PyPlace<'py> = (u64, u64, u64, Bound<'py, PyBytes>);
 /// If the file is packed as a whole, all of that is about the file inside.
 #[pyfunction]
 fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<PyPlace<'py>>> {
-    let places = py.detach(|| match Fits::open_path(path) {
-        Ok(fits) => splice::places(&fits),
+    let places = || match Fits::open_path(path) {
+        Ok(fits) => fits.make(splice::places),
         // Whoever meant a part of a file hears that nothing but a reader takes one.
         Err(missing @ Error::Missing(_)) => Err(match Fits::open(path) {
             Err(error @ Error::Argument(_)) => error,
             _ => missing,
         }),
         Err(error) => Err(error),
-    });
-    let places = places.map_err(|error| match error {
+    };
+    let places = py.detach(|| steady(places)).map_err(|error| match error {
         Error::Missing(_) | Error::Forbidden(_) => about_file(error),
         error => raised(error),
     })?;
@@ -832,7 +833,7 @@ fn change<T: Send>(py: Python<'_>, path: &str, work: impl FnOnce() -> bolide_bas
     away(py, || {
         files::forget(path);
         let done = work();
-        files::forget(path);
+        files::changed(path);
         done
     })
 }
@@ -1043,10 +1044,8 @@ fn write_checksums(py: Python<'_>, path: &str, hdu: usize, only_header: bool, is
 #[pyfunction]
 fn verify_checksums(py: Python<'_>, path: &str, hdu: i64) -> PyResult<(i32, i32)> {
     let progress = Progress::of_thread();
-    let answers = away(py, || {
-        checksums::verify(&Fits::open(path)?, hdu, pool::available(), |more, done| {
-            progress.add(more, done)
-        })
+    let answers = from_file(py, path, |fits| {
+        checksums::verify(fits, hdu, pool::available(), |more, done| progress.add(more, done))
     })?;
     let number = |answer| match answer {
         Answer::Unknown => 0,
@@ -1248,7 +1247,7 @@ impl TableStream {
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         self.stream.close(py, "the stream", |stream| {
             let done = stream.finish();
-            files::forget(&self.path);
+            files::changed(&self.path);
             done
         })
     }

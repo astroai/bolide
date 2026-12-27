@@ -373,7 +373,9 @@ impl Image {
     /// a number for each axis, and `shape` is the size of all boxes. The type is a float, or the one that can hold all
     /// values of this image. When BSCALE and BZERO are left out (`is_raw`), it is the type of the stored numbers.
     ///
-    /// Afterwards, [`Image::has_changed`] says whether the file was still the one that was opened.
+    /// Another program can write to the file meanwhile. If the image comes from a [file](bolide_base::File) that others know
+    /// as well, whoever does all of this within [`steady`](bolide_base::steady::steady) gets the right numbers. Everybody
+    /// else can ask [`Image::has_changed`] afterwards.
     pub fn read(
         &self,
         to: Type,
@@ -432,7 +434,9 @@ impl Image {
             kept: self.kept.as_ref(),
         };
         if layout.is_compressed {
-            self.read_tiles(request, starts, shape, threads, out)
+            let done = self.read_tiles(request, starts, shape, threads, out);
+            // An error can come from bytes of another version of the file.
+            done.inspect_err(|_| drop(self.look_at_file()))
         } else {
             let done = self.read_plain(&request, starts, shape, threads, out);
             self.store.check(true).and(done)
@@ -444,8 +448,9 @@ impl Image {
         self.store.check(false)
     }
 
-    /// Whether somebody has written to the file since the image was opened, as far as the last request has found out. What
-    /// it has read can be from before that or from later. For a file that somebody has in memory, it is always false.
+    /// Whether somebody has written to the file since the image was opened, as far as the last request has found out, or
+    /// whether [nobody can know](bolide_base::File::is_young). What it has read can be from before that or from later. For a
+    /// file that somebody has in memory, it is always false.
     pub fn has_changed(&self) -> bool {
         self.store.disk().has_changed()
     }

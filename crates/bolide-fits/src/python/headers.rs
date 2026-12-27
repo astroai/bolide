@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{IntoPyObjectExt, ffi, intern, wrap_pyfunction};
 
-use super::{VersionTuple, away, hdu_of, raised, version_tuple};
+use super::{VersionTuple, from_headers, hdu_of, raised, version_tuple};
 use crate::cards::{self, Entry, Value};
 use crate::{Fits, Hdu, Which, about, names};
 
@@ -68,8 +68,7 @@ fn type_value<'py>(py: Python<'py>, text: &str, keyword: &str) -> PyResult<(Boun
 }
 
 fn read_text(py: Python<'_>, filename: &str, hdu: &Which) -> PyResult<(String, Option<VersionTuple>)> {
-    away(py, || {
-        let fits = Fits::open(filename)?;
+    from_headers(py, filename, |fits| {
         let hdu = fits.hdu(fits.number(hdu)?, "read_header_string")?;
         Ok((cards::whole_text(hdu.header.cards()), version_tuple(fits.version())))
     })
@@ -269,10 +268,9 @@ fn read_header<'py>(
     header: &Bound<'py, PyType>,
     card: &Bound<'py, PyType>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (fits, hdu) = away(py, || {
-        let fits = Fits::open(filename)?;
+    let (fits, hdu) = from_headers(py, filename, |fits| {
         let hdu = fits.hdu(fits.number(&hdu)?, "read_header")?;
-        Ok((fits, hdu))
+        Ok((fits.clone(), hdu))
     })?;
     Headers::new(header, card)?.of(&fits, &hdu)
 }
@@ -285,12 +283,11 @@ fn read_headers<'py>(
     header: &Bound<'py, PyType>,
     card: &Bound<'py, PyType>,
 ) -> PyResult<Vec<(&'static str, Bound<'py, PyAny>)>> {
-    let (fits, hdus) = away(py, || {
-        let fits = Fits::open(filename)?;
+    let (fits, hdus) = from_headers(py, filename, |fits| {
         let hdus: Vec<_> = (0..).map_while(|number| fits.hdu(number, "read_header").ok()).collect();
         // This says so if the file was cut.
         fits.count()?;
-        Ok((fits, hdus))
+        Ok((fits.clone(), hdus))
     })?;
     let headers = Headers::new(header, card)?;
     let hdus = hdus.iter();
@@ -344,18 +341,18 @@ fn read_header_and_version(py: Python<'_>, filename: &str, hdu: Which) -> PyResu
 /// The number of the first HDU with this EXTNAME or HDUNAME.
 #[pyfunction]
 fn find_hdu(py: Python<'_>, filename: &str, name: &str) -> PyResult<i64> {
-    away(py, || Fits::open(filename)?.find(name))
+    from_headers(py, filename, |fits| fits.find(name))
 }
 
 /// The number of the HDU to read if nobody says which one, or None if no HDU has any data.
 #[pyfunction]
 fn first_with_data(py: Python<'_>, filename: &str) -> PyResult<Option<i64>> {
-    away(py, || about::first_with_data(&Fits::open(filename)?))
+    from_headers(py, filename, about::first_with_data)
 }
 
 #[pyfunction]
 fn read_num_hdus(py: Python<'_>, filename: &str) -> PyResult<usize> {
-    away(py, || Fits::open(filename)?.count())
+    from_headers(py, filename, Fits::count)
 }
 
 #[pyfunction]

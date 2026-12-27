@@ -4,14 +4,23 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
-use crate::Version;
 use crate::lock::Lock;
+use crate::{Version, files};
 
 /// How old the last change has to be. File systems count time in steps, some of them of 2 s, and a second change
 /// within one step looks like none.
 const SETTLED_NS: i64 = 3_000_000_000;
 /// The clock went back if it lost more than this. To adjust it slowly takes far less.
 const LOST_NS: i64 = 1_000_000_000;
+
+/// The clock for the times of files goes on in steps, and these are not longer. Some file systems only have whole seconds.
+const STEP_NS: i64 = 10_000_000;
+const SECOND_NS: i64 = 1_000_000_000;
+/// One call can write so many bytes, and that takes about a nanosecond for each.
+const MOST_AT_ONCE: u64 = 1 << 31;
+/// To make a file takes no longer than this, and so much more for each byte.
+const NEW_NS: i128 = 50_000_000;
+const NEW_NS_EACH: i128 = 10;
 
 /// What a test adds to the time.
 #[cfg(test)]
@@ -72,6 +81,30 @@ pub(crate) fn is_settled(version: &Version, now: Option<i64>, file: &File) -> bo
     is_exact
 }
 
+/// Whether another program could still be at work on the file, because its last change came just before somebody has opened
+/// it. A program can write much of a file with one call, and the file gets the time when that begins. Another change in the
+/// same step of the clock has the same time, too. `now` is from the moment before the file was opened.
+///
+/// This is about the clock of this machine, and so not about files on others. For nearly all files, it takes no time.
+pub(crate) fn is_young(version: &Version, now: Option<i64>, file: &File) -> bool {
+    let last = version.changed_ns;
+    let step = if last % SECOND_NS == 0 { SECOND_NS } else { STEP_NS };
+    let writing = version.size.min(MOST_AT_ONCE) as i64;
+    let is_close = |now: i64| (-STEP_NS..=step + writing).contains(&now.saturating_sub(last));
+    now.is_some_and(is_close) && !files::is_ours(version) && !is_new(version, file)
+}
+
+/// Whether somebody has made this file just before its last change. Then it has most likely been written once and from the
+/// beginning to the end, and to see that before the end, its size is enough.
+fn is_new(version: &Version, file: &File) -> bool {
+    let made = file.metadata().and_then(|about| about.created()).ok();
+    let made = made.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    made.is_some_and(|made| {
+        let took = i128::from(version.changed_ns) - made.as_nanos() as i128;
+        took < NEW_NS + NEW_NS_EACH * i128::from(version.size)
+    })
+}
+
 /// Programs that serve files with FUSE may not know the time of the last change, and FAT has none.
 fn has_exact_times(file: &File) -> bool {
     use std::os::fd::AsRawFd;
@@ -98,5 +131,54 @@ fn has_exact_times(file: &File) -> bool {
             .collect();
         let name = String::from_utf8_lossy(&name);
         !(name.contains("fuse") || name == "msdos" || name == "exfat")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn a_file_is_young_after_a_change_of_another_program() {
+        let path = std::env::temp_dir().join(format!("bolide-young-{}", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.write_all_at(b"some", 0).unwrap();
+        let version = || Version::now(&file).unwrap();
+        let is_young = || is_young(&version(), read(libc::CLOCK_REALTIME), &file);
+        // It is new, so nobody has changed it.
+        assert!(!is_young());
+        std::thread::sleep(Duration::from_millis(70));
+        assert!(!is_young());
+        file.write_all_at(b"more", 0).unwrap();
+        assert!(is_young());
+        files::changed(&path);
+        assert!(!is_young(), "it was this process");
+        file.write_all_at(b"some", 0).unwrap();
+        assert!(is_young());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!is_young());
+
+        // It takes longer to write a long file, and some times are in seconds.
+        let at = |changed_ns: i64, size: u64| Version {
+            changed_ns,
+            size,
+            ..version()
+        };
+        let time = version().changed_ns / SECOND_NS * SECOND_NS + 100 * SECOND_NS + 1;
+        let is_young = |version: Version, now: i64| super::is_young(&version, Some(now), &file);
+        assert!(is_young(at(time, 0), time - 1000) && !is_young(at(time, 0), time - SECOND_NS));
+        assert!(!is_young(at(time, 1000), time + 50_000_000));
+        assert!(is_young(at(time, 100_000_000), time + 50_000_000));
+        assert!(!is_young(at(time, u64::MAX), time + 3 * SECOND_NS));
+        assert!(is_young(at(time - 1, 0), time + SECOND_NS / 2));
+        assert!(!is_young(at(time - 1, 0), time + 2 * SECOND_NS));
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use bolide_base::direct::{self, Direct, Loaded, Way};
 use bolide_base::file::{self, Source as _, Version, look_up, read_from_afar, will_need, will_need_from_afar};
 use bolide_base::memory::{ALIGNED, Buffer};
-use bolide_base::pool;
+use bolide_base::{pool, steady};
 use bolide_map::Map;
 
 use crate::kernels::PADDING;
@@ -281,7 +281,9 @@ pub struct Disk {
     far: AtomicU32,
     /// Reads of the image that go past the page cache.
     direct: Direct,
-    /// See [`Disk::has_changed`].
+    /// See [`file::File::is_young`].
+    is_young: bool,
+    /// Whether somebody has written to the file since it was opened.
     has_changed: AtomicBool,
     /// Whether the file has been shorter than it was when it was opened.
     was_cut: AtomicBool,
@@ -364,6 +366,7 @@ impl Disk {
         let origin = Origin::File(file.file().clone(), file.opened());
         Disk {
             begun: file.begun(),
+            is_young: file.is_young(),
             ..Disk::new(origin, file.size(), file.is_far(), reading)
         }
     }
@@ -396,6 +399,7 @@ impl Disk {
             source,
             far,
             direct,
+            is_young: false,
             has_changed,
             was_cut,
         }
@@ -410,7 +414,7 @@ impl Disk {
     }
 
     /// Ask the system about the file, which other programs can write to at any time. The result is false from the moment on
-    /// when a part of it was gone, and every other change is only remembered.
+    /// when a part of it was gone. Every other change is only remembered, and [`steady`] gets to know of it.
     fn look_at_file(&self) -> bool {
         let Origin::File(file, opened) = &self.origin else {
             return true;
@@ -422,12 +426,18 @@ impl Disk {
                 self.was_cut.store(true, Relaxed);
             }
         }
+        if self.has_changed.load(Relaxed) {
+            steady::note();
+        } else if self.is_young {
+            steady::doubt();
+        }
         !self.was_cut.load(Relaxed)
     }
 
-    /// Whether somebody has written to the file since it was opened, as far as the last request has found out.
+    /// Whether somebody has written to the file since it was opened, as far as the last request has found out, or whether
+    /// [nobody can know](file::File::is_young).
     pub fn has_changed(&self) -> bool {
-        self.has_changed.load(Relaxed)
+        self.is_young || self.has_changed.load(Relaxed)
     }
 
     /// Ranges should be read as one when they are closer than this, because one more read costs as much as so many

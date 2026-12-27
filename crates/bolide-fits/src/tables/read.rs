@@ -58,6 +58,7 @@ pub enum Choice<'a> {
 }
 
 /// The values of a column.
+#[derive(Hash)]
 pub enum Values {
     /// Every row has the same number of them.
     Same(Array),

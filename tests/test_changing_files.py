@@ -1,0 +1,165 @@
+"""Files that another program writes to while somebody reads them. What comes out is one of its versions, or an error."""
+
+import subprocess
+import sys
+import time
+
+import pytest
+
+from bolide import _native
+
+torch = pytest.importorskip("torch")
+
+# Cut the file off at any place and restore it, or write the other version over it, all the time.
+WRITER = """
+import os, random, sys, time
+path, how, *versions = sys.argv[1:]
+versions = [open(version, "rb").read() for version in versions]
+size, turn, draw = len(versions[0]), 0, random.Random(1)
+file = os.open(path, os.O_RDWR)
+print("go", flush=True)
+while True:
+    if how == "cut":
+        at = draw.randrange(size // 3, size)
+        os.ftruncate(file, at)
+        os.pwrite(file, versions[0][at:], at)
+    else:
+        turn = 1 - turn
+        os.pwrite(file, versions[turn], 0)
+    time.sleep(draw.random() * draw.choice([1e-4, 1e-4, 5e-3]))
+"""
+HEIGHT, WIDTH, ROWS = 300, 200, 3000
+CORNERS = [(0, 0), (100, 200), (50, 270)]
+FEW = torch.tensor([7, 2900, 1500])
+SOME = ("and", ("cmp", "B", ">", 2990), ("cmp", "B", "<", 50000))
+
+
+def unit(first, cards, data):
+    """An HDU with a header and big-endian bytes."""
+    cards = [("SIMPLE", "T") if first else ("XTENSION", "'BINTABLE'"), *cards]
+    text = "".join(f"{key:8}= {value:>20}".ljust(80) for key, value in cards) + "END".ljust(80)
+    padding = -len(text) % 2880
+    return text.encode() + b" " * padding + data + bytes(-len(data) % 2880)
+
+
+def swapped(numbers):
+    """The bytes of each number in the other order."""
+    size = numbers.element_size()
+    return numbers.contiguous().view(torch.uint8).reshape(*numbers.shape, size).flip(-1)
+
+
+def image_file(image):
+    cards = [("BITPIX", -32), ("NAXIS", 2), ("NAXIS1", WIDTH), ("NAXIS2", HEIGHT)]
+    return unit(True, cards, bytes(swapped(image).flatten().tolist()))
+
+
+def table_file(a, b):
+    cards = [("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 12), ("NAXIS2", ROWS), ("PCOUNT", 0), ("GCOUNT", 1)]
+    cards += [("TFIELDS", 2), ("TTYPE1", "'A'"), ("TFORM1", "'1J'"), ("TTYPE2", "'B'"), ("TFORM2", "'1D'")]
+    rows = torch.cat([swapped(a), swapped(b)], dim=1)
+    return unit(True, [("BITPIX", 8), ("NAXIS", 0)], b"") + unit(False, cards, bytes(rows.flatten().tolist()))
+
+
+def cut(image):
+    return torch.stack([image[y : y + 30, x : x + 40] for x, y in CORNERS])
+
+
+draw = torch.Generator().manual_seed(1)
+IMAGES = [torch.rand(HEIGHT, WIDTH, generator=draw) for _ in range(2)]
+TABLES = [
+    {name: torch.arange(ROWS, dtype=dtype) + more for name, dtype in [("A", torch.int32), ("B", torch.float64)]}
+    for more in (0, 100_000)
+]
+# What opens the file or takes its name, what reads, and what comes out of each version.
+KEPT = {
+    "an image": (_native.FitsFile, lambda file: file.read_image(0), IMAGES),
+    "cutouts": (
+        lambda path: _native.ImageReader(path, 0),
+        lambda image: image.read_cutouts(CORNERS, 40, 30),
+        [cut(image) for image in IMAGES],
+    ),
+    "a table": (lambda path: _native.Table(path, 1), lambda table: table.read(), TABLES),
+    "some rows": (
+        lambda path: _native.Table(path, 1),
+        lambda table: table.read(rows=FEW),
+        [{name: column[FEW] for name, column in table.items()} for table in TABLES],
+    ),
+    "rows where": (
+        lambda path: _native.Table(path, 1),
+        lambda table: table.read(["A"], where=SOME),
+        [{"A": table["A"][(table["B"] > 2990) & (table["B"] < 50000)]} for table in TABLES],
+    ),
+}
+BY_NAME = {
+    "an image": (lambda path: _native.read_image(path, 0), IMAGES),
+    "a stack": (lambda path: _native.read_stack([path], 0), [image[None] for image in IMAGES]),
+    "cutouts": (lambda path: _native.read_cutouts(path, 0, CORNERS, 40, 30), [cut(image) for image in IMAGES]),
+    "a table": (lambda path: _native.Table(path, 1).read(), TABLES),
+    "how many": (lambda path: torch.tensor(_native.read_num_hdus(path)), [torch.tensor(1)] * 2),
+}
+
+
+def is_same(made, wanted):
+    if isinstance(wanted, dict):
+        return made.keys() == wanted.keys() and all(torch.equal(made[name], wanted[name]) for name in wanted)
+    return torch.equal(made, wanted)
+
+
+def read_while_it_changes(folder, how, wanted, start, read):
+    """Read many times while a program writes all the time."""
+    is_table = isinstance(wanted[0], dict)
+    versions = []
+    for number in range(2):
+        content = table_file(*TABLES[number].values()) if is_table else image_file(IMAGES[number])
+        versions.append(folder / f"version{number}.fits")
+        versions[-1].write_bytes(content)
+    path = folder / "file.fits"
+    path.write_bytes(versions[0].read_bytes())
+    file = start(str(path))
+    right, wrong = 0, 0
+    with subprocess.Popen([sys.executable, "-I", "-c", WRITER, path, how, *versions], stdout=subprocess.PIPE) as writer:
+        try:
+            assert writer.stdout.readline() == b"go\n"
+            begin = time.monotonic()
+            while (spent := time.monotonic() - begin) < 0.3 or (right == 0 and spent < 10):
+                try:
+                    made = read(file)
+                except (OSError, RuntimeError):
+                    continue
+                if made is None:
+                    continue  # They cannot be read together, and whoever wants them reads them one by one.
+                is_right = any(is_same(made, version) for version in wanted)
+                right, wrong = right + is_right, wrong + (not is_right)
+        finally:
+            writer.kill()
+    assert (right > 0, wrong) == (True, 0)
+
+
+@pytest.mark.parametrize("how", ["cut", "over"])
+@pytest.mark.parametrize("what", KEPT)
+def test_an_open_file_gives_one_of_the_versions(what, how, tmp_path):
+    start, read, wanted = KEPT[what]
+    read_while_it_changes(tmp_path, how, wanted, start, read)
+
+
+@pytest.mark.parametrize("how", ["cut", "over"])
+@pytest.mark.parametrize("what", BY_NAME)
+def test_a_file_by_name_gives_one_of_the_versions(what, how, tmp_path):
+    read, wanted = BY_NAME[what]
+    read_while_it_changes(tmp_path, how, wanted, str, read)
+
+
+def test_a_file_that_stays_cut_off_is_an_error(tmp_path):
+    path = tmp_path / "file.fits"
+    path.write_bytes(image_file(IMAGES[0]))
+    time.sleep(0.1)
+    reader = _native.ImageReader(str(path), 0)
+    assert is_same(reader.read_cutouts(CORNERS, 40, 30), cut(IMAGES[0]))
+    with path.open("r+b") as file:
+        file.truncate(100_000)
+    begin = time.monotonic()
+    for read in [lambda: reader.read_cutouts(CORNERS, 40, 30), lambda: _native.read_image(str(path), 0)]:
+        with pytest.raises((OSError, RuntimeError)):
+            read()
+    # Nobody waits for a file that does not change any more.
+    assert time.monotonic() - begin < 1

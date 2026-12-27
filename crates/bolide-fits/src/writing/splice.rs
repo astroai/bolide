@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 
 use bolide_base::{Error, Result, file};
 
+use super::check_source;
 use crate::Fits;
 use crate::tables::copy_cells;
 
@@ -48,6 +49,7 @@ const AT_ONCE: usize = 256 << 10;
 const NEAR: usize = 16 << 10;
 
 /// Where an HDU is in its file, and its header.
+#[derive(Hash)]
 pub struct Place {
     pub start: u64,
     /// Where its data begin, and where the next HDU does.
@@ -115,6 +117,7 @@ impl Out<'_> {
             return self.write(&source.read_range(range)?);
         };
         file::copy(file.file(), range.clone(), &self.file, self.at).map_err(|error| self.failed(&error))?;
+        check_source(&fits, &self.file)?;
         self.at += range.end - range.start;
         Ok(self)
     }
@@ -159,6 +162,7 @@ impl Out<'_> {
             }
             self = self.write(out)?;
         }
+        files.iter().try_for_each(|fits| check_source(fits, &self.file))?;
         Ok(self)
     }
 }

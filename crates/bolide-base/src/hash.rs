@@ -10,9 +10,13 @@ pub type Quick = BuildHasherDefault<Mixer>;
 
 impl Hasher for Mixer {
     fn write(&mut self, bytes: &[u8]) {
-        for bytes in bytes.chunks(8) {
+        let (numbers, rest) = bytes.as_chunks();
+        numbers
+            .iter()
+            .for_each(|&bytes| self.write_u64(u64::from_le_bytes(bytes)));
+        if !rest.is_empty() {
             let mut number = [0; 8];
-            number[..bytes.len()].copy_from_slice(bytes);
+            number[..rest.len()].copy_from_slice(rest);
             self.write_u64(u64::from_le_bytes(number));
         }
     }
