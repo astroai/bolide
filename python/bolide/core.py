@@ -48,7 +48,7 @@ def open(
         change the bytes as long as the image exists.
     hdu: the number of the HDU, counted from 0, or its name, which is EXTNAME or HDUNAME in letters of any size, or its
         name and its EXTVER as in ("SCI", 2). The first image that fits counts. None takes the one that the index is
-        about, or the first HDU that holds pixels of an image.
+        about, or the first HDU that holds pixels of an image. `bolide.info` lists them.
     index: a file that `Image.save_index` wrote. Without it, a tile is decoded from its start when it is needed, as any
         other reader does all the time. The second time puts it into the index, and later ones are fast.
     cell_px: pixels per cell when there is no saved index. None takes 64, or more for very large images.

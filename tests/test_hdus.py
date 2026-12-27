@@ -2,12 +2,17 @@
 
 import functools
 import re
+import sys
+import tomllib
+from pathlib import Path
 
 import fitsio
 import numpy as np
 import pytest
+from astropy.io import fits
 
 import bolide
+from bolide import cli
 
 open_image = functools.partial(bolide.open, framework="numpy")
 TABLE = np.zeros(3, dtype=[("a", "i4"), ("b", "f8")])
@@ -101,3 +106,74 @@ def test_a_name_counts_again_after_a_change(path, tmp_path):
     assert (image.read() == 1).all()
     path.write_bytes(new)
     assert (image.read() == 2).all()
+
+
+def test_info_says_what_is_in_a_file(path, tmp_path, capsys):
+    hdus = bolide.info(path)
+    assert [tuple(hdu) for hdu in hdus] == [
+        (0, "SCI", 1, "image", (10, 12), "int16", None),
+        (1, "mask", 1, "table", (3, 2), None, None),
+        (2, "Mask", 1, "image", (10, 12), "int32", "GZIP_2"),
+        (3, "SCI", 2, "image", (5, 10, 12), "float32", None),
+        (4, "ERR", 1, "image", (10, 12), "float32", "RICE_1"),
+        (5, "LINE", 3, "image", (7,), "uint16", None),
+    ]
+    assert hdus[4]._fields == ("number", "name", "version", "kind", "shape", "type", "compression")
+    for hdu in hdus:
+        if hdu.kind == "image":
+            image = open_image(path, hdu=hdu.number)
+            assert (hdu.shape, hdu.type, hdu.compression) == (image.shape, image.read().dtype.name, image.compression)
+    assert cli.main(["info", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split() for line in lines[1:4]] == [
+        "1 mask table 3 rows, 2 columns".split(),
+        "2 Mask image 10 x 12 int32 GZIP_2".split(),
+        "3 SCI, 2 image 5 x 10 x 12 float32".split(),
+    ]
+
+
+def test_info_has_no_type_for_what_nobody_can_read(path, tmp_path, capsys):
+    fitsio.write(tmp_path / "empty.fits", TABLE)
+    assert tuple(bolide.info(str(tmp_path / "empty.fits"))[0]) == (0, None, 1, "image", (), None, None)
+    fitsio.write(tmp_path / "cut.fits", np.zeros((99, 99), "i2"), compress="RICE_1")
+    content = (tmp_path / "cut.fits").read_bytes()
+    (tmp_path / "cut.fits").write_bytes(content[: len(content) - 2880])
+    assert tuple(bolide.info(tmp_path / "cut.fits")[1]) == (1, None, 1, "image", (99, 99), None, "RICE_1")
+    (tmp_path / "text.fits").write_text("no image")
+    with pytest.raises(FileNotFoundError):
+        bolide.info(tmp_path / "nothing.fits")
+    with pytest.raises(OSError, match="text.fits"):
+        bolide.info(tmp_path / "text.fits")
+    with pytest.raises(TypeError, match="path should be the name of a file, and not 5"):
+        bolide.info(5)
+    assert cli.main(["info", str(tmp_path / "text.fits"), str(path)]) == 2
+    out, error = capsys.readouterr()
+    assert out.startswith(f"{path}\n   0  SCI") and error.startswith("no answer: ") and "Traceback" not in error
+
+
+def test_info_counts_the_rows_that_a_compressed_table_stands_for(tmp_path):
+    path = tmp_path / "table.fits"
+    cards = {"ZTABLE": True, "ZTILELEN": 400, "ZNAXIS1": 12, "ZNAXIS2": 1000, "ZPCOUNT": 0, "EXTVER": "new"}
+    cards |= {"ZFORM1": "1J", "ZCTYP1": "RICE_1", "ZFORM2": "1D", "ZCTYP2": "GZIP_2"}
+    fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(TABLE, fits.Header(cards), name="CAT")]).writeto(path)
+    assert tuple(bolide.info(path)[1]) == (1, "CAT", 1, "table", (1000, 2), None, "GZIP_2, RICE_1")
+
+
+def test_damage_makes_info_fail_with_the_name_of_the_file(tmp_path):
+    fitsio.write(tmp_path / "image.fits", TABLE, extname="CAT")
+    content = (tmp_path / "image.fits").read_bytes()
+    for old, new in (
+        (b"NAXIS   =", b"NIXAS   ="),
+        (b"TFORM1  = 'J", b"TFORM1  = '?"),
+        (b"NAXIS2  =     ", b"NAXIS2  =    -"),
+    ):
+        assert old in content[2880:]
+        (tmp_path / "image.fits").write_bytes(content[:2880] + content[2880:].replace(old, new, 1))
+        with pytest.raises(OSError, match="image.fits"):
+            bolide.info(tmp_path / "image.fits")
+
+
+def test_the_package_knows_its_version():
+    project = Path(__file__).parents[1] / "pyproject.toml"
+    assert bolide.__version__ == tomllib.loads(project.read_text())["project"]["version"]
+    assert {"Image", "__version__", "info", "open"} <= {*dir(bolide)} and "info" in sys.modules["bolide"].__all__

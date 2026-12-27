@@ -2,9 +2,11 @@
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from bolide.contents import info
     from bolide.core import Image, open
 
-__all__ = ["Image", "open"]
+__version__ = "0.1.0"
+__all__ = ["Image", "info", "open"]
 
 
 def __getattr__(name):
@@ -12,9 +14,14 @@ def __getattr__(name):
     ends after a few milliseconds should not wait for anything else."""
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name == "info":
+        from bolide.contents import info
+
+        globals()["info"] = info
+        return info
     from bolide import core
 
-    globals().update((known, getattr(core, known)) for known in __all__)
+    globals().update({"Image": core.Image, "open": core.open})
     return globals()[name]
 
 

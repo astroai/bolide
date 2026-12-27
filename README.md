@@ -52,6 +52,10 @@ cutouts = image.cutouts(corners, 64, 64, fill=np.nan)
 **Over the edge.** With `fill`, a cutout may reach out of the image, or lie beside it, and all pixels that the image
 does not have get this number. It has to fit into the type of the cutouts. Without `fill`, such a cutout is an error.
 
+**What is in a file.** `bolide.info(path)` lists the HDUs, and so does `bolide info stk-r.fits` in a shell. An HDU has a
+number, counted from 0, and often a name. `hdu="SCI"` takes the first image with this name, and `hdu=("SCI", 2)` the one
+whose EXTVER is 2.
+
 **Close an image** with `image.close()`, or let `with bolide.open(path) as image:` do it. Otherwise its file stays open
 as long as `image` exists.
 

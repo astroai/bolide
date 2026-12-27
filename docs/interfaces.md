@@ -73,6 +73,8 @@ memory that they take is free only until the first `open`.
 ```python
 import bolide
 
+bolide.info(path)                                               # an Hdu for each: number, name, version, kind, shape,
+                                                                # type and compression
 image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None,
                     framework="torch")                          # a name, a file that is open, or the bytes of one
 image.shape, image.tile                                         # one number per axis, the fastest axis last
@@ -167,4 +169,5 @@ the page cache is mapped instead of read, already at an eighth of that cost, and
 program makes such a file shorter meanwhile, the next request is an error, and the process goes on
 ([`bolide-map`](../crates/bolide-map/src/lib.rs)).
 
-The command line ends with 0 for yes, 1 for no, and 2 when there is no answer.
+`bolide info FILE` prints what `bolide.info` says. The command line ends with 0 for yes, 1 for no, and 2 when there is
+no answer.

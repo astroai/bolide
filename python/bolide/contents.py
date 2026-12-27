@@ -1,0 +1,88 @@
+"""What is in a FITS file, for whoever wants to choose an HDU: `bolide.info`, and `bolide info` in a shell."""
+
+from __future__ import annotations
+
+import os
+from typing import NamedTuple
+
+from bolide import core
+
+KINDS = {"IMAGE": "image", "BINARY_TABLE": "table", "ASCII_TABLE": "ascii table", "RANDOM_GROUPS": "random groups"}
+
+
+class Hdu(NamedTuple):
+    """One HDU of a file.
+
+    number: counted from 0, as `bolide.open` wants it
+    name: EXTNAME, or HDUNAME if there is only that, or None
+    version: EXTVER, which is 1 in a header without it
+    kind: "image", "table", "ascii table", or "random groups"
+    shape: the sides of an image, the fastest axis last, and nothing for one without pixels. The rows and columns of a
+        table
+    type: the type that can hold all values of an image, as in `Image.dtype`. None for other HDUs, and for an image that
+        `bolide.open` cannot read
+    compression: the codec of a compressed image, such as "RICE_1", or those of the columns of a compressed table, such
+        as "GZIP_2, RICE_1". None without compression
+    """
+
+    number: int
+    name: str | None
+    version: int
+    kind: str
+    shape: tuple[int, ...]
+    type: str | None
+    compression: str | None
+
+    def __str__(self) -> str:
+        """A line for people."""
+        name = "" if self.name is None else self.name if self.version == 1 else f"{self.name}, {self.version}"
+        if self.kind.endswith("table"):
+            what = "{} rows, {} columns".format(*self.shape)
+        else:
+            what = " x ".join(map(str, self.shape)) or "no pixels"
+        return (
+            f"{self.number:4}  {name:24} {self.kind:14} {what:24} {self.type or '':8} {self.compression or ''}".rstrip()
+        )
+
+
+def info(path: str | os.PathLike[str]) -> list[Hdu]:
+    """All HDUs of a file. This reads their headers, and the tables of compressed images."""
+    from bolide import _native  # it takes longer to load than `core`, which does not need it
+
+    path = core.file_name(path, "path")
+    try:
+        with _native.FitsFile(path) as file:
+            return [_hdu(path, file, number) for number in range(file.num_hdus())]
+    except (RuntimeError, ValueError) as why:
+        os.stat(path)  # raises FileNotFoundError or PermissionError
+        raise OSError(str(why)) from None
+
+
+def _hdu(path, file, number):
+    header, kind = file.header_values(number), KINDS[file.hdu_type(number)]
+    name = header.get("EXTNAME") or header.get("HDUNAME")
+    dtype = codec = None
+    if kind.endswith("table"):
+        table = file.table_info(number)
+        shape = table["nrows"], len(table["colnames"])
+        if header.get("ZTABLE", "").startswith("T"):
+            codecs = {header.get(f"ZCTYP{column}") for column in range(1, shape[1] + 1)} - {None}
+            codec = ", ".join(sorted(codecs)) or None
+    else:
+        shape = tuple(file.shape(number))
+        codec = header.get("ZCMPTYPE") if file.is_compressed_image(number) else None
+        shape = () if 0 in shape else shape
+        try:
+            image = core.open(path, hdu=number, framework=None) if shape else None
+        except OSError:
+            image = None
+        if image:
+            dtype, codec = image.dtype, image.compression
+    return Hdu(number, name, version(header), kind, shape, dtype, codec)
+
+
+def version(header):
+    try:
+        return int(header.get("EXTVER", 1))
+    except ValueError:
+        return 1

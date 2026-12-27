@@ -37,6 +37,9 @@ def _parser():
 
     board = commands.add_parser("scoreboard", help="show how far the best engines are from the limit")
     board.set_defaults(run=_scoreboard)
+    info = commands.add_parser("info", help="list the HDUs of FITS files", description="List the HDUs of FITS files.")
+    info.add_argument("files", nargs="+", metavar="FILE")
+    info.set_defaults(run=_info)
     commands.add_parser("corpus", help="fetch and check the real files behind the probes", add_help=False)
     commands.add_parser("machine", help="measure this machine, for its limits", add_help=False)
     return parser
@@ -64,6 +67,23 @@ def main(argv=None):
             traceback.print_exc()
         print(f"no answer: {why}", file=sys.stderr)
         return 2
+
+
+def _info(options):
+    from bolide.contents import info
+
+    code = 0
+    for file in options.files:
+        try:
+            hdus = info(file)
+        except OSError as why:
+            print(f"no answer: {why}", file=sys.stderr)
+            code = 2
+            continue
+        if len(options.files) > 1:
+            print(file)
+        _print(map(str, hdus))
+    return code
 
 
 def _profile():
