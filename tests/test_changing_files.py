@@ -12,7 +12,8 @@ from bolide import _native
 
 torch = pytest.importorskip("torch")
 
-# Cut the file off at any place and restore it, or write the other version over it, all the time.
+# Cut the file off at any place and restore it, or write the other version over it, or give its name to that in one of four
+# ways, all the time.
 WRITER = """
 import os, random, sys, time
 path, how, *versions = sys.argv[1:]
@@ -25,6 +26,19 @@ while True:
         at = draw.randrange(size // 3, size)
         os.ftruncate(file, at)
         os.pwrite(file, versions[0][at:], at)
+    elif how == "name":
+        turn += 1
+        version = (turn + turn // 4) % 2
+        if turn % 4 == 1:
+            open(path + ".new", "wb").write(versions[version])
+        elif turn % 4 == 2:  # This is our own file, and no link.
+            with open(path, "wb", 0) as again:
+                for at in range(0, size, 60_000):
+                    again.write(versions[version][at:at + 60_000])
+        else:
+            [os.symlink, os.link][turn % 4 == 3](sys.argv[3 + version], path + ".new")
+        if turn % 4 != 2:
+            os.replace(path + ".new", path)
     else:
         turn = 1 - turn
         os.pwrite(file, versions[turn], 0)
@@ -206,6 +220,7 @@ def read_while_it_changes(folder, how, kind, start, read, wanted):
                     continue  # They cannot be read together, and whoever wants them reads them one by one.
                 is_right = any(is_same(made, version) for version in wanted)
                 right, wrong = right + is_right, wrong + (not is_right)
+            assert writer.poll() is None
         finally:
             writer.kill()
     assert (right > 0, wrong) == (True, 0)
@@ -217,7 +232,7 @@ def test_an_open_file_gives_one_of_the_versions(what, how, tmp_path):
     read_while_it_changes(tmp_path, how, *KEPT[what])
 
 
-@pytest.mark.parametrize("how", ["cut", "over"])
+@pytest.mark.parametrize("how", ["cut", "over", "name"])
 @pytest.mark.parametrize("what", BY_NAME)
 def test_a_file_by_name_gives_one_of_the_versions(what, how, tmp_path):
     kind, read, wanted = BY_NAME[what]
