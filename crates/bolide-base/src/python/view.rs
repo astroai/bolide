@@ -443,11 +443,17 @@ impl Numbers for View {
     }
 }
 
-/// Whether numbers of this size lie in C order without gaps.
-pub(super) fn has_no_gaps(shape: &[usize], strides: &[isize], size: usize) -> bool {
-    let steps = steps(shape, size);
-    let mut axes = shape.iter().zip(strides).zip(&steps);
-    shape.contains(&0) || axes.all(|((&n, step), expected)| n == 1 || step == expected)
+/// Whether numbers lie in C order without gaps. The strides count bytes or numbers, and a number has this size in that.
+pub(super) fn has_no_gaps<T: Copy + TryInto<isize>>(shape: &[usize], strides: &[T], size: usize) -> bool {
+    // This is asked for each tensor of a batch, so it makes no list of the strides that there should be.
+    let mut step = size as isize;
+    let mut axes = shape.iter().zip(strides).rev();
+    shape.contains(&0)
+        || axes.all(|(&side, &stride)| {
+            let is_next = side == 1 || stride.try_into().is_ok_and(|stride| stride == step);
+            step = step.wrapping_mul(side as isize);
+            is_next
+        })
 }
 
 /// Copy numbers of this size, from number `first` in C order on, to where they lie side by side.

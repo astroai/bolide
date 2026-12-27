@@ -97,14 +97,17 @@ pub(super) fn shape_of(tensor: &Tensor) -> &[i64] {
     unsafe { view::list(tensor.shape, tensor.ndim as usize) }
 }
 
-/// Bytes from one number to the next along each axis. There are none if the library says that there are no gaps.
-pub(super) fn strides_of(tensor: &Tensor, dtype: DType) -> Vec<isize> {
+/// How many numbers there are from one to the next along each axis. The list is empty if the library says that there
+/// are no gaps.
+fn steps_of(tensor: &Tensor) -> &[i64] {
     // SAFETY: as above, and it is null if there are none.
-    let steps = unsafe { view::list(tensor.strides, tensor.ndim as usize) };
-    steps
-        .iter()
-        .map(|&step| step as isize * dtype.size() as isize)
-        .collect()
+    unsafe { view::list(tensor.strides, tensor.ndim as usize) }
+}
+
+/// The same in bytes.
+fn strides_of(tensor: &Tensor, dtype: DType) -> Vec<isize> {
+    let steps = steps_of(tensor).iter();
+    steps.map(|&step| step as isize * dtype.size() as isize).collect()
 }
 
 /// Whether PyTorch would have to know how a result came about. What we make has no history.
@@ -166,11 +169,11 @@ unsafe impl Sync for Numbers {}
 impl Numbers {
     /// Those of a tensor of this type and shape.
     pub fn of(tensor: &Tensor, dtype: DType, shape: &[usize]) -> Numbers {
-        let strides = strides_of(tensor, dtype);
-        let has_gaps = !strides.is_empty() && !view::has_no_gaps(shape, &strides, dtype.size());
+        let steps = steps_of(tensor);
+        let has_gaps = !steps.is_empty() && !view::has_no_gaps(shape, steps, 1);
         Numbers {
             start: tensor.start(),
-            strides: has_gaps.then_some(strides),
+            strides: has_gaps.then(|| strides_of(tensor, dtype)),
         }
     }
 
