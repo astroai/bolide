@@ -45,6 +45,8 @@ pub struct Parts<'a> {
     begin: usize,
     /// Packed bytes of each part.
     size: usize,
+    /// Whether somebody has begun with a part. Only this one may write to its bytes.
+    begun: Vec<AtomicBool>,
     /// The bit at which the first block of each part begins, if there is one.
     starts: Vec<OnceLock<Option<usize>>>,
     /// How many bytes come before each part, and before the end of the last one. Then the last ones of them are written,
@@ -67,7 +69,8 @@ struct Room {
     size: usize,
 }
 
-// SAFETY: these are the bytes of a vector, and nobody uses those that another thread writes.
+// SAFETY: these are the bytes of a vector, and nobody uses those that another thread writes. Each part has its own ones,
+// and only one thread unpacks a part.
 unsafe impl Send for Room {}
 // SAFETY: as above.
 unsafe impl Sync for Room {}
@@ -112,6 +115,7 @@ impl<'a> Parts<'a> {
             packed,
             begin,
             size,
+            begun: (0..count).map(|_| AtomicBool::new(false)).collect(),
             starts: some(count),
             before: some(count + 1),
             sums: some(count),
@@ -142,9 +146,12 @@ impl<'a> Parts<'a> {
         &self.packed[self.begin..]
     }
 
-    /// Unpack a part. Each of them has to be unpacked once, on any thread, and none before those with smaller numbers
-    /// have begun, because it waits for them.
+    /// Unpack a part, on any thread. All of them have to be unpacked, and none before those with smaller numbers have
+    /// begun, because it waits for them. The second time does nothing.
     pub fn unpack(&self, part: usize) {
+        if self.begun[part].swap(true, Relaxed) {
+            return;
+        }
         /// Nobody waits for a thread that has failed.
         struct Leave<'r, 'a>(&'r Parts<'a>, usize);
         impl Drop for Leave<'_, '_> {
