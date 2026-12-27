@@ -99,13 +99,14 @@ pub(crate) fn is_recent(version: &Version, now: Option<i64>) -> bool {
 /// less than a microsecond.
 pub(crate) fn wait_for_write(file: &File) {
     use std::os::unix::fs::FileExt;
-    // Linux does one write to a file after the other. Whoever asks for the first byte that is no hole has to wait for it as
-    // well on ext4, btrfs and tmpfs, and whoever reads on XFS and on file systems that come from other machines.
+    // Linux does one write to a file after the other. Whoever asks where the next byte is that is no hole has to wait for it
+    // as well on ext4, btrfs and tmpfs, and whoever reads on XFS and on file systems that come from other machines. No file
+    // has a byte there, so this fails and leaves the position in the file where it is. It can be somebody else's.
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: the file is open. Nobody uses the place that this changes, because all reads say where.
-        unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_DATA) };
+        // SAFETY: the file is open, and nothing changes.
+        unsafe { libc::lseek(file.as_raw_fd(), libc::off_t::MAX, libc::SEEK_DATA) };
     }
     let _ = file.read_at(&mut [0], 0);
 }
@@ -230,6 +231,38 @@ mod tests {
         file.write_all_at(b"some", 0).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         assert!(!is_young(&version(), clock_of_files(), &file));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn whoever_waits_for_a_write_leaves_the_position_of_the_file() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let path = std::env::temp_dir().join(format!("bolide-position-{}", std::process::id()));
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        // Empty, with a hole at its end, and with bytes there.
+        for size in [0, 1_000_000, 2_000_000] {
+            for position in [0, 100, 1_500_000, 5_000_000] {
+                file.seek(SeekFrom::Start(position)).unwrap();
+                wait_for_write(&file);
+                let before = Version::now(&file).unwrap();
+                assert_eq!(after_write(&file, before).0, before);
+                assert_eq!(file.stream_position().unwrap(), position);
+            }
+            file.set_len(size + 500_000).unwrap();
+            file.seek(SeekFrom::Start(size + 500_000)).unwrap();
+            file.write_all(&[7; 500_000]).unwrap();
+        }
+        file.seek(SeekFrom::Start(2_500_000)).unwrap();
+        wait_for_write(&file);
+        let mut byte = [0];
+        file.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [7]);
         std::fs::remove_file(path).unwrap();
     }
 

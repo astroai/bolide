@@ -5,6 +5,11 @@
 //! looks at them once more when everything is read. [`File::check`](crate::File::check) does that, and [says here](note)
 //! if the file is not the version any more that was opened. Whoever makes something of a file does all of it within
 //! [`steady`], from opening the file to this last look, and that does it again then.
+//!
+//! Two ways to change a file do not always show in its times, and nobody can wait for them: writes to the memory in which a
+//! program has mapped the file, as astropy does with `mode="update"`, and writes to old bytes that go around the memory of the
+//! system (`O_DIRECT`). Readers can get some of the old and some of the new bytes then, and nobody notices. So a program
+//! that changes files in such a way while others read them has to write a new file and give it the old name.
 
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};

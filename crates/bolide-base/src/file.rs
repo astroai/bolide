@@ -33,9 +33,9 @@ const KNOWN_FROM_CEPH: u64 = 512 << 20;
 /// How often to look again at a symbolic link that leads nowhere because somebody replaces it at this moment.
 const TRIES: usize = 10;
 
-/// One version of one file. Every change of a file, of its name or of its rights sets the last of these times, and no
-/// program can set it back. So two versions that are equal have the same bytes, as exactly as the file system tells the
-/// time.
+/// One version of one file. Every write to a file and every change of its name or of its rights sets the last of these
+/// times, and no program can set it back. So two versions that are equal have the same bytes, as exactly as the file system
+/// tells the time, and unless somebody has changed the file in one of the two ways that [`steady`] cannot see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version {
     pub device: u64,

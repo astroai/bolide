@@ -151,6 +151,11 @@ The inner loops are *engines*, small programs in any language. An engine only ge
 it: a program that compares every bit of its answers on thousands of real, synthetic and damaged images, and then races
 it against the best one so far. To add a faster engine, start with [AGENTS.md](AGENTS.md).
 
+If another program writes to a file while somebody reads it, they get one of its versions as a whole, or an error if it
+never rests for 2 seconds. bolide sees that in the times of the file, and two ways of writing do not always show there:
+changes in memory to which the file is mapped (astropy's `mode="update"` with memmap), and direct writes (`O_DIRECT`).
+Whoever changes files in such a way while others read them has to write a new file and give it the old name.
+
 - [The engines](engines/README.md), and the verdict of the gate on each of them
 - [The contract](docs/contract.md): what an engine has to do, and where CFITSIO and bolide differ
 - [The gate](docs/gate.md), [the test images](docs/corpus.md) and [the limits of the machine](docs/limits.md)
