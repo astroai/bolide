@@ -1,11 +1,13 @@
 """Quick ways to a window of an open image, and to an image with its header."""
 
 import random
+import sys
 from pathlib import Path
 
 import pytest
 from astropy.io import fits
 
+import bolide
 from bolide import _native
 
 torch = pytest.importorskip("torch")
@@ -191,3 +193,26 @@ def test_only_a_plain_image_comes_with_its_header(tmp_path):
     for wrong, error in [(lambda text: 1, TypeError), (lambda text: {}, AttributeError), (1, TypeError)]:
         with pytest.raises(error):
             _native.read_image_and_header(path, 0, wrong)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="other systems do not say it here")
+def test_an_open_image_takes_little_memory(tmp_path):
+    """A training can have thousands of small files open."""
+
+    def taken():
+        """Kilobytes, without the maps of files."""
+        lines = Path("/proc/self/status").read_text().splitlines()
+        return next(int(line.split()[1]) for line in lines if line.startswith("RssAnon"))
+
+    pixels = torch.arange(1200, dtype=torch.float32).reshape(30, 40)
+    path = write(tmp_path / "small.fits", pixels)
+    ways = [
+        (lambda: _native.ImageReader(path, 0), lambda image: image.read_cutouts([(3, 5)], 8, 8)),
+        (lambda: bolide.open(path), lambda image: image.cutouts([(5, 3)], 8, 8)),
+    ]
+    for begin, use in ways:
+        use(begin())
+        before, images = taken(), [begin() for _ in range(400)]
+        for _ in range(8):
+            assert all(torch.equal(torch.as_tensor(use(image))[0], pixels[5:13, 3:11]) for image in images)
+        assert taken() - before < 30 * len(images)

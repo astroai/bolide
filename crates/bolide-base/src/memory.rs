@@ -53,7 +53,11 @@ const LARGEST_BUFFER: usize = 8 << 20;
 const MOST_IN_BUFFERS: usize = 64 << 20;
 const TOO_LARGE: usize = 4;
 const SMALL_BUFFER: usize = 256 << 10;
-const SMALLEST_BUFFER: usize = 64 << 10;
+/// Buffers have a whole number of these, and those below the first one a whole number of small pages, because somebody can
+/// keep thousands of them.
+const STEP: usize = 64 << 10;
+/// If so many buffers wait, no more of these small ones do. To look through them would take longer than to allocate one.
+const MANY_BUFFERS: usize = 64;
 
 /// Room for some bytes, which can be anything at first.
 pub(crate) struct Block {
@@ -398,9 +402,14 @@ impl DerefMut for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        let most = most_in_buffers();
-        if (1..=LARGEST_BUFFER.min(most)).contains(&self.bytes.len()) {
-            let old = BUFFERS.lock().put(std::mem::take(&mut self.bytes), Vec::len, most);
+        let (size, most) = (self.bytes.len(), most_in_buffers());
+        if (1..=LARGEST_BUFFER.min(most)).contains(&size) {
+            let mut spare = BUFFERS.lock();
+            if size < STEP && spare.waiting.len() >= MANY_BUFFERS {
+                return;
+            }
+            let old = spare.put(std::mem::take(&mut self.bytes), Vec::len, most);
+            drop(spare);
             drop(old);
             pool::see_to_memory();
         }
@@ -413,7 +422,8 @@ pub fn zeros(size: usize) -> Result<Vec<u8>> {
     if size == 0 {
         return Ok(Vec::new());
     }
-    let rounded = size.checked_next_multiple_of(SMALLEST_BUFFER).and_then(layout);
+    let step = if size < STEP { SMALL_PAGE } else { STEP };
+    let rounded = size.checked_next_multiple_of(step).and_then(layout);
     let rounded = rounded.and_then(|layout| Layout::from_size_align(layout.size(), 1).ok());
     let layout = rounded.ok_or_else(no_room)?;
     // SAFETY: the size is not 0.
@@ -836,6 +846,22 @@ pub(crate) mod tests {
         for size in [usize::MAX, isize::MAX as usize, 1 << 60] {
             assert!(matches!(Block::new(size), Err(Error::Memory(_))));
         }
+    }
+
+    #[test]
+    fn small_buffers_have_little_more_than_they_need() {
+        let _alone = ALONE.lock();
+        clear();
+        let many: Vec<_> = (0..200).map(|_| Buffer::new(5000).unwrap()).collect();
+        assert!(many.iter().all(|one| one.bytes.len() == 8192));
+        drop(many);
+        let waiting = || BUFFERS.lock().waiting.len();
+        assert_eq!(waiting(), MANY_BUFFERS);
+        // Larger ones still wait, and those that have not been used for longest go first if there are too many bytes.
+        drop(Buffer::new(100_000).unwrap());
+        assert_eq!(waiting(), MANY_BUFFERS + 1);
+        assert_eq!(Buffer::new(8193).unwrap().bytes.len(), 2 * STEP);
+        clear();
     }
 
     #[test]

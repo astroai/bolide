@@ -764,6 +764,7 @@ impl ImageReader {
                 fits = fits.for_many_parts();
             }
             let image = fits.image(number)?;
+            image.rest();
             Ok(ImageReader {
                 first: size_of(&image)?,
                 held: Held::new(fits, filename),

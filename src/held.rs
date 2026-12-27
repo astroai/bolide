@@ -73,6 +73,7 @@ impl Held {
             return Err(Error::Argument(text.to_owned()));
         }
         let image = Arc::new(at_rest(open)?);
+        image.rest();
         let again = image.disk().shared_file().map(|file| Again {
             file: file.clone(),
             index: options

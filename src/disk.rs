@@ -666,6 +666,18 @@ impl Disk {
         Ok(all.part(&range).expect("it was just read"))
     }
 
+    /// Let go of what was read last. That is for a file that stays open for long, maybe with thousands of others. All of a
+    /// small file stays, because that saves the next read, and so does what came from far away. Of a longer file this was
+    /// the beginning, and the page cache has it for whoever comes back.
+    pub fn rest(&self) {
+        let is_near = !self.is_remote && !self.is_far();
+        let is_part = |piece: &Piece| (piece.data.len() as u64) < self.size;
+        let mut window = self.window.lock();
+        if is_near && window.as_ref().is_some_and(is_part) {
+            window.take();
+        }
+    }
+
     /// Do something else. On shared storage, [`Disk::read`] takes the first `n` bytes of the file at the same time.
     pub fn while_reading<T>(&self, n: u64, work: impl FnOnce() -> T) -> T {
         thread::scope(|scope| {

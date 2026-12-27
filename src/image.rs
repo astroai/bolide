@@ -470,6 +470,11 @@ impl Image {
         }
     }
 
+    /// Let go of the bytes from which the image was opened. This is for an image that stays open without a request.
+    pub fn rest(&self) {
+        self.store.disk().rest();
+    }
+
     /// Ask the system about the file, as every request does when it is done.
     pub fn look_at_file(&self) -> Result<()> {
         self.store.check()
