@@ -20,8 +20,7 @@ use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, Py
 use pyo3::{intern, wrap_pyfunction};
 
 use super::progress::Progress;
-use super::{away, from_file, raised};
-use crate::Fits;
+use super::{away, from_file, from_files, raised};
 use crate::checksums::{self, Answer};
 use crate::writing::boxes;
 use crate::writing::cards::{self, Entry, Header, Value};
@@ -1067,17 +1066,21 @@ fn changed_columns(
     other_path: &str,
     other_hdu: i64,
 ) -> PyResult<Option<Vec<String>>> {
-    away(py, || {
+    from_files(py, || {
         let (one, other) = (Fits::open(path)?, Fits::open(other_path)?);
-        let (a, b) = (
-            one.hdu(hdu, "changed_columns")?,
-            other.hdu(other_hdu, "changed_columns")?,
-        );
-        let changed = compare::changed_columns((&one, &a), (&other, &b), pool::available())?;
-        let name = |i: usize| Ok(about::columns(&a, "changed_columns")?.names[i].clone());
-        changed
-            .map(|changed| changed.into_iter().map(name).collect())
-            .transpose()
+        one.make(|one| {
+            other.make(|other| {
+                let (a, b) = (
+                    one.hdu(hdu, "changed_columns")?,
+                    other.hdu(other_hdu, "changed_columns")?,
+                );
+                let changed = compare::changed_columns((one, &a), (other, &b), pool::available())?;
+                let name = |i: usize| Ok(about::columns(&a, "changed_columns")?.names[i].clone());
+                changed
+                    .map(|changed| changed.into_iter().map(name).collect::<Result<_, Error>>())
+                    .transpose()
+            })
+        })
     })
 }
 

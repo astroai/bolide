@@ -3,6 +3,7 @@
 import io
 
 import pytest
+import torch
 
 from bolide import _native
 
@@ -124,3 +125,15 @@ def test_rows_go_to_the_end_of_a_file(tmp_path):
     rows = pa.record_batch({"A": np.arange(100_000)})
     _native.append_votable_rows(path, rows, [None])
     assert path.read_bytes() == b"before\n" + _native.votable_rows(rows, [None])
+
+
+def test_rows_of_bytes_as_a_list_of_texts():
+    cells = torch.tensor([list(b"ab \0 "), list(b" a\0b "), [0] * 5, list(b"abcde")], dtype=torch.uint8)
+    assert _native.list_texts(cells) == ["ab", " a\0b", "", "abcde"]
+    assert _native.list_texts(cells[1:3], strip=False) == [" a\0b ", "\0" * 5]
+    assert _native.list_texts(cells[:0]) == []
+    # The other bytes depend on the encoding, and texts without any have no rows here.
+    cells[3, 4] = 200
+    assert _native.list_texts(cells) is None
+    assert _native.list_texts(cells[:, :0]) is None
+    assert _native.list_texts(cells.to(torch.int16)) is None
