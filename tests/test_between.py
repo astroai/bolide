@@ -395,30 +395,15 @@ def answered():
     pickle.loads(dumps(_native.leaving(1)))
 
 
-def test_a_message_that_is_damaged_is_an_error():
+def in_another_process(work):
+    """Whether this works there, where bolide sends what goes to another process."""
     pid = os.fork()
     if pid:
         assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
         return
     try:
         answered()
-        value = _native.leaving({"a": tensor(5, (100, 1000)), "b": [torch.arange(9)]})
-        arrive, (message, parcel) = value.__reduce__()
-        assert type(parcel) is bytes and len(parcel) < 100
-        found = arrive(message, parcel)
-        same(found, {"a": torch.full((100, 1000), 5.0), "b": [torch.arange(9)]})
-        draw = random.Random(4)
-        for _ in range(3000):
-            wrong = bytearray(message)
-            for _ in range(draw.randint(1, 3)):
-                wrong[draw.randrange(len(wrong))] ^= 1 << draw.randrange(8)
-            # Shapes and places can still be possible, but nothing outside of the blocks.
-            for part in (bytes(wrong), message[: draw.randrange(len(message))]):
-                try:
-                    result = arrive(part, parcel)
-                except (OSError, RuntimeError, ValueError, MemoryError, LookupError, TypeError):
-                    continue
-                str(result)
+        work()
         os._exit(0)
     except BaseException:
         import traceback
@@ -427,13 +412,44 @@ def test_a_message_that_is_damaged_is_an_error():
         os._exit(1)
 
 
+def test_a_message_that_is_damaged_is_an_error():
+    def work():
+        wanted = {"a": tensor(5, (100, 1000)), "b": [torch.arange(9)], "c": torch.arange(6.0).expand(5, 6)}
+        arrive, (message, parcel) = _native.leaving(wanted).__reduce__()
+        assert type(parcel) is bytes and len(parcel) < 100
+
+        def sent(number):
+            """The message as if this were a later one, because each can be read only once."""
+            later = bytearray(message)
+            for block in range(message[0]):
+                later[12 + 40 * block : 16 + 40 * block] = number.to_bytes(4, "little")
+            return later
+
+        same(arrive(bytes(sent(0)), parcel), wanted)
+        draw = random.Random(4)
+        results = 0
+        for number in range(1, 6000):
+            wrong = sent(number)
+            if number % 2:
+                del wrong[draw.randrange(len(wrong)) :]
+            else:
+                for _ in range(draw.randint(1, 3)):
+                    wrong[draw.randrange(8, len(wrong))] ^= 1 << draw.randrange(8)
+            # Shapes and places can still be possible, but nothing outside of the blocks.
+            try:
+                result = arrive(bytes(wrong), parcel)
+            except (OSError, RuntimeError, ValueError, MemoryError, LookupError, TypeError):
+                continue
+            str(result)
+            results += 1
+        assert results > 50
+        same(arrive(bytes(sent(9000)), parcel), wanted)
+
+    in_another_process(work)
+
+
 def test_a_message_can_be_read_only_once():
-    pid = os.fork()
-    if pid:
-        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
-        return
-    try:
-        answered()
+    def work():
         for number in (1.0, 2.0):
             batch = _native.shared_room((1000,), "float32").fill_(number)
             place = batch.data_ptr()
@@ -447,12 +463,74 @@ def test_a_message_can_be_read_only_once():
                 again = _native.shared_room((1000,), "float32").fill_(7)
                 assert again.data_ptr() == place
                 del again
-        os._exit(0)
-    except BaseException:
-        import traceback
 
-        traceback.print_exc()
-        os._exit(1)
+    in_another_process(work)
+
+
+def bytes_sent():
+    """The size of all blocks that this process has open."""
+    places = [f"/proc/self/fd/{name}" for name in os.listdir("/proc/self/fd")]
+    return sum(os.stat(place).st_size for place in places if os.path.exists(place) and "bolide" in os.readlink(place))
+
+
+def test_tensors_that_share_memory_do_so_on_the_other_side():
+    base = torch.arange(3000.0)
+    ways = {
+        "the same numbers": lambda x: (x[:], x[:]),
+        "some of them": lambda x: (x[:10], x[5:15]),
+        "a part": lambda x: (x[7:9], x),
+        "with gaps": lambda x: (x.view(50, 60)[:, 3:50], x.view(50, 60)[4:9, 5:8]),
+        "turned": lambda x: (x.view(50, 60).T, x),
+        "another type": lambda x: (x[1:5].view(torch.int32), x[2:6].view(torch.float64)),
+        "three, and one apart": lambda x: (x[10:20], x[100:120], x[15:30], x[2:12]),
+        "nothing in it": lambda x: (x[5:5], x[:10], x[3:]),
+        "side by side": lambda x: tuple(x.view(1500, 2).T),
+    }
+
+    def work():
+        for source in (base, _native.shared_room((3000,), "float32")):
+            for name, way in ways.items():
+                mine = way(source.copy_(base))
+                theirs = pickle.loads(dumps(_native.leaving(mine)))
+                same(theirs, mine)
+                for one, other in zip(theirs, mine, strict=True):
+                    # Whoever writes to one of them sees it in all others, as here.
+                    one.fill_(77)
+                    other.fill_(77)
+                    for a, b in zip(theirs, mine, strict=True):
+                        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)), name
+
+    in_another_process(work)
+
+
+def test_a_tensor_takes_no_more_room_than_its_memory():
+    image = torch.zeros(300, 10_000)
+    ways = {
+        "a mask for all": (torch.ones(1).expand(1 << 28), 100),
+        "more than there are bytes": (torch.ones(1, dtype=torch.float64).expand(1 << 62), 100),
+        "one row for each": (torch.arange(1000.0).expand(5000, 1000), 4100),
+        "two axes of it": (torch.arange(6).view(1, 2, 1, 3).expand(900, 2, 800, 3), 100),
+        # What is between the numbers does not leave with them.
+        "a column": (image[:, 5], 1300),
+        "cutouts far from each other": ([image[10:20, 5:15], image[290:300, 5:15], image[15:25, 5:15]], 1500),
+    }
+
+    def work():
+        for name, (value, most) in ways.items():
+            before = bytes_sent()
+            message = dumps(_native.leaving(value))
+            assert len(message) < 700
+            # The blocks of others can be used again, and each has a head and whole pages.
+            assert bytes_sent() - before <= 4096 + 1.2 * most + 4096, name
+            found = pickle.loads(message)
+            if name.startswith("more"):
+                assert found.shape == value.shape and found[-1] == 1
+            elif name.startswith("a mask"):
+                assert found.shape == value.shape and found.stride() == (0,) and found[1 << 27] == 1
+            else:
+                same(found, value)
+
+    in_another_process(work)
 
 
 def test_make_gets_the_parts():

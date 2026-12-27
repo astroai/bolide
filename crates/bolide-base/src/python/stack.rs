@@ -152,10 +152,10 @@ pub fn room<'py>(py: Python<'py>, shape: Vec<usize>, dtype: &str) -> PyResult<Op
 }
 
 /// Where the numbers of a tensor are.
-struct Numbers {
-    start: *const u8,
+pub(super) struct Numbers {
+    pub start: *const u8,
     /// Bytes from one number to the next along each axis, if there are gaps between them.
-    strides: Option<Vec<isize>>,
+    pub strides: Option<Vec<isize>>,
 }
 
 // SAFETY: whoever makes these has the tensors for as long as they are used, and nobody writes to them through this.
@@ -164,8 +164,32 @@ unsafe impl Send for Numbers {}
 unsafe impl Sync for Numbers {}
 
 impl Numbers {
+    /// Those of a tensor of this type and shape.
+    pub fn of(tensor: &Tensor, dtype: DType, shape: &[usize]) -> Numbers {
+        let strides = strides_of(tensor, dtype);
+        let has_gaps = !strides.is_empty() && !view::has_no_gaps(shape, &strides, dtype.size());
+        Numbers {
+            start: tensor.start(),
+            strides: has_gaps.then_some(strides),
+        }
+    }
+
+    /// Copy those of this shape and size to where they lie side by side, from byte `first` on.
+    ///
+    /// # Safety
+    /// They are still there, and the first byte and the last one belong to whole numbers.
+    pub unsafe fn copy(&self, shape: &[usize], size: usize, first: usize, out: &mut [u8]) {
+        // SAFETY: the caller promises it.
+        unsafe {
+            match &self.strides {
+                Some(strides) => view::collect(self.start, shape, strides, size, first / size, out),
+                None => out.copy_from_slice(std::slice::from_raw_parts(self.start.add(first), out.len())),
+            }
+        }
+    }
+
     /// The addresses that a tensor of this shape uses, with numbers of this size. There are none if it is empty.
-    fn span(&self, shape: &[usize], size: usize) -> Range<usize> {
+    pub fn span(&self, shape: &[usize], size: usize) -> Range<usize> {
         let start = self.start.addr();
         if shape.contains(&0) {
             return start..start;
@@ -231,12 +255,7 @@ impl<'py> Samples<'py> {
                 let text = "room: whoever made it has changed one of the tensors that go into it";
                 Error::Argument(text.into())
             })?;
-            let strides = strides_of(&found, dtype);
-            let has_gaps = !strides.is_empty() && !view::has_no_gaps(shape, &strides, dtype.size());
-            let numbers = Numbers {
-                start: found.start(),
-                strides: has_gaps.then_some(strides),
-            };
+            let numbers = Numbers::of(&found, dtype, shape);
             let span = numbers.span(shape, dtype.size());
             if span.start < out.end && out.start < span.end {
                 let text = "room: this is memory of one of the tensors that go into it";
@@ -314,14 +333,7 @@ pub fn pad<'py>(
         let mut done = 0;
         let mut put = |out: &mut [u8]| {
             // SAFETY: PyTorch says that these numbers are there, and the parts end where numbers do.
-            unsafe {
-                match &numbers.strides {
-                    Some(strides) => {
-                        view::collect(numbers.start, shape, strides, dtype.size(), done / dtype.size(), out);
-                    }
-                    None => out.copy_from_slice(std::slice::from_raw_parts(numbers.start.add(done), out.len())),
-                }
-            }
+            unsafe { numbers.copy(shape, dtype.size(), done, out) };
             done += out.len();
         };
         let mut fill = |out: &mut [u8]| match &gap {

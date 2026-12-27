@@ -39,8 +39,11 @@ fn shared_room<'py>(py: Python<'py>, shape: Vec<usize>, dtype: &str) -> PyResult
 }
 
 /// A batch on its way to another process. It is only there to be pickled, and what the other process gets is the batch
-/// itself, or what `make` makes of its parts. The message can be unpickled only once, because the memory of the numbers
-/// goes to another batch after that. It is an `OSError` the second time.
+/// itself, or what `make` makes of its parts. Tensors that share memory still do so there, unless there is far more
+/// between them than they have.
+///
+/// The message can be unpickled only once, because the memory of the numbers goes to another batch after that. It is an
+/// `OSError` the second time.
 #[pyfunction]
 #[pyo3(signature = (batch, make=None))]
 fn leaving(batch: Py<PyAny>, make: Option<Py<PyAny>>) -> Leaving {
@@ -84,11 +87,12 @@ fn arrive<'py>(message: &[u8], parcel: Bound<'py, PyAny>) -> PyResult<Bound<'py,
 #[cfg(target_os = "linux")]
 mod parcel {
     use std::collections::HashMap;
+    use std::ops::Range;
     use std::sync::Arc;
 
     use pyo3::types::PyList;
 
-    use super::super::stack::{Looks, class_of_pytorch, has_history, shape_of, sides, strides_of};
+    use super::super::stack::{Looks, Numbers, class_of_pytorch, has_history, shape_of, sides};
     use super::super::{Array, DType, Library, function, view};
     use super::*;
     use crate::array::{ALIGNED, bytes_for};
@@ -97,6 +101,8 @@ mod parcel {
 
     /// From so many bytes on, other Python code can run while they are copied.
     const LARGE: usize = 1 << 20;
+    /// So many bytes between tensors that share memory cost next to nothing.
+    const NEAR: usize = 64 << 10;
     /// A message begins with the number of its blocks, or with this one if it is a question.
     const KNOCK: u64 = u64::MAX;
 
@@ -141,18 +147,37 @@ mod parcel {
 
     /// A tensor that goes in a block.
     struct Piece {
-        start: *const u8,
+        numbers: Numbers,
         dtype: DType,
         shape: Vec<usize>,
-        /// Bytes from one number to the next along each axis, if there are gaps.
-        strides: Option<Vec<isize>>,
         /// The block that it is in, and where.
         place: Option<(usize, usize)>,
     }
 
     impl Piece {
         fn size(&self) -> usize {
-            self.shape.iter().product::<usize>() * self.dtype.size()
+            // One that repeats its numbers can have more of them than there are addresses.
+            let sides = self.shape.iter();
+            sides.fold(self.dtype.size(), |size, &side| size.saturating_mul(side))
+        }
+
+        /// The addresses from its first number to its last one, with all that is between them.
+        fn span(&self) -> Range<usize> {
+            self.numbers.span(&self.shape, self.dtype.size())
+        }
+
+        /// How many numbers there are from one to the next along each axis.
+        fn steps(&self) -> Vec<isize> {
+            let steps = |strides: &Vec<isize>| {
+                strides
+                    .iter()
+                    .map(|stride| stride / self.dtype.size() as isize)
+                    .collect()
+            };
+            self.numbers
+                .strides
+                .as_ref()
+                .map_or_else(|| view::steps(&self.shape, 1), steps)
         }
     }
 
@@ -192,22 +217,17 @@ mod parcel {
         for tensor in &taker.tensors {
             let changed = || Error::Argument("a tensor changed while its batch was on its way".into());
             let (found, dtype) = taker.looks.at(tensor.bind(py))?.ok_or_else(changed)?;
-            let (shape, strides) = (sides(shape_of(&found)), strides_of(&found, dtype));
-            let has_gaps = !strides.is_empty() && !view::has_no_gaps(&shape, &strides, dtype.size());
+            let shape = sides(shape_of(&found));
             pieces.push(Piece {
-                start: found.start(),
+                numbers: Numbers::of(&found, dtype, &shape),
                 dtype,
                 shape,
-                strides: has_gaps.then_some(strides),
                 place: None,
             });
         }
         let mut blocks: Vec<Arc<Block>> = Vec::new();
-        for piece in pieces
-            .iter_mut()
-            .filter(|piece| piece.strides.is_none() && piece.size() > 0)
-        {
-            if let Some((block, at)) = between::find(piece.start, piece.size()) {
+        for piece in pieces.iter_mut().filter(|piece| piece.size() > 0) {
+            if let Some((block, at)) = between::find(piece.numbers.start, piece.span().len()) {
                 let known = blocks.iter().position(|other| Arc::ptr_eq(other, &block));
                 let known = known.unwrap_or_else(|| {
                     blocks.push(block);
@@ -229,6 +249,7 @@ mod parcel {
             let dtype = dtype.expect("all types are in this list");
             message.extend([block, at, dtype, piece.shape.len()].map(|number| number as u64));
             message.extend(piece.shape.iter().map(|&side| side as u64));
+            message.extend(piece.steps().into_iter().map(|step| step as u64));
         }
         // Whoever has a token has to come for the block. So nothing can go wrong from here on.
         let tokens = blocks.iter().flat_map(|block| <[u64; 5]>::from(block.send()));
@@ -261,55 +282,124 @@ mod parcel {
         unpickler.call_method0(intern!(py, "load"))
     }
 
+    /// Tensors that share memory, or a single one, and the addresses from their first number to the last one.
+    struct Family<'a> {
+        span: Range<usize>,
+        pieces: Vec<&'a mut Piece>,
+    }
+
+    impl<'a> Family<'a> {
+        fn of(piece: &'a mut Piece) -> Family<'a> {
+            Family {
+                span: piece.span(),
+                pieces: vec![piece],
+            }
+        }
+
+        /// The same, or each of them alone if there is far more between them than they have, as for some small cutouts
+        /// of a large image.
+        fn if_near(self) -> Vec<Family<'a>> {
+            let bytes = self.pieces.iter().map(|piece| piece.size());
+            let bytes = bytes.fold(0, usize::saturating_add);
+            if self.pieces.len() == 1 || self.span.len() <= bytes.saturating_mul(2).max(NEAR) {
+                return vec![self];
+            }
+            self.pieces.into_iter().map(Family::of).collect()
+        }
+    }
+
+    /// All tensors that are in no block yet.
+    fn families(pieces: &mut [Piece]) -> impl Iterator<Item = Family<'_>> {
+        let mut rest: Vec<_> = pieces.iter_mut().filter(|piece| piece.place.is_none()).collect();
+        rest.sort_by_key(|piece| piece.span().start);
+        let mut families: Vec<Family> = Vec::with_capacity(rest.len());
+        for piece in rest {
+            let new = Family::of(piece);
+            match families.last_mut() {
+                Some(last) if new.span.start < last.span.end => {
+                    last.span.end = last.span.end.max(new.span.end);
+                    last.pieces.extend(new.pieces);
+                }
+                _ => families.push(new),
+            }
+        }
+        families.into_iter().flat_map(Family::if_near)
+    }
+
+    /// Bytes that go to one place of a block, side by side: numbers of this shape and size.
+    struct Copy {
+        numbers: Numbers,
+        shape: Vec<usize>,
+        size: usize,
+        to: Range<usize>,
+    }
+
     /// Copy all tensors that are in no block into one more, which has this number.
+    ///
+    /// What was one memory here is one there, as if PyTorch had sent it. So tensors that share some go there with all
+    /// that is between them, and so does one that has a number in several places, which can be far larger than its
+    /// memory. PyTorch cannot do that for us, because the first tensor has left the pickler when the second one comes.
     fn gather(py: Python<'_>, pieces: &mut [Piece], number: usize) -> Option<Arc<Block>> {
-        let mut size = 0;
-        for piece in pieces.iter().filter(|piece| piece.place.is_none()) {
-            size = usize::next_multiple_of(size, ALIGNED) + piece.size();
-        }
-        let block = between::room(size)?;
-        // SAFETY: nobody else has the block, and `room` gives at least so many bytes.
-        let mut rest = unsafe { &mut *block.numbers().as_ptr() };
-        let mut at = 0_usize;
+        let mut end = 0;
         let mut copies = Vec::new();
-        for piece in pieces.iter_mut().filter(|piece| piece.place.is_none()) {
-            let skip = at.next_multiple_of(ALIGNED) - at;
-            let (out, more) = rest[skip..].split_at_mut(piece.size());
-            piece.place = Some((number, at + skip));
-            (at, rest) = (at + skip + out.len(), more);
-            copies.push((
-                From(piece.start),
-                &piece.shape[..],
-                piece.strides.as_deref(),
-                piece.dtype.size(),
-                out,
-            ));
-        }
-        let copy = move || {
-            for (from, shape, strides, size, out) in copies.into_iter().filter(|copy| !copy.4.is_empty()) {
-                // SAFETY: PyTorch says that these numbers are there, and the caller has the tensors.
-                unsafe {
-                    match strides {
-                        Some(strides) => view::collect({ from }.0, shape, strides, size, 0, out),
-                        None => out.copy_from_slice(std::slice::from_raw_parts({ from }.0, out.len())),
+        for Family { span, mut pieces } in families(pieces) {
+            let start = usize::next_multiple_of(end, ALIGNED);
+            let copy = match &mut pieces[..] {
+                // Nobody needs the gaps of a tensor that is alone.
+                [piece] if piece.size() < span.len() => {
+                    piece.place = Some((number, start));
+                    Copy {
+                        to: start..start + piece.size(),
+                        numbers: Numbers {
+                            start: piece.numbers.start,
+                            strides: piece.numbers.strides.take(),
+                        },
+                        shape: piece.shape.clone(),
+                        size: piece.dtype.size(),
                     }
                 }
+                pieces => {
+                    // Each of several has to begin at a multiple of the size of its numbers, as it does here.
+                    let start = start + if pieces.len() > 1 { span.start % ALIGNED } else { 0 };
+                    for piece in &mut *pieces {
+                        piece.place = Some((number, start + piece.numbers.start.addr() - span.start));
+                    }
+                    Copy {
+                        to: start..start + span.len(),
+                        numbers: Numbers {
+                            start: pieces[0].numbers.start,
+                            strides: None,
+                        },
+                        shape: Vec::new(),
+                        size: 1,
+                    }
+                }
+            };
+            end = copy.to.end;
+            copies.push(copy);
+        }
+        let block = between::room(end)?;
+        let copy = || {
+            // SAFETY: nobody else has the block, and `room` gives at least so many bytes.
+            let out = unsafe { &mut *block.numbers().as_ptr() };
+            for Copy {
+                numbers,
+                shape,
+                size,
+                to,
+            } in copies.into_iter().filter(|copy| !copy.to.is_empty())
+            {
+                // SAFETY: PyTorch says that these numbers are there, and the caller has the tensors.
+                unsafe { numbers.copy(&shape, size, 0, &mut out[to]) };
             }
         };
-        if size < LARGE {
+        if end < LARGE {
             copy()
         } else {
             py.detach(copy)
         }
         Some(block)
     }
-
-    /// Where the numbers of a tensor are, for a thread without Python.
-    #[derive(Clone, Copy)]
-    struct From(*const u8);
-
-    // SAFETY: this is only an address.
-    unsafe impl Send for From {}
 
     fn bytes(message: impl IntoIterator<Item = u64>) -> Vec<u8> {
         message.into_iter().flat_map(u64::to_le_bytes).collect()
@@ -342,12 +432,30 @@ mod parcel {
         while !rest.is_empty() {
             let (&[block, at, dtype, axes], more) = rest.split_first_chunk::<4>().ok_or_else(is_wrong)?;
             let (shape, more) = more.split_at_checked(axes as usize).ok_or_else(is_wrong)?;
+            let (steps, more) = more.split_at_checked(shape.len()).ok_or_else(is_wrong)?;
             let shape: Vec<_> = shape.iter().map(|&side| side as usize).collect();
             let loan = loans.get(block as usize).ok_or_else(is_wrong)?;
             let dtype = *DType::ALL.get(dtype as usize).ok_or_else(is_wrong)?;
-            // SAFETY: the other process has sent these numbers, and does not touch them before the loan is over.
-            let array = unsafe { Array::between(loan.clone(), loan.numbers(), at as usize, dtype, &shape) }?;
-            tensors.append(array.into_python(py, Library::PyTorch)?)?;
+            let of_shape = |shape: &[usize]| {
+                // SAFETY: the other process has sent these numbers, and does not touch them before the loan is over.
+                let array = unsafe { Array::between(loan.clone(), loan.numbers(), at as usize, dtype, shape) }?;
+                array.into_python(py, Library::PyTorch)
+            };
+            let has_gaps = view::steps(&shape, 1)
+                .iter()
+                .zip(steps)
+                .any(|(&step, &sent)| step as u64 != sent);
+            tensors.append(if has_gaps {
+                let last = |sum: u64, (&side, step): (&usize, &u64)| {
+                    let way = (side as u64).checked_sub(1)?.checked_mul(*step)?;
+                    sum.checked_add(way)
+                };
+                let last = shape.iter().zip(steps).try_fold(0, last).ok_or_else(is_wrong)?;
+                let all = of_shape(&[last as usize + 1])?;
+                all.call_method1(intern!(py, "as_strided"), (shape, steps))?
+            } else {
+                of_shape(&shape)?
+            })?;
             rest = more;
         }
         loads(parcel, tensors)
