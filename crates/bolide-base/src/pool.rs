@@ -24,8 +24,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use crate::lock::{Once, at_fork, at_load};
-use crate::{memory, steady};
+use crate::lock::{Once, at_fork};
+use crate::{at_load, memory, steady};
 
 #[path = "pool/near.rs"]
 mod near;

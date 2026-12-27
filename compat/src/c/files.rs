@@ -45,6 +45,11 @@ thread_local! {
 /// [`WRITTEN`], locked. The child of a fork has only the thread that forked, and a lock that another thread held at that
 /// moment would stay locked in it for ever. So a fork waits for this one.
 fn written() -> MutexGuard<'static, Vec<Written>> {
+    see_forks();
+    lock(&WRITTEN)
+}
+
+extern "C" fn see_forks() {
     // Not a `Once`, for which the same holds. So two threads can be here at the same time, and all three functions are
     // called twice then.
     static IS_KNOWN: AtomicBool = AtomicBool::new(false);
@@ -53,8 +58,8 @@ fn written() -> MutexGuard<'static, Vec<Written>> {
         unsafe { pthread_atfork(before_fork, parent_forked, child_forked) };
         IS_KNOWN.store(true, Ordering::Release);
     }
-    lock(&WRITTEN)
 }
+bolide_base::at_load!(see_forks);
 
 extern "C" fn before_fork() {
     let held = HELD.take().unwrap_or_else(|| lock(&WRITTEN));

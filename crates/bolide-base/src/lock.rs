@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::time::Duration;
 
+use crate::at_load;
+
 /// Another number in each process that comes from a fork than in all before it, from 1.
 static PROCESS: AtomicU32 = AtomicU32::new(1);
 
@@ -43,7 +45,7 @@ extern "C" fn count_forks() {
 at_load!(count_forks);
 
 /// Let `before` be called before each fork from now on, and `child` in the child, if they are not `known` yet. Whoever
-/// comes here at the first use of something also does so with [`at_load`].
+/// comes here at the first use of something also does so with [`at_load`](crate::at_load).
 ///
 /// Two threads can come here at the same time, and a child again if its parent was here when it forked. Then both
 /// functions are called twice, which must do no harm. They must do nothing that a child may not do before it has
@@ -63,23 +65,26 @@ pub(crate) fn at_fork(known: &AtomicBool, before: Option<extern "C" fn()>, child
 }
 
 /// Has a function called as soon as the library is in memory, before any thread can use it. All that it may do is to
-/// call [`at_fork`], because the standard library does not promise to work that early.
+/// tell the system what has to happen around each fork, because the standard library does not promise to work that
+/// early.
 ///
 /// The first use of the library can be too late for that. What other libraries do before a fork can take a while, and
 /// the system does not call a function in the child that another thread has registered since. Then the child would take
-/// itself for its parent. But the first use still has to come to [`at_fork`], because whoever links the library can
-/// leave out what is in this section.
+/// itself for its parent. But the first use still has to do it as well, because whoever links the library can leave out
+/// what is in this section.
+#[macro_export]
 macro_rules! at_load {
     ($function:ident) => {
-        // SAFETY: the system calls each function in this section once, and ignores what it returns. It may give it
-        // arguments, which a function of C does not have to take.
-        #[used]
-        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
-        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
-        static AT_LOAD: extern "C" fn() = $function;
+        const _: () = {
+            // SAFETY: the system calls each function in this section once, and ignores what it returns. It may give it
+            // arguments, which a function of C does not have to take.
+            #[used]
+            #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+            #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
+            static AT_LOAD: extern "C" fn() = $function;
+        };
     };
 }
-pub(crate) use at_load;
 
 /// A lock for work that takes less than a microsecond, such as a look at a map. Whoever has to wait for longer sees up
 /// to 50 microseconds too late that it is open.

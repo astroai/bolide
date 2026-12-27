@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::lock::{Lock, at_fork, at_load, process};
-use crate::{Error, Result, memory};
+use crate::lock::{Lock, at_fork, process};
+use crate::{Error, Result, at_load, memory};
 
 /// The numbers begin so many bytes behind the [`Head`], which is at the beginning of a block.
 const HEAD: usize = 4096;
