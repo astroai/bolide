@@ -1,5 +1,6 @@
 """What tables hold, compared with slow and simple decoders that are written here."""
 
+import itertools
 import operator
 import subprocess
 import sys
@@ -12,6 +13,9 @@ from bolide import _native
 
 pa = pytest.importorskip("pyarrow")
 torch = pytest.importorskip("torch")
+
+# The numbers of each format, as they are in a file.
+NUMBERS = {"B": "u1", "I": ">i2", "J": ">i4", "K": ">i8", "E": ">f4", "D": ">f8", "C": ">c8", "M": ">c16"}
 
 
 def card(name, value):
@@ -49,6 +53,16 @@ def cut(array):
     return [row.tobytes() for row in array.reshape(len(array), -1)]
 
 
+def same(found, expected):
+    """The same bits, but every NaN is like any other."""
+    found, expected = np.asarray(found), np.asarray(expected)
+    if (found.shape, found.dtype) != (expected.shape, expected.dtype):
+        return False
+    if found.dtype.kind == "c":
+        found, expected = (x.reshape(-1).view(x.real.dtype) for x in (found, expected))
+    return np.array_equal(found, expected, equal_nan=found.dtype.kind == "f")
+
+
 @pytest.mark.parametrize("letter", ["P", "Q"])
 def test_arrays_without_any_bytes_in_the_rows_are_empty(tmp_path, letter):
     descriptors = np.array([[1, 4], [2, 0], [1, 8]], ">i4")
@@ -67,6 +81,30 @@ def test_arrays_without_any_bytes_in_the_rows_are_empty(tmp_path, letter):
         arrow = pa.record_batch(made.read_arrow()).to_pydict()
         for name in names:
             assert arrow[name] == ([[1], [0, 1], [2]] if name == "B" else [[], [], []])
+
+
+def test_integers_with_64_bits_keep_all_digits(tmp_path):
+    random = np.random.default_rng(3)
+    stored = random.integers(-(2**63), 2**63 - 1, 200, endpoint=True)
+    stored[:4] = [2**62 + 1, 2**62 + 2, -(2**63), 7]
+    rows = cut(stored.astype(">i8"))
+    for scale, zero, null in itertools.product((None, 1.0), (None, 0.0, 2.0**63), (None, 7, int(stored[9]))):
+        cards = {"TSCAL": scale, "TZERO": zero, "TNULL": null}
+        cards = {key: value for key, value in cards.items() if value is not None}
+        made = table(tmp_path / "a.fits", [("ID", "K", cards)], rows)
+        offset = 2**63 if zero else 0
+        expected = [int(number) + offset for number in stored]
+        assert made.read()["ID"].tolist() == expected, cards
+        with_nulls = [None if number == null else value for number, value in zip(stored.tolist(), expected)]
+        assert pa.record_batch(made.read_arrow())["ID"].to_pylist() == with_nulls
+        for row in (0, 1, 2, 3, 9):
+            found = made.find(("cmp", "ID", "==", expected[row])).tolist()
+            assert found == ([] if stored[row] == null else [row]), cards
+    # A column with fewer bits has room for NaN then, which torchfits promises.
+    for letter in "BIJ":
+        cards = {"TSCAL": 1.0, "TZERO": 0.0, "TNULL": 7}
+        rows = cut(np.array([5, 7], NUMBERS[letter]))
+        assert same(table(tmp_path / "a.fits", [("A", letter, cards)], rows).read()["A"], np.array([5, np.nan]))
 
 
 def test_conditions_with_very_many_parts(tmp_path):
@@ -156,6 +194,20 @@ def test_blanks_at_the_end_of_a_text_do_not_count(tmp_path):
         assert made.find(("cmp", "A", ">", text)).tolist() == [2]
     assert made.find(("cmp", "A", "==", "ab  "), strip=False).tolist() == [0]
     assert made.find(("cmp", "A", "==", "ab"), strip=False).tolist() == [1]
+
+
+def test_scales_are_rounded_once(tmp_path):
+    """CFITSIO computes with 64 bits."""
+    rows = [f"{text:>14}".encode() for text in ("1.100000E+00", "3.300000E+00", "-7.7")]
+    made = table(tmp_path / "a.fits", [("A", "E14.6", {"TBCOL": 1, "TSCAL": 2.0})], rows, kind="TABLE")
+    assert made.read()["A"].tolist() == [2.2, 6.6, -15.4]
+    random = np.random.default_rng(1)
+    for scale, zero, size in ((0.1, 5.0, 100), (1e40, 0.0, 1e-4)):
+        numbers = (random.normal(size=4000) * size).astype("f4")
+        cells = cut(numbers.astype(">f4").reshape(-1, 2))
+        made = table(tmp_path / "a.fits", [("A", "C", {"TSCAL": scale, "TZERO": zero})], cells)
+        found = made.read()["A"].numpy().view("f4")
+        assert np.isfinite(found).all() and same(found, (numbers.astype("f8") * scale + zero).astype("f4"))
 
 
 def run_alone(lines, *paths):

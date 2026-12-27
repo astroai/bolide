@@ -273,7 +273,10 @@ impl Field {
             Element::Number(DType::Int16) => self.numbers::<i16, 2>(cells, out, i16::to_ne_bytes),
             Element::Number(DType::Int32) => self.numbers::<i32, 4>(cells, out, i32::to_ne_bytes),
             Element::Number(DType::Int64) => self.numbers::<i64, 8>(cells, out, i64::to_ne_bytes),
-            Element::Number(DType::Float32) => self.numbers::<f32, 4>(cells, out, f32::to_ne_bytes),
+            // With a scale, a number becomes one of 64 bits, and has all digits of the text then.
+            Element::Number(DType::Float32) if self.scale.is_none() => {
+                self.numbers::<f32, 4>(cells, out, f32::to_ne_bytes)
+            }
             Element::Number(_) => self.numbers::<f64, 8>(cells, out, f64::to_ne_bytes),
             _ => {
                 copy_text(cells, out);

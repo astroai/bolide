@@ -1,6 +1,7 @@
 //! From the bytes of cells to values.
 
 use bolide_base::DType;
+use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::layout::{Column, Element, Form, Meaning, Null};
 use super::text::Field;
@@ -286,8 +287,36 @@ fn bits(cells: Cells<'_>, out: &mut [u8]) {
     }
 }
 
+struct Scaled<'a> {
+    dtype: DType,
+    scale: Scale,
+    cells: Cells<'a>,
+    out: &'a mut [u8],
+}
+
+/// These loops have many constants. In one function with the loops of all other columns there are not enough registers
+/// for them, and then each step moves them about.
+#[inline(never)]
+fn scaled(dtype: DType, scale: Scale, cells: Cells<'_>, out: &mut [u8]) {
+    with_wide_vectors(Scaled {
+        dtype,
+        scale,
+        cells,
+        out,
+    });
+}
+
+impl Work for Scaled<'_> {
+    type Result = ();
+
+    #[inline(always)]
+    fn run(self) {
+        make_scaled(self.dtype, self.scale, self.cells, self.out);
+    }
+}
+
 #[inline(always)]
-fn scaled(dtype: DType, Scale { scale, zero, null }: Scale, cells: Cells<'_>, out: &mut [u8]) {
+fn make_scaled(dtype: DType, Scale { scale, zero, null }: Scale, cells: Cells<'_>, out: &mut [u8]) {
     macro_rules! integers {
         ($type:ty) => {{
             let make = |number: $type| number as f64 * scale + zero;
@@ -302,10 +331,11 @@ fn scaled(dtype: DType, Scale { scale, zero, null }: Scale, cells: Cells<'_>, ou
             }
         }};
     }
+    // All are computed with 64 bits, and those that become 32 are rounded once, as CFITSIO does it.
     macro_rules! reals {
-        ($type:ty, $parts:expr) => {
+        ($type:ty as $made:ty, $parts:expr) => {
             each(cells, out, $parts, |bytes| {
-                (<$type>::from_be_bytes(bytes) * scale as $type + zero as $type).to_ne_bytes()
+                ((<$type>::from_be_bytes(bytes) as f64 * scale + zero) as $made).to_ne_bytes()
             })
         };
     }
@@ -318,13 +348,11 @@ fn scaled(dtype: DType, Scale { scale, zero, null }: Scale, cells: Cells<'_>, ou
         DType::Int32 => integers!(i32),
         DType::UInt64 => integers!(u64),
         DType::Int64 => integers!(i64),
-        DType::Float32 => each(cells, out, 1, |bytes| {
-            (f64::from(f32::from_be_bytes(bytes)) * scale + zero).to_ne_bytes()
-        }),
-        DType::Float64 => reals!(f64, 1),
+        DType::Float32 => reals!(f32 as f64, 1),
+        DType::Float64 => reals!(f64 as f64, 1),
         // Both parts of a complex number are scaled, which CFITSIO does as well.
-        DType::Complex64 => reals!(f32, 2),
-        DType::Complex128 => reals!(f64, 2),
+        DType::Complex64 => reals!(f32 as f32, 2),
+        DType::Complex128 => reals!(f64 as f64, 2),
         DType::Bool | DType::Float16 | DType::BFloat16 => {}
     }
 }
