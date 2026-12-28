@@ -64,6 +64,7 @@ crash, or read memory that is not its own.
 | tiles with GZIP or BZIP2 | are packed by zlib and libbzip2 | are packed by other encoders. They have other bytes, and unpack to the same numbers |
 | **Tables** | | |
 | rows written behind the end, then `ffirow`, then more rows behind the end | leaves the last ones out of NAXIS2 | counts all of them |
+| a gap between the rows and the heap, which the standard counts in PCOUNT | counts it twice, so that it does not find the HDUs behind, and writes over them | counts it once. Where ZTABLE is T, PCOUNT is that of CFITSIO, which writes the heap alone there |
 | a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
 | a scale that `ffpscl` or `fftscl` has set, when a call needs more than one new block | is forgotten, and the next numbers are stored without it | stays until the header is read again |
 | what nobody has written, in new rows and arrays | can be what was there before | is 0 |

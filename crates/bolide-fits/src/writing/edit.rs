@@ -360,13 +360,13 @@ fn refuse_short_data(file: &File, At { path, hdu, .. }: At<'_>) -> Result<()> {
     if layout.datastart == DATA_UNDEFINED {
         return Ok(());
     }
-    // THEAP can count the gap before the heap twice, together with PCOUNT.
+    // A wrong THEAP says nothing about where the data end.
     let rows = if layout.hdutype == IMAGE_HDU {
         layout.heapstart
     } else {
         layout.rowlength.saturating_mul(layout.numrows)
     };
-    let declared = rows.saturating_add(layout.heapsize);
+    let declared = rows.saturating_add(file.gap).saturating_add(layout.heapsize);
     let there = file.size().saturating_sub(layout.datastart).max(0);
     if there >= declared {
         return Ok(());

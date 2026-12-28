@@ -186,15 +186,18 @@ ROW = np.dtype([("I", ">i4"), ("V", ">i4", 2), ("U", ">i4", 2)])  # a number and
 ELEMENTS = {"V": ">i2", "U": ">i4"}
 
 
-def with_heap(path, places, heap):
-    """A table whose rows have a number and arrays of two types, at these places in the heap: (count, offset)."""
+def with_heap(path, places, heap, gap=0):
+    """A table whose rows have a number and arrays of two types, at these places in the heap: (count, offset).
+
+    Between the rows and the heap are `gap` bytes. The standard counts them in PCOUNT."""
     rows = np.zeros(len(places), ROW)
     rows["I"], rows["V"], rows["U"] = np.arange(len(places)), places[:, 0], places[:, 1]
     cards = [("XTENSION", "BINTABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", ROW.itemsize), ("NAXIS2", len(rows))]
-    cards += [("PCOUNT", len(heap)), ("GCOUNT", 1), ("TFIELDS", 3), ("TTYPE1", "I"), ("TFORM1", "J")]
+    cards += [("PCOUNT", gap + len(heap)), ("GCOUNT", 1), ("TFIELDS", 3), ("TTYPE1", "I"), ("TFORM1", "J")]
     cards += [("TTYPE2", "V"), ("TFORM2", "1PI(9)"), ("TTYPE3", "U"), ("TFORM3", "1PJ(9)")]
+    cards += [("THEAP", rows.nbytes + gap)] * (gap > 0)
     header = fits.PrimaryHDU().header.tostring() + fits.Header(cards).tostring()
-    data = rows.tobytes() + heap
+    data = rows.tobytes() + b"?" * gap + heap
     path.write_bytes(header.encode() + data + bytes(-len(data) % 2880))
 
 
@@ -204,7 +207,7 @@ def read_heap(path):
     header = fits.Header.fromstring(header.decode())
     size = header["NAXIS2"] * ROW.itemsize
     content = path.read_bytes()[data:end]
-    rows, heap = np.frombuffer(content[:size], ROW), content[size:][: header["PCOUNT"]]
+    rows, heap = np.frombuffer(content[:size], ROW), content[: size + header["PCOUNT"]][header.get("THEAP", size) :]
 
     def array(name, count, offset):
         there = heap[offset:][: count * np.dtype(ELEMENTS[name]).itemsize]
@@ -212,6 +215,42 @@ def read_heap(path):
         return np.frombuffer(there, ELEMENTS[name]).tolist() if is_there else None
 
     return [[int(row["I"]), *(array(name, *map(int, row[name])) for name in ELEMENTS)] for row in rows]
+
+
+CHANGES = {
+    "append": lambda path, new: _native.append_rows(path, 1, new),
+    "append with longer descriptors": lambda path, new: _native.append_rows(path, 1, new, most_heap=0),
+    "insert": lambda path, new: _native.insert_rows(path, 1, 1, new),
+    "update": lambda path, new: _native.update_rows(path, 1, 1, new),
+    "delete": lambda path, new: _native.delete_rows(path, 1, 1, 1),
+    "drop": lambda path, new: _native.drop_columns(path, 1, ["U"]),
+    "card": lambda path, new: _native.write_cards(path, 1, [("A", 1, "")]),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+@pytest.mark.parametrize("gap", [10, 3000])
+def test_a_gap_before_the_heap(tmp_path, gap, change):
+    """It counts once, although THEAP and PCOUNT both have it. Otherwise the HDUs behind the table would be lost."""
+    path, last = tmp_path / "a.fits", np.arange(9, dtype="i2").reshape(3, 3)
+    heap = np.arange(3, dtype=">i2").tobytes() + np.arange(3, 5, dtype=">i4").tobytes()
+    with_heap(path, np.array([[[1, 0], [1, 6]], [[0, 0], [0, 0]], [[2, 2], [1, 10]]]), heap, gap)
+    path.write_bytes(path.read_bytes() + fits.ImageHDU(last).header.tostring().encode() + last.astype(">i2").tobytes())
+    path.write_bytes(path.read_bytes() + bytes(-path.stat().st_size % 2880))
+    assert len(_native.read_places(str(path))) == 3
+    old = [[0, [0], [3]], [1, [], []], [2, [1, 2], [4]]]
+    new = {"I": np.array([7, 8], "i4"), "V": [np.arange(3, dtype="i2")] * 2, "U": [np.arange(4, dtype="i4")] * 2}
+    more = [[7, [0, 1, 2], [0, 1, 2, 3]], [8, [0, 1, 2], [0, 1, 2, 3]]]
+    CHANGES[change](str(path), new)
+    rows = {"insert": old[:1] + more + old[1:], "update": old[:1] + more, "delete": old[::2]}
+    rows = rows.get(change, old + more if change.startswith("append") else old)
+    names = "IV" if change == "drop" else "IVU"
+    for read in (read_by_bolide, read_by_astropy, read_by_cfitsio):
+        found = [plain(column) for column in read(path, dict.fromkeys(names)).values()]
+        assert [list(row) for row in zip(*found)] == [row[: len(names)] for row in rows], read.__name__
+    with fits.open(path) as file:
+        assert np.array_equal(file[2].data, last)
+        file.verify("exception")
 
 
 def test_arrays_that_share_bytes_or_are_nowhere(tmp_path):
@@ -230,7 +269,7 @@ def test_arrays_that_share_bytes_or_are_nowhere(tmp_path):
             # An array that is outside of the heap, and one without elements that is nowhere.
             places[draw.integers(0, count), draw.integers(0, 2)] = (3, 5000)
             places[draw.integers(0, count), draw.integers(0, 2)] = (0, -7)
-        with_heap(path, places, heap)
+        with_heap(path, places, heap, gap=(0, 0, 0, 10, 5000)[seed % 5])
         rows = read_heap(path)
         if draw.integers(2):
             _native.write_file(str(path), [{"data": np.arange(9, dtype="i2").reshape(3, 3), "header": {}}], at_end=True)

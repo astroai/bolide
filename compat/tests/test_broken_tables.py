@@ -47,7 +47,7 @@ BROKEN = {
     "long lengths": long((-1, 0), (2**63 - 1, 0), (2**61, 0), (2**62 - 1, 0), (1, 0)),
     "long offsets": long((1, -4), (1, -200), (1, 2**63 - 1), (1, 2**62), (1, -(2**63)), (1, 10**6), (-1, 0)),
     "heap within the rows": binary(THEAP=20),
-    "heap behind a gap": binary(THEAP=200),
+    "heap behind a gap": binary(THEAP=200, ZTABLE="T"),
     "heap before the table": binary(THEAP=-100),
     "heap at 2^40": binary(THEAP=2**40),
     "no heap": binary(PCOUNT=0),
@@ -173,6 +173,22 @@ def test_a_wrong_start_of_the_heap_costs_no_rows(tmp_path, start):
     """The record behind the data is filled up when a table is closed. CFITSIO begins where THEAP says."""
     content = binary(40, heap=0, THEAP=start)
     assert Changed(tmp_path / "file.fits", content).close() == content
+
+
+@pytest.mark.parametrize(("name", "change"), [("ffirow", (1, 2)), ("ffdrow", (1, 2)), ("ffdcol", (1,))])
+def test_a_gap_before_the_heap_is_part_of_the_table(tmp_path, name, change):
+    """The standard counts it in PCOUNT. CFITSIO adds that to THEAP, so that for it nothing follows this table."""
+    rows, last = b"".join(map(row, range(5))), image(4, primary=False)
+    content = binary(5, rows + b"?" * 3000, 100, THEAP=len(rows) + 3000, PCOUNT=3100) + last
+    table, count = Changed(tmp_path / "file.fits", content), c_int()
+    assert getattr(table, name)(*change) == 0
+    assert table.ffthdu(byref(count)) == 0
+    assert count.value == 3
+    changed = table.close()
+    assert changed.endswith(last)
+    if name != "ffdrow":  # which removes from the heap what no row points to
+        assert b"PCOUNT  =                 3100" in changed
+        assert bytes(range(100)) in changed
 
 
 NUMBERS = (0, 1, 2, 7, 100, -1, 2**20, 2**31 - 1, 2**31, 2**40, 2**62, 2**63 - 1)

@@ -207,7 +207,7 @@ fn arrays<'r, 'a>(ready: &'r mut [Ready<'a>]) -> impl Iterator<Item = &'r mut Ar
 
 /// Whether new rows behind the last one change nothing that the file has.
 fn is_last_without_heap(file: &File) -> bool {
-    file.is_last && file.layout.heapsize == 0
+    file.is_last && file.ends_with_rows()
 }
 
 /// Take room on the disk for everything that comes, unless it only makes the file longer.
@@ -567,7 +567,7 @@ fn table(at: At<'_>) -> Result<(Edit, usize)> {
 /// tell.
 fn moves(file: &File, first: usize, old: usize, new: usize) -> What {
     let layout = &file.layout;
-    if layout.heapsize > 0 || file.is_cut_off || file.columns.iter().any(|column| column.tdatatype < 0) {
+    if !file.ends_with_rows() || file.is_cut_off || file.columns.iter().any(|column| column.tdatatype < 0) {
         return What::Anything;
     }
     let moves = || {

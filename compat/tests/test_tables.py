@@ -204,6 +204,7 @@ def test_changes(tmp_path, seed):
             table = both.members()  # and now the heap starts behind a gap
             both.ffprec(f"THEAP   = {table['heapstart'] + 5000}")
             both.ffmkyj("PCOUNT", table["heapsize"] + 5000, "&")
+            both.ffprec("ZTABLE  =                    T")  # In other tables, our library does not count the gap twice.
             both.ffrdef()
             both.ffflus()
         if seed % 2:

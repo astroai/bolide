@@ -163,6 +163,8 @@ pub struct Hdu {
     /// The size of an image, as NAXISn say it.
     pub axes: Vec<i64>,
     pub bitpix: i32,
+    /// How many of the bytes between the rows and the heap PCOUNT counts.
+    pub gap: i64,
     /// Where the next HDU starts.
     pub next: i64,
 }
@@ -247,6 +249,7 @@ pub fn read(mut cards: Cards, index: usize, start: i64) -> Done<Hdu> {
         columns: Vec::new(),
         axes: Vec::new(),
         bitpix: 0,
+        gap: 0,
         next: start,
     };
     match cards::without_blanks_at_end(&first[..first.len().min(8)]) {
@@ -588,6 +591,7 @@ fn table(cards: &mut Cards, kind: c_int, hdu: &mut Hdu) -> Done {
     }
 
     let (mut blanks, mut at) = (0, 7);
+    let mut is_packed = false;
     let end = loop {
         let (mut entry, done) = match cards.card(at) {
             Ok(card) if is_no_matter(card) => {
@@ -613,6 +617,8 @@ fn table(cards: &mut Cards, kind: c_int, hdu: &mut Hdu) -> Done {
             if entry.value.starts_with(b"T") {
                 hdu.layout.compressimg = 1;
             }
+        } else if entry.name == b"ZTABLE" {
+            is_packed |= entry.value.starts_with(b"T");
         } else if entry.name == b"END" {
             break at;
         }
@@ -648,12 +654,16 @@ fn table(cards: &mut Cards, kind: c_int, hdu: &mut Hdu) -> Done {
             return fail_line(status::COL_TOO_WIDE, message);
         }
     }
-    hdu.ends_at(
-        start,
-        end,
-        blanks,
-        hdu.layout.heapstart.saturating_add(hdu.layout.heapsize),
-    );
+    // The standard counts the bytes before the heap in PCOUNT, which CFITSIO does not know. Tables that it has compressed
+    // are an exception, because there it counts the heap alone.
+    let layout = &mut hdu.layout;
+    let gap = layout.heapstart.saturating_sub(sizes.row.saturating_mul(sizes.rows));
+    if !is_packed && (1..=layout.heapsize).contains(&gap) {
+        layout.heapsize -= gap;
+        hdu.gap = gap;
+    }
+    let bytes = layout.heapstart.saturating_add(layout.heapsize);
+    hdu.ends_at(start, end, blanks, bytes);
     if kind == BINARY_TBL {
         let mut width: i64 = 0;
         let done = hdu.columns.iter_mut().try_for_each(|column| {

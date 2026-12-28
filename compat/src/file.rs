@@ -49,6 +49,8 @@ pub struct File {
     /// The size of the current HDU, if it is an image.
     pub axes: Vec<i64>,
     pub bitpix: i32,
+    /// How many of the bytes between the rows and the heap PCOUNT counts.
+    pub gap: i64,
     pub header: Header,
     /// Whether the current HDU was the last one of the file when its header was read.
     pub is_last: bool,
@@ -95,6 +97,7 @@ impl File {
             found_column: 0,
             axes: Vec::new(),
             bitpix: 0,
+            gap: 0,
             header: Header::default(),
             is_last: false,
             is_cut_off: false,
@@ -244,6 +247,7 @@ impl File {
         self.columns = hdu.columns;
         self.axes = hdu.axes;
         self.bitpix = hdu.bitpix;
+        self.gap = hdu.gap;
         self.is_last = hdu.next >= self.size();
         let next = self.curhdu as usize + 1;
         self.starts.resize(self.starts.len().max(next + 1), 0);
@@ -366,8 +370,8 @@ impl File {
             }
             if self.layout.heapsize > 0 {
                 self.header.next = 1;
-                if self.header.integer(b"PCOUNT")? != self.layout.heapsize {
-                    self.set_number(b"PCOUNT", self.layout.heapsize)?;
+                if self.header.integer(b"PCOUNT")? != self.layout.heapsize + self.gap {
+                    self.set_number(b"PCOUNT", self.layout.heapsize + self.gap)?;
                 }
             }
         }
@@ -613,6 +617,7 @@ impl File {
             columns: Vec::new(),
             axes: Vec::new(),
             bitpix: 0,
+            gap: 0,
             next: start,
         });
         self.is_cut_off = false;
@@ -844,6 +849,11 @@ impl File {
         start != DATA_UNDEFINED && (start..self.end_of_data()).contains(&self.size())
     }
 
+    /// Whether nothing of the current table comes behind its rows.
+    pub fn ends_with_rows(&self) -> bool {
+        self.layout.heapsize == 0 && self.gap == 0
+    }
+
     /// Where the data of the current HDU end, with their heap. THEAP can be wrong, but rows are never behind the end.
     fn end_of_data(&self) -> i64 {
         let layout = &self.layout;
@@ -1026,6 +1036,7 @@ impl File {
         copy.layout.headend -= start;
         copy.layout.datastart -= start;
         (copy.columns, copy.axes, copy.bitpix) = (self.columns.clone(), self.axes.clone(), self.bitpix);
+        copy.gap = self.gap;
         copy.header = Header::new(self.cards().to_vec());
         (copy.is_last, copy.is_alone) = (true, true);
         copy

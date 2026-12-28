@@ -365,19 +365,19 @@ pub fn write_bytes(file: &mut File, row: i64, first: i64, bytes: &[u8]) -> Done 
 
 /// Give a table at least so many rows, because something is about to be written into the last of them.
 pub fn grow(file: &mut File, rows: i64) -> Done {
-    let layout = &mut file.layout;
-    let more = rows.saturating_sub(layout.numrows);
+    let more = rows.saturating_sub(file.layout.numrows);
     if more <= 0 {
         return Ok(());
     }
-    if file.is_last && layout.heapsize == 0 {
+    if file.is_last && file.ends_with_rows() {
+        let layout = &mut file.layout;
         // Nothing is in the way. The file gets longer when the rows are written.
         let bytes = more.checked_mul(layout.rowlength).ok_or(Fail(status::BAD_ROW_NUM))?;
         layout.numrows = rows;
         move_heap(file, bytes);
         return Ok(());
     }
-    let last = layout.numrows;
+    let last = file.layout.numrows;
     insert_rows(file, last, more).inspect_err(|_| push(format!("Failed to add space for {more} new rows in table.")))
 }
 

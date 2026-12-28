@@ -292,8 +292,9 @@ pub fn compact(file: &mut File, is_strict: bool) -> Done {
     file.remove_blocks(blocks)?;
     file.layout.heapsize = new_size;
     file.header.next = 1;
-    if file.header.integer(b"PCOUNT")? != new_size {
-        file.change_key(b"PCOUNT", Value::Integer(new_size), None)?;
+    let counted = new_size + file.gap;
+    if file.header.integer(b"PCOUNT")? != counted {
+        file.change_key(b"PCOUNT", Value::Integer(counted), None)?;
     }
     file.redefine()
 }
