@@ -101,9 +101,9 @@ An image takes little memory by itself. What grows is what bolide keeps for late
 
 With `bolide.open(path, keep=False)`, an image keeps neither of them. Then it reads the file each time.
 
-**Files that gzip has packed as a whole**, such as `image.fits.gz`, are another matter. bolide opens them, but nobody can
-begin in the middle of them. So each worker that opens one unpacks all of it, which takes about a second for 250 MB on
-four cores and ten times as long for bzip2, and keeps all of it in memory as long as the image is open, also with
+**Files that gzip has packed as a whole**, such as `image.fits.gz`, are another matter. bolide opens them, but nobody
+can begin in the middle of them. So each worker that opens one unpacks all of it, which takes about a second for 250 MB
+on four cores and ten times as long for bzip2, and keeps all of it in memory as long as the image is open, also with
 `keep=False`. For a training, unpack them once with `gunzip`. If they have to be small, `fpack` packs images in tiles,
 from which bolide reads any part. If you cannot do either, open the images before the workers start, and take `fork`:
 then they share the memory.
@@ -149,8 +149,8 @@ first, or shuffle the images, and then the objects of some images at a time.
 
 ## The whole image, after the training
 
-[`whole_image.py`](../examples/whole_image.py) runs a network over an image of any size. It reads pieces that overlap, so
-that the network sees the surroundings of each pixel, and writes the answers as an image, and what it has found as a
+[`whole_image.py`](../examples/whole_image.py) runs a network over an image of any size. It reads pieces that overlap,
+so that the network sees the surroundings of each pixel, and writes the answers as an image, and what it has found as a
 table.
 
 ## To a GPU

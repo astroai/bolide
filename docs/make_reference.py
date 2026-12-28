@@ -45,7 +45,7 @@ PUBLIC = {
 
 
 def methods(kind):
-    """Those that somebody has written down for this class. A tuple has others, and properties are among the attributes."""
+    """Those that somebody has written down for this class. A tuple has others, and properties count as attributes."""
     return [name for name, value in vars(kind).items() if inspect.isfunction(value) and not name.startswith("_")]
 
 

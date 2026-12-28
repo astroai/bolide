@@ -91,8 +91,8 @@ int32_t bl_open_memory(const void *bytes, int64_t n, const bl_options *options, 
 /* NULL is no image, and this does nothing then. */
 void bl_close(bl_image *image);
 
-/* What a user should know about an image although it can be read, or NULL if there is nothing: the end of a packed file is
- * missing, or cards do not count (`unread` in bl_about). The text is valid until the image is closed. */
+/* What a user should know about an image although it can be read, or NULL if there is nothing: the end of a packed file
+ * is missing, or cards do not count (`unread` in bl_about). The text is valid until the image is closed. */
 const char *bl_warning(const bl_image *image);
 
 /* The header of the image as it is in the file now, for readers of headers such as wcslib: cards of 80 characters with

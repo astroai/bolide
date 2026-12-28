@@ -28,8 +28,8 @@ SIZE = 32
 
 @functools.lru_cache(maxsize=256)
 def opened(path, hdu):
-    """An image that stays open for the next batches. A process may only have so many files open, often 1,024, and so each
-    worker keeps the last 256."""
+    """An image that stays open for the next batches. A process may only have so many files open, often 1,024, and so
+    each worker keeps the last 256."""
     return bolide.open(path, hdu=hdu)
 
 

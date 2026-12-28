@@ -21,8 +21,8 @@ xz and zstd, there are programs of the same names.
 **`… has packed the whole file, and it is damaged`**, **`… has packed the whole file, and nothing of it is there`** Some
 bytes of the file are wrong, or it ends too early. `gzip -t FILE` says the same. Download it again.
 
-**`there is no memory for what … has packed in this file`** All of it would have to be in memory. Unpack it on a disk, with
-`gunzip`, and open the file that comes out.
+**`there is no memory for what … has packed in this file`** All of it would have to be in memory. Unpack it on a disk,
+with `gunzip`, and open the file that comes out.
 
 **`the end of this packed file is missing, so nobody could check its content`** This is a warning. What is there can be
 read, but the checksum stood at the end, so pixels may be wrong. Download the file again.
@@ -103,8 +103,8 @@ into the memory. Read fewer cutouts at a time.
 **`which should be integers, one for each cutout`**, **`which has … numbers for … corners`** `bolide.cutouts` needs to
 know for each corner which of the `images` it is for: `images[which[i]]`, counted from 0.
 
-**`some of these images have cutouts of … and some of …, so choose a dtype`** For example masks of 16 and of 32 bits. Add
-`dtype="float32"`, or `"float64"` if they have numbers above 16,777,216.
+**`some of these images have cutouts of … and some of …, so choose a dtype`** For example masks of 16 and of 32 bits.
+Add `dtype="float32"`, or `"float64"` if they have numbers above 16,777,216.
 
 **`the image is closed`**, **`image … is closed`** Somebody has called `close`, or the `with` block has ended. Open it
 again.
@@ -136,10 +136,10 @@ with another shape, type or tiles, for which the old object is not right.
 
 **`another program changes the file all the time`** bolide has tried for two seconds to read one version of the file.
 
-**`another program or thread is in the middle of a change to this file`** It uses bolide as well, and has said so. bolide
-waits for the end of such a change, but not for longer than ten seconds. Rows that go into the middle of a large table
-can take that long. Try again later, or let the other program make the change with `atomic=True`. If nobody seems to
-change the file, a program has stopped in the middle of that, and still runs. Once it ends, the file can be read, and
+**`another program or thread is in the middle of a change to this file`** It uses bolide as well, and has said so.
+bolide waits for the end of such a change, but not for longer than ten seconds. Rows that go into the middle of a large
+table can take that long. Try again later, or let the other program make the change with `atomic=True`. If nobody seems
+to change the file, a program has stopped in the middle of that, and still runs. Once it ends, the file can be read, and
 shows what has become of it.
 
 **The image is an old one.** Somebody has written a new file and given it the old name. An image that was open stays

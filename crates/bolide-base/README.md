@@ -37,8 +37,8 @@ Files:
 - `direct`: long reads and writes that go past the page cache, where a disk is quicker than that, or where the page
   cache could not keep the bytes. It measures the disk, and leaves the way to the page cache where that is better.
 - `publish`: a new file gets its name once it is complete, and takes the place of an old one in one step.
-- `changing`: changes inside of a file, one at a time also among several programs. The disk has room for all of it before
-  the first byte changes, and on Linux, whoever opens the file meanwhile waits for the end.
+- `changing`: changes inside of a file, one at a time also among several programs. The disk has room for all of it
+  before the first byte changes, and on Linux, whoever opens the file meanwhile waits for the end.
 - `steady`: does a piece of work again if another program has written to its files meanwhile, so that no result mixes
   two versions of a file.
 - `lost`: files of which a disk or a server could not show a page to `File::look`. They are opened again, and read for a

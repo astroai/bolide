@@ -108,9 +108,9 @@ index, the name only has to fit the HDU that the index is about. Blanks at the e
 its beginning do. If a header has EXTNAME, HDUNAME or EXTVER twice, the first one counts.
 
 **Tensors.** The core writes into memory that Python gives it, and knows nothing about tensors. `bolide.tensors` gets
-this memory: from `torch.empty` and `numpy.empty`, and for any other library from the C library, as `Numbers`, which that
-library then takes over with DLPack. It also finds the memory of tensors that come as `corners`, `out` or `path`. It
-imports none of these libraries, and `framework` names the only one that is needed. The gate works with NumPy.
+this memory: from `torch.empty` and `numpy.empty`, and for any other library from the C library, as `Numbers`, which
+that library then takes over with DLPack. It also finds the memory of tensors that come as `corners`, `out` or `path`.
+It imports none of these libraries, and `framework` names the only one that is needed. The gate works with NumPy.
 
 **Other libraries** call [`bolide_core.h`](../include/bolide_core.h), as [from C](from-c.md) shows. A library with
 threads of its own reads parts of an image with one thread each. A request that starts threads has to wait for all of

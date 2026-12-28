@@ -10,8 +10,8 @@ __all__ = ["Image", "cutouts", "info", "keep_unpacked", "open"]
 
 
 def __getattr__(name):
-    """What opens images comes with the first one who asks for it. Torchfits only needs the compiled module, and a command that
-    ends after a few milliseconds should not wait for anything else."""
+    """What opens images comes with the first one who asks for it. Torchfits only needs the compiled module, and a command
+    that ends after a few milliseconds should not wait for anything else."""
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     if name == "info":
