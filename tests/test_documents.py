@@ -289,6 +289,7 @@ def test_errors(tmp_path, monkeypatch):
         "height should be a whole number from 0 on": lambda: look(plain).cutouts([(1, 2)], 65 / 2, 8),
         "cutouts need an image with two axes or more": lambda: look(line).cutouts([(0, 0)], 2, 2),
         "shape should have … whole numbers, one for each axis of the image": lambda: look(plain).read((0, 0), 8),
+        "without a shape, start should be a pixel of …": lambda: look(plain).read((100, 0)),
         "this image can be read as …, and not as …": lambda: look(mask).read(dtype="int16"),
         "fill should be a number that … can hold": lambda: look(mask).cutouts([(0, 0)], 8, 8, fill=np.nan),
         "out should be a contiguous, writeable … tensor of shape … on the CPU": lambda: look(plain).cutouts(

@@ -75,6 +75,8 @@ is not.
 
 **`shape should have … whole numbers, one for each axis of the image`** A cube needs three of them, also in `start`.
 
+**`without a shape, start should be a pixel of …`** `image.read(start)` reads from there to the end of each axis.
+
 **`this image can be read as …, and not as …`** Other types cannot hold all pixels. Read one of those, and convert it
 yourself if you know better. [Types and missing pixels](types-and-missing-pixels.md) says why.
 

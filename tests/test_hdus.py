@@ -61,7 +61,7 @@ def test_info_and_open_agree_about_names_and_versions(tmp_path):
     assert [(hdu.name, hdu.version) for hdu in bolide.info(data)] == expected
     for number, (name, version) in enumerate(expected):
         assert open_image(data, hdu=name).read() == open_image(data, hdu=(name, version)).read() == number
-    with pytest.raises(OSError, match="no image \"it's\"\\. The HDUs are 0 \"O'Brien\" of version 0: .*, 3 \"'\" of ver"):
+    with pytest.raises(OSError, match='no image "it\'s"\\. The HDUs are 0 "O\'Brien" of version 0: .*, 3 "\'" of ver'):
         open_image(data, hdu="it's")
 
 

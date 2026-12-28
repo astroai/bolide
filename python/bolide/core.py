@@ -295,7 +295,8 @@ class Image:
         shape: the sides of the box. None takes everything from `start` on.
         dtype: float32, float64, or the type of this image, which None takes. Missing pixels are NaN.
         raw: read the stored numbers instead, without BSCALE and BZERO.
-        out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
+        out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory. After an
+            error, it can hold anything.
         threads: how many may work on it, but never more than there are cores. None takes one.
         fill: a number for all pixels that the image does not have. Without it, a box has to lie inside the image.
         """
@@ -304,8 +305,11 @@ class Image:
         if shape is None:
             if n is not None:
                 raise ValueError("boxes with many starts need a shape")
-            first = (C.c_int64 * len(self.shape)).from_address(where)
-            shape = [max(side - at, 0) for side, at in zip(self.shape, first)]
+            first = (*(C.c_int64 * len(self.shape)).from_address(where),)
+            # With `fill`, the box can begin in front of the image, but it needs an end.
+            if any(at > max(side - 1, 0) or at < 0 and fill is None for at, side in zip(first, self.shape)):
+                raise ValueError(f"without a shape, start should be a pixel of {self}, and not {first}")
+            shape = [side - at for side, at in zip(self.shape, first)]
         shape = sides_of(shape, len(self.shape))
         dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
         return self._read((where, n, owner), shape, dtype, bool(raw), out, threads, fill)
@@ -326,7 +330,8 @@ class Image:
 
         corners: integers [n, 2], the lowest pixel (y, x) of each cutout, counted from 0, in a list or in a tensor of
             any library.
-        out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
+        out: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory. After an
+            error, it can hold anything.
         threads: how many may work on it, but never more than there are cores. None takes one.
         dtype: float32, float64, or the type of this image. None takes float32, which holds whole numbers of 24 bits.
             So it takes the type of the image if that has whole numbers of 32 or 64 bits, as many masks have.
@@ -366,8 +371,15 @@ class Image:
 
     def _read(self, starts, box, dtype, raw, out, threads, fill):
         where, n, _ = starts
-        made, to, _view, fill = self._room(dtype, box if n is None else (n, *box), out, fill)
-        n, sides = 1 if n is None else n, (C.c_int64 * len(box))(*box)
+        sides = (C.c_int64 * len(box))(*box)
+        try:
+            made, to, _view, fill = self._room(dtype, box if n is None else (n, *box), out, fill)
+        except (MemoryError, RuntimeError, ValueError):
+            if fill is None:
+                # No memory has room for a side that somebody got wrong, and the core says so if the image has none.
+                self._lib.bl_read(self._handle, CODES["float32"], False, None, 0, sides, 0, None)
+            raise
+        n = 1 if n is None else n
         threads = 0 if threads is None else number_of(threads)
         if fill is None:
             self._lib.bl_read(self._handle, CODES[dtype], raw, where, n, sides, threads, to)

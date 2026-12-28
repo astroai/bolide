@@ -95,7 +95,8 @@ Read the image or a part of it.
 - **`shape`**: the sides of the box. None takes everything from `start` on.
 - **`dtype`**: float32, float64, or the type of this image, which None takes. Missing pixels are NaN.
 - **`raw`**: read the stored numbers instead, without BSCALE and BZERO.
-- **`out`**: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
+- **`out`**: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory. After an
+  error, it can hold anything.
 - **`threads`**: how many may work on it, but never more than there are cores. None takes one.
 - **`fill`**: a number for all pixels that the image does not have. Without it, a box has to lie inside the image.
 
@@ -119,7 +120,8 @@ An image with more axes gives all of its planes, as [n, ..., height, width].
 
 - **`corners`**: integers [n, 2], the lowest pixel (y, x) of each cutout, counted from 0, in a list or in a tensor of
   any library.
-- **`out`**: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory.
+- **`out`**: a tensor of any library for the result, in the memory of the CPU, for example in pinned memory. After an
+  error, it can hold anything.
 - **`threads`**: how many may work on it, but never more than there are cores. None takes one.
 - **`dtype`**: float32, float64, or the type of this image. None takes float32, which holds whole numbers of 24 bits. So
   it takes the type of the image if that has whole numbers of 32 or 64 bits, as many masks have.

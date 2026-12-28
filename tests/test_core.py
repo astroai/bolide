@@ -956,6 +956,28 @@ def test_errors_say_what_is_needed_and_what_came(path):
             call()
 
 
+@pytest.mark.parametrize("framework", ["numpy", "torch", None])
+def test_a_side_that_is_much_too_long_is_no_question_of_memory(framework, path):
+    image, one = bolide.open(path, framework=framework), [(0, 0)]
+    for side in 1 << 30, 1 << 50:
+        for read, *arguments in (image.cutouts, one, 5, side), (image.read, None, (5, side)):
+            with pytest.raises(ValueError, match=f"^boxes of 5 x {side} pixels do not fit into an image of 100 x 350"):
+                read(*arguments)
+        with pytest.raises((MemoryError, RuntimeError, ValueError), match="llocat|room|memory|overflow|too big"):
+            image.cutouts(one * 9, side, side, fill=0)
+
+
+def test_a_part_without_a_shape_begins_in_the_image(path):
+    image = open_image(path)
+    pixels = image.read()
+    assert same_bits(image.read((99, 340)), pixels[99:, 340:]).all()
+    assert same_bits(image.read((-1, 340), fill=0)[1:], pixels[:, 340:]).all()
+    for start, more in ((-1, 0), {}), ((0, 350), {}), ((100, 0), {"fill": 0}):
+        with pytest.raises(ValueError, match=re.escape(f"start should be a pixel of {image}, and not {start}") + "$"):
+            image.read(start, **more)
+    assert open_image(row(b""), hdu=0).read().shape == open_image(row(b""), hdu=0).read([0]).shape == (0,)
+
+
 def test_an_image_can_be_closed(path, tmp_path):
     descriptors = Path("/proc/self/fd")
 
