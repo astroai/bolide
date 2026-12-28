@@ -284,8 +284,16 @@ mod tests {
         vec![both]
     }
 
+    /// Small files from there come as a whole, so nobody has to guess.
+    fn is_far() -> bool {
+        bolide_base::file::is_folder_far(&std::env::temp_dir())
+    }
+
     #[test]
     fn files_of_a_kind_have_their_pixels_at_the_same_places() {
+        if is_far() {
+            return;
+        }
         let _alone = ALONE.lock().unwrap_or_else(|error| error.into_inner());
         let folder = Folder::new("same");
         let image = |name: &str, blocks| folder.image(name, blocks, [200, 300], 0);
@@ -316,6 +324,9 @@ mod tests {
 
     #[test]
     fn other_images_are_not_of_the_same_kind() {
+        if is_far() {
+            return;
+        }
         let _alone = ALONE.lock().unwrap_or_else(|error| error.into_inner());
         let folder = Folder::new("other");
         folder.image("a.fits", 1, [200, 300], 0);

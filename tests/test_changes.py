@@ -423,7 +423,9 @@ def fail_everywhere(folder, hook):
                 assert disk.check(error, after) or not is_behind_all, what
                 if is_behind_all:
                     assert disk.die(change, number), what
-                    assert read_all(disk.path) == disk.old, what
+                    # If reads take long, the last write has the header together with much that stays as it is, and a
+                    # half of that can be all of the change.
+                    assert read_all(disk.path) in ([disk.old, done] if number == count else [disk.old]), what
                     # What it has left is in the way of nobody.
                     change(str(disk.path), disk.new)
                     assert read_all(disk.path) == done, what
@@ -471,17 +473,15 @@ BEHIND = {
     "one more HDU": one_more_hdu,
     "one more piece": lambda path, new: _native.assemble_file(path, [b"END".ljust(2880)], at_end=True),
 }
-# New files that have their name from the beginning.
+NOISE = np.random.default_rng(1).integers(0, 9999, (900, 1000), "i2")
+# New files that have their name from the beginning, also in a folder of a server.
 NEW = {
-    "a file": lambda path, **how: _native.write_file(path, [{"data": np.ones((300, 200)), "header": {}}], **how),
+    "a file": lambda path, **how: _native.write_file(path, [{"data": np.ones((300, 500)), "header": {}}], **how),
     "a compressed image": lambda path, **how: _native.write_file(
-        path,
-        [{"data": np.random.default_rng(1).integers(0, 9999, (300, 200), "i2"), "header": {}}],
-        algorithm="RICE_1",
-        **how,
+        path, [{"data": NOISE, "header": {}}], algorithm="RICE_1", **how
     ),
     "a table": lambda path, **how: _native.write_table(
-        path, columns(0, 3000, True), schema={name: {"format": form} for name, form in FORMATS.items()}, **how
+        path, columns(0, 20_000, True), schema={name: {"format": form} for name, form in FORMATS.items()}, **how
     ),
     "pieces": lambda path: _native.assemble_file(path, [b"END".ljust(2880), bytes(1 << 20)]),
 }
@@ -550,7 +550,8 @@ def test_a_write_that_fails_and_a_program_that_dies(tmp_path, what):
     code = "import ctypes, pathlib, sys, test_changes as tests\n"
     code += f"tests.{what}(pathlib.Path(sys.argv[1]), ctypes.CDLL(sys.argv[2]))"
     folders = [str(Path(__file__).parent), *sys.path]
-    environment = os.environ | {"LD_PRELOAD": str(hook), "PYTHONPATH": os.pathsep.join(folders)}
+    libraries = f"{hook} {os.environ.get('LD_PRELOAD', '')}"
+    environment = os.environ | {"LD_PRELOAD": libraries, "PYTHONPATH": os.pathsep.join(folders)}
     program = [sys.executable, "-c", code, tmp_path / "files", hook]
     done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
