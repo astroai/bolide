@@ -547,6 +547,20 @@ mod tests {
             assert_eq!(writer.join().unwrap(), 3);
         });
 
+        // A mark that comes and goes says nothing about the bytes.
+        file.set_len(0).unwrap();
+        std::thread::scope(|scope| {
+            let mark = Changing::of_new(file.try_clone().unwrap());
+            let reader = scope.spawn(read);
+            for step in 0..2 {
+                std::thread::sleep(Duration::from_millis(5));
+                assert!(!reader.is_finished(), "{step}");
+                mark.rest();
+            }
+            file.write_all_at(b"all", 0).unwrap();
+            assert_eq!(reader.join().unwrap().unwrap(), b"all");
+        });
+
         // One that stays empty is an empty file, and with an old one, nobody waits.
         file.set_len(0).unwrap();
         let start = Instant::now();

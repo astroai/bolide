@@ -226,9 +226,15 @@ pub(crate) fn after_change(file: &File, version: Version) -> Option<Rest> {
 
 fn at_rest(file: &File, mut version: Version) -> Option<Rest> {
     let mut pause = PAUSES[0];
-    while version.size == 0 && pause <= PAUSES[1] && !changing::is_under_way(file) {
-        sleep(pause);
-        pause *= 2;
+    while version.size == 0 && pause <= PAUSES[1] {
+        if !changing::is_under_way(file) {
+            sleep(pause);
+            pause *= 2;
+        } else if !changing::wait_for_end(file, changing::LONGEST) {
+            return None;
+        }
+        // Somebody who wants to change the file waits for its first bytes as well, and has a mark now and then. So an
+        // end does not say that they are there.
         version = Version::now(file).unwrap_or(version);
     }
     look(&Open(file), version)
