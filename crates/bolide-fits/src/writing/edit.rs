@@ -5,16 +5,18 @@
 //! that the file had before. So an error leaves the file as it was. The exceptions are a disk that breaks, and a
 //! program that is stopped while it moves old bytes to another place. A change in a copy is safe from both, see
 //! [`At::is_atomic`].
+//!
+//! Two of them never change a file at the same time, also in different programs, see [`changing::open`].
 
 use std::fmt::Display;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bolide_base::publish::Draft;
-use bolide_base::{Error, Result, Version, copying, pool};
+use bolide_base::{Error, Result, Version, changing, copying, pool};
 use bolide_compat::errors::{Done, Fail};
 use bolide_compat::file::File;
 use bolide_compat::storage::Storage;
@@ -28,6 +30,9 @@ use crate::{Fits, names};
 /// The end of the name that a new file has until it is complete. When a program dies meanwhile, whoever finds such a
 /// file can tell what it is.
 pub const ENDING: &str = ".tmp.fits";
+
+/// So long does a change wait for another one of the same file.
+pub const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Where somebody changes a file, and how.
 #[derive(Clone, Copy, Debug)]
@@ -111,8 +116,7 @@ impl Edit {
         };
         let begin = Instant::now();
         let cannot = |why: &dyn Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
-        let file = OpenOptions::new().read(true).write(true).open(name.path);
-        let mut file = file.map_err(|error| cannot(&error))?;
+        let mut file = changing::open(name.path.as_ref(), PATIENCE).map_err(|error| cannot(&error))?;
         let (mut draft, mut original) = (None, None);
         if is_atomic {
             let copied = copy_beside(&file, name.path.as_ref());
@@ -164,7 +168,7 @@ impl Edit {
     /// Add HDUs to a file that exists, and ends with whole blocks. What it has already does not change.
     pub fn behind(path: &str) -> Result<Edit> {
         let begin = Instant::now();
-        let file = OpenOptions::new().read(true).write(true).open(path);
+        let file = changing::open(path.as_ref(), PATIENCE);
         let storage = storage(file.map_err(|error| Error::io(path.as_ref(), &error))?, path, begin)?;
         if storage.size() == 0 || storage.size() % RECORD as u64 != 0 {
             return Err(Error::File(format!(
@@ -330,6 +334,8 @@ impl Drop for Edit {
         if !self.is_finished {
             self.file.undo();
         }
+        let file = self.original.as_ref().map(|(file, _)| file);
+        changing::let_go(file.unwrap_or(self.disk()));
     }
 }
 

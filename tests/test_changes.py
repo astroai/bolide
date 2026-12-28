@@ -2,8 +2,11 @@
 
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
@@ -13,6 +16,7 @@ from astropy.io import fits
 
 from bolide import _native
 
+fcntl = pytest.importorskip("fcntl")
 resource = pytest.importorskip("resource")
 
 ROWS = 300
@@ -278,6 +282,13 @@ WRITE(pwrite64)
     }
 TRUNCATE(ftruncate)
 TRUNCATE(ftruncate64)
+
+/* No file system has to know this. Nobody waits then, and everything else is the same. */
+int flock(int file, int how) {
+    (void)file, (void)how;
+    errno = ENOLCK;
+    return -1;
+}
 """
 
 
@@ -394,3 +405,87 @@ def test_a_write_that_fails_and_a_program_that_dies(tmp_path):
     program = [sys.executable, "-c", code, tmp_path / "files", hook]
     done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
+
+
+# Changes that only add bytes to a file.
+BEHIND = {
+    "one more HDU": lambda path, new: _native.write_file(path, [{"data": np.ones(9), "header": {}}], at_end=True),
+    "one more piece": lambda path, new: _native.assemble_file(path, [b"END".ljust(2880)], at_end=True),
+}
+
+
+@pytest.mark.parametrize("is_atomic", [False, True])
+def test_every_change_waits_for_others_and_no_reader_does(tmp_path, is_atomic):
+    path = tmp_path / "a.fits"
+    before, new = make(path, "a table at the end")
+    old = read_all(path)
+    options = {"atomic": True} if is_atomic else {}
+    several = {name: change for name, change in changes("a table at the end").items() if name != "pixels"}
+    with ThreadPoolExecutor(1) as pool:
+        for name, change in (several if is_atomic else several | BEHIND | {"pixels": CHANGES["pixels"]}).items():
+            path.write_bytes(before)
+            change(str(path), new, **options)
+            after = path.read_bytes()
+            path.write_bytes(before)
+            with open(path, "rb") as file:
+                fcntl.flock(file, fcntl.LOCK_EX)
+                done = pool.submit(change, str(path), new, **options)
+                with pytest.raises(TimeoutError):
+                    done.result(0.003)
+                assert read_all(path) == old, name
+                fcntl.flock(file, fcntl.LOCK_UN)
+                done.result(60)
+            assert without_sums(path.read_bytes()) == without_sums(after), name
+
+
+@pytest.mark.filterwarnings("ignore:This process:DeprecationWarning")
+def test_programs_that_append_to_one_file_lose_no_row(tmp_path):
+    path = str(tmp_path / "a.fits")
+    _native.write_table(path, {"n": np.arange(3)})
+
+    def append(first, how):
+        for start in range(first, first + 200, 5):
+            rows = {"n": np.arange(start, start + 5)}
+            if how == "stream":
+                stream = _native.TableStream(path, 1)
+                stream.write({"n": rows["n"][:2]})
+                stream.write({"n": rows["n"][2:]})
+                stream.close()
+            else:
+                _native.append_rows(path, 1, rows, atomic=how == "atomic")
+
+    children = []
+    for number, how in enumerate(["plain", "plain", "atomic", "stream"]):
+        child = os.fork()
+        if not child:
+            try:
+                append(1000 * number, how)
+                os._exit(0)
+            finally:
+                os._exit(1)
+        children.append(child)
+    assert [os.waitpid(child, 0)[1] for child in children] == [0] * len(children)
+    wanted = [0, 1, 2, *(1000 * number + n for number in range(4) for n in range(200))]
+    assert sorted(fits.getdata(path, 1)["n"].tolist()) == sorted(wanted)
+    assert os.listdir(tmp_path) == ["a.fits"]
+
+
+@pytest.mark.filterwarnings("ignore:This process:DeprecationWarning")
+def test_a_child_that_has_the_file_too_keeps_nobody_waiting(tmp_path):
+    path = str(tmp_path / "a.fits")
+    _native.write_table(path, {"n": np.arange(3)})
+    stream = _native.TableStream(path, 1)
+    child = os.fork()
+    if not child:
+        time.sleep(60)
+        os._exit(0)
+    try:
+        stream.write({"n": np.arange(3)})
+        stream.close()
+        begin = time.monotonic()
+        _native.append_rows(path, 1, {"n": np.arange(3)})
+        assert time.monotonic() - begin < 5
+    finally:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+    assert fits.getdata(path, 1)["n"].tolist() == [0, 1, 2] * 3

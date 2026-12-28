@@ -843,6 +843,10 @@ fn unpack_table(py: Python<'_>, path: &str, hdu: usize, out: &str, at: u64) -> P
 // another question, and each function has its answer. All of them make the change in a copy if it is `atomic`, which
 // then takes the place of the file. So the file is whole at any time, for a program that is stopped and for one that
 // reads.
+//
+// Only one of them at a time changes a file, also among all programs that use this. The others wait, as do those who
+// fill a box or put HDUs behind a file, and after ten seconds that is an error. Who only reads never waits. On a file
+// system without locks, nobody does, and it is up to the caller that no two changes meet.
 
 /// Change a file. What is known about it is wrong from then on.
 fn change<T: Send>(
@@ -1262,7 +1266,7 @@ impl ImageStream {
 }
 
 /// A table whose rows come one batch after the other. When it is closed, or nobody has it any more, the file has all of
-/// them. If the program is stopped before that, the table is as it was.
+/// them. If the program is stopped before that, the table is as it was. Until then, nobody else can change the file.
 ///
 /// If the table has arrays of different lengths or is not the last HDU, other bytes have to move for each batch. Then
 /// the file has its rows as soon as they are written, and only a program that is stopped in the middle of it leaves a

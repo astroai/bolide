@@ -1,14 +1,15 @@
 //! Files made of parts of other files, so that an HDU that stays the same keeps all of its bytes.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
 use bolide_base::publish::Draft;
-use bolide_base::{Error, Result, copying, file, pool};
+use bolide_base::{Error, Result, changing, copying, file, pool};
 
 use super::check_source;
+use super::edit::PATIENCE;
 use crate::Fits;
 use crate::tables::copy_cells;
 
@@ -81,7 +82,7 @@ pub fn assemble(path: &str, pieces: &[Piece], at_end: bool) -> Result<()> {
         Out { file, path, at: 0 }.write_all(pieces)?;
         return draft.publish(false).map_err(failed);
     }
-    let file = OpenOptions::new().write(true).open(path).map_err(failed)?;
+    let file = changing::open(path.as_ref(), PATIENCE).map_err(failed)?;
     let at = file.metadata().map_err(failed)?.len();
     let mut out = Out { file, path, at };
     out.write_all(pieces).inspect_err(|_| {
@@ -94,6 +95,12 @@ struct Out<'a> {
     file: fs::File,
     path: &'a str,
     at: u64,
+}
+
+impl Drop for Out<'_> {
+    fn drop(&mut self) {
+        changing::let_go(&self.file);
+    }
 }
 
 impl Out<'_> {

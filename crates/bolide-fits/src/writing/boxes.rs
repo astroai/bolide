@@ -3,14 +3,14 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::fs::OpenOptions;
 use std::time::Instant;
 
-use bolide_base::{DType, Error, Numbers, Result, Version, pool};
+use bolide_base::{DType, Error, Numbers, Result, Version, changing, pool};
 use bolide_compat::numbers::{Meaning, Number};
 use bolide_compat::structure::NULL_UNDEFINED;
 
 use super::columns::{Change, Exact, ForType, becomes_infinite, for_type, in_order, text_of};
+use super::edit::PATIENCE;
 use super::sums::stated;
 use super::{Edit, set_datasum};
 use crate::checksums::{Sum, difference};
@@ -38,10 +38,15 @@ enum Way {
 /// Write pixels into the box that begins at `start`. If they have fewer axes than the image, the first ones are missing.
 /// If the new checksums do not follow from the old ones, the result is the number of the HDU that needs them.
 pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threads: usize) -> Result<Option<usize>> {
+    let failed = |error| Error::io(path.as_ref(), &error);
+    let opening = Instant::now();
+    // Whatever the file says about the image stays true from here on.
+    let out = changing::open(path.as_ref(), PATIENCE).map_err(failed)?;
+    let mut edit = Edit::begin(out, None, path, opening)?;
     let fits = Fits::open_path(path)?;
     let hdu = fits.hdu(fits.number(hdu)?, "write_subset")?;
     let wrong = |text: String| Err(Error::Argument(format!("{path}: {text}")));
-    let (Some(old), Some(file)) = (fits.source().version(), fits.file()) else {
+    let Some(old) = fits.source().version() else {
         return wrong("it is compressed as a whole, and its pixels cannot be changed in their place".into());
     };
     let image: Vec<usize> = match hdu.kind {
@@ -75,10 +80,6 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
         return Ok(None);
     }
 
-    let failed = |error| Error::io(file.path(), &error);
-    let opening = Instant::now();
-    let out = OpenOptions::new().read(true).write(true).open(file.path());
-    let mut edit = Edit::begin(out.map_err(failed)?, None, path, opening)?;
     if Version::now(edit.disk()).map_err(failed)? != old {
         return Err(Error::File(format!("{path}: another program has just changed it")));
     }

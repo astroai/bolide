@@ -1,14 +1,57 @@
-//! What a change to a file needs before the first of its old bytes becomes another one.
+//! What a change to a file needs before the first of its old bytes becomes another one: nobody else who changes it, and
+//! room on the disk.
 
-use std::fs::File;
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
+/// The first pause of somebody who waits for a file, and the longest one. Each is twice as long as the one before.
+const PAUSES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(10));
 /// To write so few zeros takes less time than to ask the file system for room.
 const FEW: u64 = 16 << 10;
 /// So many zeros are written at once.
 const PIECE: u64 = 1 << 20;
+
+/// Open a file to change it. Whoever else does so here has to wait until this one is closed, or until [`let_go`]. After
+/// so much `patience`, that is an error. Nobody who only reads has to wait, and nobody at all if the file system has no
+/// locks.
+pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
+    let begin = Instant::now();
+    let mut pause = PAUSES.0;
+    loop {
+        let file = File::options().read(true).write(true).open(path)?;
+        let is_free = match file.try_lock() {
+            Ok(()) => true,
+            Err(TryLockError::WouldBlock) => false,
+            // There are no locks, so everybody goes on without them, unless it was only a signal.
+            Err(TryLockError::Error(error)) => error.kind() != io::ErrorKind::Interrupted,
+        };
+        // The one before may have put another file in the place of this one, whose changes nobody would ever see.
+        if is_free && place(&file.metadata()?) == place(&fs::metadata(path)?) {
+            return Ok(file);
+        }
+        if begin.elapsed() > patience {
+            let why = "somebody else is changing it: another program, or a stream that is still open";
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
+        }
+        sleep(pause);
+        pause = (2 * pause).min(PAUSES.1);
+    }
+}
+
+fn place(about: &fs::Metadata) -> (u64, u64) {
+    (about.dev(), about.ino())
+}
+
+/// Let the next one change a file. To close it is not enough if there is a child process, which has it too.
+pub fn let_go(file: &File) {
+    // Without locks, there is nothing to do.
+    let _ = file.unlock();
+}
 
 /// Take room on the disk for these bytes, which begin where a file ends. They are zero from then on. Unless there is
 /// room for all of them, the file ends where it did.
@@ -57,6 +100,29 @@ fn write_zeros(file: &File, range: Range<u64>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_after_the_other_changes_a_file() {
+        let name = |name: &str| std::env::temp_dir().join(format!("bolide-changing-{name}-{}", std::process::id()));
+        let (path, new) = (name("old"), name("new"));
+        fs::write(&path, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        let first = open(&path, Duration::ZERO).unwrap();
+        let error = open(&path, Duration::from_millis(3)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| open(&path, Duration::from_secs(60)).unwrap());
+            sleep(Duration::from_millis(3));
+            fs::rename(&new, &path).unwrap();
+            // It is still open here, as it would be in a child process.
+            let_go(&first);
+            let next = next.join().unwrap();
+            assert_eq!(io::read_to_string(&next).unwrap(), "new");
+        });
+        fs::remove_file(&path).unwrap();
+        assert_eq!(open(&path, Duration::ZERO).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn room_is_zero_and_nothing_stays_of_too_little() {

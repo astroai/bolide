@@ -273,7 +273,10 @@ pub fn open_with(
 /// because some file systems do not show every change at once.
 pub fn forget(path: impl AsRef<Path>) {
     let path = path.as_ref();
-    forget_version(path, Version::at(path).ok());
+    // To ask which file that is takes longer than all the rest.
+    if count() > 0 {
+        forget_version(path, Version::at(path).ok());
+    }
 }
 
 fn forget_version(path: &Path, version: Option<Version>) {

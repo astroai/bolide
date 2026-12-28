@@ -1,13 +1,13 @@
 //! Compress a table of one file into another one, and the other way round.
 
-use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use bolide_base::{Error, Result, pool};
+use bolide_base::{Error, Result, changing, pool};
 
 use super::check_source;
+use super::edit::PATIENCE;
 use crate::Fits;
 use crate::fits::BLOCK;
 use crate::tables::Table;
@@ -66,9 +66,15 @@ struct Out<'a> {
     path: &'a str,
 }
 
+impl Drop for Out<'_> {
+    fn drop(&mut self) {
+        changing::let_go(&self.file);
+    }
+}
+
 impl Out<'_> {
     fn open(path: &str) -> Result<Out<'_>> {
-        let file = OpenOptions::new().write(true).open(path);
+        let file = changing::open(path.as_ref(), PATIENCE);
         let file = file.map_err(|error| Error::io(path.as_ref(), &error))?;
         Ok(Out { file, path })
     }
