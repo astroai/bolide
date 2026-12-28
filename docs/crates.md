@@ -30,8 +30,10 @@ bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features
 
 - It works without Python. With its feature `python` it has a function `register(module)`, which adds its functions to
   any module. The README of `bolide-base` shows one.
-- Two modules in one process each have their own copy of `bolide-base`. That does no harm, because arrays travel by
-  DLPack. But all crates of one module have to name the same commit of bolide, or their arrays are of different types.
+- Two modules in one process each have their own copy of `bolide-base`. That does no harm: arrays travel by DLPack, and
+  each copy of `bolide-map` hands on the errors on the bus that are not about its own maps. But each has its own list of
+  open files. And all crates of one module have to name the same commit of bolide, or their arrays are of different
+  types.
 - No C or C++ library for a format, except to compare with it in tests.
 - What is in a file is untrusted. It may lead to an error, and never to a panic, a crash, an endless loop, a wrong
   number, or memory that the size of the file does not explain. Every reader has a test that damages files.
