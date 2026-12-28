@@ -352,6 +352,11 @@ pub fn whole_part(text: &[u8]) -> i64 {
     size.and_then(|size| signed(negative, size)).unwrap_or(limit)
 }
 
+/// Whether a text is a number and nothing else, whatever its size.
+pub fn is_number(text: &[u8]) -> bool {
+    leading_number(text).1.is_empty()
+}
+
 /// Read a number, and nothing else (`ffc2dd`).
 pub fn real_f64(text: &[u8]) -> Done<f64> {
     let (number, done) = number(text, false);

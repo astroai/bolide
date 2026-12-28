@@ -218,9 +218,9 @@ fn skip(rest: &mut &[u8], character: u8) -> bool {
     after.is_some()
 }
 
+/// A number of a section. As in CFITSIO, it can have a sign and a point, and what comes behind the point means nothing.
 fn number(word: &[u8]) -> Done<i64> {
-    let (_, _, after) = cards::leading_integer(word);
-    if word.is_empty() || !after.is_empty() {
+    if word.is_empty() || !cards::is_number(word) {
         return Err(Fail(status::URL_PARSE_ERROR));
     }
     Ok(cards::whole_part(word))

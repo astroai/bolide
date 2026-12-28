@@ -219,7 +219,7 @@ fn split(name: &[u8]) -> Done<Parts<'_>> {
     }
     let section = match without_blanks_at_end(section) {
         [] => &[],
-        [b'[', inner @ .., b']'] if inner.iter().all(|c| b"0123456789:*,- ".contains(c)) => inner,
+        [b'[', inner @ .., b']'] if inner.iter().all(|c| b"0123456789:*,-+. ".contains(c)) => inner,
         other => {
             push("names can only ask for an HDU and a section of an image here, not for:");
             return fail(URL_PARSE_ERROR, other);
