@@ -1,6 +1,5 @@
 """Tables: creating them, their columns, and the values in them."""
 
-import contextlib
 import ctypes
 import random
 import re
@@ -324,7 +323,7 @@ def test_a_scale_stays_when_rows_need_more_blocks(tmp_path):
 def test_rows_that_nobody_has_written(tmp_path, change):
     """A new table has its rows in the header alone. CFITSIO does not find them in the file when they have to move. Here
     they are 0, as if somebody had written that."""
-    both = Both(tmp_path)
+    both, contents = Both(tmp_path), []
     for is_written in (False, True):
         both.create("!{}")
         create(both, ["100E", "J"], 200)
@@ -335,16 +334,10 @@ def test_rows_that_nobody_has_written(tmp_path, change):
         else:
             with pytest.raises(Differs, match=r"CFITSIO:  \((107|108), .*\n  bolide: \(0, "):
                 getattr(both, change[0])(*change[1:])
-            both.call("ffclos", only_good=True) if change[0] == "ffdcol" else close(both)
-            alone = both.paths[1].read_bytes()
-    assert alone == both.paths[1].read_bytes()
-
-
-def close(both):
-    """Close both files, which are different, and may give different answers."""
-    with contextlib.suppress(Differs):
-        both.ffclos()
-    both.handles = [None, None]
+            with pytest.raises(Differs):
+                both.close()
+        contents.append(both.paths[1].read_bytes())
+    assert contents[0] == contents[1]
 
 
 def test_descriptors_of_rows_that_are_not_there(tmp_path):
