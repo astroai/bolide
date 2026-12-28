@@ -484,10 +484,10 @@ impl File {
         self.known.get()
     }
 
-    /// Whether its path still leads to the version that was opened. It is always false for a [young](File::is_young)
-    /// one, and for one that was [lost](File::is_lost).
+    /// Whether its path still leads to the version that was opened. This is for whoever keeps the file for the next
+    /// request. It is always false for a [fresh](File::is_fresh) one, and for one that was [lost](File::is_lost).
     pub fn is_current(&self) -> bool {
-        !self.is_young && !self.is_lost() && Version::at(&self.path).is_ok_and(|version| version == self.version)
+        !self.is_fresh && !self.is_lost() && Version::at(&self.path).is_ok_and(|version| version == self.version)
     }
 
     /// Whether the next change could leave the file with the same version, because its last change came just before it
@@ -510,7 +510,8 @@ impl File {
     }
 
     /// Whether nobody has written to the file since it was opened, whatever its path leads to now. It is always false
-    /// for a [young](File::is_young) one, and for one that was [lost](File::is_lost).
+    /// for a [young](File::is_young) one, and for one that was [lost](File::is_lost). This is for the end of the request
+    /// that has opened the file. Whoever keeps it for the next one also asks whether it was [fresh](File::is_fresh).
     pub fn is_unchanged(&self) -> bool {
         !self.is_young && !self.is_lost() && Version::now(&self.file).is_ok_and(|now| now == self.version)
     }
@@ -1164,6 +1165,31 @@ mod tests {
         assert_eq!(file.read_range(0..3).unwrap(), b"one");
         std::fs::remove_file(path).unwrap();
         assert!(!file.is_current());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_keeps_what_the_next_change_could_leave_with_the_same_version() {
+        let path = temporary("kept", b"one");
+        for i in 0..200 {
+            std::fs::write(&path, [i; 3]).unwrap();
+            let file = File::open(&path).unwrap();
+            // On recent versions of Linux, it never is.
+            let is_kept = [
+                file.is_current(),
+                crate::steady::version_at_rest(file.file()) == Some(file.opened()),
+            ];
+            if file.is_fresh() {
+                assert!(!is_kept[0]);
+            } else {
+                assert_eq!(is_kept, [true; 2]);
+            }
+            // As for whoever has a new file in the same moment, a change of its bytes shows or was not ruled out.
+            let version = crate::steady::version_at_rest(file.file());
+            std::fs::write(&path, [i + 1; 3]).unwrap();
+            assert!(version.is_none() || version != Version::now(file.file()).ok());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

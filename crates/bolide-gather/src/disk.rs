@@ -82,6 +82,16 @@ impl Disk {
     pub fn file(&self) -> &File {
         &self.file.0
     }
+
+    /// The same file as it is now, whatever its path leads to.
+    fn again(&self) -> Result<Disk> {
+        let disk = Disk::from(self.file().again()?);
+        if self.bytes.is_some() {
+            disk.with_bytes()
+        } else {
+            Ok(disk)
+        }
+    }
 }
 
 impl From<File> for Disk {
@@ -183,13 +193,22 @@ impl Kept {
         let mut last: Option<Arc<Disk>> = None;
         steady::steady(|| {
             let mut disk = self.0.lock().unwrap().clone();
-            // Another thread may have opened it already.
-            if last.as_ref().is_some_and(|last| Arc::ptr_eq(last, &disk)) {
-                disk = Arc::new(match Disk::open(disk.file().path()) {
+            // Otherwise another thread has opened it again already.
+            let has_changed = last.as_ref().is_some_and(|last| Arc::ptr_eq(last, &disk));
+            let now = if has_changed {
+                Some(match Disk::open(disk.file().path()) {
                     // It is still there for whoever has it open.
-                    Err(Error::Missing(_)) => Disk::from(disk.file().again()?),
-                    disk => disk?,
-                });
+                    Err(Error::Missing(_)) => disk.again()?,
+                    now => now?,
+                })
+            } else if disk.file().is_fresh() {
+                // Another program can have written to it since the last request without a trace.
+                Some(disk.again()?)
+            } else {
+                None
+            };
+            if let Some(now) = now {
+                disk = Arc::new(now);
                 *self.0.lock().unwrap() = disk.clone();
             }
             last = Some(disk.clone());
@@ -378,11 +397,17 @@ mod tests {
 
     const BYTES: [u8; 10_000] = [7; 10_000];
 
+    fn temporary(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("gather-{name}-{}", std::process::id()))
+    }
+
     /// A file, and the same one for another program that writes to it.
     fn file(name: &str) -> (Kept, fs::File) {
-        let path = std::env::temp_dir().join(format!("gather-{name}-{}", std::process::id()));
+        let path = temporary(name);
         fs::write(&path, BYTES).unwrap();
         let other = fs::File::options().write(true).open(&path).unwrap();
+        // Nobody looks out for somebody who changes a file in the moment in which it was made.
+        thread::sleep(Duration::from_millis(20));
         (Kept::new(Disk::open(path).unwrap()), other)
     }
 
@@ -436,6 +461,23 @@ mod tests {
         read(&file, |_| ()).0.unwrap();
         assert_eq!(read(&file, |_| ()).1, 1);
         fs::remove_file(file.0.lock().unwrap().file().path()).unwrap();
+    }
+
+    /// On many systems, the clock for the times of files goes on every few milliseconds.
+    #[test]
+    fn a_change_between_two_requests_is_seen_though_the_file_is_new() {
+        let path = temporary("new");
+        for i in 1..=50 {
+            fs::write(&path, BYTES).unwrap();
+            let other = fs::File::options().write(true).open(&path).unwrap();
+            // What it has in memory is only good for as long as nobody writes to the file.
+            let file = Kept::new(Disk::open(&path).unwrap().with_bytes().unwrap());
+            for byte in [i, i + 100] {
+                write(&other, &[byte; 10], 0);
+                assert_eq!(read(&file, |_| ()).0.unwrap()[..11], [&[byte; 10][..], &[7]].concat());
+            }
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

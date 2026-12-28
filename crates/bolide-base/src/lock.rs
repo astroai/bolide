@@ -340,9 +340,21 @@ pub(crate) mod tests {
     #[cfg(unix)]
     use std::sync::mpsc::channel;
 
+    /// Each test that makes a child process has this together with others. A test has it alone if a child of somebody else
+    /// would change what it looks at: a child has all that is lent in its parent.
+    #[cfg(unix)]
+    pub static FORKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     /// Whether `work` is true in a child process, which has some seconds for it.
     #[cfg(unix)]
     pub fn holds_in_a_child(work: impl FnOnce() -> bool) -> bool {
+        let _others = FORKS.read().unwrap_or_else(|failed| failed.into_inner());
+        holds_in_an_only_child(work)
+    }
+
+    /// The same for a test that has [`FORKS`] alone.
+    #[cfg(unix)]
+    pub fn holds_in_an_only_child(work: impl FnOnce() -> bool) -> bool {
         // SAFETY: the child does `work` and ends. The parent waits for it.
         unsafe {
             let child = libc::fork();

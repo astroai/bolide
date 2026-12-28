@@ -961,6 +961,7 @@ pub(crate) mod tests {
         clear();
         drop((Block::new(LARGE).unwrap(), Block::new(SMALL_PAGE).unwrap()));
         drop((Block::new(SMALL_PAGE).unwrap(), Block::new(SMALL_PAGE).unwrap()));
+        let _others = crate::lock::tests::FORKS.read();
         // SAFETY: the child only asks for memory and ends.
         unsafe {
             let child = libc::fork();

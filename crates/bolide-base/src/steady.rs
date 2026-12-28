@@ -96,13 +96,13 @@ fn any(took: Duration, most: Duration) -> Duration {
 }
 
 /// The version of an open file when nobody writes to it, after a write or a [change](crate::changing::Changing) that is
-/// under way. None if another program could change it now and leave it with the same version, or if one writes to it
-/// all the time.
+/// under way. None if the next change could leave it with the same version, because the last one was just now, or if
+/// somebody writes to it all the time.
 ///
 /// What somebody reads then is of this version if the file still has it afterwards. This is for whoever keeps something
 /// of a file that stays open. [`watch`] is simpler for a single answer.
 pub fn version_at_rest(file: &std::fs::File) -> Option<Version> {
-    at_rest(file).filter(|rest| !rest.is_young).map(|rest| rest.version)
+    at_rest(file).filter(|rest| !rest.is_fresh).map(|rest| rest.version)
 }
 
 /// The same for somebody who reads the file again later, and wants to know whether it can be
@@ -116,8 +116,10 @@ pub fn at_rest(file: &std::fs::File) -> Option<Rest> {
 /// meanwhile. First, this waits for writes that are under way. It belongs into the work of [`steady`], and is for
 /// whoever cannot open the files for each try.
 pub fn watch<T>(files: &[&std::fs::File], work: impl FnOnce() -> T) -> T {
-    // None if the next change could go unnoticed.
-    let before: Vec<_> = files.iter().map(|file| version_at_rest(file)).collect();
+    // None if a change could go unnoticed now. Somebody who has just made a file is not about to do that, and what is
+    // read here has to be right only now.
+    let quiet = |file| at_rest(file).filter(|rest| !rest.is_young).map(|rest| rest.version);
+    let before: Vec<_> = files.iter().map(|file| quiet(file)).collect();
     let made = work();
     let is_same = |(file, before): (&&std::fs::File, Option<Version>)| {
         before.is_some_and(|before| Version::now(file).is_ok_and(|now| now == before))

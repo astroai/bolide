@@ -148,6 +148,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_child_has_room_after_its_first_file() {
+        let _others = crate::lock::tests::FORKS.read();
         // SAFETY: the child only opens a file and ends.
         unsafe {
             let child = libc::fork();

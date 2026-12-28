@@ -555,13 +555,11 @@ extern "C" fn keep() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::tests::holds_in_a_child;
+    use crate::lock::tests::{FORKS, holds_in_an_only_child};
 
-    /// All tests share the blocks of the process.
-    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn alone() -> std::sync::MutexGuard<'static, ()> {
-        let alone = ALONE.lock().unwrap_or_else(|failed| failed.into_inner());
+    /// All tests share the blocks of the process. If somebody else makes a child, nobody fills a block again that is away.
+    fn alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+        let alone = FORKS.write().unwrap_or_else(|failed| failed.into_inner());
         if let Some(token) = knock() {
             assert!(room(10).is_none());
             token.open().unwrap();
@@ -738,9 +736,7 @@ mod tests {
         drop((free, away));
         thread::sleep(3 * WHILE);
         let are_there = places.map(|place| OURS.lock().blocks.iter().any(|block| block.map.place() == place));
-        // If another test forks meanwhile, the child has the loan as well. Nobody fills that block again, so it goes.
-        let is_over = loan.map.head().is_over.load(Ordering::Acquire) != 0;
-        assert!(are_there == [false, true, true] || is_over && are_there == [false, true, false]);
+        assert_eq!(are_there, [false, true, true]);
         drop((used, loan));
         thread::sleep(3 * WHILE);
         let ours = OURS.lock();
@@ -793,7 +789,7 @@ mod tests {
         drop(other);
         // SAFETY: nobody writes to it now.
         let is_right = || unsafe { block.numbers().as_ref() }.iter().all(|&byte| byte == 3);
-        assert!(holds_in_a_child(is_right));
+        assert!(holds_in_an_only_child(is_right));
         // It could still have them, so nobody fills this block again. It can go to another process even so.
         let loan = block.send().open().unwrap();
         drop(block);
@@ -812,7 +808,7 @@ mod tests {
         fill(&block, 5);
         // It is with somebody else when that process forks.
         let loan = block.send().open().unwrap();
-        assert!(holds_in_a_child(|| has(&loan, 5)));
+        assert!(holds_in_an_only_child(|| has(&loan, 5)));
         drop(loan);
         assert!(block.is_over());
         // Whoever has it here can send it once more, although others need room meanwhile.
