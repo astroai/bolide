@@ -69,7 +69,8 @@ axis that changes fastest last. So a cutout from all planes of a cube is a box t
 boxes inside of the image, and anything else is an error. `bl_read_filled` allows boxes that reach over its edges. The
 type of `fill` is that of the pixels, or you get another number than you wanted.
 
-**One call for many boxes.** Each of them then takes about a third of the time of a call of its own.
+**One call for many boxes.** Each of them then takes about a third of the time of a call of its own. `bl_read_many`
+takes boxes from many images.
 
 **Threads.** Pass 1, and let the threads of your program each read other boxes from the same `bl_image`. If your program
 has no threads, a larger number lets bolide start some.
@@ -89,6 +90,9 @@ has no threads, a larger number lets bolide start some.
 Functions return a code: `BL_OK`, which is 0, `BL_ARGUMENT` if the request makes no sense, `BL_FILE` if the file cannot
 be read or is damaged, and `BL_INTERNAL`, which is a bug in bolide. `bl_error()` describes the last failure of the
 calling thread, in the words of [this page](when-something-goes-wrong.md). A damaged file never ends your program.
+
+Some images can be read although something is wrong with them, such as a packed file whose end is missing. Show the text
+of `bl_warning(image)` to your user, unless it is NULL.
 
 ## More
 
