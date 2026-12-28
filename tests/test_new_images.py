@@ -158,10 +158,11 @@ def wrong_images():
         ([{"data": np.ones(3), "header": [("A", 1)]}], "the `header` of an HDU is a dict, and not list"),
         ([3], "an HDU is a dict with `data` and `header`, or .*, and not int"),
         ({"data": np.ones(3)}, "an HDU is a dict with `data` and `header`, or .*, and not str"),
+        ([], "there is no HDU to write"),
     ],
 )
 def test_what_is_no_hdu(tmp_path, hdus, why):
-    """Most of these made an HDU without the rest, or with nothing in it."""
+    """Most of these made an HDU without the rest, or with nothing in it. No HDU at all was blamed on the disk."""
     with pytest.raises((TypeError, ValueError), match=why):
         _native.write_file(str(tmp_path / "a.fits"), hdus)
     assert os.listdir(tmp_path) == []

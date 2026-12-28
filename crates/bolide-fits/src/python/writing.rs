@@ -639,6 +639,9 @@ fn write_file(
         let cards = cards(hdu.get("_cards")?.as_ref())?;
         headers.push((hdu, keys, cards));
     }
+    if headers.is_empty() {
+        return Err(PyValueError::new_err("there is no HDU to write"));
+    }
     let mut file = if at_end {
         away(py, || Edit::behind(path))?
     } else {
