@@ -39,6 +39,9 @@ pub(super) const LEAST_ROWS: usize = 256;
 const MOST_SEEN_PART: usize = 4;
 /// The bytes that a processor takes from memory at once. Some take twice as many.
 const LINE: usize = 64;
+/// Behind so many bytes of a cell, a processor has found out for itself what comes next. A damaged table can say that
+/// its cells are longer than any memory.
+const LONG_CELL: usize = 64 << 10;
 /// It takes some microseconds to give the file a place in memory, so a few rows are not worth it.
 const LEAST_SEEN: usize = 256 << 10;
 /// Of the rows in a list, the cell that is needed so many rows later is on its way to the cache.
@@ -221,7 +224,8 @@ fn lines(jobs: &[Job], first: usize) -> Vec<usize> {
         if let Some(last) = lines.last() {
             at = at.max(last + LINE);
         }
-        lines.extend((at..cell.end - first).step_by(LINE));
+        let end = cell.end.min(cell.start + LONG_CELL) - first;
+        lines.extend((at..end).step_by(LINE));
     }
     lines
 }
@@ -250,7 +254,7 @@ impl<'a> Near<'a> {
             choice,
             jobs,
             at_once: (READ_PIECE / row).clamp(1, MOST_ROWS),
-            lines: (wanted * MOST_SEEN_PART <= row).then(|| lines(jobs, part.start)),
+            lines: (wanted <= row / MOST_SEEN_PART).then(|| lines(jobs, part.start)),
             part,
             look: None,
             are_new: false,

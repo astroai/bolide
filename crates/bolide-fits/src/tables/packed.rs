@@ -123,11 +123,13 @@ fn wrong(index: usize, part: &Part, what: &str) -> Error {
     corrupt(format_args!("tile {} of column {} {what}", part.tile + 1, index + 1))
 }
 
+/// The same card with another name. The `=` can stand right behind the old one, where it should not be.
 fn renamed(card: &Card, name: &[u8]) -> Card {
-    let mut card = *card;
-    card[..8].fill(b' ');
-    card[..name.len()].copy_from_slice(name);
-    card
+    let rest = card[..8].iter().position(|&letter| letter == b'=').unwrap_or(8);
+    let mut new = [b' '; 80];
+    new[..name.len()].copy_from_slice(name);
+    new[8..].copy_from_slice(&card[rest..][..72]);
+    new
 }
 
 /// The header that `funpack` gives the table back.

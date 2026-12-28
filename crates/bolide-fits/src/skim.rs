@@ -68,6 +68,7 @@ const fn first_six(card: &[u8]) -> u64 {
 fn image(bytes: &[u8]) -> Option<u64> {
     const PCOUNT: u64 = first_six(b"PCOUNT  ");
     const GCOUNT: u64 = first_six(b"GCOUNT  ");
+    const HIERARCH: u64 = first_six(b"HIERARCH");
     let cards: &[Card] = bytes.as_chunks::<CARD>().0;
     let ends = |rest: &[u8]| {
         let first = rest.iter().find(|&&c| c != b' ');
@@ -117,12 +118,15 @@ fn image(bytes: &[u8]) -> Option<u64> {
                 .then(|| header.checked_add(size.checked_next_multiple_of(BLOCK)?))
                 .flatten();
         }
+        // This looks at all of them at once, which `all` would not do.
+        let is_text = || card.iter().fold(true, |good, c| good & (b' '..=b'~').contains(c));
         // A name can also end at a blank, and whatever stands there before the value is unusual.
         let is_usual = match first_six(card) {
             PCOUNT => number(index, b"PCOUNT  ") == Some(0),
             GCOUNT => number(index, b"GCOUNT  ") == Some(1),
-            // This looks at all of them at once, which `all` would not do.
-            _ => card.iter().fold(true, |good, c| good & (b' '..=b'~').contains(c)) && !card.starts_with(b"END"),
+            // Both names can stand behind this word as well.
+            HIERARCH => is_text() && !matches!(first_six(card[8..].trim_ascii_start()), PCOUNT | GCOUNT),
+            _ => is_text() && !card.starts_with(b"END"),
         };
         if !is_usual {
             return None;
@@ -156,7 +160,9 @@ mod tests {
         assert_eq!(image(&header(&[])), Some(3 * BLOCK as u64));
         assert_eq!(image(&header(&["COMMENT"; 40])), Some(4 * BLOCK as u64));
         assert_eq!(image(&header(&["COMMENT"; 40])[..BLOCK]), None);
+        assert_eq!(image(&header(&["HIERARCH ESO COUNT = 2"])), Some(3 * BLOCK as u64));
         for more in [
+            "HIERARCH GCOUNT = 2",
             "GCOUNT  =                    2",
             "PCOUNT  =                    8",
             "END  X",

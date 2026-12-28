@@ -304,6 +304,25 @@ fn compressed_tables() {
     }
 }
 
+/// CFITSIO also understands a card whose `=` stands right behind its name, and so does the reader of plain tables.
+#[test]
+fn a_compressed_table_with_cards_that_are_not_in_line() {
+    let mut packed = pack(&all_kinds(), 7, "GZIP_2");
+    let mut count = 0;
+    for card in packed.chunks_exact_mut(80) {
+        if card.starts_with(b"ZFORM1  = ") || card.starts_with(b"ZNAXIS2 = ") {
+            card.copy_within(8.., if card[6] == b' ' { 6 } else { 7 });
+            count += 1;
+        }
+    }
+    assert_eq!(count, 2);
+    let (fits, table) = open(all_kinds());
+    let (packed_fits, packed) = open(packed);
+    let all = Choice::Span(0, table.rows);
+    let first = |fits: &Fits, table: &Table| fits.reader(table, 1).read(all, &[0]).unwrap().remove(0);
+    assert!(is_same(&first(&fits, &table), &first(&packed_fits, &packed)));
+}
+
 fn is_same(a: &Values, b: &Values) -> bool {
     let bytes = |a: &Array, b: &Array| (a.dtype(), a.shape(), a.bytes()) == (b.dtype(), b.shape(), b.bytes());
     match (a, b) {
@@ -824,6 +843,27 @@ fn odd_tables_are_errors() {
         good += ask([&all_kinds()[..common::BLOCK], &common::hdu(&cards, &data)].concat());
     }
     assert!(good > 1000, "only {good} columns could be read");
+}
+
+/// A header can say that a cell has more bytes than there are anywhere. Without rows, that takes no room.
+#[test]
+fn cells_that_are_longer_than_any_memory() {
+    let cards = [
+        "XTENSION= 'BINTABLE'",
+        "BITPIX  = 8",
+        "NAXIS   = 2",
+        "NAXIS1  = 5000000000000",
+        "NAXIS2  = 0",
+        "PCOUNT  = 0",
+        "GCOUNT  = 1",
+        "TFIELDS = 2",
+        "TTYPE1  = 'LONG'",
+        "TFORM1  = '1000000000000B'",
+        "TFORM2  = '4000000000000B'",
+    ];
+    let (fits, table) = open([&all_kinds()[..common::BLOCK], &common::hdu(&cards, &[])].concat());
+    let array = read(&fits, &table, Choice::Span(0, 0), "LONG");
+    assert_eq!((array.shape(), array.bytes().len()), (&[0, 1_000_000_000_000][..], 0));
 }
 
 #[test]

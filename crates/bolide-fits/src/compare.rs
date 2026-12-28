@@ -21,7 +21,8 @@ pub fn changed_columns(one: (&Fits, &Hdu), other: (&Fits, &Hdu), threads: usize)
     let (a, b) = (one.1, other.1);
     let length = a.data.end - a.data.start;
     let is_there = |(fits, hdu): (&Fits, &Hdu)| hdu.data.end <= fits.source().size();
-    if length != b.data.end - b.data.start || !is_there(one) || !is_there(other) || !mean_the_same(a, b) {
+    let are_alike = length == b.data.end - b.data.start && mean_the_same(a, b);
+    if !are_alike || !is_there(one) || !is_there(other) || !has_all_pixels(a) {
         return Ok(None);
     }
     // Hears of the pieces that are not the same.
@@ -80,6 +81,15 @@ pub fn changed_columns(one: (&Fits, &Hdu), other: (&Fits, &Hdu), threads: usize)
             .map(|(i, _)| i)
             .collect(),
     ))
+}
+
+/// Whether the pixels of an image are in its data. They are behind them if GCOUNT is 0: then CFITSIO looks for the next
+/// HDU right behind the header, and reads the pixels there as well.
+fn has_all_pixels(hdu: &Hdu) -> bool {
+    let sides = hdu.axes.iter().map(|&side| u64::try_from(side).unwrap_or(0));
+    let pixels = sides.reduce(u64::saturating_mul).unwrap_or(0);
+    let bytes = pixels.saturating_mul(u64::from(hdu.bitpix.unsigned_abs() / 8));
+    hdu.kind != Kind::Image || bytes <= hdu.data.end - hdu.data.start
 }
 
 /// Whether both headers say the same about what the bytes of the data are.
@@ -190,6 +200,34 @@ mod tests {
             bytes[DATA + 2880 - 1] = 1;
         };
         assert_eq!(changed(both, ""), Some(vec![0, 1]));
+    }
+
+    /// With this GCOUNT, an image has no data, as far as anybody can tell who looks for the next HDU. But whoever wants
+    /// its pixels gets those behind the header.
+    #[test]
+    fn pixels_can_be_behind_the_data() {
+        let image = |groups: &str, pixel: u8| {
+            let cards = [
+                "SIMPLE  = T",
+                "BITPIX  = 8",
+                "NAXIS   = 1",
+                "NAXIS1  = 3000",
+                groups,
+                "END",
+            ];
+            let mut bytes: Vec<u8> = cards.iter().flat_map(|text| card(text)).collect();
+            bytes.resize(2880, b' ');
+            bytes.resize(8640, pixel);
+            Fits::in_memory(bytes)
+        };
+        for (groups, same) in [("GCOUNT  = 1", Some(vec![])), ("GCOUNT  = 0", None)] {
+            let compare = |a: u8, b: u8| {
+                let (one, other) = (image(groups, a), image(groups, b));
+                let (a, b) = (one.hdu(0, "").unwrap(), other.hdu(0, "").unwrap());
+                changed_columns((&one, &a), (&other, &b), 1).unwrap()
+            };
+            assert_eq!((compare(1, 1), compare(1, 2)), (same, None), "{groups}");
+        }
     }
 
     #[test]
