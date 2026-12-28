@@ -160,8 +160,8 @@ impl Work for AreFine<'_> {
         let begins = |(&before, &c): (&u8, &u8)| before == 0 && c != 0;
         let mut found = 0;
         let mut are_fine = true;
-        // So many can be counted in a byte.
-        const AT_ONCE: usize = 255;
+        // So many can be counted in a byte, and are whole vectors.
+        const AT_ONCE: usize = 128;
         let after = &bytes[bytes.len().min(1)..];
         for (before, here) in bytes.chunks(AT_ONCE).zip(after.chunks(AT_ONCE)) {
             let count: u8 = before.iter().zip(here).map(|pair| u8::from(begins(pair))).sum();
@@ -171,7 +171,8 @@ impl Work for AreFine<'_> {
             are_fine &= part.iter().fold(true, |all, c| all & (*c == 0 || is_printable(c)));
         }
         let texts = (size..bytes.len()).step_by(size);
-        are_fine && found == texts.filter(|&at| begins((&bytes[at - 1], &bytes[at]))).count()
+        let wanted = || texts.filter(|&at| begins((&bytes[at - 1], &bytes[at]))).count();
+        are_fine && (found == 0 || found == wanted())
     }
 }
 
