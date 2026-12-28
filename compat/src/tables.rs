@@ -517,10 +517,15 @@ pub fn close_gap(file: &mut File) -> Done {
     if file.layout.gap() > 0 { get_ready(file) } else { Ok(()) }
 }
 
-/// Make sure that the heap comes behind the rows, and that both can be counted in bytes.
-pub fn check_heap(file: &File) -> Done {
+/// Make sure that the heap comes behind the rows, and that both can be counted in bytes. A heap without a byte begins there,
+/// whatever THEAP says, because programs that change the rows of such a table can forget that card.
+pub fn check_heap(file: &mut File) -> Done {
+    let rows = file.layout.rowlength.checked_mul(file.layout.numrows);
+    let inside = rows.map_or(0, |rows| rows.saturating_sub(file.layout.heapstart));
+    if file.layout.heapsize == 0 && inside > 0 {
+        move_heap(file, inside);
+    }
     let layout = &file.layout;
-    let rows = layout.rowlength.checked_mul(layout.numrows);
     if rows.is_none_or(|rows| rows > layout.heapstart) || layout.heapstart.checked_add(layout.datastart).is_none() {
         return fail(status::BAD_HEAP_PTR, "the heap of this table starts within its rows");
     }

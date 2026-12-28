@@ -250,13 +250,14 @@ ELEMENTS = {"V": ">i2", "U": ">i4"}
 def with_heap(path, places, heap, gap=0):
     """A table whose rows have a number and arrays of two types, at these places in the heap: (count, offset).
 
-    Between the rows and the heap are `gap` bytes. The standard counts them in PCOUNT."""
+    Between the rows and the heap are `gap` bytes. The standard counts them in PCOUNT. With a negative one, THEAP points into
+    the rows."""
     rows = np.zeros(len(places), ROW)
     rows["I"], rows["V"], rows["U"] = np.arange(len(places)), places[:, 0], places[:, 1]
     cards = [("XTENSION", "BINTABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", ROW.itemsize), ("NAXIS2", len(rows))]
-    cards += [("PCOUNT", gap + len(heap)), ("GCOUNT", 1), ("TFIELDS", 3), ("TTYPE1", "I"), ("TFORM1", "J")]
+    cards += [("PCOUNT", max(gap, 0) + len(heap)), ("GCOUNT", 1), ("TFIELDS", 3), ("TTYPE1", "I"), ("TFORM1", "J")]
     cards += [("TTYPE2", "V"), ("TFORM2", "1PI(9)"), ("TTYPE3", "U"), ("TFORM3", "1PJ(9)")]
-    cards += [("THEAP", rows.nbytes + gap)] * (gap > 0)
+    cards += [("THEAP", rows.nbytes + gap)] * (gap != 0)
     header = fits.PrimaryHDU().header.tostring() + fits.Header(cards).tostring()
     data = rows.tobytes() + b"?" * gap + heap
     path.write_bytes(header.encode() + data + bytes(-len(data) % 2880))
@@ -290,16 +291,19 @@ CHANGES = {
 
 
 @pytest.mark.parametrize("change", CHANGES)
-@pytest.mark.parametrize("gap", [10, 3000])
+@pytest.mark.parametrize("gap", [10, 3000, -50])
 def test_a_gap_before_the_heap(tmp_path, gap, change):
-    """It counts once, although THEAP and PCOUNT both have it. Otherwise the HDUs behind the table would be lost."""
+    """It counts once, although THEAP and PCOUNT both have it. Otherwise the HDUs behind the table would be lost. And a heap
+    without a byte begins behind the rows, whatever THEAP says."""
     path, last = tmp_path / "a.fits", np.arange(9, dtype="i2").reshape(3, 3)
     heap = np.arange(3, dtype=">i2").tobytes() + np.arange(3, 5, dtype=">i4").tobytes()
-    with_heap(path, np.array([[[1, 0], [1, 6]], [[0, 0], [0, 0]], [[2, 2], [1, 10]]]), heap, gap)
+    places = np.array([[[1, 0], [1, 6]], [[0, 0], [0, 0]], [[2, 2], [1, 10]]])
+    is_empty = gap < 0
+    with_heap(path, places * (not is_empty), b"" if is_empty else heap, gap)
     path.write_bytes(path.read_bytes() + fits.ImageHDU(last).header.tostring().encode() + last.astype(">i2").tobytes())
     path.write_bytes(path.read_bytes() + bytes(-path.stat().st_size % 2880))
     assert len(_native.read_places(str(path))) == 3
-    old = [[0, [0], [3]], [1, [], []], [2, [1, 2], [4]]]
+    old = [[i, [], []] for i in range(3)] if is_empty else [[0, [0], [3]], [1, [], []], [2, [1, 2], [4]]]
     new = {"I": np.array([7, 8], "i4"), "V": [np.arange(3, dtype="i2")] * 2, "U": [np.arange(4, dtype="i4")] * 2}
     more = [[7, [0, 1, 2], [0, 1, 2, 3]], [8, [0, 1, 2], [0, 1, 2, 3]]]
     CHANGES[change](str(path), new)
