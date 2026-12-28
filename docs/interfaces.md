@@ -72,28 +72,9 @@ memory that they take is free only until the first `open`.
 
 ## Python interfaces
 
+[The reference](reference.md) has `bolide.open` and everything else for users. These are for work on engines:
+
 ```python
-import bolide
-
-bolide.info(path)                                               # an Hdu for each: number, name, version, kind, shape,
-                                                                # type and compression
-image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers=None, gap=None, header=None,
-                    framework="torch")                          # a name, a file that is open, or the bytes of one
-image.shape, image.tile                                         # one number per axis, the fastest axis last
-image.dtype, image.stored                                       # the types of the values and of the stored numbers
-image.hdu, image.compression                                    # its number, counted from 0, and "RICE_1", .. or None
-image.header                                                    # as text, for astropy.io.fits.Header.fromstring and WCS
-image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=None, fill=None)  # a box, or n for n starts
-image.cutouts(corners, height, width, out=None, threads=None, dtype=None, fill=None)  # [n, ..., height, width]
-bolide.cutouts(images, which, corners, height, width, out=None, threads=None, dtype=None, fill=None)  # of many images
-bolide.keep_unpacked(bytes)                                     # the limit for unpacked pixels in this process, 256 MB
-image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
-image.build_index(threads=None)                                 # complete the index now, not when it is needed
-image.save_index(path)                                          # bolide.open(path, index=...) reads it back
-image.use(operation, path, symbol)                              # take a function of another library as the kernel
-image.close()                                                   # `with bolide.open(path) as image` does it too
-bolide.core.built_in_kernels()                                  # "avx512", "avx2", "neon" or "scalar"
-
 from bolide import probes                                       # every generator yields (label, batch)
 probes.rice_cells(rng, n)                                       # CellBatch: survey cells and synthetic ones
 probes.hcompress_boxes(rng, n)                                  # BoxBatch: survey masks and synthetic tiles
@@ -122,35 +103,19 @@ A label says in words what is special about a problem. For a real file it starts
 until its second visit, and from then on the index has its states. [index-format.md](index-format.md) has the details
 and the times.
 
-`hdu` is a number, counted from 0, or a name, which is EXTNAME or HDUNAME in letters of any size, or a pair of a name
-and its EXTVER, such as `("SCI", 2)`. As in CFITSIO, 0 stands for any version, and a header without EXTVER has 1. Blanks
-at the end of a name do not matter, but those at its beginning do. If a header has one of these keywords twice, the first
-one counts. The first image that fits counts, also when a table in front of it has the same name. Whenever another
-program has changed the file, the name counts again. With a saved index, it only has to fit the HDU that the index is
-about.
-
-After `close`, only what describes the image is still there, and every use is a `ValueError`. A thread that is in a call
-meanwhile ends it as if nothing had happened, and then the file closes.
-
-Without `dtype`, `read` has the type that can hold every value, and `cutouts` have float32. Whole numbers of 32 or 64
-bits do not all fit into that, and keep the type of `read`.
-
-With `fill`, a number that the type can hold, boxes may reach over the edges of the image, be larger than it, or lie
-beside it. This number stands where the image has no pixels.
-
-Without `threads`, one thread computes. More of them are a positive whole number, and never more than there are cores.
+An HDU that was opened by its name is looked for again whenever another program has changed the file. With a saved
+index, the name only has to fit the HDU that the index is about. Blanks at the end of a name do not matter, but those at
+its beginning do. If a header has EXTNAME, HDUNAME or EXTVER twice, the first one counts.
 
 **Tensors.** The core writes into memory that Python gives it, and knows nothing about tensors. `bolide.tensors` gets
 this memory: from `torch.empty` and `numpy.empty`, and for any other library from the C library, as `Numbers`, which that
 library then takes over with DLPack. It also finds the memory of tensors that come as `corners`, `out` or `path`. It
 imports none of these libraries, and `framework` names the only one that is needed. The gate works with NumPy.
 
-**Other libraries** call [`bolide_core.h`](../include/bolide_core.h), where one function, `bl_read`, does all of it: any
-type, any boxes, values or stored numbers. `bl_read_filled` does it for boxes over the edges too. They can open an image
-from a descriptor or from memory, and say where its header is. A library with threads of its own reads parts of an image
-with one thread each. A request that starts threads has to wait for all of them, and on a busy machine that can take
-some milliseconds. For everything but reading images, there is [`fitsio.h`](../compat/include/fitsio.h), whose library
-has all functions of `bolide_core.h` too.
+**Other libraries** call [`bolide_core.h`](../include/bolide_core.h), as [from C](from-c.md) shows. A library with
+threads of its own reads parts of an image with one thread each. A request that starts threads has to wait for all of
+them, and on a busy machine that can take some milliseconds. For everything but reading images, there is
+[`fitsio.h`](../compat/include/fitsio.h), whose library has all functions of `bolide_core.h` too.
 
 **How requests read.** A request reads the ranges that it needs, `readers` of them at the same time, and ranges closer
 than `gap` bytes as one. When the caller gives no numbers, the last reads decide whether the file comes from the page
