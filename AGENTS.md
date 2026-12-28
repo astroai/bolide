@@ -63,10 +63,11 @@ what a `fork` does to them.
 | --- | --- | --- |
 | Rust | `cargo fmt` | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p CRATE`, `cargo +1.89 check --workspace --all-targets` |
 | Python 3.11+ | `ruff format` | `ruff check`, `pytest` |
-| C17 | `clang-format` | `-Wall -Wextra -Werror` |
+| C17 | `clang-format`, such as `uvx clang-format@23.1.8 -i FILE` | `-Wall -Wextra -Werror` |
 
-Without `--workspace` or `-p`, cargo only looks at the crate in `src/`. Lines are at most 120 characters. The library
-needs nothing but Python. The gate also needs NumPy, fitsio and astropy.
+Without `--workspace` or `-p`, cargo only looks at the crate in `src/`. Lines are at most 120 characters. Version 18 of
+clang-format breaks some lines in another way. `compat/include/fitsio.h` has the layout of CFITSIO's own header, so
+`.clang-format-ignore` names it. The library needs nothing but Python. The gate also needs NumPy, fitsio and astropy.
 
 torchhdf5 needs `bolide-map`, `bolide-base` and `bolide-pack` on Windows as well. After a change there, a compiler for
 it sees most of what can go wrong, and needs no Windows:
