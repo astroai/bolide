@@ -5,7 +5,7 @@
 //! other bytes have to move for new rows. Whoever is stopped in the middle of that leaves a damaged file, unless the
 //! change [`At::is_atomic`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use bolide_base::{Error, Result};
@@ -16,8 +16,10 @@ use bolide_compat::storage::Pieces;
 use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, Column, IMAGE_HDU, RECORD, find_column, whole_records};
 use bolide_compat::{errors, heap, status, tables};
 
+use super::cards;
 use super::columns::{Arrays, How, Payload, Put, Ready, Target};
 use super::sums::{Moves, What};
+use super::tables::{check_name, same_name};
 use super::{At, Edit, failed};
 use crate::about;
 use crate::checksums::Sum;
@@ -703,36 +705,27 @@ pub fn rename(at: At<'_>, names_of: &HashMap<String, String>) -> Result<()> {
             return Err(Error::Internal(format!("Column renamed more than once: {old}")));
         }
     }
-    let mut seen = BTreeSet::new();
-    let all = edit
+    // Two of the others can have the same name already. That is not for us to decide.
+    let others = edit
         .columns
         .iter()
         .enumerate()
-        .map(|(index, column)| match new.get(&index) {
-            Some(name) => name.to_ascii_uppercase(),
-            None => String::from_utf8_lossy(column.name()).to_ascii_uppercase(),
-        });
-    let all: Vec<_> = all.collect();
-    // Two old names can be the same already. That is not for us to decide.
-    for (index, name) in all.iter().enumerate() {
-        let is_new = new.contains_key(&index)
-            || all
-                .iter()
-                .zip(0..)
-                .any(|(other, i)| other == name && new.contains_key(&i));
-        if !seen.insert(name) && is_new {
-            let name = new.get(&index).copied().unwrap_or(name);
+        .filter(|(index, _)| !new.contains_key(index));
+    let mut taken: HashSet<_> = others
+        .map(|(_, column)| same_name(&String::from_utf8_lossy(column.name())))
+        .collect();
+    for name in new.values() {
+        check_name(name)?;
+        if !taken.insert(same_name(name)) {
             return Err(Error::Internal(format!("Target column already exists: {name}")));
         }
     }
     let put = |header: &mut File| {
-        for (index, name) in new {
-            let number = index + 1;
-            header.header.next = 0;
-            let done = header.set_key(format!("TTYPE{number}").as_bytes(), Value::Text(name.as_bytes()), None);
-            done.map_err(|fail| failed(format_args!("Failed to update column name for column {number}"), fail))?;
-        }
-        Ok(())
+        let mut names = new.into_iter();
+        names.try_for_each(|(index, name)| {
+            let key = format!("TTYPE{}", index + 1);
+            cards::put(header, &key, &cards::Value::Text(name.into()), "", cards::Put::Set)
+        })
     };
     edit.change("renaming columns", |file| {
         file.keep_sums(What::Header)?;

@@ -1,11 +1,13 @@
 //! New tables.
 
+use std::collections::HashSet;
+
 use bolide_base::{DType, Error, Result};
 use bolide_compat::file::File;
 use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, RECORD};
 use bolide_compat::{formats, heap, tables};
 
-use super::cards::{self, Header, Put, Value, check_text};
+use super::cards::{self, Header, Put, Value, check_text, fits_card};
 use super::columns::{CREATE, Payload, Target};
 use super::rows::{self, MOST_SHORT, Rows};
 use super::{failed, set_checksums};
@@ -114,6 +116,26 @@ fn ascii_format(dtype: DType) -> Result<&'static str> {
         DType::Complex64 | DType::Complex128 => return cannot("complex"),
         _ => return Err(Error::Internal(format!("Unsupported table dtype: {}", dtype.name()))),
     })
+}
+
+/// Make sure that a column can have this name, and that readers find the whole of it.
+pub(super) fn check_name(name: &str) -> Result<()> {
+    check_text(name, "table column name")?;
+    let why = if name.trim_end_matches(' ').is_empty() {
+        "it is empty"
+    } else if !fits_card("TTYPE", name) {
+        "it has more than 68 characters, with every ' counted twice"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Argument(format!(
+        "'{name}' cannot be the name of a column: {why}"
+    )))
+}
+
+/// Readers take two names for the same one if this is the same.
+pub(super) fn same_name(name: &str) -> String {
+    name.trim_end_matches(' ').to_ascii_uppercase()
 }
 
 impl New<'_> {
@@ -225,9 +247,13 @@ pub fn add(
         return Err(Error::Internal("a table needs at least one column".into()));
     };
     let mut table = Vec::new();
+    let mut names = HashSet::new();
     let (mut is_long, mut bytes) = (false, 0u64);
     for column in &columns {
-        check_text(&column.name, "table column name")?;
+        check_name(&column.name)?;
+        if !names.insert(same_name(&column.name)) {
+            return column.wrong("another one has the same name, whatever the case of its letters");
+        }
         check_text(&column.schema.unit, "table column unit")?;
         if column.rows() != rows {
             let text = format!(
@@ -256,7 +282,9 @@ pub fn add(
         .map(|(format, column)| tables::New {
             name: column.name.as_bytes(),
             format: format.as_bytes(),
-            unit: column.schema.unit.as_bytes(),
+            unit: Some(&column.schema.unit)
+                .filter(|unit| fits_card("TUNIT", unit))
+                .map_or(b"", |unit| unit.as_bytes()),
         })
         .collect();
     let cannot = |fail| failed("Failed to create table", fail);
@@ -312,7 +340,10 @@ fn put_schema(file: &mut File, number: usize, schema: &Schema) -> Result<()> {
         zero => Value::Real(zero),
     });
     let dim = Some(&schema.dim).filter(|dim| !dim.is_empty());
+    // A unit that needs more than one card is not there yet.
+    let unit = Some(&schema.unit).filter(|unit| !fits_card("TUNIT", unit));
     let values = [
+        ("TUNIT", unit.map(|unit| Value::Text(unit.into()))),
         ("TNULL", null),
         ("TSCAL", schema.scale.map(Value::Real)),
         ("TZERO", zero),

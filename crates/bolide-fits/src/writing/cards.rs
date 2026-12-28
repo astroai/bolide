@@ -227,7 +227,7 @@ fn is_standard(key: &str) -> bool {
 
 /// Whether a card has room for a keyword and all of its text. HIERARCH takes some of it, and so does a quote, which is
 /// written twice.
-fn fits_card(key: &str, text: &str) -> bool {
+pub(super) fn fits_card(key: &str, text: &str) -> bool {
     let most = if is_standard(key) {
         LONGEST
     } else {

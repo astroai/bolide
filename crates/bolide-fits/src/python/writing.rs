@@ -696,7 +696,8 @@ fn about_file(error: Error) -> PyErr {
 }
 
 /// Create a file with one table. `replace` and `lasts` are those of `write_file`. `schema` has a mapping for each
-/// column, with its `format`, `unit`, `null`, `bscale`, `bzero` and `dim`.
+/// column, with its `format`, `unit`, `null`, `bscale`, `bzero` and `dim`. The name of a column has 1 to 68 characters
+/// of printable ASCII, and two of them differ in more than the case of their letters.
 ///
 /// The values are the numbers that the file stores, whatever `bscale` and `bzero` say. Only under the letters S, U, V
 /// and W, which CFITSIO has for types that FITS lacks, they are those that a reader finds. Without any of that, each
@@ -998,8 +999,8 @@ fn delete_rows(py: Python<'_>, path: &str, hdu: usize, first: usize, count: usiz
     change(py, (path, hdu, atomic), |at| rows::delete(at, first, count))
 }
 
-/// Give columns other names, from a mapping of the old ones to the new ones. This is a change of the header, see
-/// `write_cards`.
+/// Give columns other names, from a mapping of the old ones to the new ones, for which the same is true as for
+/// `write_table`. This is a change of the header, see `write_cards`.
 #[pyfunction]
 #[pyo3(signature = (path, hdu, names, *, atomic=false))]
 fn rename_columns(
