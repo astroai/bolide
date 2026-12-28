@@ -560,9 +560,13 @@ impl Image {
         let grid = &self.layout.grid;
         let (places, width) = (places(grid, starts, shape), shape[shape.len() - 1]);
         let of_place = places[0].rows * width * request.to.size();
-        // A box with several planes can have a place for each of them.
-        let outs = outs.iter_mut().flat_map(|out| out.chunks_exact_mut(of_place));
-        let mut jobs: Vec<Job> = places.into_iter().zip(outs).collect();
+        let mut jobs: Vec<Job> = if places.len() == outs.len() {
+            places.into_iter().zip(outs.iter_mut().map(|out| &mut **out)).collect()
+        } else {
+            // A box with several planes has a place for each of them.
+            let outs = outs.iter_mut().flat_map(|out| out.chunks_exact_mut(of_place));
+            places.into_iter().zip(outs).collect()
+        };
         jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
         let bands = match self.kept.is_some() && !request.is_raw && !self.has_guests.load(Relaxed) {
             true if Bands::are_for(width, grid.width) => Some(self.bands.get_or_init(|| Bands::new(grid))),
