@@ -7,9 +7,9 @@ import re
 import numpy as np
 import pytest
 from astropy.io import fits
-from test_new_tables import disguised
 
 from bolide import _native
+from test_new_tables import disguised
 
 torch = pytest.importorskip("torch")
 
@@ -210,6 +210,9 @@ def test_a_stream_takes_only_the_rows_that_come_next(tmp_path):
             with pytest.raises(RuntimeError, match="the stream is closed"):
                 stream.write(pixels[:4], 0)
         else:
-            with pytest.raises((RuntimeError, ValueError), match="the image is not complete: 2 of its 10 rows are missing, from row 8 on"):
+            with pytest.raises(
+                (RuntimeError, ValueError),
+                match="the image is not complete: 2 of its 10 rows are missing, from row 8 on",
+            ):
                 stream.close()
             assert not path.exists()

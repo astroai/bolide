@@ -239,8 +239,7 @@ fn numbers(object: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     };
     let mut rows = Array::new(DType::Int64, view.shape()).map_err(raised)?;
     view.copy_to(rows.bytes_mut());
-    let native = |row: i64| if view.is_swapped() { row.swap_bytes() } else { row };
-    rows.numbers::<i64>().iter().map(|&row| check(native(row))).collect()
+    rows.numbers::<i64>().iter().map(|&row| check(row)).collect()
 }
 
 /// A test from tuples such as `("cmp", "MAG", "<", 20)`, or `("not", ..)` and `("and", .., ..)` with others in them.
