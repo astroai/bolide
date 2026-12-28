@@ -149,6 +149,12 @@ class Store:
         self.worker = None if is_async(self.system) else ThreadPoolExecutor(1)
         self.process = os.getpid()
 
+    def alone(self, call, *given, **named):
+        """Call this while a file system does nothing else, if nobody knows that it can."""
+        if self.worker is None:
+            return call(*given, **named)
+        return self.worker.submit(call, *given, **named).result()
+
     def join(self, path):
         # At the root of some file systems, nothing stands in front of a name.
         return f"{self.path.rstrip('/')}/{path}" if self.path and path else self.path or path
@@ -218,15 +224,13 @@ class Store:
 
     def size(self):
         self.begin()
-        if self.worker is None:
-            return self.system.size(self.path)
-        return self.worker.submit(self.system.size, self.path).result()
+        return self.alone(self.system.size, self.path)
 
     def folders(self, path):
         """The names of the folders in a folder."""
         self.begin()
         try:
-            found = self.system.ls(self.join(path), detail=True)
+            found = self.alone(self.system.ls, self.join(path), detail=True)
         except NOBODY:
             found = []
         # Who asks this has seen a file in it.

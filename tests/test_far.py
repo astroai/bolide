@@ -243,7 +243,7 @@ def test_an_error_is_no_missing_file(far, server, status):
 def test_a_server_without_parts(far, server):
     """It sends the whole file, whatever one asks for. Nobody gets the bytes of another place then."""
     server.change = lambda path, times, body: (200, BYTES) if body else None
-    file = far.File(server / "numbers")
+    file = far.File(server / "numbers", 1000)
     for part in (0, 9), (100, 200), (299_000, 300_000), (100_000, 280_000):
         with pytest.raises(OSError, match="the server has sent 300000 bytes"):
             file.read(*part)

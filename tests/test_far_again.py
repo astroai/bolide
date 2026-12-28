@@ -64,12 +64,13 @@ def test_nobody_waits_for_ever_after_a_question_that_nobody_needs(far):
 
 def test_what_nobody_needs_does_not_have_to_come(far):
     class Slow(AsyncFileSystem):
-        protocol, cachable, ended = "slow", False, 0
+        protocol, cachable, begun, ended = "slow", False, 0, 0
 
         async def _info(self, path, **_):
             return {"name": path, "size": 100, "type": "file"}
 
         async def _cat_file(self, path, start=None, end=None, **_):
+            self.begun += 1
             try:
                 await asyncio.sleep(60)
             finally:
@@ -77,10 +78,12 @@ def test_what_nobody_needs_does_not_have_to_come(far):
 
     system = Slow()
     far.ask_and_leave(Source(system, "x"))
+    # The question has begun before this one, or never will.
+    asyncio.run_coroutine_threadsafe(asyncio.sleep(0), system.loop).result(10)
     end = time.monotonic() + 10
-    while not system.ended and time.monotonic() < end:
+    while system.ended < system.begun and time.monotonic() < end:
         time.sleep(0.01)
-    assert system.ended, "it is still asleep"
+    assert system.ended == system.begun, "it is still asleep"
 
 
 @pytest.mark.parametrize("wrong", ["too few", "panic"])
@@ -239,6 +242,29 @@ def test_what_is_wrong_for_good_is_not_asked_again(far):
         with pytest.raises(OSError, match=text):
             far.File(Source(system, "x")).read(0, 5)
         assert time.monotonic() - begin < 0.4
+
+
+def test_a_file_system_without_async_does_one_thing_at_a_time(far):
+    class Alone(Plain):
+        others = threading.Lock()
+
+        def cat_file(self, *given, **named):
+            assert self.others.acquire(blocking=False)
+            try:
+                return super().cat_file(*given, **named)
+            finally:
+                self.others.release()
+
+        def info(self, path, **_):
+            assert self.others.acquire(blocking=False)
+            time.sleep(self.pause)
+            self.others.release()
+            return super().info(path)
+
+    system = Alone()
+    system.pause = 0.05
+    file = far.File(Source(system, "x"), 10)
+    assert (file.size, file.read(0, 10)) == (100, bytes(10))
 
 
 @pytest.mark.parametrize("kind", [PermissionError, FileNotFoundError, MemoryError, ValueError])

@@ -158,19 +158,19 @@ impl FarFile {
         FarFile::open_with(store, 0)
     }
 
-    /// The same, for a reader that needs so many bytes of the beginning first. They come together with the size, so it
-    /// saves a round trip. If they do not come, a read asks for them as for all others.
+    /// The same, for a reader that needs so many bytes of the beginning first, up to 8 MB. They come together with the
+    /// size, so it saves a round trip. If they do not come, a read asks for them as for all others.
     ///
     /// The end of a file cannot come like that: some servers do not know what the last bytes are, and send all of them.
     pub fn open_with(store: Arc<dyn Store>, first: u64) -> Result<FarFile> {
         let wanted = Wanted {
             path: String::new(),
-            part: Part::Between(0, first),
+            part: Part::Between(0, first.min(LONG)),
         };
         let asked = if first > 0 { store.ask(&[wanted]) } else { Ok(vec![]) };
         let size = store.size()?;
         let file = FarFile::new(Far::new(store), "", size);
-        let first = first.min(size);
+        let first = first.min(LONG).min(size);
         // A server that does not know parts has sent the whole file.
         if let Some(answer) = asked.unwrap_or_default().pop()
             && let Ok(Some(bytes)) = answer.wait()
@@ -444,6 +444,12 @@ mod tests {
             assert_eq!(read(&file, 0..300_000).unwrap(), server.bytes);
             assert_eq!(server.questions(), usize::from(first < 300_000));
         }
+        // One question brings no more than 8 MB, whatever somebody wants.
+        let long = Server::new(LONG as usize + 1000);
+        let file = FarFile::open_with(long.clone(), u64::MAX).unwrap();
+        assert_eq!((long.questions(), in_memory(&file)), (1, (LONG, 0)));
+        assert_eq!(read(&file, 0..LONG as usize + 1000).unwrap(), long.bytes);
+        assert_eq!(long.questions(), 1);
         // What goes wrong with it is no error yet, and the next question has an answer.
         server.fail(1);
         let file = FarFile::open_with(server.clone(), 1000).unwrap();
