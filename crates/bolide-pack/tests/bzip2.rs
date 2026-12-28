@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 
 use bolide_pack::bzip2::{self, Packer, Unpacker};
 use common::in_c::Bzip2;
@@ -202,4 +202,30 @@ fn streams_from_before_1997_are_for_the_library() {
     let run = |count: usize, work: &(dyn Fn(usize) + Sync)| (0..count).for_each(work);
     assert_eq!(bzip2::unpack_together(stream, 4, &run, &mut out), 0);
     assert_eq!(out, expected);
+}
+
+#[test]
+fn a_stream_that_was_left_says_what_is_wrong_with_it() {
+    let (mut stream, mut random) = (Vec::new(), common::Random(3));
+    let bytes = some_bytes(&mut random, 5000);
+    Packer::default().pack(&bytes, &mut stream);
+    let unpack = |stream: &[u8]| {
+        let mut out = b"before".to_vec();
+        let read = bzip2::unpack_more(stream, &mut out).map_err(|error| error.kind());
+        (read, out.split_off(6))
+    };
+    assert_eq!(
+        unpack(&[&stream, &b"something else"[..]].concat()),
+        (Ok(stream.len()), bytes.clone())
+    );
+    for size in 1..stream.len() {
+        let (read, out) = unpack(&stream[..size]);
+        assert!(
+            read == Err(ErrorKind::UnexpectedEof) && bytes.starts_with(&out),
+            "cut at {size}"
+        );
+    }
+    // A bit of the checksum. Any other one can also look as if the end was missing.
+    stream[12] ^= 1;
+    assert_eq!(unpack(&stream).0, Err(ErrorKind::InvalidInput));
 }
