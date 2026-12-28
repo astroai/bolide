@@ -194,11 +194,9 @@ pub fn place(file: &mut File, column: &Column, row: i64, length: i64, size: i64)
 
 /// Let the heap go on up to this place in the file. What follows moves out of the way.
 fn make_room(file: &mut File, end: i64) -> Done {
-    /// Small arrays come one by one, and not each of them should ask the system.
-    const AT_ONCE: i64 = 1 << 16;
     let next = file.next_start();
     if file.is_last {
-        return file.take_room((end / AT_ONCE + 1).saturating_mul(AT_ONCE));
+        return file.take_room_ahead(end);
     } else if end <= next {
         return Ok(());
     }

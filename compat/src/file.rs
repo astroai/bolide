@@ -618,6 +618,17 @@ impl File {
             .map_err(|error| self.unwritable(error))
     }
 
+    /// The same for somebody who needs a little more again and again, and should not ask the system each time.
+    pub(crate) fn take_room_ahead(&mut self, size: i64) -> Done {
+        const AT_ONCE: u64 = 1 << 16;
+        let ahead = (size as u64 / AT_ONCE + 1) * AT_ONCE;
+        if self.is_writable() && self.storage.reserve(ahead).is_ok() {
+            return Ok(());
+        }
+        // There may still be room for this one.
+        self.take_room(whole_records(size))
+    }
+
     /// Remove blocks at the end of the data of the current HDU, and move everything that follows (`ffdblk`).
     pub fn remove_blocks(&mut self, count: i64) -> Done {
         if count <= 0 {

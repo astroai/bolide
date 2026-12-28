@@ -170,6 +170,9 @@ def test_a_table_that_cannot_grow_keeps_every_byte(tmp_path, change, behind):
         path.write_bytes(before)
         with no_file_longer_than(len(before) + room):
             assert run(change) == (106, before), room
+    path.write_bytes(before)
+    with no_file_longer_than(len(after)):
+        assert run(change) == (0, after)
 
 
 @pytest.mark.parametrize("size", [100, 5000, 100_000])
