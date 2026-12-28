@@ -454,6 +454,23 @@ mod tests {
     }
 
     #[test]
+    fn what_nobody_has_any_more_goes_from_the_list() {
+        let server = Server::new(1 << 20);
+        let far = Far::new(server.clone());
+        let first = far.ask(&[between(0, 10)]).unwrap();
+        for i in 1..20_000 {
+            far.ask(&[between(20 * i, 20 * i + 10)]).unwrap();
+        }
+        let len = far.coming.lock().len();
+        assert!(len < 4000, "{len} are in the list");
+        // Whoever has something keeps it there.
+        server.questions();
+        let same = far.ask(&[between(0, 10)]).unwrap();
+        assert!(server.questions() == 0 && Arc::ptr_eq(&first[0].coming, &same[0].coming));
+        assert!(server.folders("").unwrap_err().to_string().contains("nobody lists"));
+    }
+
+    #[test]
     fn close_parts_come_together_and_in_any_order() {
         let server = Server::new(1 << 25);
         let far = Far::new(server.clone());
