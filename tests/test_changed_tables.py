@@ -321,8 +321,8 @@ def test_a_gap_before_the_heap(tmp_path, gap, change):
 @pytest.mark.parametrize("heap", [b"", bytes(10)], ids=["no heap", "a heap"])
 @pytest.mark.parametrize("theap", [-5, 0, 3, 5000])
 def test_rows_belong_to_their_table_whatever_theap_says(tmp_path, theap, heap):
-    """If it points into them, the table seemed to end there. So nobody found the HDUs behind it, and whoever wanted to add
-    one got the advice to cut off the last rows."""
+    """If it points into them, the table seemed to end there. So nobody found the HDUs behind it, and whoever wanted to
+    add one got the advice to cut off the last rows."""
     path, last = tmp_path / "a.fits", np.arange(9, dtype="i2").reshape(3, 3)
     with_heap(path, np.zeros((300, 2, 2), int), heap, gap=theap - 300 * ROW.itemsize)
     before = path.read_bytes()

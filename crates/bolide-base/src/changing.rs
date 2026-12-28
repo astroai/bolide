@@ -36,8 +36,8 @@ const AGAIN: Duration = Duration::from_secs(1);
 pub const UNDER_WAY: &str = "another program or thread is in the middle of a change to this file, and has not come to its \
                              end in 10 s";
 
-/// Who changes a file: a process, by its [number](lock::process), and a thread. After a fork, the child has a thread with the
-/// same id.
+/// Who changes a file: a process, by its [number](lock::process), and a thread. After a fork, the child has a thread
+/// with the same id.
 type Who = (u32, ThreadId);
 
 /// The numbers of a file system and of a file there.
@@ -51,10 +51,10 @@ thread_local! {
     static IN_VAIN: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
 }
 
-/// Open a file to change it. Whoever else does so here has to wait until this one is closed, or until [`let_go`], and so
-/// does this one if somebody is in the middle of [making the file](crate::publish::Draft::with_its_name). After so much
-/// `patience`, that is an error. Nobody who only reads has to wait before the change [begins](begin), and nobody at all if
-/// the file system has no locks.
+/// Open a file to change it. Whoever else does so here has to wait until this one is closed, or until [`let_go`], and
+/// so does this one if somebody is in the middle of [making the file](crate::publish::Draft::with_its_name). After so
+/// much `patience`, that is an error. Nobody who only reads has to wait before the change [begins](begin), and nobody
+/// at all if the file system has no locks.
 pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
     let begin = Instant::now();
     let mut pause = PAUSES.0;

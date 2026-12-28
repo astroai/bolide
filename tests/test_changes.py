@@ -257,9 +257,9 @@ def test_an_image_that_is_not_complete_is_no_file(tmp_path):
 
 
 # It stands before the system. Of all calls that change a file, one fails. If it has many bytes, a half of them is
-# written, and the call after it fails. Or the program ends there, or all others that follow fail as well. It also counts
-# those that come before others can know that the file changes, and how often a file has to be on the disk itself, which
-# nobody has to wait for.
+# written, and the call after it fails. Or the program ends there, or all others that follow fail as well. It also
+# counts those that come before others can know that the file changes, and how often a file has to be on the disk
+# itself, which nobody has to wait for.
 HOOK = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
