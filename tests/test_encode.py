@@ -339,10 +339,23 @@ def random_image(rng, codec, dtype):
     return pixels, tile
 
 
+def keeps(pixels, tile, number, row):
+    """Whether a tile has its floats as they are, although CFITSIO makes steps between them. It loses them, because the
+    largest one is so close to the end of the numbers of this type that a reader comes to infinite ones on its way."""
+    _, scale, zero, is_gzip, _, data = row
+    places = np.unravel_index(number, [-(-n // side) for n, side in zip(pixels.shape, tile)])
+    part = pixels[tuple(slice(i * side, (i + 1) * side) for i, side in zip(places, tile))]
+    if (scale, zero, is_gzip) != (0, 0, 1) or not np.nanmax(np.abs(part)) > np.finfo(pixels.dtype).max / 2**40:
+        return False
+    found = np.frombuffer(gzip.decompress(data), pixels.dtype.newbyteorder(">"))
+    return np.array_equal(found, part.ravel(), equal_nan=True)
+
+
 @pytest.mark.parametrize("dtype", TYPES)
 @pytest.mark.parametrize("codec", CODECS)
 def test_images(ours, cfitsio, codec, dtype, tmp_path):
-    rng, compared, plain = np.random.default_rng([len(codec), CODECS[codec], *dtype.encode()]), 0, 0
+    rng = np.random.default_rng([len(codec), CODECS[codec], *dtype.encode()])
+    compared = plain = kept = 0
     for i in range(250):
         pixels, tile = random_image(rng, codec, dtype)
         options = {
@@ -356,13 +369,20 @@ def test_images(ours, cfitsio, codec, dtype, tmp_path):
         case = (i, pixels.shape, tile, options)
         expected = cfitsio_tiles(cfitsio, tmp_path / "file.fits", pixels, codec, tile, **options)
         found = our_tiles(ours, pixels, codec, tile, threads=int(rng.integers(1, 4)), **options)
-        assert (found is None) == (expected is None), case
         if expected is None:
+            # CFITSIO makes steps for a tile, and finds that PLIO_1 has no place for so many.
+            assert found is None or any(keeps(pixels, found[0], *one) for one in enumerate(found[1])), case
             continue
+        assert found is not None, case
         compared += 1
         assert found[0] == expected[0] and len(found[1]) == len(expected[1]), case
         has_missing = False
         for number, ((_, scale, zero, is_gzip, blank, data), row) in enumerate(zip(found[1], expected[1])):
+            assert blank in (0, -2147483647)
+            has_missing |= blank != 0
+            if row[1:4] != (scale, zero, is_gzip) and keeps(pixels, found[0], number, found[1][number]):
+                kept += 1
+                continue
             assert np.array([scale, zero]).tobytes() == np.array(row[1:3]).tobytes(), (*case, number, scale, zero, row)
             assert is_gzip == row[3], (*case, number)
             if codec.startswith("GZIP") or is_gzip:
@@ -374,12 +394,11 @@ def test_images(ours, cfitsio, codec, dtype, tmp_path):
                 assert data[10:14] == b"\x80\x00\x00\x00", (*case, number)
             else:
                 assert data == row[4], (*case, number)
-            assert blank in (0, -2147483647)
-            has_missing |= blank != 0
             plain += is_gzip
         assert has_missing == (dtype[0] == "f" and options["level"] != 0 and bool(np.isnan(pixels).any())), case
     assert compared > 60
     assert plain > 0 or dtype[0] != "f"
+    assert kept > 0 or dtype != "f8"
 
 
 def test_bzip2_blocks(ours):

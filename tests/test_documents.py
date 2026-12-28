@@ -313,6 +313,7 @@ def test_errors(tmp_path, monkeypatch):
     # These would take longer than all others together.
     elsewhere = {
         "another program changes the file all the time": "crates/bolide-base/src/steady.rs",
+        "another program or thread is in the middle of a change to this file": "crates/bolide-base/src/changing.rs",
         "there is no memory for what … has packed in this file": "src/disk.rs",
         "corners has no numbers yet, because JAX traces this function": "python/bolide/tensors.py",
     }
