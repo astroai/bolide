@@ -547,10 +547,31 @@ impl<'a> Soon<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
 
     use super::*;
     use crate::Error;
+
+    /// Long enough to call everybody, also on a machine whose system takes its time for each answer.
+    const LONG_WAIT: Duration = Duration::from_millis(50);
+
+    /// Threads that wait for each other, but not for ever.
+    #[derive(Default)]
+    struct Meeting(Mutex<usize>, Condvar);
+
+    impl Meeting {
+        /// Returns when so many threads have come, and then when as many have come again.
+        fn wait_for(&self, all: usize) {
+            let mut count = self.0.lock().unwrap();
+            *count += 1;
+            let enough = count.next_multiple_of(all);
+            self.1.notify_all();
+            let is_early = |count: &mut usize| *count < enough;
+            let late = self.1.wait_timeout_while(count, Duration::from_secs(20), is_early);
+            let late = late.unwrap().1;
+            assert!(!late.timed_out(), "fewer than {all} threads have come");
+        }
+    }
 
     /// Remembers what it was asked for.
     #[derive(Default)]
@@ -634,13 +655,13 @@ mod tests {
         assert_eq!(wait_for_all(1000, Ok).unwrap(), (0..1000).collect::<Vec<_>>());
         // All but the first 7 calls wait for each other, which only many threads can do. One of those took long enough
         // to call for them. Each takes long enough after that as well, so that nobody leaves.
-        let many = std::sync::Barrier::new(MOST_WAITING);
+        let many = Meeting::default();
         let wait = |i| {
             match i {
-                6 => thread::sleep(MOST_WAITING as u32 * QUICK),
+                6 => thread::sleep(LONG_WAIT),
                 7.. => {
-                    many.wait();
-                    thread::sleep(QUICK);
+                    many.wait_for(MOST_WAITING);
+                    thread::sleep(LONG_WAIT / 5);
                 }
                 _ => {}
             }
@@ -679,13 +700,13 @@ mod tests {
         // Each of the first calls is long enough to call them all, and then nobody goes on before they are there. With one
         // processor, the second thread of the pool does not come.
         const ALL: usize = MOST_WAITING - 1;
-        let many = std::sync::Barrier::new(ALL);
+        let many = Meeting::default();
         let doubles = map_each((0..5 * ALL).collect(), 2, |i| {
             match i {
-                0 | 1 => thread::sleep(MOST_WAITING as u32 * QUICK),
+                0 | 1 => thread::sleep(LONG_WAIT),
                 _ if i < 2 + 4 * ALL => {
-                    many.wait();
-                    thread::sleep(QUICK);
+                    many.wait_for(ALL);
+                    thread::sleep(LONG_WAIT / 5);
                 }
                 _ => {}
             }
