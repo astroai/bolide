@@ -24,9 +24,9 @@ TOGETHER = 20
 
 @pytest.fixture(autouse=True)
 def numpy_arrays():
-    _native.set_library("numpy")
+    before = _native.set_library("numpy")
     yield
-    _native.set_library(None)
+    _native.set_library(before)
 
 
 @pytest.mark.parametrize("first", range(FIRST, FIRST + FILES, TOGETHER))

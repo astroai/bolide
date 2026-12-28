@@ -31,9 +31,9 @@ KNOWN = {
 
 @pytest.fixture(autouse=True)
 def numpy_arrays():
-    _native.set_library("numpy")
+    before = _native.set_library("numpy")
     yield
-    _native.set_library(None)
+    _native.set_library(before)
 
 
 @pytest.mark.parametrize("path", sorted(FILES.rglob("*.fits*")), ids=lambda path: path.name)

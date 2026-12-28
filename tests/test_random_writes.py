@@ -32,9 +32,9 @@ OFFSETS = {"S": ("i1", "B", -(2**7)), "U": ("u2", "I", 2**15), "V": ("u4", "J", 
 
 @pytest.fixture(autouse=True)
 def numpy_arrays():
-    _native.set_library("numpy")
+    before = _native.set_library("numpy")
     yield
-    _native.set_library(None)
+    _native.set_library(before)
 
 
 @pytest.fixture(scope="session")
