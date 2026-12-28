@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -885,7 +886,7 @@ def test_mistakes_have_clear_errors(path, tmp_path):
         open_image(tmp_path / "other.fits")
 
 
-def test_errors_say_what_is_needed_and_what_came(path):
+def test_errors_say_what_is_needed_and_what_came(path, tmp_path):
     """Each of them says which argument is meant."""
     number, stack = "should be a whole number from 0 on, and not", r"\. np\.stack\(\(rows, columns\), axis=1\) makes "
     image, one = open_image(path), [(0, 0)]
@@ -909,6 +910,14 @@ def test_errors_say_what_is_needed_and_what_came(path):
     for wrong in 5, None, [1.5], io.StringIO("SIMPLE"), io.BufferedIOBase():
         with pytest.raises(TypeError, match="^path should be the name of a file, a file that is open, or the bytes of"):
             open_image(wrong)
+    with tarfile.open(tmp_path / "images.tar", "w") as archive:
+        archive.add(path, "image.fits")
+    with tarfile.open(tmp_path / "images.tar") as archive:
+        member = archive.extractfile("image.fits")
+        for read in open_image, bolide.info:
+            with pytest.raises(TypeError, match=r"which has no descriptor\. Its `read\(\)` gives the bytes$"):
+                read(member)
+        assert open_image(member.read()).shape == image.shape
     with pytest.raises(ValueError, match="^path should be the name of a file without null characters, and not "):
         open_image(f"{path}\0.old")
     for corners, text in (

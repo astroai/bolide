@@ -482,7 +482,7 @@ def source_of(path):
     if hasattr(path, "fileno"):
         try:
             return path.fileno()
-        except io.UnsupportedOperation:
+        except (io.UnsupportedOperation, AttributeError):  # the second one is from a member of a tar file
             why = "which has no descriptor. Its `read()` gives the bytes"
             raise TypeError(f"{NEEDED}, and not {reprlib.repr(path)}, {why}") from None
     view = view_of(path)
