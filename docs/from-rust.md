@@ -25,7 +25,7 @@ fn main() -> bolide_base::Result<()> {
         fits.make(|fits| {
             let mut hdus = Vec::new();
             for number in 0..fits.count()? as i64 {
-                let hdu = fits.hdu(number, "first")?;
+                let hdu = fits.hdu(number, "first")?; // the name of this program, for errors
                 hdus.push((number, hdu.is_image(), hdu.axes.clone(), hdu.rows));
             }
             let count = fits.hdu(0, "first")?.integer(b"NAXIS3");
