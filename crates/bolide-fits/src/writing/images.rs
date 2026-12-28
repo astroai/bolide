@@ -304,7 +304,8 @@ impl Stream {
         file.header.next = 0;
         let rows = file.header.integer(format!("ZTILE{}", shape.len()).as_bytes());
         let rows = rows.map_err(|fail| failed("Error creating compressed image", fail))?;
-        cards::end(&mut file, reserve).map_err(|fail| failed("Error reserving header space", fail))?;
+        file.reserve(i64::try_from(reserve).unwrap_or(i64::MAX))
+            .map_err(|fail| failed("Error reserving header space", fail))?;
         let tile_rows = usize::try_from(rows).unwrap_or(1).clamp(1, shape[0]);
         Ok(Stream {
             file,

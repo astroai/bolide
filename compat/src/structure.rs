@@ -175,7 +175,7 @@ pub struct Cards<'a> {
 }
 
 /// Longer headers are none. Without a limit, a file without the card END would become cards up to its last byte.
-const MOST_CARDS: usize = 1 << 20;
+pub const MOST_CARDS: usize = 1 << 20;
 
 impl Cards<'_> {
     /// One card, counted from 0.

@@ -14,7 +14,8 @@ use crate::header::{Header, matches};
 use crate::status;
 use crate::storage::{Pieces, Storage, are_all};
 use crate::structure::{
-    self, ASCII_TBL, BINARY_TBL, CARD, Cards, Column, DATA_UNDEFINED, Hdu, IMAGE_HDU, Layout, RECORD, whole_records,
+    self, ASCII_TBL, BINARY_TBL, CARD, Cards, Column, DATA_UNDEFINED, Hdu, IMAGE_HDU, Layout, MOST_CARDS, RECORD,
+    whole_records,
 };
 
 /// Any type of HDU, for [`File::move_to_name`].
@@ -43,9 +44,9 @@ pub struct File {
     pub layout: Layout,
     // C knows nothing of what follows.
     pub columns: Vec<Column>,
-    /// The size of the current HDU, if it is an image.
     /// The number of the column that somebody has found by its name last, or 0 (`startcol` in CFITSIO).
     pub found_column: c_int,
+    /// The size of the current HDU, if it is an image.
     pub axes: Vec<i64>,
     pub bitpix: i32,
     pub header: Header,
@@ -89,8 +90,8 @@ impl File {
             headstart: std::ptr::null(),
             layout: Layout::empty(0),
             columns: Vec::new(),
-            axes: Vec::new(),
             found_column: 0,
+            axes: Vec::new(),
             bitpix: 0,
             header: Header::default(),
             is_last: false,
@@ -396,16 +397,31 @@ impl File {
         Ok(())
     }
 
-    /// End the header with room for so many more cards, if the data did not begin yet (`ffhdef`).
+    /// End the header with room for so many more cards. If the data have a place already, everything behind the header
+    /// moves, unless there is enough room (`ffhdef` does nothing then).
     pub fn reserve(&mut self, cards: i64) -> Done {
-        if cards >= 1 && self.layout.datastart == DATA_UNDEFINED {
-            self.redefine()?;
-            let end = self.layout.headend.saturating_add(cards.saturating_mul(CARD));
-            let more = (end / RECORD + 1)
-                .saturating_mul(RECORD)
-                .saturating_sub(self.layout.datastart);
-            self.layout.datastart = self.layout.datastart.saturating_add(more);
-            self.move_starts(more);
+        if cards < 1 {
+            return Ok(());
+        }
+        let end = |file: &File| file.layout.headend.saturating_add(cards.saturating_mul(CARD));
+        self.check_header(end(self))?;
+        let is_open = self.layout.datastart == DATA_UNDEFINED;
+        self.define()?;
+        let more = (end(self) / RECORD + 1) * RECORD - self.layout.datastart;
+        if !is_open {
+            return self.insert_blocks(more / RECORD, Insert::Header);
+        }
+        self.layout.datastart += more;
+        self.move_starts(more);
+        Ok(())
+    }
+
+    /// Whether the last block of the header can be the one with the byte `end`. Nobody could read a longer one again.
+    pub(crate) fn check_header(&self, end: i64) -> Done {
+        const MOST_BYTES: i64 = MOST_CARDS as i64 * CARD / RECORD * RECORD;
+        if end.saturating_sub(self.start()) >= MOST_BYTES {
+            let message = format!("a header cannot have more than {} cards", MOST_BYTES / CARD);
+            return fail(status::KEY_OUT_BOUNDS, message);
         }
         Ok(())
     }
@@ -599,6 +615,10 @@ impl File {
             Insert::Data => (whole_records(self.end_of_data()), self.fill()),
         };
         let bytes = count.saturating_mul(RECORD);
+        self.check_writable()?;
+        if place == Insert::Header {
+            self.check_header(at.saturating_add(bytes - 1))?;
+        }
         let end = self.whole_end(at)?;
         // If the disk has no room for all of it, that shows before anything changes.
         self.take_room(end.max(at).checked_add(bytes).ok_or(Fail(status::NEG_FILE_POS))?)?;
@@ -860,11 +880,17 @@ impl File {
         }
     }
 
+    fn check_writable(&self) -> Done {
+        if self.is_writable() {
+            Ok(())
+        } else {
+            fail(status::READONLY_FILE, "Error: trying to write to READONLY file.")
+        }
+    }
+
     /// Make sure that so many bytes can be written, and that the file has whole records with them.
     fn begin_write(&mut self, at: u64, length: usize) -> Done {
-        if !self.is_writable() {
-            return fail(status::READONLY_FILE, "Error: trying to write to READONLY file.");
-        }
+        self.check_writable()?;
         let end = at
             .checked_add(length as u64)
             .filter(|&end| end <= i64::MAX as u64 - RECORD as u64);

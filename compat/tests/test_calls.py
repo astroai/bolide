@@ -260,6 +260,45 @@ def test_the_columns_that_a_template_fits(tmp_path, seed):
     assert in_a_child(work) == "True"
 
 
+@pytest.mark.parametrize("cards", [0, 1, 35, 36, 100_000, 2**20, 5_000_000, 2**31 - 1, -(2**31)])
+def test_room_for_cards(tmp_path, cards):
+    """More cards than anybody reads again are an error at once, and the file stays as it was."""
+    path = tmp_path / "file.fits"
+
+    def with_cfitsio():
+        with Both(tmp_path) as both:
+            both.create()
+            for _ in range(2):
+                both.ffcrim(16, 2, longs(5, 4))
+                both.ffhdef(cards)
+                both.ffpky(TINT, "NEW", longs(5), None)
+            both.ffmahd(1, None)
+            both.members()
+        both.open()
+        both.ffmahd(2, None)
+        both.ffgky(TINT, "NEW", Out(c_int), Text())
+        both.close()
+
+    def alone():
+        ours, handle, status = libraries()[1].functions, c_void_p(), c_int()
+        ours.ffdkinit(byref(handle), bytes(path), byref(status))
+        ours.ffcrim(handle, 16, 2, longs(5, 4), byref(status))
+        failed = ours.ffhdef(handle, cards, byref(status))
+        status.value = 0
+        ours.ffpky(handle, TINT, b"NEW", longs(5), None, byref(status))
+        ours.ffclos(handle, byref(status))
+        ours.ffdkopn(byref(handle), bytes(path), READWRITE, byref(status))
+        ours.ffgky(handle, TINT, b"NEW", byref(c_int()), None, byref(status))
+        ours.ffclos(handle, byref(status))
+        return failed, status.value
+
+    if cards < 2**20:
+        assert in_a_child(with_cfitsio) == "None"
+    else:
+        assert in_a_child(alone) == "(203, 0)"
+        assert path.stat().st_size == 2 * 2880
+
+
 def with_null(call):
     """The same call with NULL for each of its pointers in turn."""
     return [

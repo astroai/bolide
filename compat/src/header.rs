@@ -244,6 +244,7 @@ impl File {
 
     /// The header needs one more block when there is room for nothing but the card END.
     fn make_room(&mut self) -> Done {
+        self.check_header(self.layout.headend + CARD)?;
         if self.layout.datastart != DATA_UNDEFINED && self.layout.datastart - self.layout.headend <= CARD {
             self.insert_blocks(1, Insert::Header)?;
         }

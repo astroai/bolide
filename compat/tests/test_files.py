@@ -603,3 +603,17 @@ def test_damaged_headers(tmp_path, seed, mode):
     if both.handles[0]:
         visit(both)
     both.close()
+
+
+@pytest.mark.parametrize("call", [("ffiblk", 1, 0), ("ffiblk", 2, 1), ("ffprec", b"NEW     = 1")])
+def test_nothing_grows_in_a_file_that_is_only_read(tmp_path, call):
+    """That is an error at once. CFITSIO finds out when it writes its buffers, or never."""
+    path, ours = tmp_path / "file.fits", libraries()[1].functions
+    path.write_bytes(FILE)
+    handle, status = c_void_p(), c_int()
+    ours.ffdkopn(byref(handle), bytes(path), READONLY, byref(status))
+    assert getattr(ours, call[0])(handle, *call[1:], byref(status)) == 112
+    status.value = 0
+    assert ours.ffclos(handle, byref(status)) == 0
+    assert libraries()[1].messages() == [b"Error: trying to write to READONLY file."]
+    assert path.read_bytes() == FILE

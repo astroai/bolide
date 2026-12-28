@@ -177,3 +177,27 @@ def test_data_do_not_move_for_the_checksums(tmp_path):
         _native.write_table(path, {"flux": numbers}, cards=cards, checksum=True, replace=True)
         assert written() - before < 3 * numbers.nbytes, count
         assert _native.verify_checksums(path, 1) == (1, 1)
+
+
+@pytest.mark.parametrize("reserve", [0, 1, 30, 40, 1000])
+def test_room_for_cards_in_a_stream(tmp_path, reserve):
+    """Whoever asks for room can add so many cards later, without moving the pixels."""
+    path = tmp_path / "stream.fits"
+    stream = _native.ImageStream(str(path), (4, 16), "int16", "RICE_1", reserve=reserve)
+    image = torch.arange(64, dtype=torch.int16).reshape(4, 16)
+    stream.write(image, 0)
+    stream.close()
+    text = path.read_bytes()[2880:]
+    cards = [text[at : at + 80].rstrip() for at in range(0, len(text), 80)]
+    end = cards.index(b"END")
+    used = end
+    while not cards[used - 1]:  # the blank cards before END are free too
+        used -= 1
+    room = -(-(end + 1) // 36) * 36 - 1 - used
+    assert reserve <= room < reserve + 37
+    assert torch.equal(_native.read_image(str(path), 1), image)
+
+
+def test_more_room_than_a_header_can_have(tmp_path):
+    with pytest.raises(RuntimeError, match="more than 1048572 cards"):
+        _native.ImageStream(str(tmp_path / "stream.fits"), (4, 16), "int16", "RICE_1", reserve=2_000_000)
