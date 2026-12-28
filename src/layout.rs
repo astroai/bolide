@@ -790,7 +790,14 @@ fn parameter(header: &Header, wanted: &str, place: usize) -> Result<Option<i64>>
     let name = |i: usize| header.text(&Numbered::new("ZNAME", i));
     let named = (1..=9).find(|&i| name(i).is_some_and(|name| name.eq_ignore_ascii_case(wanted)));
     let place = named.or_else(|| Some(place).filter(|&place| name(place).is_none()));
-    place.map_or(Ok(None), |place| header.integer(&Numbered::new("ZVAL", place)))
+    let Some(place) = place else { return Ok(None) };
+    let keyword = Numbered::new("ZVAL", place);
+    match header.text(&keyword) {
+        // Astropy writes this for SMOOTH if somebody has said `True`.
+        Some("T") => Ok(Some(1)),
+        Some("F") => Ok(Some(0)),
+        _ => header.integer(&keyword),
+    }
 }
 
 /// The parameters of RICE_1. Files with another codec have none, and get the defaults.

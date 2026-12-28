@@ -223,6 +223,7 @@ REFUSED = (
     ("NAXIS1  =", "NAXIS1  =                  5.0"),
     ("NAXIS1  =", "NAXIS1  =  9223372036854775807"),
     ("NAXIS1  =", "NAXIS2  =                    5"),
+    ("NAXIS1  =", "NAXIS1  =                    T"),
     ("EXTEND  =", "PCOUNT  =                  1.5"),
 )
 REFUSED_TABLES = (
