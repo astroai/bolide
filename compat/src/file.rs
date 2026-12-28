@@ -54,9 +54,6 @@ pub struct File {
     pub is_last: bool,
     /// Whether some data of the current HDU were missing in the file when it was loaded.
     pub is_cut_off: bool,
-    /// Whether the next HDU may be where the FITS standard says, if CFITSIO would look for it behind a gap too much.
-    /// That is for whoever does not have to do as CFITSIO does.
-    pub follows_standard: bool,
     /// Whether the file ends with the header of the current HDU for now, and its data come later. Then closing the HDU
     /// leaves out everything that belongs to the data.
     pub is_alone: bool,
@@ -101,7 +98,6 @@ impl File {
             header: Header::default(),
             is_last: false,
             is_cut_off: false,
-            follows_standard: false,
             is_alone: false,
             name: name.to_vec(),
             request: Request::default(),
@@ -173,12 +169,22 @@ impl File {
     /// Move to the HDU with this number, counted from 1 (`ffmahd`). If that fails, the current one stays, except that a
     /// file that is written may already have moved a part of the way.
     pub fn move_to(&mut self, number: c_int) -> Done {
+        self.travel(number, true)
+    }
+
+    /// The same for a file in which nothing has changed yet. All HDUs on the way keep their bytes. Usually, whoever
+    /// leaves one that can be written puts it in order, even if they have not touched it.
+    pub fn go_to(&mut self, number: c_int) -> Done {
+        self.travel(number, false)
+    }
+
+    fn travel(&mut self, number: c_int, finishes: bool) -> Done {
         if number < 1 {
             return Err(Fail(status::BAD_HDU_NUM));
         }
         while self.curhdu + 1 != number {
             let index = (number - 1).min(self.maxhdu + 1);
-            self.step(index).inspect_err(|&error| {
+            self.step(index, finishes).inspect_err(|&error| {
                 if error != Fail(status::END_OF_FILE) {
                     push(format!("Failed to move to HDU number {number} (ffmahd)."));
                 }
@@ -197,11 +203,13 @@ impl File {
         }
     }
 
-    fn step(&mut self, index: c_int) -> Done {
+    fn step(&mut self, index: c_int, finishes: bool) -> Done {
         if self.starts[index as usize] >= self.size() {
             return Err(Fail(status::END_OF_FILE));
         }
-        self.finish()?;
+        if finishes {
+            self.finish()?;
+        }
         self.load(index).inspect_err(|_| {
             // As CFITSIO does. This also takes back what was changed only in memory.
             let _ = self.understand();
@@ -243,7 +251,7 @@ impl File {
     }
 
     fn install(&mut self, mut hdu: Hdu) {
-        if self.follows_standard && hdu.next_by_standard != hdu.next && self.may_begin(hdu.next_by_standard) {
+        if hdu.next_by_standard != hdu.next && self.may_begin(hdu.next_by_standard) {
             hdu.next = hdu.next_by_standard;
         }
         self.header = hdu.header;
@@ -863,6 +871,11 @@ impl File {
         start != DATA_UNDEFINED && (start..self.end_of_data()).contains(&self.size())
     }
 
+    /// Whether nothing of the current table comes behind its rows.
+    pub fn ends_with_rows(&self) -> bool {
+        self.layout.heapsize == 0 && self.layout.gap() == 0
+    }
+
     /// Where the data of the current HDU end, with their heap. THEAP can be wrong, but rows are never behind the end.
     fn end_of_data(&self) -> i64 {
         let layout = &self.layout;
@@ -870,7 +883,7 @@ impl File {
         let rows = layout.rowlength.saturating_mul(layout.numrows);
         let end = layout.datastart.saturating_add(end.max(rows));
         // With a gap before the heap, this can be too far.
-        if self.follows_standard && layout.gap() > 0 {
+        if layout.gap() > 0 {
             end.min(self.next_start())
         } else {
             end

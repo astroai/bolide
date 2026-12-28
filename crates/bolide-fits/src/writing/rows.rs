@@ -90,9 +90,9 @@ fn find(file: &File, names: &[String], name: &str) -> Option<usize> {
     }
 }
 
-/// Whether a column has descriptors of 8 bytes.
+/// Whether a column has descriptors of 8 bytes. One of the format 0PJ has none.
 fn is_short(column: &Column) -> bool {
-    column.tdatatype < 0 && !column.format().contains(&b'Q')
+    column.tdatatype < 0 && column.trepeat > 0 && !column.format().contains(&b'Q')
 }
 
 /// Everything about a change of rows that is known before the first byte of the file changes.
@@ -148,7 +148,10 @@ fn carry_out(file: &mut File, plan: Plan<'_>, threads: usize, what: &str) -> Res
     let Plan {
         rows, mut ready, heap, ..
     } = plan;
-    close_gap(file)?;
+    if plan.is_wider || arrays(&mut ready).next().is_some() {
+        // Where rows move, this happens anyway.
+        tables::close_gap(file).map_err(|fail| failed("Failed to close the gap before the heap of a table", fail))?;
+    }
     if plan.is_wider {
         widen(file).map_err(|fail| failed("Failed to make room for long arrays", fail))?;
         ready.iter_mut().for_each(|column| column.follow(&file.columns));
@@ -166,11 +169,6 @@ fn carry_out(file: &mut File, plan: Plan<'_>, threads: usize, what: &str) -> Res
         done.map_err(|fail| failed(format_args!("Failed to write rows of a FITS table ({what})"), fail))?;
     }
     put(file, ready, rows, heap, None, threads, what)
-}
-
-/// This has to come before rows move, and changes the first bytes of the file.
-fn close_gap(file: &mut File) -> Result<()> {
-    tables::close_gap(file).map_err(|fail| failed("Failed to close the gap before the heap of a table", fail))
 }
 
 /// Bring what the caller has into the form that the columns need.
@@ -213,7 +211,7 @@ fn arrays<'r, 'a>(ready: &'r mut [Ready<'a>]) -> impl Iterator<Item = &'r mut Ar
 
 /// Whether new rows behind the last one change nothing that the file has.
 fn is_last_without_heap(file: &File) -> bool {
-    file.is_last && file.layout.heapsize == 0
+    file.is_last && file.ends_with_rows()
 }
 
 /// Take room on the disk for everything that comes, unless it only makes the file longer.
@@ -383,8 +381,14 @@ fn old_places(file: &mut File, columns: &[&mut Arrays<'_>], rows: Rows) -> Done<
     // These have no byte in common. So each array of the table covers some that follow each other, and at the first one
     // of them, there is one more owner than before it.
     let mut more = vec![0i64; alone.len() + 1];
-    let codes: Vec<_> = (1..).zip(file.columns.iter().map(|column| column.tdatatype)).collect();
-    for (number, code) in codes.into_iter().filter(|&(_, code)| code < 0 && !alone.is_empty()) {
+    let all = file.columns.iter().map(|column| (column.tdatatype, column.trepeat));
+    let codes: Vec<_> = (1..).zip(all).collect();
+    // The format 0PJ makes a column without descriptors.
+    let with_arrays = |&(_, (code, repeat)): &(i32, (i32, i64))| code < 0 && repeat > 0;
+    for (number, (code, _)) in codes
+        .into_iter()
+        .filter(|column| with_arrays(column) && !alone.is_empty())
+    {
         heap::descriptors(file, number, 1, file.layout.numrows, |array| {
             if let Some(place) = place_of(code, array) {
                 more[alone.partition_point(|(other, ..)| other.end <= place.start)] += 1;
@@ -562,7 +566,14 @@ fn widen(file: &mut File) -> Done {
 fn table(at: At<'_>) -> Result<(Edit, usize)> {
     let At { path, hdu, .. } = at;
     let mut edit = Edit::open(at, "for writing")?;
-    if edit.layout.hdutype == IMAGE_HDU {
+    edit.header.next = 1;
+    let is_packed = edit.header.value(b"ZTABLE").is_ok_and(|value| value.starts_with(b"T"));
+    errors::clear();
+    if is_packed || edit.layout.compressimg != 0 {
+        let what = if is_packed { "table" } else { "image" };
+        let why = format!("is a compressed {what}. Its rows are tiles, which cannot be changed one by one");
+        return Err(Error::Internal(format!("HDU {hdu} of {path} {why}")));
+    } else if edit.layout.hdutype == IMAGE_HDU {
         return Err(Error::Internal(format!("HDU {hdu} of {path} is not a table")));
     }
     let rows = tables::rows(&mut edit).map_err(|fail| failed("Failed to get table row count", fail))?;
@@ -573,11 +584,7 @@ fn table(at: At<'_>) -> Result<(Edit, usize)> {
 /// tell.
 fn moves(file: &File, first: usize, old: usize, new: usize) -> What {
     let layout = &file.layout;
-    if layout.heapsize > 0
-        || layout.gap() != 0
-        || file.is_cut_off
-        || file.columns.iter().any(|column| column.tdatatype < 0)
-    {
+    if !file.ends_with_rows() || file.is_cut_off || file.columns.iter().any(|column| column.tdatatype < 0) {
         return What::Anything;
     }
     let moves = || {
@@ -610,8 +617,7 @@ pub fn append_plain(at: At<'_>, batch: Batch<'_>, threads: usize) -> Result<bool
         return Ok(false);
     };
     edit.change_if("appending rows", |file| {
-        let is_packed = file.find("ZTABLE", 0).is_some();
-        if is_packed || file.layout.hdutype != BINARY_TBL || batch.rows == 0 || !fits(file, &batch) {
+        if file.layout.hdutype != BINARY_TBL || batch.rows == 0 || !fits(file, &batch) {
             return Ok(false);
         }
         let way = Way {
@@ -703,8 +709,12 @@ pub fn delete(at: At<'_>, first: usize, count: usize) -> Result<()> {
     let count = count.min(there - first);
     edit.change("deleting rows", |file| {
         file.keep_sums(moves(file, first, count, 0))?;
-        close_gap(file)?;
-        let done = tables::remove_rows(file, first as i64 + 1, count as i64);
+        let done = if file.layout.rowlength == 0 {
+            // Rows without bytes are no more than their number. As CFITSIO, `remove_rows` fails when they end the file.
+            tables::set_rows(file, (there - count) as i64)
+        } else {
+            tables::remove_rows(file, first as i64 + 1, count as i64)
+        };
         done.and_then(|()| heap::compact(file, false))
             .map_err(|fail| failed("Failed to delete rows from FITS table", fail))
     })
@@ -768,7 +778,6 @@ pub fn drop(at: At<'_>, columns: &[String]) -> Result<()> {
             for &number in numbers.iter().rev() {
                 tables::forget_column(&mut header, number)?;
             }
-            tables::close_gap(file)?;
             numbers
                 .iter()
                 .rev()
@@ -840,7 +849,6 @@ impl Stream {
             is_last_without_heap(&self.file),
         );
         make_ready(&mut self.file, rows, heap, false, is_behind_all).map_err(cannot)?;
-        close_gap(&mut self.file)?;
         let done = tables::write_bytes(&mut self.file, rows.first as i64 + 1, 1, bytes);
         self.count(rows, is_behind_all, done.map_err(cannot))
     }

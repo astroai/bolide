@@ -161,6 +161,7 @@ pub fn bytes(code: i32, length: i64) -> Option<i64> {
 /// there before leaves its place to one that is not longer.
 pub fn place(file: &mut File, column: &Column, row: i64, length: i64, size: i64) -> Done<i64> {
     tables::check_heap(file)?;
+    tables::close_gap(file)?;
     if row <= file.layout.numrows {
         let found = Descriptors::new(file, column)?;
         if let Ok(Descriptor { length: old, offset }) = found.read(file, row)

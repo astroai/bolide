@@ -130,10 +130,12 @@ So the file has its old bytes and its old length after an error. The exception i
 byte has changed. Then the error says that the file is damaged, and where.
 
 A program that is stopped does no harm while it adds rows behind the last ones of a file. Where old bytes have to move,
-such as those of the rows behind a new one, it leaves a damaged file. Whoever cannot risk that makes the change in a
-copy, which then takes the place of the file. The functions of `bolide._native` that change rows, columns and headers do
-that with `atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and
-ZFS, where a full disk can refuse new bytes in the place of old ones.
+such as those of the rows behind a new one, it leaves a damaged file. In the same time, whoever reads the file between
+two writes can get a part of both versions, without an error. When only rows come behind the last ones, that is no more
+than a header with the new checksums and the old number of rows. Whoever cannot risk that makes the change in a copy,
+which then takes the place of the file. The functions of `bolide._native` that change rows, columns and headers do that
+with `atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and ZFS,
+where a full disk can refuse new bytes in the place of old ones.
 
 `changing::open` gives a file to one change at a time, also among several programs. The others wait, and it is an error
 if that takes too long. Look at the file again once you have it, because the one before may have changed it. All of this
@@ -194,6 +196,8 @@ already.
   state.
 - Compare a new reader with a slow and simple one on random files, for example random headers with random names. Three
   wrong versions of a quicker search in headers have passed all other tests and failed there.
+- `tests/test_stories.py` changes a file in random steps, next to a model in memory. Let it run for longer when a writer
+  has changed: `BOLIDE_STORIES=2000 pytest tests/test_stories.py`. An error ends with the few calls that lead to it.
 - A new function in `bolide._native` needs its line in `_native.pyi`. `tests/test_native_types.py` compares the two.
 - Ask for the same thing again and again, in any order and from several threads. What a library remembers from one call
   for the next is where the rare wrong answers were.

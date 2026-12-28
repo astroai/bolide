@@ -7,7 +7,7 @@ from ctypes import c_double, c_int, c_long, c_longlong
 
 import pytest
 from both import Both, Differs, Out, Text
-from test_files import ascii_table, image
+from test_files import ascii_table, image, table
 
 ASCII, BINARY = 1, 2
 
@@ -200,12 +200,6 @@ def test_changes(tmp_path, seed):
         filled(both, forms, dice.choice([1, 5, 400]), kind)
         for _ in range(dice.randint(0, 5)):
             both.ffprec(dice.choice(CARDS).format(dice.randint(1, 7)))
-        if kind == BINARY and seed % 10 == 5:
-            table = both.members()  # and now the heap starts behind a gap
-            both.ffprec(f"THEAP   = {table['heapstart'] + 5000}")
-            both.ffmkyj("PCOUNT", table["heapsize"] + 5000, "&")
-            both.ffrdef()
-            both.ffflus()
         if seed % 2:
             filled(both, ["J", "PE"], 3)
             filled(both, ["I5"], 30, ASCII)
@@ -240,6 +234,16 @@ def test_changes(tmp_path, seed):
         for number in range(both.ffthdu(Out(c_int))[0]):
             both.ffmahd(number + 1, None)
             both.members()
+
+
+@pytest.mark.parametrize(("rows", "are_there"), [(100, [True, True]), (300, [False, True])])
+def test_what_comes_behind_the_last_hdu_stays(tmp_path, rows, are_there):
+    """Nobody knows what it is. CFITSIO moves it for one more block, and writes over it for several."""
+    both = Both(tmp_path, image(3) + table(5) + b" " * 2880)
+    both.ffmahd(2, None)
+    both.ffirow(5, rows)
+    both.ffclos()
+    assert [path.read_bytes().endswith(b" " * 2880) for path in both.paths] == are_there
 
 
 def test_more_rows_before_an_empty_heap(tmp_path):

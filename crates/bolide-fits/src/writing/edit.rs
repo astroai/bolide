@@ -144,7 +144,7 @@ impl Edit {
         let number = i32::try_from(hdu).ok().and_then(|hdu| hdu.checked_add(1));
         let moved = number
             .ok_or(Fail(status::BAD_HDU_NUM))
-            .and_then(|number| file.move_to(number));
+            .and_then(|number| file.go_to(number));
         moved.map_err(|fail| failed(format_args!("Could not move to HDU {hdu} of {path}"), fail))
     }
 
@@ -161,8 +161,7 @@ impl Edit {
     /// Write to a file that was opened just now, and is empty if it is a draft. Its name should be one that
     /// [`names::refuse_programs`] accepts.
     pub fn begin(file: fs::File, draft: Option<Draft>, path: &str, begin: Instant) -> Result<Edit> {
-        let mut file = File::new(path.as_bytes(), storage(file, path, begin)?, true);
-        file.follows_standard = true;
+        let file = File::new(path.as_bytes(), storage(file, path, begin)?, true);
         Ok(Edit::new(file, draft, path))
     }
 

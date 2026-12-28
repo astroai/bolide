@@ -65,6 +65,9 @@ crash, or read memory that is not its own.
 | tiles with GZIP or BZIP2 | are packed by zlib and libbzip2 | are packed by other encoders. They have other bytes, and unpack to the same numbers |
 | **Tables** | | |
 | rows written behind the end, then `ffirow`, then more rows behind the end | leaves the last ones out of NAXIS2 | counts all of them |
+| blocks behind the last HDU that are no HDU, such as one from `ffiblk`, when rows need more room | moves them if that is one block, and writes over them if it is more | always moves them |
+| a gap between the rows and the heap, as THEAP can leave it | counts it on top of PCOUNT, although the standard counts it in PCOUNT. So it does not find the HDUs behind, and writes over them | the next HDU is where one begins, first of all where the standard says. The gap goes away before rows move or the heap gets longer. Then both mean the same |
+| a column goes away whose unit is a text of several cards | leaves the cards CONTINUE, which then belong to the text of the card before | removes them, too |
 | a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
 | a scale that `ffpscl` or `fftscl` has set, when a call needs more than one new block | is forgotten, and the next numbers are stored without it | stays until the header is read again |
 | a column that has room for no descriptor, such as `0PJ` | takes the bytes of the next column for one | 308 (BAD_ELEM_NUM) |

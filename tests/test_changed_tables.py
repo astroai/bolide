@@ -244,15 +244,18 @@ ROW = np.dtype([("I", ">i4"), ("V", ">i4", 2), ("U", ">i4", 2)])  # a number and
 ELEMENTS = {"V": ">i2", "U": ">i4"}
 
 
-def with_heap(path, places, heap):
-    """A table whose rows have a number and arrays of two types, at these places in the heap: (count, offset)."""
+def with_heap(path, places, heap, gap=0):
+    """A table whose rows have a number and arrays of two types, at these places in the heap: (count, offset).
+
+    Between the rows and the heap are `gap` bytes. The standard counts them in PCOUNT."""
     rows = np.zeros(len(places), ROW)
     rows["I"], rows["V"], rows["U"] = np.arange(len(places)), places[:, 0], places[:, 1]
     cards = [("XTENSION", "BINTABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", ROW.itemsize), ("NAXIS2", len(rows))]
-    cards += [("PCOUNT", len(heap)), ("GCOUNT", 1), ("TFIELDS", 3), ("TTYPE1", "I"), ("TFORM1", "J")]
+    cards += [("PCOUNT", gap + len(heap)), ("GCOUNT", 1), ("TFIELDS", 3), ("TTYPE1", "I"), ("TFORM1", "J")]
     cards += [("TTYPE2", "V"), ("TFORM2", "1PI(9)"), ("TTYPE3", "U"), ("TFORM3", "1PJ(9)")]
+    cards += [("THEAP", rows.nbytes + gap)] * (gap > 0)
     header = fits.PrimaryHDU().header.tostring() + fits.Header(cards).tostring()
-    data = rows.tobytes() + heap
+    data = rows.tobytes() + b"?" * gap + heap
     path.write_bytes(header.encode() + data + bytes(-len(data) % 2880))
 
 
@@ -262,7 +265,7 @@ def read_heap(path):
     header = fits.Header.fromstring(header.decode())
     size = header["NAXIS2"] * ROW.itemsize
     content = path.read_bytes()[data:end]
-    rows, heap = np.frombuffer(content[:size], ROW), content[size:][: header["PCOUNT"]]
+    rows, heap = np.frombuffer(content[:size], ROW), content[: size + header["PCOUNT"]][header.get("THEAP", size) :]
 
     def array(name, count, offset):
         there = heap[offset:][: count * np.dtype(ELEMENTS[name]).itemsize]
@@ -270,6 +273,42 @@ def read_heap(path):
         return np.frombuffer(there, ELEMENTS[name]).tolist() if is_there else None
 
     return [[int(row["I"]), *(array(name, *map(int, row[name])) for name in ELEMENTS)] for row in rows]
+
+
+CHANGES = {
+    "append": lambda path, new: _native.append_rows(path, 1, new),
+    "append with longer descriptors": lambda path, new: _native.append_rows(path, 1, new, most_heap=0),
+    "insert": lambda path, new: _native.insert_rows(path, 1, 1, new),
+    "update": lambda path, new: _native.update_rows(path, 1, 1, new),
+    "delete": lambda path, new: _native.delete_rows(path, 1, 1, 1),
+    "drop": lambda path, new: _native.drop_columns(path, 1, ["U"]),
+    "card": lambda path, new: _native.write_cards(path, 1, [("A", 1, "")]),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+@pytest.mark.parametrize("gap", [10, 3000])
+def test_a_gap_before_the_heap(tmp_path, gap, change):
+    """It counts once, although THEAP and PCOUNT both have it. Otherwise the HDUs behind the table would be lost."""
+    path, last = tmp_path / "a.fits", np.arange(9, dtype="i2").reshape(3, 3)
+    heap = np.arange(3, dtype=">i2").tobytes() + np.arange(3, 5, dtype=">i4").tobytes()
+    with_heap(path, np.array([[[1, 0], [1, 6]], [[0, 0], [0, 0]], [[2, 2], [1, 10]]]), heap, gap)
+    path.write_bytes(path.read_bytes() + fits.ImageHDU(last).header.tostring().encode() + last.astype(">i2").tobytes())
+    path.write_bytes(path.read_bytes() + bytes(-path.stat().st_size % 2880))
+    assert len(_native.read_places(str(path))) == 3
+    old = [[0, [0], [3]], [1, [], []], [2, [1, 2], [4]]]
+    new = {"I": np.array([7, 8], "i4"), "V": [np.arange(3, dtype="i2")] * 2, "U": [np.arange(4, dtype="i4")] * 2}
+    more = [[7, [0, 1, 2], [0, 1, 2, 3]], [8, [0, 1, 2], [0, 1, 2, 3]]]
+    CHANGES[change](str(path), new)
+    rows = {"insert": old[:1] + more + old[1:], "update": old[:1] + more, "delete": old[::2]}
+    rows = rows.get(change, old + more if change.startswith("append") else old)
+    names = "IV" if change == "drop" else "IVU"
+    for read in (read_by_bolide, read_by_astropy, read_by_cfitsio):
+        found = [plain(column) for column in read(path, dict.fromkeys(names)).values()]
+        assert [list(row) for row in zip(*found)] == [row[: len(names)] for row in rows], read.__name__
+    with fits.open(path) as file:
+        assert np.array_equal(file[2].data, last)
+        file.verify("exception")
 
 
 def test_arrays_that_share_bytes_or_are_nowhere(tmp_path):
@@ -288,7 +327,7 @@ def test_arrays_that_share_bytes_or_are_nowhere(tmp_path):
             # An array that is outside of the heap, and one without elements that is nowhere.
             places[draw.integers(0, count), draw.integers(0, 2)] = (3, 5000)
             places[draw.integers(0, count), draw.integers(0, 2)] = (0, -7)
-        with_heap(path, places, heap)
+        with_heap(path, places, heap, gap=(0, 0, 0, 10, 5000)[seed % 5])
         rows = read_heap(path)
         if draw.integers(2):
             _native.write_file(str(path), [{"data": np.arange(9, dtype="i2").reshape(3, 3), "header": {}}], at_end=True)
@@ -318,3 +357,131 @@ def test_arrays_that_share_bytes_or_are_nowhere(tmp_path):
             for read in (read_by_bolide, read_by_astropy, read_by_cfitsio):
                 found = [plain(column) for column in read(path, dict.fromkeys("IVU")).values()]
                 assert [list(row) for row in zip(*found)] == rows, (seed, read.__name__)
+
+
+@pytest.mark.parametrize("where", ["between", "last"])
+def test_a_column_without_room_for_descriptors(tmp_path, where):
+    """The format 0PJ has cells of no bytes. Whatever is written into them must not end up in the column behind."""
+    path, names = str(tmp_path / "a.fits"), ["A", "V", "B", "W"] if where == "between" else ["A", "B", "W", "V"]
+    cards = [("XTENSION", "BINTABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 16), ("NAXIS2", 2), ("PCOUNT", 0)]
+    cards += [("GCOUNT", 1), ("TFIELDS", 4)]
+    for i, name in enumerate(names, 1):
+        cards += [(f"TTYPE{i}", name), (f"TFORM{i}", {"V": "0PJ", "W": "1PK"}.get(name, "J"))]
+    header, old = fits.PrimaryHDU().header.tostring() + fits.Header(cards).tostring(), [0, 1, 0, 0, 2, 3, 0, 0]
+    (tmp_path / "a.fits").write_bytes(header.encode() + np.array(old, ">i4").tobytes().ljust(2880, b"\0"))
+
+    def rows():
+        found = _native.Table(path, 1).read()
+        assert len(found["V"][0]) == 0
+        return list(zip(found["A"].tolist(), found["B"].tolist()))
+
+    new = {"A": np.array([5, 6]), "V": [np.zeros(0, "i4")] * 2, "B": np.array([7, 8])}
+    _native.append_rows(path, 1, new)
+    _native.append_rows(path, 1, new, most_heap=0)
+    _native.insert_rows(path, 1, 1, new)
+    _native.update_rows(path, 1, 0, {"V": new["V"]})
+    _native.append_rows(path, 1, new | {"W": [np.arange(4)] * 2})
+    _native.update_rows(path, 1, 8, {"W": [np.arange(3)] * 2})
+    stream = _native.TableStream(path, 1)
+    stream.write(new)
+    stream.close()
+    wanted = [(0, 1), (5, 7), (6, 8), (2, 3), *[(5, 7), (6, 8)] * 4]
+    assert rows() == wanted
+    assert _native.Table(path, 1).read(["W"])["W"][0].tolist() == [0, 1, 2] * 2
+    wrong = new | {"V": [np.zeros(0, "i4"), np.arange(3, dtype="i4")]}
+    for change, at in ((_native.append_rows, ()), (_native.insert_rows, (0,)), (_native.update_rows, (0,))):
+        with pytest.raises(RuntimeError, match="no room for arrays in the format '0PJ.*' for V"):
+            change(path, 1, *at, wrong)
+    assert rows() == wanted
+
+
+@pytest.mark.parametrize("is_last", [True, False])
+def test_rows_without_bytes(tmp_path, is_last):
+    """They are no more than a number in the header, and go away as they came, also at the end of a file."""
+    path = str(tmp_path / "a.fits")
+    _native.write_file(path, [{"data": np.arange(9)}])
+    cards = [("XTENSION", "BINTABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 0), ("NAXIS2", 5), ("PCOUNT", 0)]
+    cards += [("GCOUNT", 1), ("TFIELDS", 1), ("TTYPE1", "A"), ("TFORM1", "0E")]
+    others = [] if is_last else [fits.ImageHDU(np.arange(9)).header.tostring().encode() + bytes(2880)]
+    _native.assemble_file(path, [fits.Header(cards).tostring().encode(), *others], at_end=True)
+    behind = [part[-1] for part in _native.read_places(path)[2:]]
+    for first, count, left in ((1, 1, 4), (2, 9, 2), (0, 2, 0)):
+        _native.delete_rows(path, 1, first, count)
+        assert _native.Table(path, 1).read()["A"].shape == (left, 0)
+    _native.insert_rows(path, 1, 0, {"A": np.zeros((3, 0), "f4")})
+    assert _native.Table(path, 1).read()["A"].shape == (3, 0)
+    assert [part[-1] for part in _native.read_places(path)[2:]] == behind
+
+
+@pytest.mark.parametrize("what", ["image", "table"])
+def test_the_tiles_of_a_compressed_hdu_are_no_rows(tmp_path, what):
+    """Whoever adds or removes some of them ruins the image or the table that they are parts of."""
+    path = str(tmp_path / "a.fits")
+    if what == "image":
+        _native.write_file(path, [{"data": np.arange(64, dtype="i2").reshape(8, 8)}], algorithm="RICE_1")
+        [name] = _native.read_colnames(path, 1)
+    else:
+        fits.BinTableHDU.from_columns([fits.Column("A", "1QB", array=[np.arange(9)] * 3)]).writeto(path)
+        fits.setval(path, "ZTABLE", value=True, ext=1)
+        name = "A"
+    before, new = (tmp_path / "a.fits").read_bytes(), {name: [np.zeros(3, "u1")]}
+    assert _native.append_plain(path, 1, new) is False
+    changes = [("append_rows", new), ("insert_rows", 0, new), ("update_rows", 0, new), ("delete_rows", 0, 1)]
+    changes += [("drop_columns", [name]), ("rename_columns", {name: "B"}), ("TableStream",)]
+    for change, *arguments in changes:
+        with pytest.raises(RuntimeError, match=f"HDU 1 of .*a.fits is a compressed {what}. Its rows are tiles"):
+            getattr(_native, change)(path, 1, *arguments)
+    assert (tmp_path / "a.fits").read_bytes() == before
+
+
+def test_a_dropped_column_takes_its_long_unit_with_it(tmp_path):
+    """Cards CONTINUE that stay would lengthen the text of the card before them, whatever that belongs to."""
+    path, unit = str(tmp_path / "a.fits"), "a long unit " * 9 + "end"
+    schema = {"A": {"format": "J", "unit": unit}, "B": {"format": "J", "unit": unit + "!"}, "C": {"format": "J"}}
+    cards = [("NOTE", unit, ""), ("LAST", 5, "")]
+    _native.write_table(path, {name: np.arange(3) for name in schema}, schema=schema, cards=cards)
+    _native.write_cards(path, 1, [("TUNIT3", unit + "?", "a comment")])
+    _native.drop_columns(path, 1, ["C", "A"])
+    with fits.open(path) as file:
+        file.verify("exception")
+        header = file[1].header
+        assert (header["TUNIT1"], header["NOTE"], header["LAST"]) == (unit + "!", unit, 5)
+        assert "TUNIT2" not in header
+        assert header.tostring().count("CONTINUE") == 2
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_other_hdus_keep_their_bytes(tmp_path, atomic):
+    """Also when their headers do not say how long their arrays are, which CFITSIO adds to all HDUs that it passes."""
+    path, before = str(tmp_path / "a.fits"), tmp_path / "before.fits"
+    with_heap(before, np.array([[[1, 0], [1, 6]], [[2, 2], [1, 10]]]), bytes(range(14)))
+    primary, table = (before.read_bytes()[start:end] for start, _, end, _ in _native.read_places(str(before)))
+    table = table.replace(b"(9)  '", b"     '").replace(b"END" + b" " * 80, b"A       = 5".ljust(80) + b"END")
+    image = fits.ImageHDU(np.zeros(3), name="IMAGE").header.tostring().encode() + bytes(2880)
+    before.write_bytes(primary + table * 3 + image)
+    new, how = {"I": np.arange(2), "V": [np.arange(20)] * 2}, {"atomic": atomic}
+    changes = {
+        "append": lambda: _native.append_rows(path, 2, new, **how),
+        "insert": lambda: _native.insert_rows(path, 2, 1, new, **how),
+        "update": lambda: _native.update_rows(path, 2, 0, new, **how),
+        "delete": lambda: _native.delete_rows(path, 2, 0, 1, **how),
+        "drop": lambda: _native.drop_columns(path, 2, ["V"], **how),
+        "rename": lambda: _native.rename_columns(path, 2, {"V": "W"}, **how),
+        "cards": lambda: _native.write_cards(path, 2, [(f"A{i}", i) for i in range(99)], **how),
+        "delete a card": lambda: _native.delete_key(path, 2, "A", **how),
+        "checksums": lambda: _native.write_checksums(path, 2, **how),
+        "box": lambda: _native.write_box(path, 4, [0], np.ones(2)),
+    }
+    old = parts(before)
+    for name, change in changes.items():
+        (tmp_path / "a.fits").write_bytes(before.read_bytes())
+        change()
+        changed = [number for number, pair in enumerate(zip(old, parts(path), strict=True)) if pair[0] != pair[1]]
+        assert changed == [4 if name == "box" else 2], name
+
+
+def parts(path):
+    """The bytes of each HDU."""
+    with open(path, "rb") as file:
+        content = file.read()
+    return [content[start:end] for start, _, end, _ in _native.read_places(str(path))]

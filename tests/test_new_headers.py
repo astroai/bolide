@@ -201,8 +201,10 @@ def test_room_for_cards_in_a_stream(tmp_path, reserve):
 
 
 def test_more_room_than_a_header_can_have(tmp_path):
-    with pytest.raises(RuntimeError, match="more than 1048572 cards"):
-        _native.ImageStream(str(tmp_path / "stream.fits"), (4, 16), "int16", "RICE_1", reserve=2_000_000)
+    for reserve in (2_000_000, 2**64 - 1):
+        with pytest.raises(RuntimeError, match="more than 1048572 cards"):
+            _native.ImageStream(str(tmp_path / "stream.fits"), (4, 16), "int16", "RICE_1", reserve=reserve)
+        assert not list(tmp_path.iterdir())
 
 
 def any_value(random):

@@ -365,19 +365,19 @@ pub fn write_bytes(file: &mut File, row: i64, first: i64, bytes: &[u8]) -> Done 
 
 /// Give a table at least so many rows, because something is about to be written into the last of them.
 pub fn grow(file: &mut File, rows: i64) -> Done {
-    let layout = &mut file.layout;
-    let more = rows.saturating_sub(layout.numrows);
+    let more = rows.saturating_sub(file.layout.numrows);
     if more <= 0 {
         return Ok(());
     }
-    if file.is_last && layout.heapsize == 0 {
+    if file.is_last && file.ends_with_rows() {
+        let layout = &mut file.layout;
         // Nothing is in the way. The file gets longer when the rows are written.
         let bytes = more.checked_mul(layout.rowlength).ok_or(Fail(status::BAD_ROW_NUM))?;
         layout.numrows = rows;
         move_heap(file, bytes);
         return Ok(());
     }
-    let last = layout.numrows;
+    let last = file.layout.numrows;
     insert_rows(file, last, more).inspect_err(|_| push(format!("Failed to add space for {more} new rows in table.")))
 }
 
@@ -408,7 +408,7 @@ pub fn insert_rows(file: &mut File, after: i64, count: i64) -> Done {
         return fail(status::BAD_ROW_NUM, "Insert position is less than 0 (ffirow)");
     }
     let new_rows = rows.checked_add(count).ok_or(Fail(status::BAD_ROW_NUM))?;
-    check(file)?;
+    get_ready(file)?;
     let (at, bytes) = (row * after, row.checked_mul(count).ok_or(Fail(status::BAD_ROW_NUM))?);
     let layout = &file.layout;
     let (start, end) = (layout.datastart, layout.heapstart.saturating_add(layout.heapsize));
@@ -454,7 +454,7 @@ pub fn remove_rows(file: &mut File, first: i64, count: i64) -> Done {
     }
     // When the header has no value for it, the rows have no bytes, but they cannot go away.
     file.header.integer(b"NAXIS1")?;
-    check(file)?;
+    get_ready(file)?;
     let (at, bytes) = (row * (first + count - 1), row * count);
     let layout = &file.layout;
     let end = layout.heapstart.saturating_add(layout.heapsize);
@@ -466,14 +466,41 @@ pub fn remove_rows(file: &mut File, first: i64, count: i64) -> Done {
     Ok(())
 }
 
-/// Nothing moves in a table of which a part is missing in the file, or whose heap does not come behind its rows.
-fn check(file: &mut File) -> Done {
+/// Get a table ready for a change that moves its rows. Nothing moves if a part of it is missing in the file, or if its heap
+/// does not come behind the rows. If THEAP leaves a gap between both, the heap moves up to the rows.
+///
+/// The FITS standard counts the gap in PCOUNT. CFITSIO takes all that PCOUNT counts for the heap behind the gap. So with a
+/// gap, they do not agree where the heap ends and where the next HDU begins, and CFITSIO writes over it. Without one, both
+/// mean the same.
+fn get_ready(file: &mut File) -> Done {
     if file.is_cut_off {
         return fail(status::END_OF_FILE, "the file ends before the end of this table");
     }
     check_heap(file)?;
     // Nobody may have written the last rows of a new table yet. Then the file is still shorter.
-    file.fill_up()
+    file.fill_up()?;
+    let (gap, layout) = (file.layout.gap(), &file.layout);
+    if layout.hdutype != BINARY_TBL || gap <= 0 {
+        return Ok(());
+    }
+    let (heap, size) = (layout.datastart + layout.heapstart, layout.heapsize);
+    if size > 0 {
+        // The file does not say which of both has counted here. So everything moves that can belong to the heap.
+        let there = size.min(file.next_start().min(file.size()) - heap);
+        if there <= 0 {
+            return fail(status::BAD_HEAP_PTR, "the heap of this table starts behind its end");
+        }
+        file.shift(heap, there, -gap)?;
+        file.remove_blocks((file.next_start() - whole_records(heap - gap + size)) / RECORD)?;
+    }
+    move_heap(file, -gap);
+    Ok(())
+}
+
+/// The same for a change of the heap alone, which only needs it if there is a gap.
+pub fn close_gap(file: &mut File) -> Done {
+    file.define()?;
+    if file.layout.gap() > 0 { get_ready(file) } else { Ok(()) }
 }
 
 /// Make sure that the heap comes behind the rows, and that both can be counted in bytes.
@@ -493,35 +520,8 @@ fn move_heap(file: &mut File, bytes: i64) {
     let _ = file.change_key(b"THEAP", Value::Integer(start), None);
 }
 
-/// Move the heap up to the rows, if THEAP says that there is a gap between them. The heap has as many bytes then as
-/// PCOUNT says.
-///
-/// The FITS standard counts the gap in PCOUNT. CFITSIO takes all that PCOUNT counts for the heap behind the gap, so
-/// whatever it adds to such a table can get into the next HDU, and other programs do not find that any more. Without a
-/// gap, all of them agree.
-pub fn close_gap(file: &mut File) -> Done {
-    file.define()?;
-    let (gap, layout) = (file.layout.gap(), &file.layout);
-    if layout.hdutype != BINARY_TBL || gap <= 0 {
-        return Ok(());
-    }
-    check(file)?;
-    let layout = &file.layout;
-    let (heap, size) = (layout.datastart + layout.heapstart, layout.heapsize);
-    if size > 0 {
-        // The file does not say which of both has counted here. So all moves that can belong to the heap.
-        let there = size.min(file.next_start().min(file.size()) - heap);
-        if there <= 0 {
-            return fail(status::BAD_HEAP_PTR, "the heap of this table starts behind its end");
-        }
-        file.shift(heap, there, -gap)?;
-        file.remove_blocks((file.next_start() - whole_records(heap - gap + size)) / RECORD)?;
-    }
-    move_heap(file, -gap);
-    Ok(())
-}
-
-fn set_rows(file: &mut File, rows: i64) -> Done {
+/// Give the table so many rows, without a change to its data.
+pub fn set_rows(file: &mut File, rows: i64) -> Done {
     file.layout.numrows = rows;
     file.change_key(b"NAXIS2", Value::Integer(rows), None)
 }
@@ -534,7 +534,7 @@ pub fn delete_column(file: &mut File, number: c_int) -> Done {
         return fail(status::NOT_TABLE, message);
     }
     column(file, number)?;
-    check(file)?;
+    get_ready(file)?;
     let (at, width) = cells(file, number)?;
     let layout = &file.layout;
     let bytes = width * layout.numrows;
@@ -657,7 +657,10 @@ fn renumber(file: &mut File, gone: usize, last: usize) -> Done {
             continue;
         };
         if number == gone as i64 {
+            let value = cards::parse(cards::text(card)).map_or(Vec::new(), |(value, _)| value);
             file.remove(at)?;
+            // CFITSIO leaves the cards CONTINUE of a long text. Then they belong to the card before.
+            file.remove_rest(&value, true)?;
             continue;
         }
         if (gone as i64..=last as i64).contains(&number) {
