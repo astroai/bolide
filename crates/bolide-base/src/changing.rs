@@ -203,13 +203,44 @@ fn ask_for_room(file: &File, range: Range<u64>) -> io::Result<()> {
     match error.raw_os_error() {
         Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG) => Err(error),
         // The file system does not know this call, or a signal came in between.
-        _ => write_zeros(file, range),
+        _ => write_if_there_is_room(file, range),
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn ask_for_room(file: &File, range: Range<u64>) -> io::Result<()> {
+    write_if_there_is_room(file, range)
+}
+
+/// Windows takes the room when a file becomes longer.
+#[cfg(windows)]
+fn ask_for_room(file: &File, range: Range<u64>) -> io::Result<()> {
+    file.set_len(range.end)?;
     write_zeros(file, range)
+}
+
+/// Whoever writes zeros until a disk is full takes the last room from everybody else, and needs hours for that on a large
+/// one. A damaged header can ask for as much.
+#[cfg(unix)]
+fn write_if_there_is_room(file: &File, range: Range<u64>) -> io::Result<()> {
+    if free_room(file).is_some_and(|free| range.end - range.start > free) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    write_zeros(file, range)
+}
+
+/// How many bytes nobody uses on the file system of this file, if it says so.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast, reason = "the types of these numbers depend on the system")]
+fn free_room(file: &File) -> Option<u64> {
+    let mut about = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the system fills all of it when it returns 0.
+    let about = unsafe {
+        let number = std::os::fd::AsRawFd::as_raw_fd(file);
+        (libc::fstatvfs(number, about.as_mut_ptr()) == 0).then(|| about.assume_init())
+    }?;
+    // A program that is a file system (FUSE) may not know how large it is.
+    (about.f_blocks > 0).then(|| (about.f_bfree as u64).saturating_mul(about.f_frsize as u64))
 }
 
 fn write_zeros(file: &File, range: Range<u64>) -> io::Result<()> {
@@ -341,6 +372,13 @@ mod tests {
         let size = file.metadata().unwrap().len();
         assert!(take_room(&file, size..u64::MAX).is_err());
         assert!(take_room(&file, size..i64::MAX as u64).is_err());
+        #[cfg(unix)]
+        {
+            // Some file systems cannot say so, and nobody may fill them to find that out.
+            let error = write_if_there_is_room(&file, size..i64::MAX as u64).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+            assert!(free_room(&file).is_some_and(|free| free < 1 << 60));
+        }
         assert_eq!(file.metadata().unwrap().len(), size);
         std::fs::remove_file(path).unwrap();
     }
