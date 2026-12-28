@@ -569,8 +569,8 @@ fn middle<T: Real>(below: T, above: T, exact: bool) -> T {
 }
 
 impl<T: Real> Partial<'_, T> {
-    /// The numbers that are there. Each one is written, and the next one takes its place if it is missing: to guess which
-    /// ones are would take longer.
+    /// The numbers that are there. Each one is written, and the next one takes its place if it is missing: to guess
+    /// which ones are would take longer.
     pub(crate) fn kept(self) -> Vec<T> {
         let (mut kept, mut count) = (vec![T::NAN; self.len()], 0);
         for (i, &x) in self.numbers.iter().enumerate() {
