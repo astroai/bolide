@@ -85,14 +85,18 @@ def test_train(python, start):
 
 
 def test_train_with_the_list_of_a_catalogue(python, tmp_path):
-    """From positions on the sky to a training, on images without masks."""
+    """From positions on the sky to a training, on images without masks, with the names that columns often have."""
     pytest.importorskip("torch")
-    pytest.importorskip("astropy")
+    table = pytest.importorskip("astropy.table").Table
     python("made_up_sky.py")
-    files = [f"made-up-sky/{name}" for name in ("catalogue.csv", "field-0.fits", "field-1.fits", "field-2.fits")]
-    found = python("cutouts_for_a_catalogue.py", "--hdu", "SCI", "--keep", "label", "--out", "list.csv", *files)
-    assert found == "list.csv: 915 of 1500 objects\n"
-    right = re.findall(r": (\d+)% of 183 objects are right$", python("train.py", "list.csv", "--hdu", "SCI"), re.M)
+    sky = table.read(tmp_path / "made-up-sky/catalogue.csv")
+    kind = np.array(["STAR", "GALAXY"])[sky["label"]]
+    table({"RA": sky["ra"], "DEC": sky["dec"], "CLASS": kind}).write(tmp_path / "catalogue.fits")
+    options = *("--hdu", "SCI", "--ra", "RA", "--dec", "DEC", "--keep", "CLASS", "--out", "list.csv"), "catalogue.fits"
+    images = [f"made-up-sky/field-{number}.fits" for number in range(3)]
+    assert python("cutouts_for_a_catalogue.py", *options, *images) == "list.csv: 915 of 1500 objects\n"
+    found = python("train.py", "list.csv", "--hdu", "SCI", "--label", "CLASS")
+    right = re.findall(r": (\d+)% of 183 objects are right$", found, re.M)
     assert len(right) == 3 and int(right[-1]) >= 80
 
 

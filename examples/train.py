@@ -2,12 +2,14 @@
 
     python train.py                                             # on images that it makes itself, in some seconds
     python train.py list.csv                                    # on yours, without masks
+    python train.py list.csv --label CLASS                      # if the column with the labels has another name
     python train.py list.csv --hdu SCI --mask-hdu MASK          # with masks
     python train.py list.csv --workers 8 --start spawn          # with processes that read, started in this way
 
-list.csv has a line `image,y,x,label` for each object: a file, the pixel of the object there, counted from 0, and a
-number from 0 on. `cutouts_for_a_catalogue.py` makes such a list from positions on the sky. A mask is another HDU of the
-same file, in which every pixel that is not 0 is a bad one. If masks have files of their own, add a column `mask`.
+list.csv has a line `image,y,x,label` for each object: a file, the pixel of the object there, counted from 0, and what
+the network should learn to tell, as a number or a word. `cutouts_for_a_catalogue.py` makes such a list from positions on
+the sky. A mask is another HDU of the same file, in which every pixel that is not 0 is a bad one. If masks have files of
+their own, add a column `mask`.
 """
 
 import argparse
@@ -34,7 +36,7 @@ def opened(path, hdu):
 class Stamps(Dataset):
     """Cutouts around objects as [2, SIZE, SIZE], the pixels and which of them are good, and the label of each."""
 
-    def __init__(self, path, hdu, mask_hdu):
+    def __init__(self, path, hdu, mask_hdu, label="label"):
         with open(path, newline="") as file:
             rows = list(csv.DictReader(file))
         # Tensors and one short list. Many objects of Python would be copied into every worker, one after the other.
@@ -43,7 +45,8 @@ class Stamps(Dataset):
         number = {both: number for number, both in enumerate(self.files)}
         self.image = torch.tensor([number[both] for both in files])
         self.corners = torch.tensor([(int(row["y"]) - SIZE // 2, int(row["x"]) - SIZE // 2) for row in rows])
-        self.labels = torch.tensor([int(row["label"]) for row in rows])
+        self.classes = sorted({row[label] for row in rows})
+        self.labels = torch.tensor([self.classes.index(row[label]) for row in rows])
         self.hdu, self.mask_hdu = hdu, mask_hdu
         self.has_masks = mask_hdu is not None or "mask" in rows[0]
 
@@ -97,12 +100,12 @@ def loader_of(data, options, device, **more):
 def main(options):
     torch.manual_seed(1)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    data = Stamps(options.list, options.hdu, options.mask_hdu)
+    data = Stamps(options.list, options.hdu, options.mask_hdu, options.label)
     for_test = len(data) // 5
     training, test = random_split(data, [len(data) - for_test, for_test])
     training = loader_of(training, options, device, shuffle=True, drop_last=True)
     test = loader_of(test, options, device)
-    model = network(int(data.labels.max()) + 1).to(device)
+    model = network(len(data.classes)).to(device)
     model(torch.zeros(1, 2, SIZE, SIZE, device=device))  # tells its layers their sizes
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3)
     for epoch in range(options.epochs):
@@ -122,6 +125,7 @@ if __name__ == "__main__":  # Processes that `spawn` starts import this file, an
     parser.add_argument("list", nargs="?")
     parser.add_argument("--hdu", help="the name of the HDU with the pixels. By default, it is the first image")
     parser.add_argument("--mask-hdu", help="the name of the HDU with the mask. By default, there is none")
+    parser.add_argument("--label", default="label", help="the column of the list with the labels")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--start", choices=("fork", "spawn", "forkserver"), default="fork")
     parser.add_argument("--epochs", type=int, default=3)
