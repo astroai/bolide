@@ -222,35 +222,65 @@ fn very_long_pieces_come_in_parts() {
     assert!(out.iter().copied().eq((11..11 + 10 * MB).map(bit)));
 }
 
-/// Rows can go to memory in another order than the one that they have in the file.
+/// Rows can go to memory in another order than the one that they have in the file. They can also touch each other there.
 #[test]
 fn rows_in_any_order() {
     let file: Arc<dyn Origin> = Arc::new(Watched::default());
     let orders: [fn(u64) -> u64; 3] = [|row| 99 - row, |row| row ^ 1, |row| row * 37 % 100];
-    for order in orders {
+    for (order, step) in orders.into_iter().flat_map(|order| [(order, 30), (order, 10)]) {
         let mut out = [vec![0; 1000], vec![0; 1000]];
         let [by_file, by_memory] = &mut out;
         let mut gather = Gather::new(&file, PLAIN, Goal::Read(by_file));
         (0..100).for_each(|row| {
             gather
-                .add(Block::run(0, row * 30, order(row) as usize * 10, 10))
+                .add(Block::run(0, row * step, order(row) as usize * 10, 10))
                 .unwrap()
         });
         gather.finish().unwrap();
         let mut gather = Gather::new(&file, PLAIN, Goal::Read(by_memory));
         (0..100).for_each(|row| {
             gather
-                .add(Block::run(0, order(row) * 30, row as usize * 10, 10))
+                .add(Block::run(0, order(row) * step, row as usize * 10, 10))
                 .unwrap()
         });
         gather.finish().unwrap();
         for row in 0..100 {
-            let (there, right) = (order(row) as usize * 10, (row * 30..row * 30 + 10).map(byte));
+            let (there, right) = (order(row) as usize * 10, (row * step..row * step + 10).map(byte));
             assert!(out[0][there..there + 10].iter().copied().eq(right));
-            let (here, right) = (row as usize * 10, (order(row) * 30..order(row) * 30 + 10).map(byte));
+            let first = order(row) * step;
+            let (here, right) = (row as usize * 10, (first..first + 10).map(byte));
             assert!(out[1][here..here + 10].iter().copied().eq(right));
         }
     }
+}
+
+/// A run and a block that repeats can touch each other in the file and in memory. They are still two things.
+#[test]
+fn runs_next_to_blocks_that_repeat() {
+    let file: Arc<dyn Origin> = Arc::new(Watched::default());
+    for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+        // Bytes 0 to 9, then three times 5 bytes with a hole of 2 behind each, and what comes behind the last 5.
+        let mut middle = Block::run(0, 10, 10, 5);
+        middle.repeat(3, 7, 5);
+        let blocks = [Block::run(0, 0, 0, 10), middle, Block::run(0, 29, 25, 8)];
+        let mut out = vec![0; 33];
+        let mut gather = Gather::new(&file, PLAIN, Goal::Read(&mut out));
+        order
+            .iter()
+            .for_each(|&i: &usize| gather.add(blocks[i].clone()).unwrap());
+        gather.finish().unwrap();
+        let right = (0..15).chain(17..22).chain(24..37).map(byte);
+        assert!(out.iter().copied().eq(right), "{order:?}");
+    }
+    // What repeats leaves a hole in memory, and the next run belongs there.
+    let mut outside = Block::run(0, 0, 0, 5);
+    outside.repeat(2, 5, 10);
+    let mut out = vec![0; 15];
+    let mut gather = Gather::new(&file, PLAIN, Goal::Read(&mut out));
+    gather.add(outside).unwrap();
+    gather.add(Block::run(0, 10, 5, 5)).unwrap();
+    gather.finish().unwrap();
+    assert!(out.iter().copied().eq((0..5).chain(10..15).chain(5..10).map(byte)));
 }
 
 #[test]
