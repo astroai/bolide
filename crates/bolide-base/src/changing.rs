@@ -68,6 +68,13 @@ pub struct Changing {
     process: u32,
 }
 
+/// What a lock belongs to. One of a process is gone as soon as that closes any handle of the file.
+#[derive(Clone, Copy, Debug)]
+enum Owner {
+    Handle,
+    Process,
+}
+
 /// The lock that a change has.
 #[derive(Debug)]
 enum Held {
@@ -101,7 +108,7 @@ impl Changing {
     /// A new file, which has its name already, and is not whole before the first [`rest`](Changing::rest). Nobody else
     /// has it yet.
     pub fn of_new(file: File) -> Changing {
-        let place = place_with_marks(&file).filter(|_| set_lock(&file, IS_NOT_WHOLE, true).is_ok());
+        let place = place_with_marks(&file).filter(|_| set_lock(&file, Owner::Handle, IS_NOT_WHOLE, true).is_ok());
         Changing::new(file, place.map(|place| Held::From(IS_NOT_WHOLE, place)))
     }
 
@@ -113,7 +120,7 @@ impl Changing {
         {
             // Before anybody else can begin with it.
             forget(place);
-            let _ = set_lock(&self.file, IS_NOT_WHOLE, false);
+            let _ = set_lock(&self.file, Owner::Handle, IS_NOT_WHOLE, false);
         }
     }
 
@@ -125,7 +132,7 @@ impl Changing {
             && let Some(Held::From(_, place)) = self.lock
         {
             OURS.lock().push((place, this_one()));
-            let _ = set_lock(&self.file, IS_NOT_WHOLE, true);
+            let _ = set_lock(&self.file, Owner::Handle, IS_NOT_WHOLE, true);
         }
     }
 }
@@ -142,7 +149,7 @@ impl Drop for Changing {
                 if is_under_way {
                     forget(place);
                 }
-                let _ = set_lock(&self.file, byte, false);
+                let _ = set_lock(&self.file, Owner::Handle, byte, false);
             }
             Some(Held::All) => _ = unlock(&self.file),
             _ => {}
@@ -255,15 +262,29 @@ fn begin(file: File, place: Place, is_far: bool) -> Option<Changing> {
     let held = if !has_marks(place, is_far) {
         lock_all(&file)?
     } else {
-        match set_lock(&file, CHANGES, true) {
+        match set_lock(&file, Owner::Handle, CHANGES, true) {
             Ok(()) => Some(Held::From(CHANGES, place)),
-            // Two who change a file have to use the same lock. But this program itself can have locked all of the file
-            // (`fcntl.lockf`), to keep others away while it uses this library.
-            Err(error) if is_busy(&error) && !is_locked_here(&file) => return None,
+            Err(error) if is_busy(&error) => return begin_within(file),
             Err(_) => lock_all(&file)?,
         }
     };
     Some(Changing::new(file, held))
+}
+
+/// The same for a file that has a lock already. Two who change a file have to use the same one. But this program itself
+/// can have locked all of the file (`fcntl.lockf`), to keep others away while it uses this library. A process may take
+/// a lock again that it has, and nobody else can. On a server, only that tells whose it is.
+fn begin_within(file: File) -> Option<Changing> {
+    let is_on_all = |file: &File| other_lock(file, CHANGES).is_some_and(|from| from < CHANGES);
+    if !is_on_all(&file) {
+        return None;
+    }
+    // The threads of this process still need one for each of them.
+    let held = lock_all(&file)?;
+    let change = Changing::new(file, held);
+    // Another program can have let its lock go just now, and then this one is new.
+    let is_ours = set_lock(&change, Owner::Process, CHANGES, true).is_ok() && is_on_all(&change);
+    is_ours.then_some(change)
 }
 
 /// Lock the whole file, unless there are no locks at all. The result is None if somebody else has it.
@@ -279,11 +300,7 @@ fn lock_all(file: &File) -> Option<Option<Held>> {
 /// Whether the file has the mark of another handle. Somebody can also lock all of a file in this way, for reasons of
 /// their own.
 fn is_marked(file: &File) -> bool {
-    other_lock(file, IS_NOT_WHOLE).is_some_and(|(from, _)| from >= CHANGES)
-}
-
-fn is_locked_here(file: &File) -> bool {
-    other_lock(file, CHANGES).is_some_and(|(_, process)| process == Some(std::process::id()))
+    other_lock(file, IS_NOT_WHOLE).is_some_and(|from| from >= CHANGES)
 }
 
 /// What a system call needs to know about a lock on all bytes from this one on.
@@ -298,14 +315,18 @@ fn from(byte: libc::off_t, kind: libc::c_int) -> libc::flock {
 }
 
 /// Lock all bytes from this one on, or let them go. It is an error if somebody else has one of them, or if there are no
-/// such locks. They belong to the handle, and not to the process.
+/// such locks.
 #[cfg(target_os = "linux")]
-fn set_lock(file: &File, byte: i64, is_new: bool) -> io::Result<()> {
+fn set_lock(file: &File, owner: Owner, byte: i64, is_new: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let lock = from(byte, if is_new { libc::F_WRLCK } else { libc::F_UNLCK });
+    let what = match owner {
+        Owner::Handle => libc::F_OFD_SETLK,
+        Owner::Process => libc::F_SETLK,
+    };
     loop {
         // SAFETY: the file is open, and the struct is what this call needs.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) } == 0 {
+        if unsafe { libc::fcntl(file.as_raw_fd(), what, &lock) } == 0 {
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -321,20 +342,18 @@ fn is_busy(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES))
 }
 
-/// Where the lock begins that another handle has on one of the bytes from this one on, and the process that has it.
-/// Only for locks that belong to a process is that known.
+/// Where the lock begins that another handle or a process has on one of the bytes from this one on.
 #[cfg(target_os = "linux")]
-fn other_lock(file: &File, byte: i64) -> Option<(i64, Option<u32>)> {
+fn other_lock(file: &File, byte: i64) -> Option<i64> {
     use std::os::fd::AsRawFd;
     let mut lock = from(byte, libc::F_RDLCK);
     // SAFETY: the file is open, and the struct is there to be filled.
     let is_known = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) } == 0;
-    let is_there = is_known && lock.l_type != libc::F_UNLCK as libc::c_short;
-    is_there.then(|| (lock.l_start, u32::try_from(lock.l_pid).ok()))
+    (is_known && lock.l_type != libc::F_UNLCK as libc::c_short).then_some(lock.l_start)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn set_lock(_file: &File, _byte: i64, _is_new: bool) -> io::Result<()> {
+fn set_lock(_file: &File, _owner: Owner, _byte: i64, _is_new: bool) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -344,7 +363,7 @@ fn is_busy(_error: &io::Error) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn other_lock(_file: &File, _byte: i64) -> Option<(i64, Option<u32>)> {
+fn other_lock(_file: &File, _byte: i64) -> Option<i64> {
     None
 }
 
