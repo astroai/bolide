@@ -42,9 +42,14 @@ def write(path, pixels, compress=None, **cards):
 
 
 def opened(path, hdu=0):
-    """A file whose image somebody has read."""
+    """A file whose image somebody has read. Where the time of files goes on in steps, a few of them look as if it had
+    whole seconds only, and nobody keeps anything of those for a second."""
     file = _native.FitsFile(path)
-    return file, file.read_image(hdu)
+    whole = file.read_image(hdu)
+    if file.cut(hdu, 0) is None:
+        time.sleep(1)
+        whole = file.read_image(hdu)
+    return file, whole
 
 
 def a_range(draw, length):
