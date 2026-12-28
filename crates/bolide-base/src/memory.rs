@@ -150,11 +150,11 @@ impl Block {
         }
         #[cfg(target_os = "linux")]
         if is_large(&layout) {
-            let start = pages::new(layout.size()).ok_or_else(no_room)?;
+            let start = from_system(|| pages::new(layout.size())).ok_or_else(no_room)?;
             return Ok(Block { start, layout, lent: 0 });
         }
         // SAFETY: the size is not 0.
-        let start = NonNull::new(unsafe { alloc(layout) }).ok_or_else(no_room)?;
+        let start = from_system(|| NonNull::new(unsafe { alloc(layout) })).ok_or_else(no_room)?;
         Ok(Block { start, layout, lent: 0 })
     }
 
@@ -292,6 +292,15 @@ pub(crate) fn kept() -> usize {
 /// So many bytes can wait in all buffers of one kind.
 pub(crate) fn most_in_buffers() -> usize {
     (KEPT.load(Relaxed) / PART).min(MOST_IN_BUFFERS)
+}
+
+/// The memory that `ask` gets from the system. If there is no more, all that waits goes back, and it asks once more.
+#[inline]
+pub(crate) fn from_system<T>(ask: impl Fn() -> Option<T>) -> Option<T> {
+    ask().or_else(|| {
+        clear();
+        ask()
+    })
 }
 
 /// Give all memory back that nobody needs.
@@ -435,7 +444,7 @@ pub fn zeros(size: usize) -> Result<Vec<u8>> {
     let rounded = rounded.and_then(|layout| Layout::from_size_align(layout.size(), 1).ok());
     let layout = rounded.ok_or_else(no_room)?;
     // SAFETY: the size is not 0.
-    let start = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or_else(no_room)?;
+    let start = from_system(|| NonNull::new(unsafe { alloc_zeroed(layout) })).ok_or_else(no_room)?;
     // SAFETY: this is all of the allocation, and nobody else uses it yet.
     prefer_large_pages(unsafe { slice::from_raw_parts_mut(start.cast().as_ptr(), layout.size()) });
     // SAFETY: the allocation has this size and the alignment of bytes, and all of them are 0.
@@ -631,6 +640,34 @@ pub(crate) mod tests {
             assert_eq!(look(), first);
         }
         clear();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_waits_goes_back_when_the_system_has_no_more() {
+        use crate::lock::tests::holds_in_a_child;
+        let limit = |more: u64| {
+            let sizes = std::fs::read_to_string("/proc/self/statm").unwrap();
+            let pages: u64 = sizes.split(' ').next().unwrap().parse().unwrap();
+            let limit = libc::rlimit {
+                rlim_cur: pages * SMALL_PAGE as u64 + more,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            // SAFETY: this only sets a number.
+            unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 }
+        };
+        let asks: [fn() -> bool; 3] = [
+            || Block::new(20 << 20).is_ok(),
+            || zeros(20 << 20).is_ok(),
+            || Buffer::new(20 << 20).is_ok(),
+        ];
+        let _alone = ALONE.lock();
+        for ask in asks {
+            assert!(holds_in_a_child(|| {
+                drop(Block::new(100 << 20).unwrap());
+                limit(5 << 20) && ask() && !Block::new(200 << 20).is_ok()
+            }));
+        }
     }
 
     #[test]

@@ -201,19 +201,16 @@ impl Room {
             .max(1)
             .checked_next_multiple_of(PAGE.max(size.checked_ilog2().map_or(0, |log| 1 << log) / 8));
         let size = size.ok_or_else(no_room)?;
-        // SAFETY: this asks for new memory, and touches nothing else.
-        let start = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        let (rights, flags) = (
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        );
+        let ask = || {
+            // SAFETY: this asks for new memory, and touches nothing else.
+            let start = unsafe { libc::mmap(std::ptr::null_mut(), size, rights, flags, -1, 0) };
+            NonNull::new(start.cast()).filter(|_| start != libc::MAP_FAILED)
         };
-        let start = Some(start).filter(|&start| start != libc::MAP_FAILED);
-        let start = start.and_then(|start| NonNull::new(start.cast())).ok_or_else(no_room)?;
+        let start = memory::from_system(ask).ok_or_else(no_room)?;
         let room = Room {
             start,
             size,
