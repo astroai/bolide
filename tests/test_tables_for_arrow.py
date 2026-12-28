@@ -101,6 +101,13 @@ def test_conditions_that_nobody_can_answer(tmp_path):
     cases = [
         (("cmp", "n", "~", 1), "Unsupported where operator '~'"),
         (("like", "n", 1), "Invalid where AST"),
+        ((), "Invalid where AST"),
+        ((1, "n"), "Invalid where AST"),
+        (("cmp", "n", "<"), "Invalid where AST"),
+        (("in", "n", (1, 2)), "Invalid where AST"),
+        (("not", ()), "Invalid where AST"),
+        (("and", ("cmp", "n", "<", 2)), "Invalid where AST"),
+        (("or", ("cmp", "n", "<", 2), "n > 5"), "Invalid where AST"),
         (("cmp", "n", "==", [1]), r"where compares with numbers and text, and not with \[1\]"),
         (("cmp", "n", "<", None), "where cannot compare numeric column 'n' with NULL using '<'; use 'n IS NULL'"),
         (("cmp", "n", "==", None), "where cannot compare numeric column 'n' with NULL using '=='; use 'n IS NULL'"),

@@ -258,7 +258,7 @@ fn read_test(tuple: &Bound<'_, PyTuple>) -> PyResult<Test> {
                 continue;
             }
         };
-        let kind: String = tuple.get_item(0)?.extract()?;
+        let kind: String = part(&tuple, 0)?.extract().map_err(|_| no_test())?;
         let (step, parts) = match &kind[..] {
             "and" => (Step::And, 2),
             "or" => (Step::Or, 2),
@@ -266,19 +266,28 @@ fn read_test(tuple: &Bound<'_, PyTuple>) -> PyResult<Test> {
             _ => (read_question(&kind, &tuple)?, 0),
         };
         left.push(Left::Step(step));
-        for part in (1..=parts).rev() {
-            left.push(Left::Part(tuple.get_item(part)?.cast_into()?));
+        for number in (1..=parts).rev() {
+            left.push(Left::Part(part(&tuple, number)?.cast_into().map_err(|_| no_test())?));
         }
     }
     Ok(Test(steps))
 }
 
+fn no_test() -> PyErr {
+    PyValueError::new_err("Invalid where AST")
+}
+
+fn part<'py>(tuple: &Bound<'py, PyTuple>, number: usize) -> PyResult<Bound<'py, PyAny>> {
+    tuple.get_item(number).map_err(|_| no_test())
+}
+
 /// What a tuple asks about one column.
 fn read_question(kind: &str, tuple: &Bound<'_, PyTuple>) -> PyResult<Step> {
-    let name = || tuple.get_item(1)?.extract::<String>();
+    let part = |number| part(tuple, number);
+    let name = || part(1)?.extract::<String>();
     Ok(match kind {
         "cmp" => {
-            let op: String = tuple.get_item(2)?.extract()?;
+            let op: String = part(2)?.extract()?;
             let op = match &op[..] {
                 "==" => Op::Equal,
                 "!=" => Op::Different,
@@ -288,23 +297,19 @@ fn read_question(kind: &str, tuple: &Bound<'_, PyTuple>) -> PyResult<Step> {
                 ">=" => Op::GreaterOrEqual,
                 _ => return Err(PyValueError::new_err(format!("Unsupported where operator '{op}'"))),
             };
-            Step::Compare(name()?, op, read_literal(&tuple.get_item(3)?)?)
+            Step::Compare(name()?, op, read_literal(&part(3)?)?)
         }
         "in" => {
-            let literals = tuple.get_item(2)?;
+            let literals = part(2)?;
             let literals = literals.try_iter()?.map(|literal| read_literal(&literal?));
-            Step::OneOf(
-                name()?,
-                literals.collect::<PyResult<_>>()?,
-                tuple.get_item(3)?.extract()?,
-            )
+            Step::OneOf(name()?, literals.collect::<PyResult<_>>()?, part(3)?.extract()?)
         }
         "between" => {
-            let (low, high) = (read_literal(&tuple.get_item(2)?)?, read_literal(&tuple.get_item(3)?)?);
-            Step::Between(name()?, low, high, tuple.get_item(4)?.extract()?)
+            let (low, high) = (read_literal(&part(2)?)?, read_literal(&part(3)?)?);
+            Step::Between(name()?, low, high, part(4)?.extract()?)
         }
-        "isnull" => Step::IsMissing(name()?, tuple.get_item(2)?.extract()?),
-        _ => return Err(PyValueError::new_err("Invalid where AST")),
+        "isnull" => Step::IsMissing(name()?, part(2)?.extract()?),
+        _ => return Err(no_test()),
     })
 }
 
