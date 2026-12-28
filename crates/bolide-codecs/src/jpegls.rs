@@ -1,7 +1,9 @@
 //! JPEG-LS (ITU T.87), which guesses each pixel from its neighbours and writes how wrong that was. Weather satellites
 //! and medical images use it.
 //!
-//! This is a new decoder from the standard. Where that leaves room, it does what CharLS does.
+//! This is a new decoder from the standard. Where that leaves room, it does what CharLS does. With a largest value that
+//! is not one less than a power of two, CharLS differs from the standard, and cannot always read its own images. So a
+//! few of these have other numbers here.
 
 use bolide_pack::wide::{Work, with_wide_vectors};
 

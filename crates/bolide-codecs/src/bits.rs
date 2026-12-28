@@ -24,7 +24,7 @@ impl<'a> Bits<'a> {
         }
     }
 
-    /// After this, at least 57 bits are ready. Behind the end of the data, they are 0.
+    /// After this, at least 56 bits are ready. Behind the end of the data, they are 0.
     #[inline(always)]
     fn fill(&mut self) {
         if let Some((word, _)) = self.data.split_first_chunk::<8>() {
@@ -169,12 +169,20 @@ mod tests {
             let numbers: Vec<u64> = (1..100u64)
                 .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits))
                 .collect();
-            let mut out = vec![0xff; (99 * bits as usize).div_ceil(8) + Writer::SPARE];
+            let len = (99 * bits as usize).div_ceil(8);
+            let mut out = vec![0xff; len + 3 * Writer::SPARE];
             let mut writer = Writer::new(&mut out);
             numbers.iter().for_each(|&number| writer.put(number, bits));
             writer.finish();
             let mut read = Bits::new(&out);
             assert!(numbers.iter().all(|&number| read.get(bits) == number), "{bits} bits");
+            // Nothing of what was there before is left.
+            assert!(out[len..].iter().all(|&byte| byte == 0), "{bits} bits");
+            let mut read = Bits::new(&out[..len]);
+            assert!(numbers.iter().all(|&number| read.get(bits) == number), "{bits} bits");
+            read.check().unwrap();
+            read.get(8);
+            assert!(read.check().is_err());
         }
     }
 

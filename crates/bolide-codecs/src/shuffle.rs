@@ -25,6 +25,7 @@ pub fn unshuffle(size: usize, sorted: &[u8], out: &mut [u8]) -> Result<usize> {
         2 => with_wide_vectors(Two { sorted, out }),
         4 => with_wide_vectors(Four { sorted, out }),
         8 => unshuffle_8(sorted, out),
+        16 => with_wide_vectors(Sixteen { sorted, out }),
         _ => gather(size, sorted, out),
     }
     Ok(whole + rest.len())
@@ -63,6 +64,7 @@ macro_rules! join {
 join!(join_8, u8, u16);
 join!(join_16, u16, u32);
 join!(join_32, u32, u64);
+join!(join_64, u64, u128);
 
 #[inline(always)]
 fn row(plane: &[u8], at: usize) -> &[u8; AT_ONCE] {
@@ -116,6 +118,17 @@ unshuffle!(Four, 4, |plane| join_16(
 unshuffle!(Eight, 8, |plane| join_32(
     &join_16(&join_8(plane(0), plane(1)), &join_8(plane(2), plane(3))),
     &join_16(&join_8(plane(4), plane(5)), &join_8(plane(6), plane(7)))
+));
+
+unshuffle!(Sixteen, 16, |plane| join_64(
+    &join_32(
+        &join_16(&join_8(plane(0), plane(1)), &join_8(plane(2), plane(3))),
+        &join_16(&join_8(plane(4), plane(5)), &join_8(plane(6), plane(7)))
+    ),
+    &join_32(
+        &join_16(&join_8(plane(8), plane(9)), &join_8(plane(10), plane(11))),
+        &join_16(&join_8(plane(12), plane(13)), &join_8(plane(14), plane(15)))
+    )
 ));
 
 /// Puts the bits of numbers together again. First comes the lowest bit of the first byte of all numbers. Numbers at the

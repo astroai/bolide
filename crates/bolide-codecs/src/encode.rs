@@ -9,8 +9,8 @@ use crate::{Buffer, Error, Result};
 
 /// Encoders that keep their memory for the next chunk. Each thread should have one.
 ///
-/// Each of them fills the front of `out` and says how many bytes that are. With gzip and zstd, bytes that do not become
-/// smaller are just a little longer after it. For the others, the answer is None then.
+/// Each of them fills the front of `out` and says how many bytes that are. Bytes that do not become smaller
+/// are just a little longer after it, or the answer is None: see the functions.
 #[derive(Default)]
 pub struct Encoder {
     deflate: Option<(u8, Compressor)>,

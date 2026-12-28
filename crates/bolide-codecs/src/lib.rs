@@ -23,6 +23,7 @@ pub mod zfp;
 
 pub use blosc_encode::{Blosc, BloscCodec, Sort};
 pub use bolide_base::{Error, Result};
+use bolide_pack::deflate::{Trouble, Unpacker, Wrapper};
 pub use buffer::Buffer;
 pub use checksum::fletcher32;
 pub use encode::{Encoder, shuffle, shuffle_bits, shuffle_bits_into};
@@ -49,6 +50,7 @@ pub(crate) fn unsupported<T>(text: impl Into<String>) -> Result<T> {
 #[derive(Default)]
 pub struct Decoder {
     inflate: Option<libdeflater::Decompressor>,
+    members: Unpacker,
     zstd: Option<zstd_safe::DCtx<'static>>,
     sorted: Buffer,
     room: Buffer,
@@ -64,13 +66,21 @@ impl Decoder {
         )
     }
 
-    /// Deflate as the program gzip writes it.
+    /// Deflate as the program gzip writes it. A file can have several members behind each other, and zeros at the end.
     pub fn gzip(&mut self, packed: &[u8], out: &mut [u8]) -> Result<usize> {
-        inflated(
-            self.inflate
-                .get_or_insert_with(libdeflater::Decompressor::new)
-                .gzip_decompress(packed, out),
-        )
+        let (mut rest, mut len) = (packed, 0);
+        loop {
+            let (read, written) = match self.members.unpack(rest, Wrapper::Gzip, &mut out[len..]) {
+                Ok(done) => done,
+                Err(Trouble::Invalid) => return damaged("a chunk is not what gzip writes"),
+                Err(Trouble::Cut) => return damaged("a chunk ends too early"),
+                Err(Trouble::TooLong) => return damaged("a chunk is longer than it should be"),
+            };
+            (rest, len) = (&rest[read..], len + written);
+            if rest.iter().all(|&byte| byte == 0) {
+                return Ok(len);
+            }
+        }
     }
 
     /// One frame of Zstandard, or several behind each other.
@@ -107,4 +117,23 @@ fn inflated(answer: std::result::Result<usize, libdeflater::DecompressionError>)
         libdeflater::DecompressionError::BadData => damaged("a chunk is not what gzip writes"),
         libdeflater::DecompressionError::InsufficientSpace => damaged("a chunk is longer than it should be"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decoder_gives_memory_back() {
+        let mut decoder = Decoder::default();
+        let mut out = vec![0; 1 << 16];
+        decoder.unshuffle_bits(4, &vec![1; 1 << 16], &mut out).unwrap();
+        let size = |decoder: &Decoder| decoder.sorted.capacity() + decoder.room.capacity();
+        let before = size(&decoder);
+        assert!(before > 0);
+        decoder.shrink(before);
+        assert_eq!(size(&decoder), before);
+        decoder.shrink(0);
+        assert_eq!(size(&decoder), 0);
+    }
 }

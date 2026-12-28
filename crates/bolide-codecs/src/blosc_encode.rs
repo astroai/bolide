@@ -61,8 +61,12 @@ impl Encoder {
         } = *how;
         // Larger ones are bytes for blosc.
         let size = if (1..=255).contains(&size) { size } else { 1 };
-        let Ok(all) = u32::try_from(bytes.len()) else {
-            return argument("a chunk of blosc has at most 4 GB");
+        // Other programs have signed numbers for the sizes, with the head.
+        let Some(all) = u32::try_from(bytes.len())
+            .ok()
+            .filter(|&all| all <= i32::MAX as u32 - HEAD as u32)
+        else {
+            return argument("a chunk of blosc has at most 2 GB");
         };
         let is_split = codec != BloscCodec::Zstd && size <= 16;
         let has_small = is_split && codec != BloscCodec::Zlib;

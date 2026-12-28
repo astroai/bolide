@@ -41,3 +41,27 @@ impl Buffer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_stays_until_it_is_too_much() {
+        let mut buffer = Buffer::default();
+        assert_eq!((buffer.bytes(), buffer.capacity()), (&[][..], 0));
+        buffer.sized(1000).unwrap().fill(7);
+        let first = buffer.bytes().as_ptr();
+        assert_eq!((buffer.bytes().len(), buffer.capacity()), (1000, 1000));
+        // Shorter ones and the same length take no new memory, and the bytes are still there.
+        assert_eq!(buffer.sized(10).unwrap(), [7; 10]);
+        assert_eq!((buffer.bytes().len(), buffer.capacity()), (10, 1000));
+        assert_eq!(buffer.sized(1000).unwrap(), [7; 1000]);
+        assert_eq!(buffer.bytes().as_ptr(), first);
+        buffer.shrink(1000);
+        assert_eq!(buffer.capacity(), 1000);
+        buffer.shrink(999);
+        assert_eq!((buffer.bytes().len(), buffer.capacity()), (0, 0));
+        assert_eq!(buffer.sized(1001).unwrap().len(), 1001);
+    }
+}

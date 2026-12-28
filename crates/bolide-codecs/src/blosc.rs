@@ -109,14 +109,7 @@ fn undo(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usize) ->
                 out.fill(0);
                 return Ok(all);
             }
-            2 => {
-                match size {
-                    4 => out.as_chunks_mut().0.fill(f32::NAN.to_le_bytes()),
-                    8 => out.as_chunks_mut().0.fill(f64::NAN.to_le_bytes()),
-                    _ => return damaged("blosc has NaN of an impossible size"),
-                }
-                return Ok(all);
-            }
+            2 => return nans(size, out),
             3 => {
                 let value = next(&mut rest, size)?;
                 out.chunks_mut(size)
@@ -398,6 +391,18 @@ fn blosclz(packed: &[u8], out: &mut [u8]) -> Result<usize> {
     }
 }
 
+/// All numbers of this many bytes are NaN.
+fn nans(size: usize, out: &mut [u8]) -> Result<usize> {
+    if !matches!(size, 4 | 8) || !out.len().is_multiple_of(size) {
+        return damaged("blosc has NaN of an impossible size");
+    }
+    match size {
+        4 => out.as_chunks_mut().0.fill(f32::NAN.to_le_bytes()),
+        _ => out.as_chunks_mut().0.fill(f64::NAN.to_le_bytes()),
+    }
+    Ok(out.len())
+}
+
 fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usize) -> Result<usize> {
     let short = || damaged("a file of blosc2 ends too early");
     if packed.get(2..10) != Some(b"b2frame\0") {
@@ -415,7 +420,11 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usiz
     let (Some(head), Some(all), Some(len)) = (number(11, 4), number(30, 8), number(39, 8)) else {
         return short();
     };
-    let blocks = Blocks::find(&packed[..head.min(packed.len())]);
+    // An array without axes has one number, and that has no blocks.
+    let blocks = Blocks::find(&packed[..head.min(packed.len())]).filter(|blocks| !blocks.chunk.is_empty());
+    if blocks.as_ref().is_some_and(|blocks| blocks.is_short) {
+        return unsupported("this array of blosc2 is shorter than its chunk, which cannot be read yet");
+    }
     let room = blocks.as_ref().map_or(Ok(out.len()), |blocks| blocks.room(out.len()))?;
     if all > room {
         return damaged("a chunk is longer than it should be");
@@ -423,13 +432,16 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usiz
     let mut place = [0; 8];
     let index = head.checked_add(len).and_then(|at| packed.get(at..));
     let Some(index) = index else { return short() };
-    if all == 0 || undo(index, &mut place, decoder, 1)? != 8 {
+    // The list of chunks has 8 bytes for each.
+    let is_one = index.get(4..8).is_none_or(|len| len == 8u32.to_le_bytes());
+    if all == 0 || !is_one || undo(index, &mut place, decoder, 1)? != 8 {
         return unsupported("a chunk has a file of blosc2 with several chunks, which cannot be read yet");
     }
     if place[7] & 0x80 != 0 {
         let len = out.len();
         match place[7] & 7 {
             1 | 4 => out[..all.min(len)].fill(0),
+            2 => return nans(number(48, 4).unwrap_or(0), &mut out[..all.min(len)]),
             _ => return unsupported("this chunk of blosc2 has a kind of values that is not known"),
         }
         return Ok(all.min(len));
@@ -455,6 +467,8 @@ fn undo_file(packed: &[u8], out: &mut [u8], decoder: &mut Decoder, threads: usiz
 struct Blocks {
     chunk: Vec<usize>,
     block: Vec<usize>,
+    /// Whether the array ends within the chunk along some axis.
+    is_short: bool,
 }
 
 impl Blocks {
@@ -473,11 +487,12 @@ impl Blocks {
                     .collect(),
             )
         };
-        let chunk = 3 + 1 + 9 * axes;
-        Some(Blocks {
-            chunk: list(chunk)?,
-            block: list(chunk + 1 + 5 * axes)?,
-        })
+        let at = 3 + 1 + 9 * axes;
+        let (chunk, block) = (list(at)?, list(at + 1 + 5 * axes)?);
+        let mut shape = about.get(4..)?.as_chunks().0.iter().zip(&chunk);
+        let is_short = shape
+            .any(|(&[_, a, b, c, d, e, f, g, h], &chunk)| u64::from_be_bytes([a, b, c, d, e, f, g, h]) < chunk as u64);
+        Some(Blocks { chunk, block, is_short })
     }
 
     /// How many blocks there are along each axis, and how many bytes all of them have together for a chunk with `len`

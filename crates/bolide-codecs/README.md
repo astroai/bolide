@@ -6,12 +6,12 @@ many bytes come out of it. The crate knows nothing about any format: it gets byt
 | Codec | Unpacks | Packs |
 | --- | --- | --- |
 | zlib, zstd, bzip2, LZ4, LZF | yes | yes |
-| gzip | yes | with [`bolide-pack`](../bolide-pack/README.md) |
+| gzip, also with several members | yes | with [`bolide-pack`](../bolide-pack/README.md) |
 | Blosc 1 with BloscLZ, LZ4, Snappy, zlib and zstd | yes, and single blocks of a chunk | yes |
-| Blosc 2, also as a file with one chunk | yes | |
+| Blosc 2, also as a file with one chunk. Not: dictionaries, blocks of several sizes, bytedelta and later filters | yes | |
 | szip (CCSDS 121.0) | yes | |
 | zfp, with a loss and without | yes | |
-| JPEG-LS (ITU T.87) | yes | |
+| JPEG-LS (ITU T.87). Not: restart markers, two components that are mixed | yes | |
 | VBZ, for the signals of nanopores | yes | |
 | bytes or bits of numbers, sorted (shuffle, bitshuffle) | yes | yes |
 

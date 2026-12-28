@@ -176,3 +176,129 @@ fn impossible_wishes_are_errors() {
     assert_eq!(szip.unpack(&[0xff; 100], &mut [0; 32]), Ok(32));
     assert!(szip.unpack(&[0xff; 100], &mut [0; 33]).is_err());
 }
+
+/// A chunk of Blosc 2 without blocks, which only says what all of its numbers are.
+fn special_chunk(kind: u8, size: u8, all: u32) -> Vec<u8> {
+    let mut chunk = vec![0; 32];
+    chunk[..4].copy_from_slice(&[5, 1, 5, size]);
+    chunk[4..8].copy_from_slice(&all.to_le_bytes());
+    chunk[8..12].copy_from_slice(&all.to_le_bytes());
+    chunk[12..16].copy_from_slice(&32u32.to_le_bytes());
+    chunk[31] = kind << 4;
+    chunk
+}
+
+#[test]
+fn a_chunk_of_nan_leaves_no_byte_as_it_was() {
+    let mut decoder = Decoder::default();
+    for (size, all) in [(4, 10), (4, 17), (8, 10), (8, 17)] {
+        let (mut one, mut other) = (vec![0; 64], vec![0xff; 64]);
+        let chunk = special_chunk(2, size, all);
+        let done = [decoder.blosc(&chunk, &mut one), decoder.blosc(&chunk, &mut other)];
+        if let [Ok(len), Ok(_)] = done {
+            assert_eq!(one[..len], other[..len], "{all} bytes in numbers of {size}");
+        }
+        assert_eq!(done[0].is_ok(), all % u32::from(size) == 0);
+    }
+}
+
+#[test]
+fn a_file_of_blosc2_can_have_nothing_but_nan() {
+    // blosc2.nans((40,), dtype="f4").to_cframe()
+    let packed = bytes_of(
+        "9ea862326672616d6500d200000092cf00000000000000dda412001502d300000000000000a0d30000000000000000d20000\
+         0004d2000000a0d2000000a0d10000d10001c2d8060000000000010500000000000000000093cd0011de0001a462326e64d2\
+         0000006bdc0001c60000002297000191d3000000000000002891d20000002891d20000002800db000000033c663405010708\
+         080000000800000028000000000000000001000000000000000000000000000000000082940193cd0006de0000dc0000ce00\
+         000023d80000000000000000000000000000000000",
+    );
+    let mut out = vec![0; 160];
+    assert_eq!(Decoder::default().blosc_file(&packed, &mut out, 1), Ok(160));
+    assert!(
+        out.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|four| f32::from_le_bytes(*four).is_nan())
+    );
+}
+
+#[test]
+fn a_file_of_blosc2_with_two_chunks_is_not_damaged() {
+    // blosc2.SChunk(chunksize=80, data=np.arange(40, dtype="i4").tobytes(), contiguous=True).to_cframe()
+    let packed = bytes_of(
+        "9ea862326672616d6500d200000061cf000000000000015fa412001502d300000000000000a0d300000000000000abd20000\
+         0001d200000000d200000050d10004d10004c2d8060000000000010500000000000000000093cd0007de0000dc0000050185\
+         0150000000500000005300000000000000000105000000000000000000240000002b00000028b52ffd205015010002850708\
+         10483d07008c450a2f4e7cb8f0e0c0dfdddbd9d7d5d3d1cfcdcbc9c707000501850150000000500000005800000000000000\
+         000105000000000000000000240000003000000028b52ffd20503d010002c5080c10cf730f76118928010070293f6ebc38f1\
+         e1c283037f776f675f574f473f372f2701000501070810000000100000003000000000000000000100000000000000000000\
+         00000000000000005300000000000000940193cd0006de0000dc0000ce00000023d800000000000000000000000000000000\
+         00",
+    );
+    let done = Decoder::default().blosc_file(&packed, &mut [0; 160], 1);
+    assert!(matches!(done, Err(bolide_codecs::Error::Unsupported(_))), "{done:?}");
+}
+
+#[test]
+fn a_chunk_of_blosc_is_no_larger_than_others_can_read() {
+    let how = bolide_codecs::Blosc {
+        codec: bolide_codecs::BloscCodec::Lz4,
+        level: 1,
+        sort: bolide_codecs::Sort::Nothing,
+        size: 1,
+    };
+    // BLOSC_MAX_BUFFERSIZE is i32::MAX - 16.
+    let bytes = vec![0; i32::MAX as usize - 15];
+    assert!(Encoder::default().blosc(&how, &bytes, &mut Buffer::default()).is_err());
+}
+
+#[test]
+fn gzip_does_not_lose_the_second_member() {
+    // printf abc | gzip -n; printf defg | gzip -n
+    let packed =
+        bytes_of("1f8b08000000000002ff4b4c4a0600c2412435030000001f8b08000000000002ff4b494d4b0700598e6d3b04000000");
+    let mut out = [0; 20];
+    let done = Decoder::default().gzip(&packed, &mut out);
+    assert_eq!((done, &out[..7]), (Ok(7), &b"abcdefg"[..]));
+    // A tape or a disk leaves zeros at the end, and anything else is no file of gzip.
+    let more = |bytes: &[u8]| [&packed[..], bytes].concat();
+    assert_eq!(Decoder::default().gzip(&more(&[0; 9]), &mut out), Ok(7));
+    assert!(Decoder::default().gzip(&more(b"\0\0more"), &mut out).is_err());
+    let error = Decoder::default().gzip(&packed, &mut [0; 6]).unwrap_err();
+    assert!(error.to_string().contains("longer than it should be"), "{error}");
+}
+
+#[test]
+fn a_file_of_blosc2_with_one_number() {
+    // blosc2.asarray(np.array(7.0)).to_cframe()
+    let packed = bytes_of(
+        "9ea862326672616d6500d20000007fcf00000000000000f2a412001502d30000000000000008d30000000000000028d20000\
+         0008d200000008d200000008d10000d10001c2d8060000000000010500000000000000000093cd0011de0001a462326e64d2\
+         0000006bdc0001c60000000f97000090909000db000000033c66380501070808000000080000002800000000000000000105\
+         0000000000000000000000000000001c40050107080800000008000000280000000000000000010000000000000000000000\
+         00000000000000940193cd0006de0000dc0000ce00000023d80000000000000000000000000000000000",
+    );
+    let mut out = [0; 8];
+    assert_eq!(Decoder::default().blosc_file(&packed, &mut out, 1), Ok(8));
+    assert_eq!(f64::from_le_bytes(out), 7.0);
+}
+
+#[test]
+fn a_file_of_blosc2_that_ends_within_its_chunk() {
+    // blosc2.asarray(np.arange(35, dtype="i4").reshape(5, 7), chunks=(8, 8), blocks=(4, 4)).to_cframe()
+    let packed = bytes_of(
+        "9ea862326672616d6500d2000000a5cf0000000000000196a412001502d30000000000000100d300000000000000a6d20000\
+         0004d200000040d200000100d10000d10001c2d8060000000000010500000000000000000093cd0011de0001a462326e64d2\
+         0000006bdc0001c60000003597000292d30000000000000005d3000000000000000792d200000008d20000000892d2000000\
+         04d20000000400db000000033c6934050195040001000040000000a600000000000000000105000000000000000000300000\
+         0054000000770000008f0000002000000028b52ffd2040bd000088000102030708090a0e0f10111516171800010089c0121f\
+         00000028b52ffd2040b5000080040506000b0c0d0012131400191a1b0001008ac0121400000028b52ffd20405d0000281c1d\
+         1e1f0001009080161300000028b52ffd20405500002020212200010091001105010708080000000800000028000000000000\
+         000001000000000000000000000000000000000000940193cd0006de0000dc0000ce00000023d80000000000000000000000\
+         000000000000",
+    );
+    for len in [140, 256] {
+        let done = Decoder::default().blosc_file(&packed, &mut vec![0; len], 1);
+        assert!(matches!(done, Err(bolide_codecs::Error::Unsupported(_))), "{done:?}");
+    }
+}
