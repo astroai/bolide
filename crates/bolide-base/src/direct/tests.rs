@@ -13,6 +13,7 @@ use super::pace::{
 };
 use super::pieces::{Pieces, Ready};
 use super::*;
+use crate::lock::{Lock, tests::holds_in_a_child};
 use crate::memory::tests::ALONE;
 use crate::{Array, DType, Error, memory};
 
@@ -154,6 +155,30 @@ fn memory_for_reads_waits_as_long_as_all_other() {
     read();
     assert!(has_no_rooms());
     memory::keep(256 << 20);
+}
+
+#[test]
+fn a_child_does_not_read_into_memory_of_its_parent() {
+    let _alone = ALONE.lock();
+    let sample = Sample::new("inherited", 3 << 20);
+    let Some(direct) = system::open(&sample.file) else {
+        return;
+    };
+    let way = sample.way(&direct, QUICK);
+    let read = || {
+        let loaded = Lock::new(Vec::new());
+        let work = |(), new| {
+            *loaded.lock() = new;
+            Ok::<_, Error>(())
+        };
+        way.read_each(vec![((), vec![5..(1 << 20) + 5])], 1, work).unwrap();
+        std::mem::take(&mut *loaded.lock())
+    };
+    let loaded = read();
+    assert!(holds_in_a_child(|| {
+        drop(loaded);
+        read()[0].bytes() == &sample.bytes[5..(1 << 20) + 5]
+    }));
 }
 
 #[test]

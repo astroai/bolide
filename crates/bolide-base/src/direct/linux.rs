@@ -249,7 +249,8 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         let (us, most) = (Room { ..*self }, memory::most_in_buffers());
-        if self.size > most {
+        // A child process can drop a room of its parent, which must not wait there for the next read.
+        if self.size > most || self.process != process() {
             return free([us]);
         }
         let old = ROOMS.lock().put(us, |room| room.size, most);
@@ -280,7 +281,8 @@ pub fn has_no_rooms() -> bool {
     ROOMS.lock().ours().is_empty()
 }
 
-/// Bytes of a range of a file. At least a page of others follows them.
+/// Bytes of a range of a file. At least a page of others follows them. A child process does not get their memory, so it may
+/// drop what its parent has read, but not look at the bytes.
 pub struct Loaded {
     /// Ranges that are close to each other come with one read, and share its memory.
     room: Arc<Room>,
