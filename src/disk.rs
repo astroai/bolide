@@ -446,7 +446,10 @@ impl Disk {
     fn all(&self) -> Result<Shared> {
         match &self.origin {
             Origin::Memory(bytes) => Ok(bytes.clone()),
-            Origin::File(..) => Ok(Arc::new(All(self.read_many(vec![0..self.size])?, self.size))),
+            Origin::File(..) => {
+                let all = 0..self.size;
+                Ok(Arc::new(All(self.read_many(vec![all])?, self.size)))
+            }
         }
     }
 

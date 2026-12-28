@@ -70,8 +70,13 @@ pub enum Needs<'a> {
     All,
     /// Some of them, or nobody knows.
     Some,
-    /// So many columns and rows from each of these corners. A corner is a column and a row.
-    Boxes { corners: &'a [i64], size: [i64; 2] },
+    /// Boxes of one size.
+    Boxes {
+        /// The first column and the first row of each box.
+        corners: &'a [i64],
+        /// So many columns and rows.
+        size: [i64; 2],
+    },
 }
 
 /// What a name can lack, in the order in which CFITSIO tries it.
@@ -1233,6 +1238,13 @@ impl Hdu {
     /// card, or if its value is no number.
     pub fn integer(&self, name: &[u8]) -> Option<i64> {
         cards::integer(&self.value(name)?).ok()
+    }
+
+    /// The value of the first card with this name as a number that need not be whole, such as an exposure time. An
+    /// integer and a number in a string count too, and T is 1. None if there is no such card, or if its value is no
+    /// number.
+    pub fn real(&self, name: &[u8]) -> Option<f64> {
+        cards::real(&self.value(name)?).ok()
     }
 
     /// What the header of a compressed table would say if it were not compressed.

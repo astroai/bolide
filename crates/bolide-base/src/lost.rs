@@ -46,6 +46,7 @@ static ALL: Lock<All> = Lock::new(All {
 pub struct Since(u64);
 
 impl Since {
+    /// From this moment on.
     pub fn now() -> Since {
         Since(TIMES.load(Relaxed))
     }

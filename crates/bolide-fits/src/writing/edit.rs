@@ -38,6 +38,7 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 /// Where somebody changes a file, and how.
 #[derive(Clone, Copy, Debug)]
 pub struct At<'a> {
+    /// The name of the file.
     pub path: &'a str,
     /// The number of the HDU, counted from the one that the name asks for.
     pub hdu: usize,

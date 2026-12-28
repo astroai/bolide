@@ -77,8 +77,8 @@ but floats do not: return their `to_bits()`, or take `steady_by`. If nobody writ
 such as `image.fits[2]`. After that, `fits.hdu(0, ..)` is HDU 2, and all numbers count from there, but `fits.count()`
 still counts all HDUs of the file.
 
-**Keywords.** `hdu.integer` and `hdu.string` give the value of the first card with a name, or None. For floats and all
-other types there is `about::keywords`, as in `look`.
+**Keywords.** `hdu.integer`, `hdu.real` and `hdu.string` give the value of the first card with a name, or None. If you
+do not know the type before, `about::keywords` finds it out, and takes several names at once.
 
 **Types.** An `Array` knows its type only when the program runs. `array.numbers::<f32>()` panics if the numbers are of
 another type, so ask `array.dtype()` first, as `look` does. `false` in `read_whole` stands for values with BSCALE and

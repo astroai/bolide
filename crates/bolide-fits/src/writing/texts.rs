@@ -11,10 +11,20 @@ use super::columns::one_in_each_row;
 /// One text for each row.
 #[derive(Clone)]
 pub enum Texts<'a> {
-    /// Texts of so many bytes, which end where zeros begin.
-    Fixed { bytes: Cow<'a, [u8]>, size: usize },
-    /// Texts one after the other, and where each of them ends.
-    List { bytes: Vec<u8>, ends: Vec<usize> },
+    /// All of them take the same number of bytes, and a text ends where zeros begin.
+    Fixed {
+        /// The bytes of all texts.
+        bytes: Cow<'a, [u8]>,
+        /// So many bytes for each text.
+        size: usize,
+    },
+    /// They follow each other without a gap.
+    List {
+        /// The bytes of all texts.
+        bytes: Vec<u8>,
+        /// Where each text ends.
+        ends: Vec<usize>,
+    },
 }
 
 impl Texts<'_> {
@@ -103,6 +113,7 @@ fn is_printable(c: &u8) -> bool {
     (b' '..=b'~').contains(c)
 }
 
+/// Whether a header can hold all of these bytes.
 pub fn are_printable(text: &[u8]) -> bool {
     text.iter().fold(true, |all, c| all & is_printable(c))
 }

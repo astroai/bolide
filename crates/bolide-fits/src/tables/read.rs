@@ -68,8 +68,13 @@ pub enum Choice<'a> {
 pub enum Values {
     /// Every row has the same number of them.
     Same(Array),
-    /// Those of row `i` go from `offsets[i]` to `offsets[i + 1]`.
-    Ragged { values: Array, offsets: Array },
+    /// Every row has a number of values of its own.
+    Ragged {
+        /// The values of all rows, one after the other.
+        values: Array,
+        /// Those of row `i` go from `offsets[i]` to `offsets[i + 1]`.
+        offsets: Array,
+    },
 }
 
 /// A table and the place where its bytes come from.

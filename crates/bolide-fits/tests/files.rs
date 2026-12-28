@@ -76,6 +76,43 @@ fn name(name: &str) -> Which {
 }
 
 #[test]
+fn keywords_are_read_as_the_type_that_somebody_wants() {
+    let cards = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                    8",
+        "NAXIS   =                    0",
+        "EXPTIME =                 90.5",
+        "GAIN    =              1.25D+1",
+        "SEEING  = '0.8     '",
+        "FILTER  = 'r       '",
+        "EMPTY   =",
+        "TOOMUCH =               1E+999",
+    ];
+    let fits = Fits::in_memory(hdu(&cards, &[]));
+    let hdu = fits.hdu(0, "").unwrap();
+    let names = [
+        "EXPTIME", "GAIN", "SEEING", "BITPIX", "SIMPLE", "FILTER", "EMPTY", "TOOMUCH", "MISSING",
+    ];
+    let (none, some) = (None::<f64>, Some::<f64>);
+    assert_eq!(
+        names.map(|name| hdu.real(name.as_bytes())),
+        [
+            some(90.5),
+            some(12.5),
+            some(0.8),
+            some(8.0),
+            some(1.0),
+            none,
+            none,
+            none,
+            none
+        ]
+    );
+    assert_eq!(hdu.integer(b"EXPTIME"), Some(90));
+    assert_eq!(hdu.string(b"FILTER").as_deref(), Some(&b"r"[..]));
+}
+
+#[test]
 fn hdus_are_found_from_any_side() {
     // The last one first, so that nobody has read the headers before it as a whole.
     let fits = Fits::in_memory(file());
