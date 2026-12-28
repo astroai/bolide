@@ -832,8 +832,13 @@ def test_mistakes_have_clear_errors(path, tmp_path):
     for corner in [-1, 0], [0, -1], [96, 0], [0, 346], [2**62, 0]:
         with pytest.raises(ValueError, match="reaches out of the image"):
             image.cutouts([corner], 5, 5)
-    for size in (0, 5), (5, 0), (101, 5), (5, 351):
-        with pytest.raises(ValueError, match="do not fit"):
+    for size, text in (
+        ((0, 5), "have none$"),
+        ((5, 0), "have none$"),
+        ((101, 5), "do not fit"),
+        ((5, 351), "do not fit"),
+    ):
+        with pytest.raises(ValueError, match=text):
             image.cutouts([[0, 0]], *size)
     with pytest.raises(FileNotFoundError):
         open_image(tmp_path / "nothing.fits")
@@ -879,6 +884,7 @@ def test_errors_say_what_is_needed_and_what_came(path):
         ([(0, 1 << 70)], r"but corners\[0\] is \(0, "),
         (([1, 2, 3], [4, 5, 6]), rf"but corners\[0\] is \[1, 2, 3\]{stack}"),
         (np.zeros((2, 3), "i8"), rf"and not int64 of shape \(2, 3\){stack}"),
+        (np.nonzero(np.eye(3)), "and not a tuple with an array for each axis, "),
         (np.zeros((3, 2)), r"and not float64 of shape \(3, 2\)$"),
         (np.zeros((3, 2), "?"), r"and not bool of shape \(3, 2\)$"),
         (None, "and not None$"),
@@ -896,6 +902,10 @@ def test_errors_say_what_is_needed_and_what_came(path):
         (
             lambda: image.read((0, 0, 0), (5, 5)),
             r"^start should be integers of shape \(2,\) or \(n, 2\), and not \(0, 0",
+        ),
+        (
+            lambda: image.read(np.nonzero(np.eye(2)), (5, 5)),
+            "^start should be .* and not a tuple with an array for each ",
         ),
         (lambda: image.read(one), "^boxes with many starts need a shape$"),
         (lambda: image.save_index(f"{path}\0.index"), "^path should be the name of a file without null characters, "),

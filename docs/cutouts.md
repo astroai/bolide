@@ -44,8 +44,7 @@ rounds to whole pixels, and bolide does not shift an image by parts of one.
 
 **Rows first.** A corner is (y, x), and in torchfits it is (x, y). `world_to_array_index` returns rows and columns, in
 this order. `world_to_pixel` returns x and y, which is the other one. Both come as two arrays, and
-`np.stack(.., axis=1)` makes pairs of them. If you forget it, that is an error, except for exactly two objects:
-`(rows, columns)` then looks like two corners, and nobody can notice.
+`np.stack(.., axis=1)` makes pairs of them. If you forget it, that is an error.
 
 **Over the edge.** With `fill`, a cutout may reach out of the image, or lie beside it, and the pixels that the image
 does not have get this number. NaN is a good choice for floats, because missing pixels inside of the image are NaN as

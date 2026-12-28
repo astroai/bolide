@@ -18,7 +18,7 @@ import warnings
 from pathlib import Path
 
 from bolide import tensors
-from bolide.tensors import CODES, TYPES, integers, packed, type_name, view_of, whole
+from bolide.tensors import CODES, TYPES, integers, packed, should_have_numbers, type_name, view_of, whole
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -435,7 +435,8 @@ def one_for_each(n, which):
     """The number of the image of each cutout, as int64."""
     try:
         numbers = array.array("q", which.tolist() if hasattr(which, "tolist") else list(which))
-    except (TypeError, OverflowError):
+    except (TypeError, OverflowError) as error:
+        should_have_numbers(error, "which")
         numbers = None
     if numbers is None or type_name(getattr(which, "dtype", "")) == "bool":
         raise ValueError(f"which should be integers, one for each cutout, and not {reprlib.repr(which)}")

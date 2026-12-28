@@ -231,6 +231,12 @@ def integers(
     true, a single row may come without a list around it, and then None stands for the number. In front of every row
     come so many zeros.
     """
+    if isinstance(numbers, tuple) and len(numbers) == axes and all(len(sides_of(part)) == 1 for part in numbers):
+        # Two arrays of two numbers look like two corners as well, and nobody would notice.
+        raise ValueError(
+            f"{name} should be integers of shape (n, {axes}), and not a tuple with an array for each axis, as "
+            f"np.nonzero and world_to_array_index return them. np.stack({name}, axis=1) makes the rows"
+        )
     view = view_of(numbers)
     if view and (view.dtype, view.shape[-1:], view.address % 8, zeros) == ("int64", (axes,), 0, 0):
         match view.shape:
@@ -244,7 +250,8 @@ def integers(
         rows = [rows] if n is None else rows
         flat = array.array("q", itertools.chain.from_iterable(rows))
         are_right = all(len(row) == axes for row in rows)
-    except (TypeError, OverflowError):
+    except (TypeError, OverflowError) as error:
+        should_have_numbers(error, name)
         are_right = False
     if not are_right or rows and type_name(getattr(numbers, "dtype", "")) == "bool":
         needed = f"{name} should be integers of shape " + (f"({axes},) or (n, {axes})" if one else f"(n, {axes})")
@@ -257,6 +264,18 @@ def integers(
         for axis in range(axes):
             flat[zeros + axis :: wide] = narrow[axis::axes]
     return flat.buffer_info()[0], n, flat
+
+
+def sides_of(tensor):
+    """Its shape, or () for whatever has none."""
+    return tuple(getattr(tensor, "shape", ()))
+
+
+def should_have_numbers(error: Exception, name: str) -> None:
+    """Whether this came from JAX while it traces a function. Then there are no numbers for the argument with this name."""
+    if type(error).__module__.partition(".")[0] == "jax":
+        text = f"{name} has no numbers yet, because JAX traces this function, for example for jax.jit"
+        raise ValueError(f"{text}. Read the pixels outside of it, and pass them to it") from None
 
 
 def but(numbers, axes, name):

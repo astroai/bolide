@@ -63,8 +63,11 @@ the right order.
 
 - floats: round them, with `np.rint(corners).astype(int)`
 - one pair without a list around it: `[(y, x)]`
-- rows and columns as two arrays: `np.stack((rows, columns), axis=1)`
-- a tensor inside of `jax.jit`, which has no numbers yet: read the cutouts outside of it, and pass them to the function.
+- rows and columns as two arrays, as `np.nonzero` returns them: `np.stack((rows, columns), axis=1)`.
+
+**`corners has no numbers yet, because JAX traces this function`** Inside of `jax.jit` and `jax.vmap`, tensors stand for
+numbers that come later, and nobody can read a file for them. Read the cutouts outside, and pass them to the function.
+[`jax_cutouts.py`](../examples/jax_cutouts.py) does this.
 
 **`height should be a whole number from 0 on`** The same is said of other arguments. `65 / 2` is a float, and `65 // 2`
 is not.

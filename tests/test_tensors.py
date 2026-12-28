@@ -130,6 +130,31 @@ def test_memory_is_given_back(library):
     assert most() < before + 3 * size
 
 
+def test_corners_in_a_function_that_jax_compiles_have_no_numbers_yet(path):
+    jax, image = pytest.importorskip("jax"), bolide.open(path, framework="jax")
+    text = "has no numbers yet, because JAX traces this function, .* Read the pixels outside of it, and pass them to it"
+    for name, read in (
+        ("corners", lambda corners: image.cutouts(corners, 5, 5)),
+        ("corners", lambda corners: image.cutouts([(corners[0, 0], 3)], 5, 5)),
+        ("which", lambda which: bolide.cutouts([image], which[0], [(0, 0)] * 2, 5, 5)),
+        ("start", lambda start: image.read(start[0], (5, 5))),
+    ):
+        corners = jax.numpy.zeros((2, 2), "int32")
+        for transformed, argument in (jax.jit(read), corners), (jax.vmap(read), corners[None]):
+            with pytest.raises(ValueError, match=f"^{name} {text}"):
+                transformed(argument)
+        assert read(corners).shape[-2:] == (5, 5)
+
+
+def test_rows_and_columns_as_two_tensors_are_an_error(library, path):
+    """Two of them look like two corners, if they are about two objects."""
+    image, two = bolide.open(path, framework=library), tuple(tensor(library, [1, 2], "int32") for _ in range(2))
+    for read in lambda: image.cutouts(two, 5, 5), lambda: image.read(two, (5, 5)):
+        with pytest.raises(ValueError, match=r"and not a tuple with an array for each axis, .* np\.stack\("):
+            read()
+    assert image.cutouts(list(two), 5, 5).shape == (2, 5, 5) and image.read((two[0][0], 3), (5, 5)).shape == (5, 5)
+
+
 def test_jax_does_not_change_pixels(tmp_path):
     """Unless it is told to have 64 bits, it makes int32 of int64, and 161443 of 4295128739."""
     jax, numbers = pytest.importorskip("jax"), [4295128739, -5]

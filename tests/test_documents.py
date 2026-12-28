@@ -307,6 +307,7 @@ def test_errors(tmp_path, monkeypatch):
     elsewhere = {
         "another program changes the file all the time": "crates/bolide-base/src/steady.rs",
         "there is no memory for what … has packed in this file": "src/disk.rs",
+        "corners has no numbers yet, because JAX traces this function": "python/bolide/tensors.py",
     }
     quotes = re.findall(r"\*\*`([^`]+)`\*\*", page)
     assert {*cases, *elsewhere, "can't allocate memory"} == {*quotes}
@@ -314,4 +315,5 @@ def test_errors(tmp_path, monkeypatch):
         with pytest.raises(Exception, match=re.escape(quote).replace("…", ".+")):
             case()
     for quote, path in elsewhere.items():
-        assert quote.replace("…", "{packer}") in (ROOT / path).read_text()
+        quote = quote.replace("…", "{packer}").replace("corners has", "{name} has")
+        assert quote in (ROOT / path).read_text()
