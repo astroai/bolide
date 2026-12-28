@@ -613,6 +613,30 @@ mod tests {
     }
 
     #[test]
+    fn blocks_with_several_axes_have_a_size_that_can_be() {
+        let of = |chunk: &[usize], block: &[usize]| Blocks {
+            chunk: chunk.to_vec(),
+            block: block.to_vec(),
+            is_short: false,
+        };
+        // Three blocks of 4 numbers with 2 bytes for 10 numbers.
+        assert_eq!(of(&[10], &[4]).sizes(20), Some((vec![3], 24)));
+        assert_eq!(of(&[5, 6], &[5, 4]).sizes(30), Some((vec![1, 2], 40)));
+        // No axes, no numbers, blocks that are too long, and a chunk that has no whole numbers.
+        assert_eq!(of(&[], &[]).sizes(8), None);
+        for block in [[0, 4], [4, 0], [5, 4], [4, 5]] {
+            assert_eq!(of(&[4, 4], &block).sizes(16), None, "{block:?}");
+        }
+        assert_eq!(of(&[10], &[4]).sizes(0), None);
+        assert_eq!(of(&[10], &[4]).sizes(21), None);
+        assert_eq!(of(&[usize::MAX, 2], &[1, 1]).sizes(16), None);
+        // Each axis asks for a third more here. A few megabytes are never too much, and 4 GB for 43 MB are.
+        assert_eq!(of(&[3; 10], &[2; 10]).room(3_usize.pow(10)).unwrap(), 1 << 20);
+        assert_eq!(of(&[3; 9], &[2; 9]).room(5000 * 3_usize.pow(9)).unwrap(), 5000 << 18);
+        assert!(of(&[3; 16], &[2; 16]).room(3_usize.pow(16)).is_err());
+    }
+
+    #[test]
     fn a_head_with_impossible_sizes_is_an_error() {
         let row = [&[7; 16][..]];
         assert_eq!(
