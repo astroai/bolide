@@ -1,0 +1,23 @@
+[package]
+name = "bolide-checks"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "What must hold for bolide whatever bytes it gets, for the tests and for libFuzzer"
+license = "MIT"
+publish = false
+# The folder above has a workspace of its own, for libFuzzer.
+workspace = "../.."
+
+[dependencies]
+bolide = { path = "../.." }
+bolide-base = { path = "../../crates/bolide-base" }
+bolide-compat = { path = "../../compat" }
+bolide-fits = { path = "../../crates/bolide-fits" }
+bolide-pack = { path = "../../crates/bolide-pack" }
+bolide-text = { path = "../../crates/bolide-text" }
+bzip2 = "0.6.1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

@@ -8,7 +8,8 @@ license = "MIT"
 include = ["src", "include", "engines", "build.rs", "LICENSE", "LICENSE-CFITSIO", "README.md"]
 
 [workspace]
-members = ["compat", "crates/*", "examples/npy_reader", "examples/rust/look"]
+members = ["compat", "crates/*", "examples/npy_reader", "examples/rust/look", "fuzz/checks"]
+exclude = ["fuzz"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
