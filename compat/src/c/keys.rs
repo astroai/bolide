@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_double, c_int, c_longlong, c_void};
 
-use super::messages::{give, take};
+use super::pointers::{Out, give, given, take};
 use super::{Handle, with};
 use crate::cards;
 use crate::errors::{Done, Fail, fail, push_line};
@@ -41,14 +41,16 @@ pub unsafe extern "C" fn bolide_ffgkey(
     name: *const c_char,
     value: *mut c_char,
     comment: *mut c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         give(b"", value, VALUE);
         give(b"", comment, COMMENT);
         with(handle, status, |file| {
-            give(&read(file, name, comment)?, value, VALUE);
+            let (found, text) = file.header.entry(take(name))?;
+            give(&found, value, VALUE);
+            give(&text, comment, COMMENT);
             Ok(())
         })
     }
@@ -62,7 +64,7 @@ pub unsafe extern "C" fn bolide_ffgkys(
     name: *const c_char,
     value: *mut c_char,
     comment: *mut c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe { bolide_ffgky(handle, TSTRING, name, value.cast(), comment, status) }
@@ -78,7 +80,7 @@ pub unsafe extern "C" fn bolide_ffgky(
     name: *const c_char,
     value: *mut c_void,
     comment: *mut c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
@@ -89,28 +91,24 @@ pub unsafe extern "C" fn bolide_ffgky(
                     give(b"", value.cast(), VALUE);
                     give(&cards::string(&read()?)?, value.cast(), VALUE);
                 }
-                TLOGICAL => value.cast::<c_int>().write(cards::logical(&read()?)?.into()),
-                TBYTE => value.cast::<u8>().write(integer(&read()?)?),
-                TSBYTE => value.cast::<i8>().write(integer(&read()?)?),
-                TUSHORT => value.cast::<u16>().write(integer(&read()?)?),
-                TSHORT => value.cast::<i16>().write(integer(&read()?)?),
-                TUINT => value.cast::<u32>().write(integer(&read()?)?),
-                TINT => value.cast::<i32>().write(integer(&read()?)?),
-                TLONG | TLONGLONG => value.cast::<i64>().write(integer(&read()?)?),
-                TULONG | TULONGLONG => value.cast::<u64>().write(cards::unsigned(&read()?)?),
-                TFLOAT => value.cast::<f32>().write(cards::real32(&read()?)?),
-                TDOUBLE => value.cast::<f64>().write(cards::real(&read()?)?),
+                TLOGICAL => Out::<c_int>::to(value).set(cards::logical(&read()?)?.into()),
+                TBYTE => Out::<u8>::to(value).set(integer(&read()?)?),
+                TSBYTE => Out::<i8>::to(value).set(integer(&read()?)?),
+                TUSHORT => Out::<u16>::to(value).set(integer(&read()?)?),
+                TSHORT => Out::<i16>::to(value).set(integer(&read()?)?),
+                TUINT => Out::<u32>::to(value).set(integer(&read()?)?),
+                TINT => Out::<i32>::to(value).set(integer(&read()?)?),
+                TLONG | TLONGLONG => Out::<i64>::to(value).set(integer(&read()?)?),
+                TULONG | TULONGLONG => Out::<u64>::to(value).set(cards::unsigned(&read()?)?),
+                TFLOAT => Out::<f32>::to(value).set(cards::real32(&read()?)?),
+                TDOUBLE => Out::<f64>::to(value).set(cards::real(&read()?)?),
                 TCOMPLEX => {
                     let (real, imaginary) = parts(read(), take(name), "ffgkyc", status::BAD_C2F)?;
-                    value
-                        .cast::<[f32; 2]>()
-                        .write([cards::real32(&real)?, cards::real32(&imaginary)?]);
+                    Out::<[f32; 2]>::to(value).set([cards::real32(&real)?, cards::real32(&imaginary)?]);
                 }
                 TDBLCOMPLEX => {
                     let (real, imaginary) = parts(read(), take(name), "ffgkym", status::BAD_C2D)?;
-                    value
-                        .cast::<[f64; 2]>()
-                        .write([cards::real(&real)?, cards::real(&imaginary)?]);
+                    Out::<[f64; 2]>::to(value).set([cards::real(&real)?, cards::real(&imaginary)?]);
                 }
                 _ => return Err(Fail(status::BAD_DATATYPE)),
             }
@@ -147,7 +145,7 @@ pub unsafe extern "C" fn bolide_ffgkyn(
     name: *mut c_char,
     value: *mut c_char,
     comment: *mut c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
@@ -172,6 +170,15 @@ pub unsafe extern "C" fn bolide_ffgkyn(
     }
 }
 
+/// As in CFITSIO, a text that is not there gets no blanks between its quotes, but an empty one does.
+///
+/// # Safety
+/// `text` is NULL or a C string that stays as it is for `'a`.
+unsafe fn text_at<'a>(text: *const c_char) -> Value<'a> {
+    // SAFETY: the caller says so.
+    unsafe { optional(text) }.map_or(Value::Written(b"''"), Value::Text)
+}
+
 /// What C calls a pointer to a value, with its type.
 ///
 /// # Safety
@@ -180,20 +187,20 @@ unsafe fn value_at<'a>(value: *const c_void, code: c_int) -> Done<Value<'a>> {
     // SAFETY: the caller says so.
     Ok(unsafe {
         match code {
-            TSTRING => Value::Text(take(value.cast())),
-            TLOGICAL => Value::Logical(value.cast::<c_int>().read() != 0),
-            TBYTE => Value::Integer(value.cast::<u8>().read().into()),
-            TSBYTE => Value::Integer(value.cast::<i8>().read().into()),
-            TUSHORT => Value::Integer(value.cast::<u16>().read().into()),
-            TSHORT => Value::Integer(value.cast::<i16>().read().into()),
-            TUINT => Value::Integer(value.cast::<u32>().read().into()),
-            TINT => Value::Integer(value.cast::<i32>().read().into()),
-            TLONG | TLONGLONG => Value::Integer(value.cast::<i64>().read()),
-            TULONG | TULONGLONG => Value::Unsigned(value.cast::<u64>().read()),
-            TFLOAT => Value::Real32(value.cast::<f32>().read(), -7),
-            TDOUBLE => Value::Real(value.cast::<f64>().read(), -15),
-            TCOMPLEX => Value::Complex32(value.cast::<[f32; 2]>().read(), -7),
-            TDBLCOMPLEX => Value::Complex(value.cast::<[f64; 2]>().read(), -15),
+            TSTRING => text_at(value.cast()),
+            TLOGICAL => Value::Logical(given(value.cast::<c_int>())? != 0),
+            TBYTE => Value::Integer(given(value.cast::<u8>())?.into()),
+            TSBYTE => Value::Integer(given(value.cast::<i8>())?.into()),
+            TUSHORT => Value::Integer(given(value.cast::<u16>())?.into()),
+            TSHORT => Value::Integer(given(value.cast::<i16>())?.into()),
+            TUINT => Value::Integer(given(value.cast::<u32>())?.into()),
+            TINT => Value::Integer(given(value.cast::<i32>())?.into()),
+            TLONG | TLONGLONG => Value::Integer(given(value.cast::<i64>())?),
+            TULONG | TULONGLONG => Value::Unsigned(given(value.cast::<u64>())?),
+            TFLOAT => Value::Real32(given(value.cast::<f32>())?, -7),
+            TDOUBLE => Value::Real(given(value.cast::<f64>())?, -15),
+            TCOMPLEX => Value::Complex32(given(value.cast::<[f32; 2]>())?, -7),
+            TDBLCOMPLEX => Value::Complex(given(value.cast::<[f64; 2]>())?, -15),
             _ => return Err(Fail(status::BAD_DATATYPE)),
         }
     })
@@ -208,7 +215,7 @@ pub unsafe extern "C" fn bolide_ffpky(
     name: *const c_char,
     value: *const c_void,
     comment: *const c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
@@ -229,7 +236,7 @@ pub unsafe extern "C" fn bolide_ffuky(
     name: *const c_char,
     value: *const c_void,
     comment: *const c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
@@ -257,7 +264,7 @@ macro_rules! writers {
             name: *const c_char,
             $($argument: $type,)*
             comment: *const c_char,
-            status: &mut c_int,
+            status: Out<c_int>,
         ) -> c_int {
             // SAFETY: the caller says so.
             unsafe { with(handle, status, |file| file.$write(take(name), $value, optional(comment))) }
@@ -268,12 +275,12 @@ macro_rules! writers {
 writers! {
     bolide_ffpkyd(value: c_double, decimals: c_int) = add_key(Value::Real(value, decimals));
     bolide_ffukyd(value: c_double, decimals: c_int) = set_key(Value::Real(value, decimals));
-    bolide_ffpkym(value: &[c_double; 2], decimals: c_int) = add_key(Value::Complex(*value, decimals));
-    bolide_ffukym(value: &[c_double; 2], decimals: c_int) = set_key(Value::Complex(*value, decimals));
+    bolide_ffpkym(value: *const [c_double; 2], decimals: c_int) = add_key(Value::Complex(given(value)?, decimals));
+    bolide_ffukym(value: *const [c_double; 2], decimals: c_int) = set_key(Value::Complex(given(value)?, decimals));
     bolide_ffpkyu() = add_key(Value::Undefined);
     bolide_ffukyu() = set_key(Value::Undefined);
     bolide_ffmkyj(value: c_longlong) = change_key(Value::Integer(value));
-    bolide_ffmkys(value: *const c_char) = change_key(Value::Text(take(value)));
+    bolide_ffmkys(value: *const c_char) = change_key(text_at(value));
     bolide_ffpkls(value: *const c_char) = add_text(take(value));
     bolide_ffukls(value: *const c_char) = set_text(take(value));
 }
@@ -285,7 +292,7 @@ pub unsafe extern "C" fn bolide_ffucrd(
     handle: *mut Handle,
     name: *const c_char,
     card: *const c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.set_card(take(name), take(card))) }
@@ -294,7 +301,7 @@ pub unsafe extern "C" fn bolide_ffucrd(
 /// # Safety
 /// See [`with`], and that `text` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffpcom(handle: *mut Handle, text: *const c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffpcom(handle: *mut Handle, text: *const c_char, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.add_comment("COMMENT", take(text))) }
 }
@@ -302,7 +309,7 @@ pub unsafe extern "C" fn bolide_ffpcom(handle: *mut Handle, text: *const c_char,
 /// # Safety
 /// As for [`bolide_ffpcom`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffphis(handle: *mut Handle, text: *const c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffphis(handle: *mut Handle, text: *const c_char, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| file.add_comment("HISTORY", take(text))) }
 }
@@ -310,7 +317,7 @@ pub unsafe extern "C" fn bolide_ffphis(handle: *mut Handle, text: *const c_char,
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffpcks(handle: *mut Handle, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffpcks(handle: *mut Handle, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, File::set_checksums) }
 }
@@ -318,7 +325,7 @@ pub unsafe extern "C" fn bolide_ffpcks(handle: *mut Handle, status: &mut c_int) 
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffupck(handle: *mut Handle, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffupck(handle: *mut Handle, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, File::update_checksum) }
 }

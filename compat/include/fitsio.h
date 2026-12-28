@@ -73,7 +73,7 @@ typedef unsigned long long ULONGLONG;
 #define PLIO_1      31
 #define HCOMPRESS_1 41
 #define BZIP2_1     51  /* not publicly supported; only for test purposes */
-#define NOCOMPRESS  -1
+#define NOCOMPRESS  -1  /* the same as 0: a plain image */
 
 #define CASESEN   1   /* do case-sensitive string match */
 #define CASEINSEN 0   /* do case-insensitive string match */
@@ -145,6 +145,7 @@ typedef struct {
 #define FILE_NOT_CLOSED   110  /* could not close the file */
 #define READONLY_FILE     112  /* Cannot write to readonly file */
 #define MEMORY_ALLOCATION 113  /* Could not allocate memory */
+#define BAD_FILEPTR       114  /* invalid fitsfile pointer */
 #define NULL_INPUT_PTR    115  /* NULL input pointer to routine */
 #define NO_MATCHING_DRIVER 124 /* matching driver is not registered */
 #define URL_PARSE_ERROR   125  /* failed to parse input file URL */
@@ -334,6 +335,8 @@ int ffinit(fitsfile **fptr, const char *filename, int *status);
 int ffflnm(fitsfile *fptr, char *filename, int *status);
 int ffflus(fitsfile *fptr, int *status);
 int ffflsh(fitsfile *fptr, int clearbuf, int *status);
+/* Nothing can be done with a file after this. A closed one is an error (114) for every function, and for this one too,
+ * until the program has closed 1,000 others. */
 int ffclos(fitsfile *fptr, int *status);
 int fffree(void *value, int *status);
 int fits_get_diskfile_fd(fitsfile *fptr); /* -1 when it is in memory */
@@ -412,7 +415,9 @@ int ffgisz(fitsfile *fptr, int nlen, long *naxes, int *status);
 int ffgiprll(fitsfile *fptr, int maxaxis, int *imgtype, int *naxis, LONGLONG *naxes, int *status);
 int ffcrim(fitsfile *fptr, int bitpix, int naxis, long *naxes, int *status);
 int ffpscl(fitsfile *fptr, double scale, double zeroval, int *status);
-/* Called with the number of tiles that will be written, and then with 0 and the number of those that have been. */
+/* Called with the number of tiles that will be written, and then with 0 and the number of those that have been. It must
+ * not use the file that is being written. Functions that get this file return 1 (a program error) there and do nothing,
+ * and the file stays open. Other files are no problem, unless another thread waits for this one while it holds them. */
 typedef void (*fits_progress)(void *context, LONGLONG planned, LONGLONG done);
 /* Write pixels of the current image, which begin with number `firstelem`, counted from 1, on up to `threads` threads. A
    compressed image takes only pixels of its own type, and only whole rows of tiles, one behind the other, right after it

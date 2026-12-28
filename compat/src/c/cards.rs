@@ -2,8 +2,8 @@
 
 use std::ffi::{c_char, c_double, c_int, c_long};
 
-use super::messages::{give, take};
-use super::run;
+use super::pointers::{Out, give, take};
+use super::{answer, run};
 use crate::cards;
 use crate::errors::Fail;
 use crate::formats;
@@ -16,22 +16,19 @@ pub unsafe extern "C" fn bolide_ffkeyn(
     root: *const c_char,
     value: c_int,
     name: *mut c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
-    let (root, give) = unsafe { (take(root), |text: &[u8]| give(text, name, 75)) };
+    let give = |text: &[u8]| unsafe { give(text, name, 75) };
     give(b"");
+    // SAFETY: as above. The name can have the place of the root, so this is a copy.
+    let root = unsafe { take(root) }.to_vec();
     if root.is_empty() || value < 0 {
-        *status = BAD_INDEX_KEY;
-        return *status;
+        return answer(status, Err(Fail(BAD_INDEX_KEY)));
     }
     // The root stays there when the number does not fit.
-    give(cards::without_blanks_at_end(root));
-    match cards::numbered(root, value) {
-        Ok(name) => give(&name),
-        Err(Fail(code)) => *status = code,
-    }
-    *status
+    give(cards::without_blanks_at_end(&root));
+    answer(status, cards::numbered(&root, value).map(|name| give(&name)))
 }
 
 /// # Safety
@@ -42,7 +39,7 @@ pub unsafe extern "C" fn bolide_ffmkky(
     value: *const c_char,
     comment: *const c_char,
     card: *mut c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     run(status, || {
         // SAFETY: the caller says so.
@@ -61,14 +58,15 @@ pub unsafe extern "C" fn bolide_ffpsvc(
     card: *const c_char,
     value: *mut c_char,
     comment: *mut c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     run(status, || {
         // SAFETY: the caller says so.
         unsafe {
             give(b"", value, 71);
             give(b"", comment, 73);
-            let (text, its_comment) = cards::parse(take(card))?;
+            let card = take(card).to_vec();
+            let (text, its_comment) = cards::parse(&card)?;
             give(&text, value, 71);
             give(its_comment, comment, 73);
         }
@@ -79,10 +77,10 @@ pub unsafe extern "C" fn bolide_ffpsvc(
 /// # Safety
 /// `value` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffdtyp(value: *const c_char, kind: &mut c_char, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffdtyp(value: *const c_char, kind: Out<c_char>, status: Out<c_int>) -> c_int {
     run(status, || {
         // SAFETY: the caller says so.
-        *kind = cards::kind(unsafe { take(value) })? as c_char;
+        kind.set(cards::kind(unsafe { take(value) })? as c_char);
         Ok(())
     })
 }
@@ -90,11 +88,11 @@ pub unsafe extern "C" fn bolide_ffdtyp(value: *const c_char, kind: &mut c_char, 
 /// # Safety
 /// `text` is a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffc2dd(text: *const c_char, number: &mut c_double, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffc2dd(text: *const c_char, number: Out<c_double>, status: Out<c_int>) -> c_int {
     run(status, || {
         // SAFETY: the caller says so.
         let (value, done) = cards::number(unsafe { take(text) }, false);
-        *number = value;
+        number.set(value);
         done
     })
 }
@@ -104,10 +102,10 @@ pub unsafe extern "C" fn bolide_ffc2dd(text: *const c_char, number: &mut c_doubl
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_ffbnfm(
     tform: *const c_char,
-    code: Option<&mut c_int>,
-    repeat: Option<&mut c_long>,
-    width: Option<&mut c_long>,
-    status: &mut c_int,
+    code: Out<c_int>,
+    repeat: Out<c_long>,
+    width: Out<c_long>,
+    status: Out<c_int>,
 ) -> c_int {
     run(status, || {
         // SAFETY: the caller says so.
@@ -117,9 +115,9 @@ pub unsafe extern "C" fn bolide_ffbnfm(
             repeat: 0,
             width: 0,
         });
-        set(code, format.code);
-        set(repeat, format.repeat);
-        set(width, format.width);
+        code.set(format.code);
+        repeat.set(format.repeat);
+        width.set(format.width);
         found.map(|_| ())
     })
 }
@@ -129,10 +127,10 @@ pub unsafe extern "C" fn bolide_ffbnfm(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_ffasfm(
     tform: *const c_char,
-    code: Option<&mut c_int>,
-    width: Option<&mut c_long>,
-    decimals: Option<&mut c_int>,
-    status: &mut c_int,
+    code: Out<c_int>,
+    width: Out<c_long>,
+    decimals: Out<c_int>,
+    status: Out<c_int>,
 ) -> c_int {
     run(status, || {
         // SAFETY: the caller says so.
@@ -142,16 +140,10 @@ pub unsafe extern "C" fn bolide_ffasfm(
             width: 0,
             decimals: 0,
         });
-        set(code, format.code);
-        set(width, format.width);
-        set(decimals, format.decimals);
+        // This is the order of CFITSIO, for programs that give one variable for all of them.
+        decimals.set(format.decimals);
+        code.set(format.code);
+        width.set(format.width);
         found.map(|_| ())
     })
-}
-
-/// Give an answer to a caller who may not want it.
-pub(super) fn set<T>(to: Option<&mut T>, value: T) {
-    if let Some(to) = to {
-        *to = value;
-    }
 }

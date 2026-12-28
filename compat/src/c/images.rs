@@ -1,13 +1,16 @@
 //! Creating images, and writing their pixels.
 
 use std::ffi::{c_double, c_float, c_int, c_long, c_void};
+use std::ptr::null;
+use std::sync::{Arc, Mutex};
 
 use bolide::encode::Codec;
 
-use super::numbers::elements;
-use super::{Handle, with};
-use crate::compressed::Dithering;
-use crate::errors::{Fail, fail};
+use super::pointers::{Out, elements};
+use super::{Handle, answer, reporting, with};
+use crate::compressed::{Dithering, Request};
+use crate::errors::{Done, Fail, fail};
+use crate::file::File;
 use crate::formats::{
     TBYTE, TDOUBLE, TFLOAT, TINT, TLONG, TLONGLONG, TSBYTE, TSHORT, TUINT, TULONG, TULONGLONG, TUSHORT,
 };
@@ -22,7 +25,7 @@ pub unsafe extern "C" fn bolide_ffcrim(
     kind: c_int,
     naxis: c_int,
     axes: *const c_long,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
@@ -30,7 +33,7 @@ pub unsafe extern "C" fn bolide_ffcrim(
             if naxis < 0 {
                 return fail(status::BAD_NAXIS, format!("Illegal value for NAXIS keyword: {naxis}"));
             }
-            images::create(file, kind, elements(axes, naxis.into()))
+            images::create(file, kind, elements(axes, naxis.into())?)
         })
     }
 }
@@ -42,7 +45,7 @@ pub unsafe extern "C" fn bolide_ffpscl(
     handle: *mut Handle,
     scale: c_double,
     zero: c_double,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| images::set_scale(file, scale, zero)) }
@@ -50,27 +53,29 @@ pub unsafe extern "C" fn bolide_ffpscl(
 
 type Progress = unsafe extern "C" fn(context: *mut c_void, planned: i64, done: i64);
 
-/// Somebody who wants to know how far the work is.
+/// Somebody who wants to know how far the work on a file is.
 struct Watcher {
     progress: Option<Progress>,
     context: *mut c_void,
+    file: *const Mutex<File>,
 }
 
-// SAFETY: `bolide_fits_write_pixels` demands a function that can run on any thread.
+// SAFETY: `bolide_fits_write_pixels` demands a function that can run on any thread. Nobody follows the pointer to the
+// file, which only tells it from others.
 unsafe impl Send for Watcher {}
 
 impl Watcher {
     fn tell(&mut self, planned: i64, done: i64) {
         if let Some(progress) = self.progress {
             // SAFETY: whoever made this says that the function can be called with this context.
-            unsafe { progress(self.context, planned, done) }
+            reporting(self.file, || unsafe { progress(self.context, planned, done) });
         }
     }
 }
 
 /// # Safety
 /// See [`with`], and `pixels` points to `count` numbers of the type `code`. `progress` can be called with `context` on
-/// any thread, but never on two at once.
+/// any thread, but never on two at once. If it uses the file, it gets an error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_fits_write_pixels(
     handle: *mut Handle,
@@ -81,9 +86,15 @@ pub unsafe extern "C" fn bolide_fits_write_pixels(
     threads: c_int,
     progress: Option<Progress>,
     context: *mut c_void,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
-    let mut watcher = Watcher { progress, context };
+    // SAFETY: the caller says so.
+    let file = unsafe { handle.as_ref() }.and_then(|handle| handle.file.as_ref());
+    let mut watcher = Watcher {
+        progress,
+        context,
+        file: file.map_or(null(), Arc::as_ptr),
+    };
     let mut tell = |planned, done| watcher.tell(planned, done);
     let threads = threads.max(1) as usize;
     // SAFETY: the caller says so.
@@ -98,7 +109,7 @@ pub unsafe extern "C" fn bolide_fits_write_pixels(
                     images::write::<$t>(
                         file,
                         first,
-                        elements(pixels.cast(), count),
+                        elements(pixels.cast(), count)?,
                         threads,
                         &mut tell,
                     )
@@ -121,28 +132,42 @@ pub unsafe extern "C" fn bolide_fits_write_pixels(
     }
 }
 
+/// Change how the next images are compressed. As in CFITSIO, this also works after an error, and does not go to the HDU
+/// of the handle.
+///
+/// # Safety
+/// See [`with`].
+unsafe fn ask(handle: *const Handle, status: Out<c_int>, change: impl FnOnce(&mut Request) -> Done) -> c_int {
+    // SAFETY: the caller says so.
+    let handle = unsafe { handle.as_ref() }.ok_or(Fail(status::NULL_INPUT_PTR));
+    let done = handle.and_then(|handle| change(&mut handle.file()?.request));
+    answer(status, done)
+}
+
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_fits_set_compression_type(
     handle: *mut Handle,
     kind: c_int,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
-    let codec = match kind {
-        0 => Ok(None),
-        11 => Ok(Some(Codec::Rice)),
-        21 => Ok(Some(Codec::Gzip { shuffled: false })),
-        22 => Ok(Some(Codec::Gzip { shuffled: true })),
-        31 => Ok(Some(Codec::Plio)),
-        41 => Ok(Some(Codec::Hcompress { scale: 0.0 })),
-        51 => Ok(Some(Codec::Bzip2)),
-        _ => Err("unknown compression algorithm (fits_set_compression_type)"),
-    };
     // SAFETY: the caller says so.
     unsafe {
-        with(handle, status, |file| {
-            file.request.codec = codec.or_else(|message| fail(status::DATA_COMPRESSION_ERR, message))?;
+        ask(handle, status, |request| {
+            request.codec = match kind {
+                0 | -1 => None,
+                11 => Some(Codec::Rice),
+                21 => Some(Codec::Gzip { shuffled: false }),
+                22 => Some(Codec::Gzip { shuffled: true }),
+                31 => Some(Codec::Plio),
+                41 => Some(Codec::Hcompress { scale: 0.0 }),
+                51 => Some(Codec::Bzip2),
+                _ => {
+                    let message = "unknown compression algorithm (fits_set_compression_type)";
+                    return fail(status::DATA_COMPRESSION_ERR, message);
+                }
+            };
             Ok(())
         })
     }
@@ -155,16 +180,19 @@ pub unsafe extern "C" fn bolide_fits_set_tile_dim(
     handle: *mut Handle,
     naxis: c_int,
     sides: *const c_long,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
-        with(handle, status, |file| {
-            let Some(tile) = file.request.tile.get_mut(..naxis.max(0) as usize) else {
+        ask(handle, status, |request| {
+            let tile = usize::try_from(naxis)
+                .ok()
+                .and_then(|naxis| request.tile.get_mut(..naxis));
+            let Some(tile) = tile else {
                 let message = "illegal number of tile dimensions (fits_set_tile_dim)";
                 return fail(status::BAD_DIMEN, message);
             };
-            tile.copy_from_slice(elements(sides, naxis.into()));
+            tile.copy_from_slice(elements(sides, naxis.into())?);
             Ok(())
         })
     }
@@ -176,12 +204,12 @@ pub unsafe extern "C" fn bolide_fits_set_tile_dim(
 pub unsafe extern "C" fn bolide_fits_set_quantize_level(
     handle: *mut Handle,
     level: c_float,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
-        with(handle, status, |file| {
-            file.request.level = (level != 0.0).then_some(level);
+        ask(handle, status, |request| {
+            request.level = (level != 0.0).then_some(level);
             Ok(())
         })
     }
@@ -193,12 +221,12 @@ pub unsafe extern "C" fn bolide_fits_set_quantize_level(
 pub unsafe extern "C" fn bolide_fits_set_quantize_method(
     handle: *mut Handle,
     method: c_int,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
-        with(handle, status, |file| {
-            file.request.dithering = match method {
+        ask(handle, status, |request| {
+            request.dithering = match method {
                 -1 => Dithering::No,
                 0 | 1 => Dithering::Subtractive,
                 2 => Dithering::SubtractiveButZero,
@@ -215,15 +243,15 @@ pub unsafe extern "C" fn bolide_fits_set_quantize_method(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_fits_set_dither_seed(handle: *mut Handle, seed: c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_fits_set_dither_seed(handle: *mut Handle, seed: c_int, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
-        with(handle, status, |file| {
-            if !(0..=10_000).contains(&seed) {
+        ask(handle, status, |request| {
+            if seed > 10_000 {
                 let message = "illegal dithering seed value (fits_set_dither_seed)";
                 return fail(status::DATA_COMPRESSION_ERR, message);
             }
-            file.request.seed = seed;
+            request.seed = seed;
             Ok(())
         })
     }

@@ -2,9 +2,7 @@
 
 use std::ffi::{c_char, c_double, c_int, c_long, c_uchar, c_void};
 
-use super::cards::set;
-use super::messages::{give, take};
-use super::numbers::{elements, elements_mut};
+use super::pointers::{Out, elements, elements_mut, give, take};
 use super::{Handle, with};
 use crate::cells;
 use crate::errors::{Done, Fail, fail_line};
@@ -31,7 +29,7 @@ pub unsafe extern "C" fn bolide_ffcrtb(
     formats: *const *const c_char,
     units: *const *const c_char,
     name: *const c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
@@ -55,11 +53,11 @@ pub unsafe extern "C" fn bolide_ffcrtb(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffgnrw(handle: *mut Handle, rows: Option<&mut c_long>, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgnrw(handle: *mut Handle, rows: Out<c_long>, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
-            set(rows, tables::rows(file)?);
+            rows.set(tables::rows(file)?);
             Ok(())
         })
     }
@@ -68,22 +66,22 @@ pub unsafe extern "C" fn bolide_ffgnrw(handle: *mut Handle, rows: Option<&mut c_
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffgncl(handle: *mut Handle, count: Option<&mut c_int>, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffgncl(handle: *mut Handle, count: Out<c_int>, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
             tables::rows(file)?;
-            set(count, file.columns.len() as c_int);
+            count.set(file.columns.len() as c_int);
             Ok(())
         })
     }
 }
 
 /// Type, repeat and width of a column, for somebody who may not want all of them.
-fn answer(format: Binary, code: Option<&mut c_int>, repeat: Option<&mut i64>, width: Option<&mut i64>) -> Done {
-    set(code, format.code);
-    set(repeat, format.repeat);
-    set(width, format.width);
+fn answer(format: Binary, code: Out<c_int>, repeat: Out<i64>, width: Out<i64>) -> Done {
+    code.set(format.code);
+    repeat.set(format.repeat);
+    width.set(format.width);
     Ok(())
 }
 
@@ -95,10 +93,10 @@ macro_rules! formats {
         pub unsafe extern "C" fn $name(
             handle: *mut Handle,
             column: c_int,
-            code: Option<&mut c_int>,
-            repeat: Option<&mut i64>,
-            width: Option<&mut i64>,
-            status: &mut c_int,
+            code: Out<c_int>,
+            repeat: Out<i64>,
+            width: Out<i64>,
+            status: Out<c_int>,
         ) -> c_int {
             // SAFETY: the caller says so.
             unsafe { with(handle, status, |file| answer($function(file, column)?, code, repeat, width)) }
@@ -120,24 +118,24 @@ pub unsafe extern "C" fn bolide_ffgacl(
     handle: *mut Handle,
     column: c_int,
     name: *mut c_char,
-    start: Option<&mut c_long>,
+    start: Out<c_long>,
     unit: *mut c_char,
     format: *mut c_char,
-    scale: Option<&mut c_double>,
-    zero: Option<&mut c_double>,
+    scale: Out<c_double>,
+    zero: Out<c_double>,
     missing: *mut c_char,
     display: *mut c_char,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
             let found = tables::column(file, column)?;
             give(found.name(), name, 70);
-            set(start, found.tbcol.saturating_add(1));
+            start.set(found.tbcol.saturating_add(1));
             give(found.format(), format, 10);
-            set(scale, found.tscale);
-            set(zero, found.tzero);
+            scale.set(found.tscale);
+            zero.set(found.tzero);
             give(c_text(&found.strnull), missing, 20);
             for (root, to) in [("TUNIT", unit), ("TDISP", display)] {
                 if !to.is_null() {
@@ -152,21 +150,30 @@ pub unsafe extern "C" fn bolide_ffgacl(
 
 /// # Safety
 /// See [`with`], and `name` is a C string.
+///
+/// With the status 237 (COL_NOT_UNIQUE), which this gives when there are more, it goes on behind the last column that
+/// it has found.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_ffgcno(
     handle: *mut Handle,
     sees_case: c_int,
     name: *const c_char,
-    column: &mut c_int,
-    status: &mut c_int,
+    column: Out<c_int>,
+    status: Out<c_int>,
 ) -> c_int {
+    let goes_on = status.get() == status::COL_NOT_UNIQUE;
+    if goes_on {
+        status.set(0);
+    }
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
-            *column = 0;
+            column.set(0);
             file.define()?;
-            let (found, done) = structure::find_column(&file.columns, take(name), sees_case != 0);
-            *column = found;
+            let last = goes_on.then_some(file.found_column);
+            let (found, done) = structure::find_next_column(&file.columns, take(name), sees_case != 0, last);
+            file.found_column = found;
+            column.set(found);
             done
         })
     }
@@ -180,7 +187,7 @@ pub unsafe extern "C" fn bolide_fftscl(
     column: c_int,
     scale: c_double,
     zero: c_double,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| tables::set_scale(file, column, scale, zero)) }
@@ -195,12 +202,12 @@ pub unsafe extern "C" fn bolide_ffgtbb(
     first: i64,
     count: i64,
     bytes: *mut c_uchar,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
-            tables::read_bytes(file, row, first, elements_mut(bytes, count))
+            tables::read_bytes(file, row, first, elements_mut(bytes, count)?)
         })
     }
 }
@@ -214,12 +221,12 @@ pub unsafe extern "C" fn bolide_ffptbb(
     first: i64,
     count: i64,
     bytes: *const c_uchar,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
         with(handle, status, |file| {
-            tables::write_bytes(file, row, first, elements(bytes, count))
+            tables::write_bytes(file, row, first, elements(bytes, count)?)
         })
     }
 }
@@ -232,20 +239,17 @@ pub unsafe extern "C" fn bolide_ffgdessll(
     column: c_int,
     first: i64,
     count: i64,
-    lengths: *mut i64,
-    offsets: *mut i64,
-    status: &mut c_int,
+    lengths: Out<i64>,
+    offsets: Out<i64>,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so, and there are not more than `count` descriptors.
     unsafe {
         with(handle, status, |file| {
             let mut index = 0;
             heap::descriptors(file, column, first, count, |found| {
-                for (to, value) in [(lengths, found.length), (offsets, found.offset)] {
-                    if !to.is_null() {
-                        *to.add(index) = value;
-                    }
-                }
+                lengths.at(index).set(found.length);
+                offsets.at(index).set(found.offset);
                 index += 1;
             })
         })
@@ -300,7 +304,7 @@ pub unsafe extern "C" fn bolide_ffpcl(
     first: i64,
     count: i64,
     values: *const c_void,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
@@ -332,7 +336,7 @@ pub unsafe extern "C" fn bolide_ffpcn(
     count: i64,
     values: *const c_void,
     missing: *const c_void,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     let work = |file: &mut File| {
         check_count(count)?;
@@ -341,18 +345,22 @@ pub unsafe extern "C" fn bolide_ffpcn(
             match code {
                 TLOGICAL => {
                     let missing = missing.cast::<u8>().as_ref().copied();
-                    cells::write_logicals(file, column, row, first, elements(values.cast(), count), missing)
+                    cells::write_logicals(file, column, row, first, elements(values.cast(), count)?, missing)
                 }
                 TBIT if missing.is_null() => {
-                    cells::write_bits(file, column, row, first, elements(values.cast(), count))
+                    cells::write_bits(file, column, row, first, elements(values.cast(), count)?)
                 }
-                TSTRING if missing.is_null() => {
-                    let texts = elements(values.cast::<*const c_char>(), count);
+                TSTRING => {
+                    let texts = elements(values.cast::<*const c_char>(), count)?;
                     let texts: Vec<_> = texts.iter().map(|&text| take(text)).collect();
-                    cells::write_texts(file, column, row, first, &texts)
+                    if missing.is_null() {
+                        cells::write_texts(file, column, row, first, &texts)
+                    } else {
+                        cells::write_texts_with_missing(file, column, row, first, &texts, take(missing.cast()))
+                    }
                 }
                 code => numbers!(code, T, PARTS => {
-                    let values = elements(values.cast::<T>(), count.saturating_mul(PARTS));
+                    let values = elements(values.cast::<T>(), count.saturating_mul(PARTS))?;
                     let first = first_part(first, PARTS);
                     match missing.cast::<T>().as_ref() {
                         None => cells::write(file, column, row, first, values),
@@ -375,7 +383,7 @@ pub unsafe extern "C" fn bolide_ffpclu(
     row: i64,
     first: i64,
     count: i64,
-    status: &mut c_int,
+    status: Out<c_int>,
 ) -> c_int {
     // SAFETY: the caller says so.
     unsafe {
@@ -390,7 +398,7 @@ pub unsafe extern "C" fn bolide_ffpclu(
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffirow(handle: *mut Handle, after: i64, count: i64, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffirow(handle: *mut Handle, after: i64, count: i64, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| tables::insert_rows(file, after, count)) }
 }
@@ -398,7 +406,7 @@ pub unsafe extern "C" fn bolide_ffirow(handle: *mut Handle, after: i64, count: i
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffdrow(handle: *mut Handle, first: i64, count: i64, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffdrow(handle: *mut Handle, first: i64, count: i64, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| tables::delete_rows(file, first, count)) }
 }
@@ -406,7 +414,7 @@ pub unsafe extern "C" fn bolide_ffdrow(handle: *mut Handle, first: i64, count: i
 /// # Safety
 /// See [`with`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bolide_ffdcol(handle: *mut Handle, column: c_int, status: &mut c_int) -> c_int {
+pub unsafe extern "C" fn bolide_ffdcol(handle: *mut Handle, column: c_int, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
     unsafe { with(handle, status, |file| tables::delete_column(file, column)) }
 }

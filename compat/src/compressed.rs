@@ -35,7 +35,8 @@ pub struct Request {
     /// the usual number of steps. Without it, they stay floats.
     pub level: Option<f32>,
     pub dithering: Dithering,
-    /// ZDITHER0, from 1 to 10000, or 0 for another one every time.
+    /// ZDITHER0, from 1 to 10000, or 0 for another one every time. A negative number stands for one that comes from the
+    /// first tile, so that the same image always gets the same.
     pub seed: i32,
 }
 
@@ -75,6 +76,8 @@ pub struct Encoding {
     has_gzip: bool,
     /// The number of cards that say how the image is compressed. Those of the caller follow.
     cards: usize,
+    /// Whether the first tile still has to say where the dither begins.
+    needs_seed: bool,
 }
 
 /// Begin a table for a compressed image, in the way that [`File::request`] says (`imcomp_init_table`).
@@ -236,6 +239,7 @@ pub fn create(file: &mut File, codec: Codec, kind: i32, axes: &[i64]) -> Done {
         done: 0,
         has_gzip: false,
         cards: file.cards().len(),
+        needs_seed: seed < 0 && dither.is_some(),
     });
     Ok(())
 }
@@ -252,6 +256,32 @@ fn count_tiles(shape: &[usize], tile: &[usize]) -> usize {
 fn any_seed() -> i32 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     (now.unwrap_or_default().as_micros() % 10_000) as i32 + 1
+}
+
+/// The sum of all bytes in the first tile, as they are in memory. Only floats are dithered.
+fn sum_of_first_tile(pixels: Pixels, shape: &[usize], tile: &[usize]) -> usize {
+    fn sum(shape: &[usize], tile: &[usize], from: usize, row: &impl Fn(usize, usize) -> usize) -> usize {
+        let count = tile[0].min(shape[0]);
+        if shape.len() == 1 {
+            return row(from, count);
+        }
+        let stride: usize = shape[1..].iter().product();
+        (0..count)
+            .map(|index| sum(&shape[1..], &tile[1..], from + index * stride, row))
+            .sum()
+    }
+    let add = |sum: usize, byte: u8| sum + usize::from(byte);
+    sum(shape, tile, 0, &|from, count| match pixels {
+        Pixels::F32(pixels) => pixels[from..][..count]
+            .iter()
+            .flat_map(|pixel| pixel.to_ne_bytes())
+            .fold(0, add),
+        Pixels::F64(pixels) => pixels[from..][..count]
+            .iter()
+            .flat_map(|pixel| pixel.to_ne_bytes())
+            .fold(0, add),
+        _ => 0,
+    })
 }
 
 /// Write `count` pixels of the type `kind` from the one with the number `first` on, counted from 1. `progress` hears how
@@ -279,6 +309,16 @@ pub fn write(
         let message = "a compressed image is written in whole rows of tiles, one behind the other";
         return fail(DATA_COMPRESSION_ERR, message);
     };
+    if encoding.needs_seed {
+        encoding.needs_seed = false;
+        let quantize = encoding.settings.quantize.as_mut();
+        if let Some(dither) = quantize.and_then(|quantize| quantize.dither.as_mut()) {
+            dither.first = sum_of_first_tile(pixels, &band, &encoding.tile) % 10_000;
+            let seed = Integer(dither.first as i64 + 1);
+            file.header.next = 1;
+            file.change_key(b"ZDITHER0", seed, None)?;
+        }
+    }
     progress(count_tiles(&band, &encoding.tile) as i64, 0);
     let rows = count_tiles(&encoding.shape, &encoding.tile);
     let mut writer = Writer {

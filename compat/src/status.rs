@@ -9,6 +9,7 @@ pub const READ_ERROR: i32 = 108;
 pub const FILE_NOT_CLOSED: i32 = 110;
 pub const READONLY_FILE: i32 = 112;
 pub const MEMORY_ALLOCATION: i32 = 113;
+pub const BAD_FILEPTR: i32 = 114;
 pub const NULL_INPUT_PTR: i32 = 115;
 pub const NO_MATCHING_DRIVER: i32 = 124;
 pub const URL_PARSE_ERROR: i32 = 125;
@@ -92,6 +93,7 @@ pub fn text(status: i32) -> &'static str {
         110 => "could not close the file",
         112 => "cannot write to readonly file",
         113 => "could not allocate memory",
+        114 => "invalid fitsfile pointer",
         115 => "NULL input pointer",
         124 => "no I/O driver for this URLtype",
         125 => "parse error in input file URL",

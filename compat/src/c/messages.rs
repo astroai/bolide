@@ -1,36 +1,10 @@
-use std::ffi::{CStr, c_char, c_int};
+//! The stack of messages, and the texts of the statuses.
 
+use std::ffi::{c_char, c_int};
+
+use super::pointers::{give, take};
 use crate::errors;
 use crate::status;
-
-/// Copy a text to the caller, who has room for `size` bytes with the 0 at the end, or does not want it.
-///
-/// # Safety
-/// `to` is NULL, or points to room for `size` bytes, and `size` is not 0.
-pub(super) unsafe fn give(text: &[u8], to: *mut c_char, size: usize) {
-    if to.is_null() {
-        return;
-    }
-    let length = text.len().min(size - 1);
-    // SAFETY: the caller says that there is room for `length + 1` bytes.
-    unsafe {
-        to.copy_from_nonoverlapping(text.as_ptr().cast(), length);
-        to.add(length).write(0);
-    }
-}
-
-/// The text of a C string, which is empty when there is none.
-///
-/// # Safety
-/// `text` is NULL or a C string that stays as it is for `'a`.
-pub(super) unsafe fn take<'a>(text: *const c_char) -> &'a [u8] {
-    // SAFETY: the caller says so.
-    if text.is_null() {
-        b""
-    } else {
-        unsafe { CStr::from_ptr(text) }.to_bytes()
-    }
-}
 
 /// # Safety
 /// `text` is a C string.

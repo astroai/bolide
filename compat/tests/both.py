@@ -7,7 +7,8 @@
     both = Both()                                     # without a file, for functions like this one
     both.ffc2dd("1.5D3", Out(c_double))
 
-Leave out the handle and the status, which every call gets on its own. A call returns what both libraries answered.
+Leave out the handle and the status, which every call gets on its own. A call returns what both libraries answered. An
+Out that is there twice is the same variable in C.
 """
 
 import ctypes
@@ -229,6 +230,7 @@ class Both:
     def __init__(self, folder=None, source=None, mode=READWRITE, name="file.fits", messages=True):
         self.compares_messages, self.handles, self.paths = messages, [None, None], []
         self.status = 0  # of the last call
+        self.leaves_out = set()  # of the members
         if folder is None:
             return
         for side in ("C", "R"):  # short, because a message with a long name becomes two
@@ -276,7 +278,8 @@ class Both:
             raise TypeError(f"{name} takes {expected} arguments besides the handle and the status")
         answers, results = [], None
         for i, (library, handle) in enumerate(zip(libraries(), self.handles)):
-            rooms = [argument.make() if isinstance(argument, Out) else argument for argument in arguments]
+            made = {id(argument): argument.make() for argument in arguments if isinstance(argument, Out)}
+            rooms = [made.get(id(argument), argument) for argument in arguments]
             values = [room.encode() if isinstance(room, str) else room for room in rooms]
             state = c_int(status)
             before, after = [handle] * takes_handle, [ctypes.byref(state)] * takes_status
@@ -288,6 +291,8 @@ class Both:
             ]
             if only_good and state.value > 0:
                 shown = []
+            if status < 0:  # Whether it becomes 0 makes no difference.
+                returned, state.value = max(returned, 0), max(state.value, 0)
             answers.append((returned, state.value, shown, self.messages(i)))
             results = outputs if results is None else results
         self.compare(name, arguments, answers)
@@ -310,6 +315,8 @@ class Both:
     def members(self):
         """Compare the members of the open files that fitsio.h shows."""
         found = [members(handle, kind) for handle, kind in zip(self.handles, (TheirFile, File))]
+        for name in self.leaves_out:
+            [one.pop(name, None) for one in found]
         self.compare("members", (), found)
         return found[0]
 

@@ -9,6 +9,7 @@ import pytest
 from both import READWRITE, Both, Out, libraries
 from test_files import card, header, image, padded
 from test_plain_images import CODES, noise
+
 from test_tables import ASCII, BINARY, create
 
 TBIT, TLOGICAL, TSTRING, TCOMPLEX, TDBLCOMPLEX = 1, 14, 16, 83, 163
@@ -142,7 +143,8 @@ def test_texts(tmp_path, form):
 
 @pytest.mark.parametrize("form", ["B", "I", "3J", "K", "E", "2D", "C", "2M", "L", "7A", "PJ", "PE", "PC", "A7", "I5"])
 def test_missing(tmp_path, form):
-    """Values that are missing, some between others and some alone."""
+    """Values that are missing, some between others and some alone. In an ASCII table, elements after the first one are
+    in the rows below."""
     chance, dice = np.random.default_rng(3), random.Random(form)
     kind = ASCII if form in {"A7", "I5"} else BINARY
     with Both(tmp_path) as both:
@@ -156,14 +158,18 @@ def test_missing(tmp_path, form):
             if step == 30:
                 create(both, ["J"], 3)
                 both.ffmahd(2, None)
-            row, first, count = dice.randint(1, 9), dice.choice([1, 1, 2]), dice.choice([2, 4, 30])
-            if kind == ASCII or form == "PC":
+            row, first, count = dice.randint(1, 9), dice.choice([1, 1, 2, 5]), dice.choice([1, 2, 4, 30])
+            if form == "PC":
                 first = 1
             if "A" not in form and form != "L":
                 types = ["f4", "f8"] if form[-1] in "CM" else ["u1", "i2", "i4", "i8", "f4", "f8"]
                 numbers = chance.integers(0, 4, count).astype(dice.choice(types))
                 code = CODES[numbers.dtype.str[1:]]
                 both.ffpcn(code, 2, row, first, count, numbers.ctypes.data, np.ones(1, numbers.dtype).ctypes.data)
+                both.members()
+            elif form in {"7A", "A7"}:
+                texts = [dice.choice([b"gone", b"a", b"some text"]) for _ in range(count)]
+                both.ffpcn(TSTRING, 2, row, first, count, (ctypes.c_char_p * count)(*texts), b"gone")
                 both.members()
             if form[0] == "P":
                 [count, _] = both.ffgdessll(2, row, 1, Out(c_longlong), Out(c_longlong))
@@ -199,3 +205,21 @@ def test_other_codes(tmp_path, form, kind, zero):
     call.ffclos(handle, byref(status))
     assert status.value == 0
     assert path.read_bytes()[-2880:] == padded((numbers.astype(">i8") - zero).astype(f">i{width}").tobytes())
+
+
+def test_missing_behind_the_end_of_an_array(tmp_path):
+    """CFITSIO goes on somewhere behind the array, and we stop where it ends."""
+    both = Both(tmp_path)
+    both.create()
+    make(both, "PE")
+    ones = np.ones(4, "f4")
+    for row in 1, 2:
+        both.ffpcl(CODES["f4"], 2, row, 1, 4, ones.ctypes.data)
+    both.ffpclu(2, 1, 3, 4)
+    both.ffpclu(2, 1, 5, 1)
+    assert both.status == 308
+    both.ffclos()
+    files = [path.read_bytes() for path in both.paths]
+    [theirs, ours] = [(file.count(b"\xff" * 4), file.count(b"\x3f\x80\0\0")) for file in files]
+    assert theirs[1] < 6
+    assert ours == (2, 6)

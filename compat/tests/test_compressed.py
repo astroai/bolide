@@ -207,7 +207,7 @@ def test_bands(tmp_path, codec, kind, shape, tile, rows):
     image[:9] = image[-9:] if shape[0] > 9 else image[:9]
     both = Both(tmp_path)
     both.create()
-    ask(both, codec, tile)
+    ask(both, codec, tile, seed=-1)  # one that comes from the bytes of the first tile
     create(both, image)
     both.ffhdef(60)
     first = 0
@@ -277,3 +277,15 @@ def test_pixels_that_do_not_fit(tmp_path, wrong):
             break
     assert call("ffclos") == 0
     libraries()[1].messages()
+
+
+def test_no_compression(tmp_path):
+    """With NOCOMPRESS, CFITSIO writes tiles that only its own tests need, and we write a plain image."""
+    path, image = tmp_path / "file.fits", picture("i2", (30, 40), RICE, np.random.default_rng(1))
+    ours, handle, status = libraries()[1].functions, c_void_p(), ctypes.byref(c_int())
+    ours.ffdkinit(ctypes.byref(handle), bytes(path), status)
+    ours.fits_set_compression_type(handle, -1, status)
+    ours.ffcrim(handle, 16, 2, longs(40, 30), status)
+    ours.fits_write_pixels(handle, CODES["i2"], 1, image.size, image.ctypes.data, 1, None, None, status)
+    assert ours.ffclos(handle, status) == 0
+    check(path, image, 0)
