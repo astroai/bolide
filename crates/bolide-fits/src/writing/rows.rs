@@ -381,7 +381,10 @@ fn old_places(file: &mut File, columns: &[&mut Arrays<'_>], rows: Rows) -> Done<
     let codes: Vec<_> = (1..).zip(all).collect();
     // The format 0PJ makes a column without descriptors.
     let with_arrays = |&(_, (code, repeat)): &(i32, (i32, i64))| code < 0 && repeat > 0;
-    for (number, (code, _)) in codes.into_iter().filter(|column| with_arrays(column) && !alone.is_empty()) {
+    for (number, (code, _)) in codes
+        .into_iter()
+        .filter(|column| with_arrays(column) && !alone.is_empty())
+    {
         heap::descriptors(file, number, 1, file.layout.numrows, |array| {
             if let Some(place) = place_of(code, array) {
                 more[alone.partition_point(|(other, ..)| other.end <= place.start)] += 1;

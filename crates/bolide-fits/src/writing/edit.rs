@@ -144,7 +144,7 @@ impl Edit {
         let number = i32::try_from(hdu).ok().and_then(|hdu| hdu.checked_add(1));
         let moved = number
             .ok_or(Fail(status::BAD_HDU_NUM))
-            .and_then(|number| file.move_to(number));
+            .and_then(|number| file.go_to(number));
         moved.map_err(|fail| failed(format_args!("Could not move to HDU {hdu} of {path}"), fail))
     }
 

@@ -172,12 +172,22 @@ impl File {
     /// Move to the HDU with this number, counted from 1 (`ffmahd`). If that fails, the current one stays, except that a
     /// file that is written may already have moved a part of the way.
     pub fn move_to(&mut self, number: c_int) -> Done {
+        self.travel(number, true)
+    }
+
+    /// The same for a file in which nothing has changed yet. All HDUs on the way keep their bytes. Usually, whoever
+    /// leaves one that can be written puts it in order, even if they have not touched it.
+    pub fn go_to(&mut self, number: c_int) -> Done {
+        self.travel(number, false)
+    }
+
+    fn travel(&mut self, number: c_int, finishes: bool) -> Done {
         if number < 1 {
             return Err(Fail(status::BAD_HDU_NUM));
         }
         while self.curhdu + 1 != number {
             let index = (number - 1).min(self.maxhdu + 1);
-            self.step(index).inspect_err(|&error| {
+            self.step(index, finishes).inspect_err(|&error| {
                 if error != Fail(status::END_OF_FILE) {
                     push(format!("Failed to move to HDU number {number} (ffmahd)."));
                 }
@@ -196,11 +206,13 @@ impl File {
         }
     }
 
-    fn step(&mut self, index: c_int) -> Done {
+    fn step(&mut self, index: c_int, finishes: bool) -> Done {
         if self.starts[index as usize] >= self.size() {
             return Err(Fail(status::END_OF_FILE));
         }
-        self.finish()?;
+        if finishes {
+            self.finish()?;
+        }
         self.load(index).inspect_err(|_| {
             // As CFITSIO does. This also takes back what was changed only in memory.
             let _ = self.understand();

@@ -372,3 +372,40 @@ def test_a_dropped_column_takes_its_long_unit_with_it(tmp_path):
         assert (header["TUNIT1"], header["NOTE"], header["LAST"]) == (unit + "!", unit, 5)
         assert "TUNIT2" not in header
         assert header.tostring().count("CONTINUE") == 2
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_other_hdus_keep_their_bytes(tmp_path, atomic):
+    """Also when their headers do not say how long their arrays are, which CFITSIO adds to all HDUs that it passes."""
+    path, before = str(tmp_path / "a.fits"), tmp_path / "before.fits"
+    with_heap(before, np.array([[[1, 0], [1, 6]], [[2, 2], [1, 10]]]), bytes(range(14)))
+    primary, table = (before.read_bytes()[start:end] for start, _, end, _ in _native.read_places(str(before)))
+    table = table.replace(b"(9)  '", b"     '").replace(b"END" + b" " * 80, b"A       = 5".ljust(80) + b"END")
+    image = fits.ImageHDU(np.zeros(3), name="IMAGE").header.tostring().encode() + bytes(2880)
+    before.write_bytes(primary + table * 3 + image)
+    new, how = {"I": np.arange(2), "V": [np.arange(20)] * 2}, {"atomic": atomic}
+    changes = {
+        "append": lambda: _native.append_rows(path, 2, new, **how),
+        "insert": lambda: _native.insert_rows(path, 2, 1, new, **how),
+        "update": lambda: _native.update_rows(path, 2, 0, new, **how),
+        "delete": lambda: _native.delete_rows(path, 2, 0, 1, **how),
+        "drop": lambda: _native.drop_columns(path, 2, ["V"], **how),
+        "rename": lambda: _native.rename_columns(path, 2, {"V": "W"}, **how),
+        "cards": lambda: _native.write_cards(path, 2, [(f"A{i}", i) for i in range(99)], **how),
+        "delete a card": lambda: _native.delete_key(path, 2, "A", **how),
+        "checksums": lambda: _native.write_checksums(path, 2, **how),
+        "box": lambda: _native.write_box(path, 4, [0], np.ones(2)),
+    }
+    old = parts(before)
+    for name, change in changes.items():
+        (tmp_path / "a.fits").write_bytes(before.read_bytes())
+        change()
+        changed = [number for number, pair in enumerate(zip(old, parts(path), strict=True)) if pair[0] != pair[1]]
+        assert changed == [4 if name == "box" else 2], name
+
+
+def parts(path):
+    """The bytes of each HDU."""
+    with open(path, "rb") as file:
+        content = file.read()
+    return [content[start:end] for start, _, end, _ in _native.read_places(str(path))]
