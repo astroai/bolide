@@ -1,11 +1,13 @@
 //! Keywords that somebody wants to have in a header.
 
+use std::borrow::Cow;
+
 use bolide_base::{Error, Result};
-use bolide_compat::errors::Done;
+use bolide_compat::cards::{self, Card};
+use bolide_compat::errors::{self, Done};
 use bolide_compat::file::{File, Insert};
-use bolide_compat::keys;
 use bolide_compat::structure::{ASCII_TBL, CARD, IMAGE_HDU, RECORD, whole_records};
-use bolide_compat::{cards, errors, formats, status};
+use bolide_compat::{formats, keys};
 
 use super::failed;
 pub use crate::cards::Value;
@@ -139,16 +141,26 @@ pub fn is_of_compression(key: &str) -> bool {
 /// How a keyword gets into a header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Put {
-    /// In the place of the first one with this name.
+    /// In the place of the first one with this name, which is the one that readers show.
     Set,
     /// Behind the last card.
     Add,
 }
 
-/// Give a keyword a value.
+/// Give a keyword a value. If it has one already, its comment stays unless there is a new one.
 pub fn put(file: &mut File, key: &str, value: &Value<'_>, comment: &str, how: Put) -> Result<()> {
-    let comment = Some(comment.as_bytes()).filter(|comment| !comment.is_empty());
     let name = key.as_bytes();
+    let mut comment = Cow::from(comment.as_bytes());
+    let there = if how == Put::Set { file.find(name, 0) } else { None };
+    let how = if there.is_some() { Put::Set } else { Put::Add };
+    if let Some(at) = there {
+        if comment.is_empty() {
+            comment = comment_of(file, at, name).into();
+        }
+        remove_rest(file, at).map_err(|fail| cannot_put(key, fail))?;
+        file.header.next = at;
+    }
+    let comment = Some(&comment[..]).filter(|comment| !comment.is_empty());
     let written;
     let simple = match value {
         Value::Nothing => keys::Value::Undefined,
@@ -186,6 +198,26 @@ pub fn put(file: &mut File, key: &str, value: &Value<'_>, comment: &str, how: Pu
         Put::Add => file.add_key(name, simple, comment),
     };
     done.map_err(|fail| cannot_put(key, fail))
+}
+
+/// The comment of the card number `at`, and of those that go on with its text.
+fn comment_of(file: &mut File, at: usize, name: &[u8]) -> Vec<u8> {
+    file.header.next = at;
+    let (_, own) = file.header.entry(name).unwrap_or_default();
+    file.header.next = at;
+    // It is empty if the card has no value.
+    let (_, whole) = file.header.long_text(name).unwrap_or_default();
+    if whole.is_empty() { own } else { whole }
+}
+
+/// Remove the cards that go on with the text of the card number `at`. Readers take them for a part of any text that
+/// comes before them, also if they were behind a number.
+fn remove_rest(file: &mut File, at: usize) -> Done {
+    let goes_on = |card: &Card| card.starts_with(b"CONTINUE") && card[8] != b'=';
+    while file.cards().get(at + 1).is_some_and(goes_on) {
+        file.remove(at + 1)?;
+    }
+    Ok(())
 }
 
 /// Whether a card can begin with a keyword, without HIERARCH before it.
@@ -380,12 +412,8 @@ pub fn is_same_layout(a: &[u8], b: &[u8], is_ascii: bool) -> bool {
 
 /// Remove a keyword.
 pub fn remove(file: &mut File, key: &str) -> Result<()> {
-    file.header.next = 0;
-    match file.delete(key.as_bytes()) {
-        Err(errors::Fail(status::KEY_NO_EXIST)) => {
-            errors::clear();
-            Err(Error::Internal(format!("Header keyword not found: {key}")))
-        }
-        done => done.map_err(|fail| failed(format_args!("Failed to delete FITS header keyword: {key}"), fail)),
-    }
+    let at = file.find(key, 0);
+    let at = at.ok_or_else(|| Error::Internal(format!("Header keyword not found: {key}")))?;
+    let done = remove_rest(file, at).and_then(|()| file.remove(at));
+    done.map_err(|fail| failed(format_args!("Failed to delete FITS header keyword: {key}"), fail))
 }
