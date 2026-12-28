@@ -6,7 +6,6 @@ use std::fs::File;
 use std::hash::Hash;
 use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use bolide_base::lock::{Latest, Lock};
 use bolide_base::steady::{print, steady, steady_by};
@@ -23,10 +22,10 @@ use crate::{Error, Result, below, file_error};
 pub struct Held {
     /// As the last request has found it.
     image: Latest<Image>,
-    /// Whether the caller knows something that is only true for this version of the file.
-    is_pinned: AtomicBool,
-    /// Images of this version that had to be opened again. The caller can point to something in them.
-    before: Lock<Vec<Arc<Image>>>,
+    /// None until the caller knows something that is only true for this version of the file. From then on, these are the
+    /// images of this version that had to be opened again, because the caller can point to something in them. Whoever puts
+    /// another image into the place of the last one has this lock, and so does whoever changes the last one.
+    known: Lock<Option<Vec<Arc<Image>>>>,
     /// As the caller has given it, for errors.
     path: Option<PathBuf>,
     /// How to open the image once more. None if its bytes are in memory, where nobody changes them.
@@ -102,8 +101,7 @@ impl Held {
         Ok(Held {
             warning: warning_about(&image),
             image: Latest::new(image),
-            is_pinned: AtomicBool::new(false),
-            before: Lock::default(),
+            known: Lock::default(),
             path: None,
             again,
         })
@@ -151,7 +149,7 @@ impl Held {
     pub fn with_tiles<T: Hash>(&self, mut work: impl FnMut(&Image) -> Result<T>) -> Result<T> {
         // An earlier change concerns nobody, unless somebody has been here before.
         self.with(Image::look_at_file)?;
-        self.is_pinned.store(true, SeqCst);
+        self.known.lock().get_or_insert_default();
         self.with(|image| {
             let made = work(image)?;
             image.look_at_file()?;
@@ -172,21 +170,22 @@ impl Held {
             let text = "another program has put another image into the file since it was opened, so open it again";
             return Err(Error::File(text.to_owned()));
         }
-        let is_known = self.is_pinned.load(SeqCst);
+        let mut known = self.known.lock();
+        // Another thread can have opened this version meanwhile, and asked for its tiles.
+        let last = self.last();
         // If only its disk has failed for a moment, the tiles are the same.
-        if is_known && !new.disk().is_same_version(image.disk()) {
-            return Err(is_pinned());
+        if known.is_some() && !new.disk().is_same_version(last.disk()) {
+            return Err(is_known());
         }
-        new.take_kernels_of(&self.last());
+        new.take_kernels_of(&last);
         let old = self.image.replace(new.clone());
-        if is_known {
-            self.before.lock().push(old);
-        }
+        known.iter_mut().for_each(|known| known.push(old.clone()));
         Ok(new)
     }
 
     /// Change the kernels for all requests that start later.
     pub fn set_kernels(&self, change: impl FnOnce(&mut Kernels)) {
+        let _known = self.known.lock();
         self.last().set_kernels(change);
     }
 }
@@ -246,7 +245,7 @@ fn warning_about(image: &Image) -> Option<CString> {
     (!all.is_empty()).then_some(text)
 }
 
-fn is_pinned() -> Error {
+fn is_known() -> Error {
     file_error!("another program has written to the file since somebody asked for its tiles, so open it again")
 }
 
@@ -265,6 +264,9 @@ fn at_rest(mut open: impl FnMut() -> Result<Image>) -> Result<Image> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
     use super::*;
     use crate::disk::{Keep, Reading};
     use crate::numbers::Type;
@@ -333,6 +335,28 @@ pub(crate) mod tests {
         assert_eq!(numbers(&Held::open(&path, None, &SEEN).unwrap()).unwrap(), [1; 3]);
         std::fs::remove_file(&path).unwrap();
     }
+
+    /// Both threads open the image again, and only one of them gets to know its tiles.
+    #[test]
+    fn a_thread_that_asks_for_tiles_is_no_error_for_others() {
+        let path = std::env::temp_dir().join(format!("bolide-held-threads-{}", std::process::id()));
+        for _ in 0..200 {
+            std::fs::write(&path, row(&[1, 2, 3])).unwrap();
+            let held = Held::open(&path, None, &SEEN).unwrap();
+            std::fs::write(&path, row(&[4, 5, 6])).unwrap();
+            let start = Barrier::new(2);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(numbers(&held).unwrap(), [4, 5, 6]);
+                });
+                start.wait();
+                held.with_tiles(|image| Ok(image.layout().tiles.len())).unwrap();
+            });
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn a_disk_that_failed_for_a_moment_leaves_the_tiles_as_they_are() {
         let path = std::env::temp_dir().join(format!("bolide-held-lost-{}", std::process::id()));
