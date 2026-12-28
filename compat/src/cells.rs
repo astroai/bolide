@@ -190,8 +190,8 @@ fn locate(file: &File, column: &Column, run: &mut Run, row: i64, count: i64) -> 
     Ok(last_row)
 }
 
-/// Find elements of an array of variable length, which have to be there.
-fn find(file: &mut File, column: &Column, number: c_int, mut run: Run, row: i64, count: i64) -> Done<Run> {
+/// Find elements of an array of variable length, and how many of `count` there are. The first one has to be there.
+fn find(file: &mut File, column: &Column, number: c_int, mut run: Run, row: i64, count: i64) -> Done<(Run, i64)> {
     let rows = file.layout.numrows;
     if row > rows {
         push("Attempt to read past end of table");
@@ -205,7 +205,7 @@ fn find(file: &mut File, column: &Column, number: c_int, mut run: Run, row: i64,
         TBIT => found.length.saturating_add(7) / 8,
         _ => found.length,
     };
-    if run.first >= run.repeat || count > run.repeat - run.first {
+    if run.first >= run.repeat {
         let (first, most) = (run.first + 1, run.repeat);
         push_line(format!(
             "Starting element to read in variable length column is too large: {first}"
@@ -215,6 +215,8 @@ fn find(file: &mut File, column: &Column, number: c_int, mut run: Run, row: i64,
             format!("  This row only contains {most} elements"),
         );
     }
+    // CFITSIO goes on somewhere behind the array, and overwrites what is there.
+    let count = count.min(run.repeat - run.first);
     let start = file.layout.datastart.saturating_add(file.layout.heapstart);
     let cell = start.saturating_add(found.offset);
     let end = (run.first + count)
@@ -224,7 +226,7 @@ fn find(file: &mut File, column: &Column, number: c_int, mut run: Run, row: i64,
         return Err(Fail(status::NEG_FILE_POS));
     }
     (run.cell, run.row) = (cell, 0);
-    Ok(run)
+    Ok((run, count))
 }
 
 /// Find a place for elements that are written. The table gets longer when they are behind its end, and an array of
@@ -322,24 +324,75 @@ pub fn write_with_missing<T: Number>(
             done => done?,
         }
     }
+    let is_missing = |value: &T| *value == missing;
+    write_parts(
+        file,
+        number,
+        row,
+        first,
+        values,
+        is_missing,
+        |file, row, first, part| {
+            if is_variable {
+                Ok(())
+            } else {
+                write(file, number, row, first, part)
+            }
+        },
+    )
+}
+
+/// Write texts, of which those that are equal to `missing` are missing (`ffpcns`).
+pub fn write_texts_with_missing(
+    file: &mut File,
+    number: c_int,
+    row: i64,
+    first: i64,
+    texts: &[&[u8]],
+    missing: &[u8],
+) -> Done {
+    let is_missing = |text: &&[u8]| *text == missing;
+    write_parts(file, number, row, first, texts, is_missing, |file, row, first, part| {
+        write_texts(file, number, row, first, part)
+    })
+}
+
+/// Mark the elements that are missing, and let `write` do its work for the runs of others between them.
+fn write_parts<T>(
+    file: &mut File,
+    number: c_int,
+    mut row: i64,
+    mut first: i64,
+    values: &[T],
+    is_missing: impl Fn(&T) -> bool,
+    write: impl Fn(&mut File, i64, i64, &[T]) -> Done,
+) -> Done {
+    file.define()?;
+    if file.layout.hdutype == ASCII_TBL {
+        // A cell has only one element. Other functions take the first one of the row, whatever `first` is. This one
+        // goes on to later rows, as CFITSIO does.
+        (row, first) = (row.saturating_add(first).saturating_sub(1), 1);
+    }
+    let column = check(file, number, row, first)?;
     let run = elements(file, &column, first, false);
     let mut overflow = false;
     let mut done = 0;
-    for part in values.chunk_by(|a, b| (*a == missing) == (*b == missing)) {
+    for part in values.chunk_by(|a, b| is_missing(a) == is_missing(b)) {
         let (mut row, mut first) = (row, run.first.saturating_add(done as i64));
-        if !is_variable && run.repeat > 0 {
+        if column.tdatatype > 0 && run.repeat > 0 {
             (row, first) = (row.saturating_add(first / run.repeat), first % run.repeat);
         }
-        if part[0] == missing {
+        if is_missing(&part[0]) {
             write_missing_parts(file, number, row, first + 1, part.len() as i64)?;
-        } else if !is_variable {
-            match write(file, number, row, first + 1, part) {
+        } else {
+            match write(file, row, first + 1, part) {
                 Err(Fail(status::NUM_OVERFLOW)) => overflow = true,
                 done => done?,
             }
         }
         done += part.len();
     }
+    // The message is there already.
     if overflow {
         Err(Fail(status::NUM_OVERFLOW))
     } else {
@@ -347,7 +400,7 @@ pub fn write_with_missing<T: Number>(
     }
 }
 
-/// Mark elements as missing (`ffpclu`). In an array of variable length, they have to be there already.
+/// Mark elements as missing (`ffpclu`). In an array of variable length, this ends with the last one that is there.
 pub fn write_missing(file: &mut File, number: c_int, row: i64, first: i64, count: i64) -> Done {
     if count < 0 {
         let message = format!("Tried to read or write less than 0 elements: {count}");
@@ -359,12 +412,15 @@ pub fn write_missing(file: &mut File, number: c_int, row: i64, first: i64, count
 }
 
 /// The same, with both parts of a complex number on their own.
-fn write_missing_parts(file: &mut File, number: c_int, row: i64, first: i64, count: i64) -> Done {
+fn write_missing_parts(file: &mut File, number: c_int, row: i64, first: i64, mut count: i64) -> Done {
     let column = check(file, number, row, first)?;
     let is_ascii = file.layout.hdutype == ASCII_TBL;
     let mut run = elements(file, &column, first, false);
+    // As in CFITSIO, the table gets longer before we know that nothing stands for a missing value.
     if column.tdatatype < 0 {
-        run = find(file, &column, number, run, row, count)?;
+        (run, count) = find(file, &column, number, run, row, count)?;
+    } else {
+        run = find_room(file, &column, run, row, count)?;
     }
     let text = c_text(&column.strnull);
     let mut field = Vec::new();
@@ -390,9 +446,6 @@ fn write_missing_parts(file: &mut File, number: c_int, row: i64, first: i64, cou
         TFLOAT | TDOUBLE => &[0xff; 8],
         _ => &[0; 8],
     };
-    if column.tdatatype > 0 {
-        run = find_room(file, &column, run, row, count)?;
-    }
     let size = run.size as usize;
     let missing = &missing[..missing.len().min(size)];
     run.each(file, count as usize, false, |bytes, stride, _| {
