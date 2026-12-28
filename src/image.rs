@@ -549,6 +549,12 @@ impl Image {
         self.store.disk().has_changed()
     }
 
+    /// Whether nobody could know that somebody has written to the file since the image was opened, because it is
+    /// [fresh](bolide_base::File::is_fresh). So open the image again for another request.
+    pub fn is_fresh(&self) -> bool {
+        self.store.disk().is_fresh()
+    }
+
     /// The same as [`Image::read_to`] for the tiles of a compressed image.
     fn read_tiles(
         &self,

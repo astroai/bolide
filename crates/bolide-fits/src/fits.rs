@@ -1133,7 +1133,8 @@ impl Held {
             State::Closed => return Ok(None),
             State::Lost => (Fits::open(&self.name)?, false),
             State::Open(fits, owner) => {
-                if owner == us && fits.file.as_ref().is_none_or(|file| file.is_unchanged()) {
+                let is_known = |file: &Arc<File>| !file.is_fresh() && file.is_unchanged();
+                if owner == us && fits.file.as_ref().is_none_or(is_known) {
                     return Ok(Some(fits));
                 }
                 let now = fits.again();
@@ -1160,7 +1161,9 @@ impl Held {
     /// for work that finds out afterwards. The result is None if it is not known, and then [`Held::now`] tells more.
     pub fn last(&self) -> Option<Fits> {
         match &*self.state.lock() {
-            State::Open(fits, owner) if *owner == process() => Some(fits.clone()),
+            State::Open(fits, owner) if *owner == process() => {
+                Some(fits.clone()).filter(|fits| !fits.file.as_ref().is_some_and(|file| file.is_fresh()))
+            }
             _ => None,
         }
     }

@@ -3,6 +3,7 @@
 import gzip
 import random
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,9 +29,15 @@ def make(text):
     return header
 
 
+def wait():
+    """Nobody keeps something of a file that has just changed, where the time of files goes on in steps."""
+    time.sleep(0.02)
+
+
 def write(path, pixels, compress=None, **cards):
     hdu = {"data": pixels, "header": cards}
     _native.write_file(str(path), [hdu], algorithm=compress, replace=True)
+    wait()
     return str(path)
 
 
@@ -123,6 +130,7 @@ def test_there_is_nothing_after_a_change(tmp_path):
     for _ in range(3):
         assert file.cut(0, 0) is None
         assert file.read_window(0, 0, 0, 7, 1).tolist() == [[0.0] * 7]
+    wait()
     assert opened(str(path))[0].cut(0, 0).tolist() == [[0.0] * 7]
 
 

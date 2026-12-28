@@ -108,8 +108,12 @@ nothing changes, or until the same comes out often enough. After two seconds it 
 - `check()` is Ok after a change, too. It leaves a note for `steady`, and nobody else reads it. Outside of `steady`, ask
   `file.is_unchanged()` instead, or work in `steady::once`, which gives None after a change.
 - Who fills memory of somebody else returns `steady::filled(out)`, so that two tries can be compared.
-- `steady::watch(files, work)` is for files that stay open, and `steady::version_at_rest(file)` for whoever keeps
-  something of a file for later.
+- `steady::watch(files, work)` is for files that stay open.
+- Two changes can leave a file with the same version. Before Linux 6.13, and on many other file systems, the times of a
+  file go on in steps of some milliseconds, and in some of whole seconds. Whoever reads the file only once has nothing
+  to do with that. But whoever keeps something of it for the next request asks `file.is_fresh()`, and as long as that is
+  true, opens the file again for each request. `steady::at_rest(file)` says the same about a file of the standard
+  library.
 - What threads of the pool notice counts for whoever waits for them. Threads that you start yourself tell nobody.
 - The time of a file says when a write began, and not when it ended. So `File::open` waits for a write that is under
   way, if the file has changed in the last ten seconds.

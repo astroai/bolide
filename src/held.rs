@@ -6,6 +6,8 @@ use std::fs::File;
 use std::hash::Hash;
 use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use bolide_base::lock::{Latest, Lock};
 use bolide_base::steady::{print, steady, steady_by};
@@ -17,6 +19,11 @@ use crate::image::{Image, Options};
 use crate::kernels::Kernels;
 use crate::layout::{Rules, UNREAD};
 use crate::{Error, Result, below, file_error};
+
+/// So long does somebody wait who has to notice every change of a file from then on, and whose file is [still too
+/// fresh](Image::is_fresh) for that. The largest steps in which a file system counts the time are 2 s.
+const LONGEST: Duration = Duration::from_millis(2100);
+const PAUSE: Duration = Duration::from_millis(1);
 
 /// `bl_image`
 pub struct Held {
@@ -131,7 +138,7 @@ impl Held {
     /// `work` ends with a [look at the file](Image::look_at_file), as [`Image::read`] does, unless it fails.
     pub fn with<T: Hash>(&self, mut work: impl FnMut(&Image) -> Result<T>) -> Result<T> {
         // If nobody has written to the file until the end, nobody had before, and one question to the system is enough.
-        let mut last = Some(self.last());
+        let mut last = Some(self.last()).filter(|image| !image.is_fresh());
         let mut work = || {
             let image = last.take().map_or_else(|| self.now(), Ok)?;
             let made = work(&image);
@@ -148,8 +155,13 @@ impl Held {
     /// change of the file is an error, because that would not be true any more. What belongs to the image stays where
     /// it is until this is dropped.
     pub fn with_tiles<T: Hash>(&self, mut work: impl FnMut(&Image) -> Result<T>) -> Result<T> {
-        // An earlier change concerns nobody, unless somebody has been here before.
+        // An earlier change concerns nobody, unless somebody has been here before. A later one has to be seen.
+        let start = Instant::now();
         self.with(Image::look_at_file)?;
+        while self.last().is_fresh() && start.elapsed() < LONGEST {
+            sleep(PAUSE);
+            self.with(Image::look_at_file)?;
+        }
         self.known.lock().get_or_insert_default();
         self.with(|image| {
             let made = work(image)?;
@@ -162,7 +174,7 @@ impl Held {
     fn now(&self) -> Result<Arc<Image>> {
         let image = self.last();
         // Another thread may have been here already.
-        let Some(again) = self.again.as_ref().filter(|_| image.has_changed()) else {
+        let Some(again) = self.again.as_ref().filter(|_| image.has_changed() || image.is_fresh()) else {
             return Ok(image);
         };
         let new = Arc::new(again.open()?);

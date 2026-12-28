@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import pytest
 
@@ -118,8 +119,9 @@ TABLES = [
 RAGGED = [torch.arange(int((torch.arange(ROWS) % LONGEST).sum()), dtype=torch.int32) + more for more in (0, 1 << 24)]
 # How many rows the table DATA has. The other one has 7, and in each file it is at another place.
 NAMED = [torch.tensor(3), torch.tensor(5)]
-# Compressed, their tiles have other sizes.
-COUNTS = [(torch.randn(HEIGHT, WIDTH, generator=draw) * spread).to(torch.int16) for spread in (3, 300)]
+# Compressed, their tiles have other sizes, and all of them together have the same.
+COUNTS = [torch.cat([torch.randn(HEIGHT // 2, WIDTH, generator=draw) * spread for spread in (3, 300)]).to(torch.int16)]
+COUNTS.append(COUNTS[0].flip(0))
 FILES = {
     "image": lambda path, number: path.write_bytes(image_file(IMAGES[number])),
     "counts": lambda path, number: _native.write_file(
@@ -245,6 +247,30 @@ def test_a_file_by_name_gives_one_of_the_versions(what, how, tmp_path):
     read_while_it_changes(tmp_path, how, kind, str, read, wanted)
 
 
+@pytest.mark.parametrize("what", KEPT)
+def test_every_change_is_seen_at_once(what, tmp_path):
+    """Some systems count the time of a file in steps, and give it the same one after two quick changes."""
+    kind, start, read, wanted = KEPT[what]
+    path, contents = tmp_path / "file.fits", []
+    for number in range(2):
+        version = tmp_path / f"version{number}.fits"
+        FILES[kind](version, number)
+        contents.append(version.read_bytes())
+    with open(path, "wb", 0) as file:
+
+        def write(number):
+            file.seek(0)
+            file.write(contents[number])
+            file.truncate()
+
+        for _ in range(30):
+            write(0)
+            kept = start(str(path))
+            for number in (0, 1, 0, 1):
+                write(number)
+                assert is_same(read(kept), wanted[number])
+
+
 @pytest.mark.parametrize("stays_open", [False, True])
 def test_a_long_write_is_seen_as_a_whole(stays_open, tmp_path):
     """One call can write a whole image, and that takes some milliseconds. Whoever reads its first and its last rows twice
@@ -266,7 +292,11 @@ def test_a_long_write_is_seen_as_a_whole(stays_open, tmp_path):
             assert writer.stdout.readline() == b"go\n"
             begin = time.monotonic()
             while (spent := time.monotonic() - begin) < 0.7 or (len(answers) < 2 and spent < 20):
-                made = image.read_cutouts(corners, 8, 8) if image else _native.read_cutouts(str(path), 0, corners, 8, 8)
+                try:
+                    cut = image.read_cutouts if image else partial(_native.read_cutouts, str(path), 0)
+                    made = cut(corners, 8, 8)
+                except (OSError, RuntimeError):
+                    continue  # Some systems give no moment without a change.
                 answers.add(tuple(made.flatten().unique().tolist()))
         finally:
             writer.kill()

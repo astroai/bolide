@@ -1,6 +1,7 @@
 //! Whether the times of a file say everything about its changes.
 
 use std::fs::File;
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
@@ -34,9 +35,9 @@ const LOOKS: usize = 5;
 /// How long to wait for somebody who has made a file and is about to write [all of it](crate::publish::write). The
 /// first pause is the shortest one, and each is twice as long as the one before.
 const PAUSES: [Duration; 2] = [Duration::from_millis(1), Duration::from_millis(32)];
-/// To make a file takes no longer than this, and so much more for each byte.
-const NEW_NS: i128 = 50_000_000;
-const NEW_NS_EACH: i128 = 10;
+/// A file is new if its last change came so soon after somebody made it. Whoever has a doubt about another one loses no
+/// more time than this.
+const NEW_NS: i128 = 5_000_000;
 
 #[cfg(test)]
 thread_local! {
@@ -193,39 +194,132 @@ pub(crate) fn wait_for_write(file: &File) {
     let _ = file;
 }
 
+/// A file to which nobody writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rest {
+    /// The version that it has.
+    pub version: Version,
+    /// Whether the next change could leave the file with this version, because the clock has not gone on since the last
+    /// one. See [`File::is_fresh`](crate::File::is_fresh).
+    pub is_fresh: bool,
+    /// Whether another program could be about to do that at this moment. See
+    /// [`File::is_young`](crate::File::is_young).
+    pub is_young: bool,
+}
+
+impl Rest {
+    /// Every change from now on gives the file another version than this one.
+    pub(crate) fn sure(version: Version) -> Rest {
+        Rest {
+            version,
+            is_fresh: false,
+            is_young: false,
+        }
+    }
+}
+
 /// Wait until nobody writes to the file, which had this version, and until nobody is [in the middle of a
-/// change](changing::Changing). The result is the version that it has then, and whether it is [young](is_young). If it
-/// is not, every change from now on gives it another version. It is None if a change takes too long.
+/// change](changing::Changing). The result is None if that takes too long.
 ///
 /// If a server has the file, which `is_far` away, only such changes count, and it is never young.
-pub(crate) fn after_change(file: &File, version: Version, is_far: bool) -> Option<(Version, bool)> {
+pub(crate) fn after_change(file: &File, version: Version, is_far: bool) -> Option<Rest> {
     steady::lose_step(|| at_rest(file, version, is_far))
 }
 
-fn at_rest(file: &File, mut version: Version, is_far: bool) -> Option<(Version, bool)> {
+fn at_rest(file: &File, mut version: Version, is_far: bool) -> Option<Rest> {
     let mut pause = PAUSES[0];
     while version.size == 0 && pause <= PAUSES[1] && !changing::is_under_way(file) {
         sleep(pause);
         pause *= 2;
         version = Version::now(file).unwrap_or(version);
     }
-    for _ in 0..LOOKS {
-        if !is_far {
-            wait_for_write(file);
+    look(&Open { file, is_far }, version)
+}
+
+/// What somebody asks to know whether a file is at rest. Tests answer for a system of their own.
+trait Questions {
+    /// The clock from which the file has its times.
+    fn clock(&self) -> Option<i64>;
+    /// Wait for all writes that have begun, and for the end of a change. False if that takes too long.
+    fn wait(&self) -> bool;
+    fn version(&self) -> io::Result<Version>;
+    /// Whether the next change could leave the file with this version, if the clock says this.
+    fn is_fresh(&self, version: &Version, clock: Option<i64>) -> bool;
+    /// Whether somebody could be about to do that now.
+    fn is_young(&self, version: &Version) -> bool;
+}
+
+/// A file that is open here.
+struct Open<'a> {
+    file: &'a File,
+    is_far: bool,
+}
+
+impl Questions for Open<'_> {
+    fn clock(&self) -> Option<i64> {
+        clock_of_files()
+    }
+
+    fn wait(&self) -> bool {
+        if !self.is_far {
+            wait_for_write(self.file);
         }
-        if !changing::wait_for_end(file, changing::LONGEST) {
+        changing::wait_for_end(self.file, changing::LONGEST)
+    }
+
+    fn version(&self) -> io::Result<Version> {
+        Version::now(self.file)
+    }
+
+    fn is_fresh(&self, version: &Version, clock: Option<i64>) -> bool {
+        is_fresh(version, clock, self.is_far)
+    }
+
+    fn is_young(&self, version: &Version) -> bool {
+        !self.is_far && !files::is_ours(version) && !is_new(version, self.file)
+    }
+}
+
+/// See [`after_change`]. If nobody writes, this takes three questions.
+fn look(system: &impl Questions, mut version: Version) -> Option<Rest> {
+    for _ in 0..LOOKS {
+        // This is the first one. Whoever has begun to write before it is done after the wait. Whoever begins later gets
+        // this time or a later one.
+        let clock = system.clock();
+        if !system.wait() {
             return None;
         }
-        // After the look, the clock could already have gone on since a change that nobody has seen.
-        let clock = clock_of_files();
         // A write that has begun since the last look could be under way again.
-        match Version::now(file) {
+        match system.version() {
             Ok(now) if now != version => version = now,
-            Ok(_) => return Some((version, !is_far && is_young(&version, clock, file))),
+            Ok(_) if !system.is_fresh(&version, clock) => return Some(Rest::sure(version)),
+            // The clock has gone on during the wait, so the next look can know more.
+            Ok(_) if clock != system.clock() => (),
+            Ok(_) => {
+                return Some(Rest {
+                    version,
+                    is_fresh: true,
+                    is_young: system.is_young(&version),
+                });
+            }
             Err(_) => break,
         }
     }
-    Some((version, !is_far))
+    // One write follows the other, or nobody can tell.
+    Some(Rest {
+        version,
+        is_fresh: true,
+        is_young: true,
+    })
+}
+
+/// A file on a server that does not tell what others do with it.
+pub(crate) fn on_server(version: Version) -> Rest {
+    Rest {
+        version,
+        is_fresh: is_fresh(&version, clock_of_files(), true),
+        is_young: false,
+    }
 }
 
 /// The clock from which Linux takes the times of files.
@@ -237,19 +331,26 @@ fn clock_of_files() -> Option<i64> {
 }
 
 /// Whether the next change of a file could have the same time as its last one, because the clock has not gone on since
-/// then. For nearly all files, it takes no time to know this.
-fn is_young(version: &Version, clock: Option<i64>, file: &File) -> bool {
-    let is_close = |now| could_be_the_same(version, now, Times::Unknown);
-    let is_so = |now| could_be_the_same(version, now, mounts::times(version.device));
-    clock.is_some_and(|now| is_close(now) && is_so(now)) && !files::is_ours(version) && !is_new(version, file)
+/// then. For nearly all files, it takes no time to know this. If the file `is_far` away, this trusts the clock over
+/// there.
+fn is_fresh(version: &Version, clock: Option<i64>, is_far: bool) -> bool {
+    // Nobody may have waited for a write on a local file system that this does not know. Whoever reads a file on a
+    // server waits there.
+    let writing = if is_far {
+        0
+    } else {
+        version.size.min(MOST_AT_ONCE) as i64
+    };
+    let is_close = |now| could_be_the_same(version, now, Times::Unknown, writing);
+    let is_so = |now| could_be_the_same(version, now, mounts::times(version.device), writing);
+    clock.is_some_and(|now| is_close(now) && is_so(now))
 }
 
-fn could_be_the_same(version: &Version, now: i64, times: Times) -> bool {
+fn could_be_the_same(version: &Version, now: i64, times: Times, writing: i64) -> bool {
     let last = version.changed_ns;
     let is_whole = last % SECOND_NS == 0;
     let most = match times {
-        // There, nobody may have waited for a write either.
-        Times::Unknown => (if is_whole { SECOND_NS } else { STEP_NS }) + version.size.min(MOST_AT_ONCE) as i64,
+        Times::Unknown => (if is_whole { SECOND_NS } else { STEP_NS }) + writing,
         _ if is_whole => SECOND_NS - 1,
         Times::Steps => 0,
         Times::Fine => return false,
@@ -264,7 +365,7 @@ fn is_new(version: &Version, file: &File) -> bool {
     let made = made.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
     made.is_some_and(|made| {
         let took = i128::from(version.changed_ns) - made.as_nanos() as i128;
-        took < NEW_NS + NEW_NS_EACH * i128::from(version.size)
+        took < NEW_NS
     })
 }
 
@@ -335,6 +436,8 @@ fn settles_after_on(kind: u32) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     #[cfg(unix)]
@@ -350,23 +453,149 @@ mod tests {
             .unwrap();
         file.write_all_at(b"some", 0).unwrap();
         let version = || Version::now(&file).unwrap();
+        let rest = || at_rest(&file, version(), false).unwrap();
         // It is new, so nobody has changed it. Not every system says when somebody made a file.
-        assert!(!is_young(&version(), clock_of_files(), &file) || file.metadata().unwrap().created().is_err());
-        std::thread::sleep(Duration::from_millis(70));
-        assert!(!is_young(&version(), clock_of_files(), &file));
+        assert!(!rest().is_young || file.metadata().unwrap().created().is_err());
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(rest(), Rest::sure(version()));
         // Until the clock goes on, another change could have the same time.
-        let answer = (0..100).find_map(|_| {
-            file.write_all_at(b"more", 0).unwrap();
-            let (more, is_young) = (version(), is_young(&version(), clock_of_files(), &file));
-            could_be_the_same(&more, clock_of_files().unwrap(), Times::Steps).then_some(is_young)
-        });
-        assert_eq!(answer, Some(mounts::times(version().device) != Times::Fine));
-        files::changed(&path);
-        assert!(!is_young(&version(), clock_of_files(), &file), "it was this process");
+        let has_steps = mounts::times(version().device) != Times::Fine;
+        let after = |change: &dyn Fn()| {
+            (0..100).find_map(|_| {
+                file.write_all_at(b"more", 0).unwrap();
+                change();
+                let rest = rest();
+                let is_same = could_be_the_same(&rest.version, clock_of_files().unwrap(), Times::Steps, 0);
+                is_same.then_some((rest.is_fresh, rest.is_young))
+            })
+        };
+        assert_eq!(after(&|| {}), Some((has_steps, has_steps)));
+        assert_eq!(
+            after(&|| files::changed(&path)),
+            Some((has_steps, false)),
+            "it was this process"
+        );
         file.write_all_at(b"some", 0).unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        assert!(!is_young(&version(), clock_of_files(), &file));
+        assert_eq!(rest(), Rest::sure(version()));
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn changed_at(changed_ns: i64, size: u64) -> Version {
+        Version {
+            changed_ns,
+            size,
+            device: 0,
+            inode: 0,
+            modified_ns: 0,
+        }
+    }
+
+    /// A file with two parts, somebody who writes both of them with one call, again and again, and a clock that goes
+    /// on in steps. Before each question, any number of things can happen.
+    struct World {
+        dice: Cell<u64>,
+        now: Cell<i64>,
+        changed: Cell<i64>,
+        parts: Cell<[u32; 2]>,
+        calls: Cell<u32>,
+        /// What the writer does next. It begins with a call if this is 0.
+        next: Cell<u32>,
+    }
+
+    impl World {
+        fn new(seed: u64) -> World {
+            World {
+                dice: Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                now: Cell::new(1_800_000_000 * SECOND_NS + 1),
+                changed: Cell::new(0),
+                parts: Cell::new([0; 2]),
+                calls: Cell::new(0),
+                next: Cell::new(0),
+            }
+        }
+
+        fn is_one_of(&self, count: u64) -> bool {
+            let mut dice = self.dice.get();
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            self.dice.set(dice);
+            dice.is_multiple_of(count)
+        }
+
+        fn go_on(&self) {
+            if self.is_one_of(4) {
+                self.now.set(self.now.get() + 4_000_000);
+                return;
+            }
+            let [first, second] = self.parts.get();
+            match self.next.replace((self.next.get() + 1) % 4) {
+                0 => {
+                    self.calls.set(self.calls.get() + 1);
+                    self.changed.set(self.now.get());
+                }
+                1 => self.parts.set([self.calls.get(), second]),
+                2 => self.parts.set([first, self.calls.get()]),
+                _ => (),
+            }
+        }
+
+        fn go_on_for_a_while(&self) {
+            while !self.is_one_of(3) {
+                self.go_on();
+            }
+        }
+
+        fn read(&self, part: usize) -> u32 {
+            self.go_on_for_a_while();
+            self.parts.get()[part]
+        }
+    }
+
+    impl Questions for World {
+        fn clock(&self) -> Option<i64> {
+            self.go_on_for_a_while();
+            Some(self.now.get())
+        }
+
+        fn wait(&self) -> bool {
+            self.go_on_for_a_while();
+            while self.next.get() != 0 {
+                self.go_on();
+            }
+            true
+        }
+
+        fn version(&self) -> io::Result<Version> {
+            self.go_on_for_a_while();
+            Ok(changed_at(self.changed.get(), 0))
+        }
+
+        fn is_fresh(&self, version: &Version, clock: Option<i64>) -> bool {
+            clock.is_none_or(|now| could_be_the_same(version, now, Times::Steps, 0))
+        }
+
+        fn is_young(&self, _: &Version) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn whatever_happens_between_two_questions_shows() {
+        let (mut sure, mut fresh) = (0, 0);
+        for seed in 1..=if cfg!(miri) { 100 } else { 100_000 } {
+            let world = World::new(seed);
+            let rest = look(&world, world.version().unwrap()).unwrap();
+            let read = [0, 1].map(|part| world.read(part));
+            if rest.is_young {
+                fresh += 1;
+            } else if world.version().unwrap() == rest.version {
+                sure += 1;
+                assert_eq!(read[0], read[1], "the reader takes this for one version, with {seed}");
+            }
+        }
+        assert!(sure > 100 && fresh > 100, "{sure} {fresh}");
     }
 
     #[test]
@@ -386,7 +615,7 @@ mod tests {
                 file.seek(SeekFrom::Start(position)).unwrap();
                 wait_for_write(&file);
                 let before = Version::now(&file).unwrap();
-                assert_eq!(after_change(&file, before, false).unwrap().0, before);
+                assert_eq!(after_change(&file, before, false).unwrap().version, before);
                 assert_eq!(file.stream_position().unwrap(), position);
             }
             file.set_len(size + 500_000).unwrap();
@@ -403,15 +632,8 @@ mod tests {
 
     #[test]
     fn two_changes_can_have_the_same_time() {
-        let version = |changed_ns: i64, size: u64| Version {
-            changed_ns,
-            size,
-            device: 0,
-            inode: 0,
-            modified_ns: 0,
-        };
         let time = 1_800_000_000 * SECOND_NS + 1;
-        let same = |last: i64, now: i64, times| could_be_the_same(&version(last, 0), now, times);
+        let same = |last: i64, now: i64, times| could_be_the_same(&changed_at(last, 0), now, times, 0);
         // Linux says exactly when the clock of files goes on.
         assert!(same(time, time, Times::Steps) && same(time, time - 1000, Times::Steps));
         assert!(!same(time, time + 1, Times::Steps) && !same(time, time - SECOND_NS, Times::Steps));
@@ -422,15 +644,24 @@ mod tests {
         }
         // About others nobody knows much, and it takes longer to write a long file.
         assert!(same(time, time + STEP_NS, Times::Unknown) && !same(time, time + 5 * STEP_NS, Times::Unknown));
-        let long = |size: u64, now: i64| could_be_the_same(&version(time, size), now, Times::Unknown);
-        assert!(long(100_000_000, time + 50_000_000) && !long(1000, time + 50_000_000));
-        assert!(!long(u64::MAX, time + 3 * SECOND_NS));
+        let long = |size: u64, now: i64, is_far| {
+            let version = Version {
+                // No mount has this number, so nobody knows how it counts the time.
+                device: u64::MAX,
+                ..changed_at(time, size)
+            };
+            is_fresh(&version, Some(now), is_far)
+        };
+        assert!(long(100_000_000, time + 50_000_000, false) && !long(1000, time + 50_000_000, false));
+        assert!(!long(u64::MAX, time + 3 * SECOND_NS, false));
+        // Whoever reads a file on a server has waited for the write.
+        assert!(long(100_000_000, time + STEP_NS, true) && !long(100_000_000, time + 50_000_000, true));
 
         // A slow disk can hold up a write for some seconds, but not for ever.
-        let recent = |size: u64, now: i64| is_recent(&version(time, size), Some(now));
+        let recent = |size: u64, now: i64| is_recent(&changed_at(time, size), Some(now));
         assert!(recent(0, time - SECOND_NS) && recent(0, time + 9 * SECOND_NS) && !recent(0, time + 11 * SECOND_NS));
         assert!(recent(1 << 30, time + 100 * SECOND_NS) && !recent(u64::MAX, time + 1000 * SECOND_NS));
-        assert!(is_recent(&version(time, 0), None));
+        assert!(is_recent(&changed_at(time, 0), None));
     }
 
     #[test]
@@ -495,7 +726,7 @@ mod tests {
             file.write_all_at(&[i as u8], 0).unwrap();
             let (now, last) = (Version::now(&file).unwrap(), versions[versions.len() - 1]);
             let times = mounts::times(now.device);
-            if !could_be_the_same(&last, before, times) {
+            if !could_be_the_same(&last, before, times, 0) {
                 assert_ne!(now, last, "with {times:?}, after {i} changes");
             }
             versions.push(now);

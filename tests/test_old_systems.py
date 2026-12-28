@@ -1,6 +1,7 @@
 """File systems that cannot do what others can: exchange two names, give a file a second one, share blocks, take room
-ahead, or lock a part of a file, servers that copy only some bytes at once, and overlays, which do not know what is in
-memory. All changes give the same files there, and all reads the same values."""
+ahead, or lock a part of a file, servers that copy only some bytes at once, overlays, which do not know what is in
+memory, and a Linux whose files get their times in steps. All changes give the same files there, and all reads the same
+values."""
 
 import hashlib
 import itertools
@@ -30,9 +31,11 @@ SYSTEM = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
+#include <time.h>
 #include <unistd.h>
 
 #define REAL(name) static __typeof__(name) *real; if (!real) real = dlsym(RTLD_NEXT, #name)
@@ -47,6 +50,9 @@ static int lacks(char what) {
     return 0;
 }
 
+/* With t, files get their times from a clock that goes on in steps of 4 ms, as before Linux 6.13. */
+#define STEP 4000000
+
 long syscall(long number, ...) {
     REAL(syscall);
     va_list list;
@@ -60,7 +66,41 @@ long syscall(long number, ...) {
     if (number == 451 && lacks('o')) return memset((void *)a[2], 0, 40), 0;
     if (number == SYS_io_submit) past_memory++;
     if (number == SYS_io_submit && lacks('s')) usleep(30000); /* The page cache is quicker then. */
-    return real(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    long done = real(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (number == SYS_fstat && !done && lacks('t')) {
+        struct stat *about = (struct stat *)a[1];
+        about->st_mtim.tv_nsec -= about->st_mtim.tv_nsec % STEP;
+        about->st_ctim.tv_nsec -= about->st_ctim.tv_nsec % STEP;
+    }
+    return done;
+}
+
+int statx(int from, const char *path, int flags, unsigned mask, struct statx *about) {
+    REAL(statx);
+    int failed = real(from, path, flags, mask, about);
+    if (!failed && lacks('t')) {
+        about->stx_mtime.tv_nsec -= about->stx_mtime.tv_nsec % STEP;
+        about->stx_ctime.tv_nsec -= about->stx_ctime.tv_nsec % STEP;
+        about->stx_btime.tv_nsec -= about->stx_btime.tv_nsec % STEP;
+    }
+    return failed;
+}
+
+int clock_gettime(clockid_t clock, struct timespec *time) {
+    REAL(clock_gettime);
+    int failed = real(clock, time);
+    if (!failed && clock == CLOCK_REALTIME_COARSE && lacks('t')) time->tv_nsec -= time->tv_nsec % STEP;
+    return failed;
+}
+
+int open64(const char *path, int flags, ...) {
+    REAL(open64);
+    va_list list;
+    va_start(list, flags);
+    int mode = va_arg(list, int);
+    va_end(list);
+    if (!strcmp(path, "/proc/sys/kernel/osrelease") && lacks('t')) path = getenv("OLD_RELEASE");
+    return real(path, flags, mode);
 }
 
 int linkat(int from, const char *a, int to, const char *b, int flags) {
@@ -177,6 +217,7 @@ def shim(tmp_path_factory):
     (folder / "system.c").write_text(SYSTEM)
     flags = ["-Wall", "-Werror", "-O1", "-shared", "-fPIC"]
     subprocess.run(["cc", *flags, "-o", folder / "system.so", folder / "system.c", "-ldl"], check=True)
+    (folder / "osrelease").write_text("5.14.0-611.el9.x86_64\n")
     return folder / "system.so"
 
 
@@ -241,6 +282,29 @@ def test_an_old_system_reads_the_same(tmp_path, shim, lacking):
     ]
     done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=600, cwd=here.parent)
     assert done.returncode == 0 and "skipped" not in done.stdout, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    "tests",
+    [
+        "test_changing_files.py and (over or name)",
+        "test_changing_files.py and not (over or name)",
+        "test_open_images.py",
+        "test_image_headers.py",
+        "test_open_files.py",
+        "test_core.py and (follows or changes or move or kind)",
+    ],
+)
+def test_files_whose_times_go_on_in_steps(tmp_path, shim, tests):
+    """Two changes can give a file the same times there."""
+    here = Path(__file__).parent
+    environment = os.environ | {"LD_PRELOAD": str(shim), "OLD_SYSTEM": "t", "PYTHONPATH": os.pathsep.join(sys.path)}
+    environment["OLD_RELEASE"] = str(shim.with_name("osrelease"))
+    file, _, names = tests.partition(" and ")
+    program = [sys.executable, "-P", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "pythonpath="]
+    program += [f"--basetemp={tmp_path / 'files'}", "-k", names or "test", here / file]
+    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=600, cwd=here.parent)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 @pytest.mark.parametrize("lacking", ["", "op"])

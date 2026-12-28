@@ -739,6 +739,19 @@ def test_who_knows_the_tiles_of_an_image_hears_of_changes(path):
     assert all(np.array_equal(old, new) for old, new in zip(known, a_tile(again, 3)))
 
 
+def test_who_knows_the_tiles_of_a_new_image_hears_of_changes(path):
+    """Even if the next change comes at once, and has the same time."""
+    content = path.read_bytes()
+    with open(path, "r+b", 0) as file:
+        for _ in range(5):
+            image = open_image(path)
+            os.pwrite(file.fileno(), content, 0)
+            a_tile(image, 3)
+            os.pwrite(file.fileno(), content, 0)
+            with pytest.raises(OSError, match="its tiles"):
+                image.read()
+
+
 def test_damage_in_a_tile_concerns_nobody_else(path, tmp_path):
     good = open_image(path)
     good.save_index(tmp_path / "index")

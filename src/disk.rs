@@ -23,7 +23,7 @@ use bolide_base::file::{self, Source as _, Version, fill, look_up, read_from_afa
 use bolide_base::lock::{Lock, Once};
 use bolide_base::lost::{self, Since};
 use bolide_base::memory::{ALIGNED, Buffer};
-use bolide_base::steady::{print, steady_by};
+use bolide_base::steady::{Rest, print, steady_by};
 use bolide_base::{changing, pool, steady};
 use bolide_map::Map;
 
@@ -287,6 +287,8 @@ pub struct Disk {
     far: AtomicU32,
     /// Reads of the image that go past the page cache.
     direct: Direct,
+    /// See [`file::File::is_fresh`].
+    is_fresh: bool,
     /// See [`file::File::is_young`].
     is_young: bool,
     since: Since,
@@ -368,13 +370,22 @@ impl Disk {
         if !about.is_file() {
             return Err(file_error!("not a file"));
         }
-        let at_rest = steady::version_at_rest(&file);
+        let at_rest = steady::at_rest(&file);
         if at_rest.is_none() && changing::is_under_way(&file) {
             return Err(file_error!("{}", changing::UNDER_WAY));
         }
-        let version = at_rest.unwrap_or_else(|| Version::of(&about));
+        let Rest {
+            version,
+            is_fresh,
+            is_young,
+        } = at_rest.unwrap_or(Rest {
+            version: Version::of(&about),
+            is_fresh: true,
+            is_young: true,
+        });
         Ok(Disk {
-            is_young: at_rest.is_none(),
+            is_fresh,
+            is_young,
             ..Disk::new(Origin::File(file, version), version.size, file::is_far(&about), reading)
         })
     }
@@ -384,6 +395,7 @@ impl Disk {
         let origin = Origin::File(file.file().clone(), file.opened());
         Disk {
             begun: file.begun(),
+            is_fresh: file.is_fresh(),
             is_young: file.is_young(),
             ..Disk::new(origin, file.size(), file.is_far(), reading).named(file.path())
         }
@@ -481,6 +493,7 @@ impl Disk {
             source,
             far,
             direct,
+            is_fresh: false,
             is_young: false,
             since: Since::now(),
             has_changed,
@@ -504,10 +517,10 @@ impl Disk {
     }
 
     /// Whether this is still about the version of the file that the other one is about. If one of them is
-    /// [young](file::File::is_young), nobody knows.
+    /// [fresh](file::File::is_fresh), nobody knows.
     pub fn is_same_version(&self, other: &Disk) -> bool {
         let version = |disk: &Disk| match disk.origin {
-            Origin::File(_, version) if !disk.is_young => Some(version),
+            Origin::File(_, version) if !disk.is_fresh => Some(version),
             _ => None,
         };
         version(self).is_some_and(|this| version(other) == Some(this))
@@ -547,6 +560,11 @@ impl Disk {
     /// or [nobody can know](file::File::is_young), or a disk could [not show](lost) a part of it.
     pub fn has_changed(&self) -> bool {
         self.is_young || self.has_changed.load(Relaxed)
+    }
+
+    /// Whether whoever has another request later has to open the file again, see [`file::File::is_fresh`].
+    pub fn is_fresh(&self) -> bool {
+        self.is_fresh
     }
 
     /// Ranges should be read as one when they are closer than this, because one more read costs as much as so many

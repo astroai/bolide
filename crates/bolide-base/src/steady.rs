@@ -17,6 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use crate::clock::Rest;
 use crate::hash::Mixer;
 use crate::{Error, Result, Version, clock, file};
 
@@ -101,7 +102,14 @@ fn any(took: Duration, most: Duration) -> Duration {
 /// What somebody reads then is of this version if the file still has it afterwards. This is for whoever keeps something
 /// of a file that stays open. [`watch`] is simpler for a single answer.
 pub fn version_at_rest(file: &std::fs::File) -> Option<Version> {
-    file::version_at_rest(file)
+    at_rest(file).filter(|rest| !rest.is_young).map(|rest| rest.version)
+}
+
+/// The same for somebody who reads the file again later, and wants to know whether it can be
+/// [fresh](crate::File::is_fresh) or [young](crate::File::is_young). None if one change follows the other, or if one
+/// takes too long.
+pub fn at_rest(file: &std::fs::File) -> Option<Rest> {
+    file::at_rest(file)
 }
 
 /// Do something with files that stay open, and [say](note) if another program may have written to one of them
@@ -341,7 +349,8 @@ mod tests {
         let (is_done, mut answers, mut again, mut wrong) = (AtomicBool::new(false), 0, 0, None);
         thread::scope(|scope| {
             scope.spawn(|| {
-                for i in (0..=u8::MAX).cycle() {
+                // There are only 7 in the file, so that is where this begins.
+                for i in (0..=u8::MAX).cycle().skip(7) {
                     if is_done.load(Relaxed) {
                         break;
                     }

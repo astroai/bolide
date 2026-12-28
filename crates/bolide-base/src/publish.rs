@@ -15,7 +15,7 @@ use crate::{file, files, lock};
 /// How many symbolic links may lead from one to another, as in Linux.
 const MOST_LINKS: usize = 40;
 /// A file that is made so quickly counts as new.
-const SOON: Duration = Duration::from_millis(40);
+const SOON: Duration = Duration::from_millis(4);
 /// So many bytes of a name are a part of the hidden one, because most systems allow no more than 255 in all.
 const MOST_OF_NAME: usize = 100;
 

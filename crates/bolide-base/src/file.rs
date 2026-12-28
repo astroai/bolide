@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use bolide_map::Map;
 
 use crate::array::Shared;
+use crate::clock::Rest;
 use crate::files::{self, Fact, Known};
 use crate::lock::{Lock, Once};
 use crate::lost::{self, Since};
@@ -102,11 +103,10 @@ impl Version {
     }
 }
 
-/// See [`steady::version_at_rest`].
-pub(crate) fn version_at_rest(file: &std::fs::File) -> Option<Version> {
+/// See [`steady::at_rest`].
+pub(crate) fn at_rest(file: &std::fs::File) -> Option<Rest> {
     let now = clock::now();
-    let (version, is_young) = About::now(file).ok()?.at_rest(file, now)?;
-    (!is_young).then_some(version)
+    About::now(file).ok()?.at_rest(file, now)
 }
 
 /// What the system says about an open file.
@@ -119,15 +119,17 @@ struct About {
 }
 
 impl About {
-    /// The version of the file, and whether it is [young](File::is_young), once no change is under way that somebody
-    /// could know of. None if that takes too long. Only a file that has just changed needs a closer look. `now` is from
-    /// the moment before it was opened.
-    fn at_rest(&self, file: &std::fs::File, now: Option<i64>) -> Option<(Version, bool)> {
+    /// The file once no change is under way that somebody could know of. None if that takes too long. Only a file that
+    /// has just changed needs a closer look. `now` is from the moment before it was opened.
+    fn at_rest(&self, file: &std::fs::File, now: Option<i64>) -> Option<Rest> {
         let version = self.version;
+        if !clock::is_recent(&version, now) {
+            return Some(Rest::sure(version));
+        }
         let is_far = is_far_away(self.block, version.device);
         // Most servers do not tell what others do with a file, and some take long to say so.
-        if !clock::is_recent(&version, now) || is_far && mounts::kind(version.device) != Kind::Ceph {
-            return Some((version, false));
+        if is_far && mounts::kind(version.device) != Kind::Ceph {
+            return Some(clock::on_server(version));
         }
         clock::after_change(file, version, is_far)
     }
@@ -337,6 +339,8 @@ pub struct File {
     pub(crate) version: Version,
     /// When it was opened, by [`clock::now`].
     opened: Option<i64>,
+    /// See [`File::is_fresh`].
+    is_fresh: bool,
     /// See [`File::is_young`].
     is_young: bool,
     since: Since,
@@ -420,9 +424,13 @@ impl File {
             read_nothing_else(&file);
         }
         let at_rest = about.at_rest(&file, now);
-        let (version, is_young) =
-            at_rest.ok_or_else(|| Error::File(format!("{}: {}", path.display(), changing::UNDER_WAY)))?;
+        let Rest {
+            version,
+            is_fresh,
+            is_young,
+        } = at_rest.ok_or_else(|| Error::File(format!("{}: {}", path.display(), changing::UNDER_WAY)))?;
         Ok(File {
+            is_fresh,
             is_young,
             since: Since::now(),
             file: Arc::new(file),
@@ -483,11 +491,19 @@ impl File {
         !self.is_young && !self.is_lost() && Version::at(&self.path).is_ok_and(|version| version == self.version)
     }
 
-    /// Whether another program could change the file and leave it with the same version, because its last change came
-    /// just before it was opened, and the clock has not gone on since then. Nobody can know then whether something from
-    /// this version is right. Whoever opens the file some milliseconds later knows more. It is always false on recent
-    /// versions of Linux with their usual file systems, for what this process has written, and for files on other
-    /// machines.
+    /// Whether the next change could leave the file with the same version, because its last change came just before it
+    /// was opened, and the clock from which it has its times has not gone on since then. What somebody reads now is
+    /// right. But whoever keeps something of the file for a later request has to open it [again](File::again) then,
+    /// because nobody knows what has happened in between. Some milliseconds after the change, it is not fresh any more.
+    /// It never is on recent versions of Linux with their usual file systems. If another machine has the file, this
+    /// trusts its clock.
+    pub fn is_fresh(&self) -> bool {
+        self.is_fresh
+    }
+
+    /// Whether another program could be at work on a [fresh](File::is_fresh) file at this moment. Then not even what
+    /// somebody reads now has to be right. It is false for what this process has written, and for a file that somebody
+    /// has made just before.
     ///
     /// If the last change was still under way, [`File::open`] has waited for it.
     pub fn is_young(&self) -> bool {
