@@ -94,12 +94,15 @@ fn long_pieces_go_straight_to_their_place() {
         (found.as_slice(), straight.as_slice()),
         (&[0..3 * KB][..], &[false][..])
     );
-    // What follows directly, in the file and in memory, is one piece.
-    let (found, straight) = reads(&[0..KB, KB..3 * KB, 3 * KB..30 * KB, 30 * KB..31 * KB]);
-    assert_eq!(
-        (found.as_slice(), straight.as_slice()),
-        (&[0..31 * KB][..], &[true][..])
-    );
+    // What follows directly, in the file and in memory, is one piece, wherever that is.
+    for at in [0, 5 * MB, 700 * MB] {
+        let runs = [0..1, 1..3, 3..30, 30..31].map(|run| at + run.start * KB..at + run.end * KB);
+        let (found, straight) = reads(&runs);
+        assert_eq!(
+            (found.as_slice(), straight.as_slice()),
+            (&[at..at + 31 * KB][..], &[true][..])
+        );
+    }
 }
 
 /// The rows of a box in an array with two axes, as one block with a repeat.
@@ -174,6 +177,64 @@ fn questions_do_not_go_further_ahead_than_a_window() {
         .map(|one| one.end - one.start)
         .sum();
     assert!((64 * MB..=256 * MB).contains(&bytes), "{} MB", bytes / MB);
+}
+
+/// Rows can go to memory in another order than the one that they have in the file.
+#[test]
+fn rows_in_any_order() {
+    let file: Arc<dyn Origin> = Arc::new(Watched::default());
+    let orders: [fn(u64) -> u64; 3] = [|row| 99 - row, |row| row ^ 1, |row| row * 37 % 100];
+    for order in orders {
+        let mut out = [vec![0; 1000], vec![0; 1000]];
+        let [by_file, by_memory] = &mut out;
+        let mut gather = Gather::new(&file, PLAIN, Goal::Read(by_file));
+        (0..100).for_each(|row| {
+            gather
+                .add(Block::run(0, row * 30, order(row) as usize * 10, 10))
+                .unwrap()
+        });
+        gather.finish().unwrap();
+        let mut gather = Gather::new(&file, PLAIN, Goal::Read(by_memory));
+        (0..100).for_each(|row| {
+            gather
+                .add(Block::run(0, order(row) * 30, row as usize * 10, 10))
+                .unwrap()
+        });
+        gather.finish().unwrap();
+        for row in 0..100 {
+            let (there, right) = (order(row) as usize * 10, (row * 30..row * 30 + 10).map(byte));
+            assert!(out[0][there..there + 10].iter().copied().eq(right));
+            let (here, right) = (row as usize * 10, (order(row) * 30..order(row) * 30 + 10).map(byte));
+            assert!(out[1][here..here + 10].iter().copied().eq(right));
+        }
+    }
+}
+
+#[test]
+fn bits_take_no_more_bytes_than_they_are_in() {
+    let file = Arc::new(Watched::default());
+    let source: Arc<dyn Origin> = file.clone();
+    let mut out = [0; 100];
+    let mut gather = Gather::new(&source, Encoding::Bits, Goal::Read(&mut out));
+    gather.add(Block::run(7, 80_000_003, 0, 100)).unwrap();
+    gather.finish().unwrap();
+    assert_eq!(file.reads.lock().unwrap()[0].0, 10_000_007..10_000_020);
+    let bit = |at: u64| byte(7 + at / 8) >> (at % 8) & 1;
+    assert!(out.iter().copied().eq((80_000_003..80_000_103).map(bit)));
+}
+
+/// Of nothing, nobody has to know where it is.
+#[test]
+fn nothing_can_be_anywhere() {
+    let file = Arc::new(Watched::default());
+    let source: Arc<dyn Origin> = file.clone();
+    let mut gather = Gather::new(&source, PLAIN, Goal::Read(&mut []));
+    gather.add(Block::run(0, u64::MAX, usize::MAX, 0)).unwrap();
+    let mut block = Block::run(0, u64::MAX, usize::MAX, 5);
+    block.repeat(0, u64::MAX, usize::MAX);
+    gather.add(block).unwrap();
+    gather.finish().unwrap();
+    assert!(file.reads.lock().unwrap().is_empty());
 }
 
 /// Blocks that anybody can look at: what is in a row stays one run, and even steps stay one repeat.

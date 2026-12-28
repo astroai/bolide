@@ -885,20 +885,20 @@ mod tests {
 
     #[test]
     fn rows_that_alternate_with_others_are_one_block() {
-        let source: Arc<dyn Origin> = Arc::new(Memory((0..240_000).map(|i| (i % 251) as u8).collect()));
+        let source: Arc<dyn Origin> = Arc::new(Memory((0..2_240_000).map(|i| (i % 251) as u8).collect()));
         let encoding = Encoding::Plain { size: 1, swapped: None };
-        let mut out = vec![0; 60_000];
-        let mut gather = Gather::new(&source, encoding, Goal::Read(&mut out));
-        for i in 0..10_000 {
-            gather.add(Block::run(0, i as u64 * 24, i * 6, 6)).unwrap();
+        // At the end of a long file, too.
+        for first in [0, 2_000_000] {
+            let mut out = vec![0; 60_000];
+            let mut gather = Gather::new(&source, encoding, Goal::Read(&mut out));
+            for i in 0..10_000 {
+                gather.add(Block::run(0, (first + i * 24) as u64, i * 6, 6)).unwrap();
+            }
+            assert_eq!(gather.blocks.len(), 1);
+            gather.finish().unwrap();
+            let right = |i: usize| (first + i / 6 * 24 + i % 6) % 251;
+            assert!(out.iter().enumerate().all(|(i, value)| usize::from(*value) == right(i)));
         }
-        assert_eq!(gather.blocks.len(), 1);
-        gather.finish().unwrap();
-        assert!(
-            out.iter()
-                .enumerate()
-                .all(|(i, value)| usize::from(*value) == (i / 6 * 24 + i % 6) % 251)
-        );
     }
 
     #[test]
