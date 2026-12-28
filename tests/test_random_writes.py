@@ -240,6 +240,17 @@ def complaints(program, path):
     return [line for line in lines if not line.endswith((*(f"{text}." for text in asked_for), *asked_for))]
 
 
+def stream(random, path, codec, hdu):
+    """Write a compressed image some rows at a time, which then has no other cards."""
+    given = np.ascontiguousarray(hdu["data"]).astype(hdu["data"].dtype.newbyteorder("="))
+    out = _native.ImageStream(path, given.shape, given.dtype.name, codec, hdu["_compression"])
+    each = out.tile_rows * int(random.integers(1, 5))
+    for row in range(0, len(given), each):
+        out.write(given[row : row + each], row)
+    out.close()
+    hdu["_cards"] = []
+
+
 def write(random, path):
     """Write a file, and return what is wrong with it."""
     has_sums, kind = bool(random.integers(2)), random.integers(4)
@@ -250,14 +261,26 @@ def write(random, path):
             if codec is None and random.random() < 0.3:
                 columns, schema, expected = table(random)
                 hdu.update({"_raw_data": columns, "_schema": schema, "expected": expected})
-        _native.write_file(path, hdus, checksum=has_sums, algorithm=codec)
+        if codec and len(hdus) == 1 and hdus[0]["data"].size and random.random() < 0.5:
+            stream(random, path, codec, hdus[0])
+        else:
+            _native.write_file(path, hdus, checksum=has_sums, algorithm=codec)
         # Compressed images and tables cannot come first.
         if codec or "_raw_data" in hdus[0]:
             hdus.insert(0, {"data": None, "_cards": []})
     else:
         columns, schema, expected = table(random, column if kind == 2 else text_column)
         cards = header(random)
-        _native.write_table(path, columns, schema=schema, ascii=kind == 3, cards=cards, checksum=has_sums)
+        rows = len(columns["C0"])
+        first = int(pick(random, rows, random.integers(0, rows + 1)))
+        parts = [
+            {name: values[part] for name, values in columns.items()} for part in (slice(first), slice(first, None))
+        ]
+        _native.write_table(path, parts[0], schema=schema, ascii=kind == 3, cards=cards, checksum=has_sums)
+        if first < rows:
+            # A new table gets the numbers that the file has, and one that is there those that a reader finds.
+            stored = [name for name in schema if "bscale" in schema[name]]
+            _native.append_rows(path, 1, parts[1], stored=stored)
         hdus = [{"data": None, "_cards": []}, {"expected": expected, "_cards": cards}]
     return hdus
 
