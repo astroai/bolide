@@ -301,6 +301,9 @@ def test_errors(tmp_path, monkeypatch):
         "Unable to allocate …": lambda: look(plain).read((0, 0), (1 << 24, 1 << 24), fill=0),
         "which should be integers, one for each cutout": lambda: many([look(plain)], [0.5]),
         "which has … numbers for … corners": lambda: many([look(plain)], [0, 0]),
+        "some of these images have cutouts of … and some of …, so choose a dtype": lambda: many(
+            [look(plain), look(mask)], [0]
+        ),
         "the image is closed": lambda: is_closed().read(),
         "image … is closed": lambda: many([look(plain), is_closed()], [1]),
         "the compressed data are damaged": damaged,

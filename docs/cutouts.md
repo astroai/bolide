@@ -10,6 +10,7 @@ import math
 import bolide
 import numpy as np
 from astropy.coordinates import SkyCoord
+from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
 
@@ -19,7 +20,8 @@ table = Table.read("made-up-sky/catalogue.csv")
 sky = SkyCoord(table["ra"], table["dec"], unit="deg")
 
 with bolide.open(path, hdu="SCI") as image:
-    wcs = WCS(image.header)
+    header = fits.Header.fromstring(image.header)
+    wcs = WCS(header)
     rows, columns = wcs.world_to_array_index(sky)
     height, width = image.shape
     is_inside = (rows >= 0) & (rows < height) & (columns >= 0) & (columns < width)
@@ -56,8 +58,8 @@ those on the other side of the sky. That takes hardly any time, but a training s
 
 **Several images.** Where they overlap, an object is in more than one, and near an edge one of them has more of its
 surroundings than the other. [`cutouts_for_a_catalogue.py`](../examples/cutouts_for_a_catalogue.py) takes each object
-from the image in which it is the farthest from an edge, and writes all cutouts into one file, with the row of the
-catalogue for each of them:
+from the image in which it is the farthest from an edge. It writes all cutouts into one file, with the row of the
+catalogue for each of them, or with `--out list.csv` only the image and the pixel of each object:
 
     python examples/cutouts_for_a_catalogue.py --size 64 catalogue.csv stk-*.fits
 
@@ -68,14 +70,34 @@ returns all its planes.
 **Masks.** Read them with the same corners, and with a `fill` that means "bad", such as 1. They come in their own type
 if that has 32 bits or more, and else as float32, unless you add `dtype=mask.dtype`.
 
+## Results for DS9 and TOPCAT
+
+bolide itself only reads. Astropy writes a table with a new column, and a cutout as an image of its own:
+
+```python
+table["brightest"] = np.nanmax(cutouts, axis=(1, 2))
+table.write("results.fits", overwrite=True)
+
+y, x = corners[0]
+header["CRPIX1"] -= x  # the cutout begins at the pixel (y, x) of the image
+header["CRPIX2"] -= y
+fits.writeto("object-0.fits", cutouts[0].numpy(), header, overwrite=True)
+print("In its cutout, the first object is at", *WCS(header).world_to_array_index(sky[is_inside][0]))
+```
+
+```text
+In its cutout, the first object is at 32 32
+```
+
+Without the new CRPIX, DS9 would show the cutout at another place on the sky.
+[`whole_image.py`](../examples/whole_image.py) writes an image and a table that belong to a whole image.
+
 ## Single planes of a cube
 
 `cutouts` returns all planes at each corner. To choose the planes as well, use `read`. It takes a start for each box,
 with a number for every axis, and the sides of all boxes:
 
 ```python
-from astropy.io import fits
-
 made_up = np.arange(5, dtype="f4")[:, None, None] * np.ones((300, 200), "f4")
 fits.writeto("cube.fits", made_up, overwrite=True)
 

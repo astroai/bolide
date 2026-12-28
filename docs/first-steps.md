@@ -107,7 +107,8 @@ print(header["OBJECT"])
 field 0
 ```
 
-For tables, and to write files, use astropy or torchfits. There, `image.hdu` is the number of the HDU.
+For tables, and to write files, use astropy or torchfits. There, `image.hdu` is the number of the HDU. The page about
+cutouts [writes a table and an image](cutouts.md#results-for-ds9-and-topcat).
 
 ## Close it
 

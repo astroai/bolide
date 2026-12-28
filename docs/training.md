@@ -1,7 +1,10 @@
 # Training a network on cutouts
 
 A training wants batches of cutouts from random places of many images, quickly and again and again. This page shows how
-with PyTorch, and below with [JAX and NumPy](#jax). It uses the images of [the first steps](first-steps.md).
+with PyTorch, and below with [JAX and NumPy](#jax). It uses the images of [the first steps](first-steps.md), and a list
+with the image, the pixel and the label of each object. If you have positions on the sky, this makes such a list:
+
+    python examples/cutouts_for_a_catalogue.py --keep label --out list.csv catalogue.csv stk-*.fits
 
 ```python
 import csv
@@ -46,7 +49,8 @@ if __name__ == "__main__":
 1041 objects, and the last batch is (17, 32, 32)
 ```
 
-[`train.py`](../examples/train.py) is the whole of it, with masks, a network and a test: `python examples/train.py`.
+[`train.py`](../examples/train.py) is the whole of it, with a network, a test, and masks if you have some:
+`python examples/train.py list.csv`.
 
 ## The parts of a Dataset
 
@@ -55,7 +59,8 @@ then, so `collate_fn=default_convert` keeps PyTorch from putting it together onc
 
 **`bolide.cutouts`** reads the whole batch with one call: cutout `i` is at `corners[i]` in the image
 `images[which[i]]`. For 64 objects that come from 64 images, this takes a third of the time of a call for each image,
-and a tenth if their pixels are in memory already. The images need not have the same size, but the same type.
+and a tenth if their pixels are in memory already. The images may differ in size, and also in type, except that
+[some masks](types-and-missing-pixels.md#which-type) among other images need a `dtype`.
 
 **Images are opened once**, in `__init__` or when the first object needs them, and not in `__getitems__`. Each open
 image takes one of the files that a process may have open. This is often 1,024, and `ulimit -n` shows it. With more
@@ -141,6 +146,12 @@ print(tuple(pixels.shape))  # with one channel, as a convolution wants it
 
 **To shuffle** all objects of many images on slow storage makes each batch wait for many files. Either copy the cutouts
 first, or shuffle the images, and then the objects of some images at a time.
+
+## The whole image, after the training
+
+[`whole_image.py`](../examples/whole_image.py) runs a network over an image of any size. It reads pieces that overlap, so
+that the network sees the surroundings of each pixel, and writes the answers as an image, and what it has found as a
+table.
 
 ## To a GPU
 

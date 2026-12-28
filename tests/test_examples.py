@@ -96,6 +96,31 @@ def test_train_with_the_list_of_a_catalogue(python, tmp_path):
     assert len(right) == 3 and int(right[-1]) >= 80
 
 
+def test_whole_image(python, tmp_path, monkeypatch):
+    """Its pieces fit together without seams, and nearly all stars of the image are in its table, at their places."""
+    torch, fits = pytest.importorskip("torch"), pytest.importorskip("astropy.io.fits")
+    monkeypatch.syspath_prepend(EXAMPLES)
+    import made_up_sky
+    import whole_image
+
+    assert re.fullmatch(r"score\.fits: 800 x 800 pixels\. found\.fits: \d+ rows\n", python("whole_image.py"))
+    scores, found = fits.getdata(tmp_path / "score.fits"), fits.getdata(tmp_path / "found.fits")
+    with bolide.open(tmp_path / "made-up-sky/whole.fits.fz") as image, torch.no_grad():
+        pixels = image.read()
+        whole = whole_image.filter_for_stars()((pixels - pixels.median())[None, None])[0, 0].numpy()
+    assert fits.getheader(tmp_path / "score.fits")["CRVAL2"] == 2.2
+    inner = np.s_[whole_image.MARGIN : -whole_image.MARGIN, whole_image.MARGIN : -whole_image.MARGIN]
+    ratios = (scores[inner] / whole[inner])[scores[inner] > 5]  # one over the noise of the image
+    assert len(ratios) > 1000 and np.ptp(ratios) < 1e-3
+
+    rng = np.random.default_rng(7)  # as in the example
+    rng.normal(size=(800, 800))
+    stars = rng.uniform(0, 800, (300, 2))
+    places = np.stack(made_up_sky.pixels_of(found["ra"], found["dec"], made_up_sky.CENTRES[0]), axis=1)
+    distances = np.linalg.norm(places[:, None] - stars, axis=2)
+    assert 280 <= len(found) <= 300 and np.mean(distances.min(axis=1) < 1) > 0.95
+
+
 def test_numpy_only(python):
     found = python("numpy_only.py")
     assert found == "The mean of 2000 cutouts: 0.47 in the middle, and 0.02 of noise around it\n"

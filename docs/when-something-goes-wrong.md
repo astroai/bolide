@@ -99,6 +99,9 @@ into the memory. Read fewer cutouts at a time.
 **`which should be integers, one for each cutout`**, **`which has … numbers for … corners`** `bolide.cutouts` needs to
 know for each corner which of the `images` it is for: `images[which[i]]`, counted from 0.
 
+**`some of these images have cutouts of … and some of …, so choose a dtype`** For example masks of 16 and of 32 bits. Add
+`dtype="float32"`, or `"float64"` if they have numbers above 16,777,216.
+
 **`the image is closed`**, **`image … is closed`** Somebody has called `close`, or the `with` block has ended. Open it
 again.
 

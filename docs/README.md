@@ -8,7 +8,7 @@ there is to decide.
 | You want to | Read |
 | --- | --- |
 | open a file, find the right image in it, and read a part | [First steps](first-steps.md) |
-| cut out the objects of a catalogue | [From a catalogue to cutouts](cutouts.md) |
+| cut out the objects of a catalogue, and write the results | [From a catalogue to cutouts](cutouts.md) |
 | train a network with PyTorch or JAX, or work with NumPy alone | [Training](training.md) |
 | know which type the numbers have, and what NaN means | [Types and missing pixels](types-and-missing-pixels.md) |
 | read from a network or a slow disk, or keep an index | [Slow storage, and an index](storage-and-index.md) |
@@ -38,8 +38,10 @@ Each of them works at once, on files that it makes itself, and with yours as arg
 - [`look_at_a_file.py`](../examples/look_at_a_file.py) shows the HDUs, the header, the shape and the type, and reads a
   part.
 - [`cutouts_for_a_catalogue.py`](../examples/cutouts_for_a_catalogue.py) goes from positions on the sky to a file with
-  all cutouts and their rows of the catalogue.
-- [`train.py`](../examples/train.py) trains a small network with PyTorch, on images with masks, with several workers.
+  all cutouts and their rows of the catalogue, or to the list that the next one reads.
+- [`train.py`](../examples/train.py) trains a small network with PyTorch, with several workers.
+- [`whole_image.py`](../examples/whole_image.py) runs a network over a whole image, and writes an image and a table for
+  DS9 and TOPCAT.
 - [`jax_cutouts.py`](../examples/jax_cutouts.py) measures how bright stars are in a compiled function of JAX, with 64
   bits.
 - [`numpy_only.py`](../examples/numpy_only.py) adds up the cutouts of thousands of objects.
