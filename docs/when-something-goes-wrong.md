@@ -9,7 +9,8 @@ file. It says which file, and often which HDU and which tile.
 ## Opening a file
 
 **`No such file or directory`** Relative names count from the folder in which Python runs. bolide takes no URL, so
-download the file first. It also takes no brackets as in `image.fits[1]`: say `hdu=1`.
+download the file first. It also takes no brackets as in `image.fits[1]`: say `hdu=1`. Only a shell knows `~`, and in
+Python `os.path.expanduser`.
 
 **`there is no FITS header at byte 0`** The file is something else, such as a web page with a message that came in the
 place of a download: `head -c 300 FILE` shows it.
@@ -66,6 +67,9 @@ the right order.
 - floats: round them, with `np.rint(corners).astype(int)`
 - one pair without a list around it: `[(y, x)]`
 - rows and columns as two arrays, as `np.nonzero` returns them: `np.stack((rows, columns), axis=1)`.
+
+**`string indices must be integers`** `image.header` is the text of the header, and
+`astropy.io.fits.Header.fromstring(image.header)["OBJECT"]` the value of a keyword.
 
 **`corners has no numbers yet, because JAX traces this function`** Inside of `jax.jit` and `jax.vmap`, tensors stand for
 numbers that come later, and nobody can read a file for them. Read the cutouts outside, and pass them to the function.

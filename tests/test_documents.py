@@ -294,6 +294,7 @@ def test_errors(tmp_path, monkeypatch):
         "do not fit into an image of …": lambda: look(plain).cutouts([(0, 0)], 200, 64),
         "corners should be integers of shape (n, 2)": lambda: look(plain).cutouts([(1.5, 2)], 8, 8),
         "height should be a whole number from 0 on": lambda: look(plain).cutouts([(1, 2)], 65 / 2, 8),
+        "string indices must be integers": lambda: look(plain).header["EXTNAME"],
         "cutouts need an image with two axes or more": lambda: look(line).cutouts([(0, 0)], 2, 2),
         "shape should have … whole numbers, one for each axis of the image": lambda: look(plain).read((0, 0), 8),
         "without a shape, start should be a pixel of …": lambda: look(plain).read((100, 0)),
