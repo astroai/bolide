@@ -1,5 +1,6 @@
 """File systems that cannot do what others can: exchange two names, give a file a second one, share blocks, or take room
-ahead, and servers that copy only some bytes at once. All changes give the same files there."""
+ahead, and servers that copy only some bytes at once. All changes give the same files there, and all reads the same
+values."""
 
 import hashlib
 import itertools
@@ -53,6 +54,7 @@ long syscall(long number, ...) {
     va_end(list);
     if (number == SYS_renameat2 && lacks('r')) return errno = EINVAL, -1;
     if (number == SYS_io_setup && lacks('q')) return errno = ENOSYS, -1;
+    if (number == SYS_io_submit && lacks('s')) usleep(30000); /* The page cache is quicker then. */
     return real(number, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
@@ -181,3 +183,19 @@ def test_an_old_system_gives_the_same_files(tmp_path, shim, expected, lacking):
     assert asked or lacking == "c", "nobody has asked for what this system lacks"
     different = [name for name in expected if found.get(name) != expected[name]]
     assert not different, (different, [found.get(name) for name in different][:3])
+
+
+@pytest.mark.parametrize("lacking", ["s", "n", "qpn"])
+def test_an_old_system_reads_the_same(tmp_path, shim, lacking):
+    """The tests of files that the page cache does not have, without a queue for reads, or with one that is slow."""
+    here = Path(__file__).parent
+    environment = os.environ | {"LD_PRELOAD": str(shim), "OLD_SYSTEM": lacking, "PYTHONPATH": os.pathsep.join(sys.path)}
+    program = [sys.executable, "-P", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "pythonpath="]
+    program += [
+        f"--basetemp={tmp_path / 'files'}",
+        "-k",
+        "tables or GZIP_2 and f4 or without and (i2 or f4)",
+        here / "test_cold_files.py",
+    ]
+    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=100, cwd=here.parent)
+    assert done.returncode == 0 and "skipped" not in done.stdout, done.stdout + done.stderr
