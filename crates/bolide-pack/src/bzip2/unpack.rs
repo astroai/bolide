@@ -230,6 +230,8 @@ fn read_block(bits: &mut Bits, size: usize, block: &mut Vec<u32>) -> Option<usiz
     block.clear();
     'block: {
         for choice in choices {
+            // Somebody who has no memory gets no answer, and goes on.
+            block.try_reserve(IN_A_ROW).ok()?;
             for _ in 0..IN_A_ROW {
                 let symbol = codes[choice].symbol(bits)?;
                 if symbol < 2 {
@@ -242,6 +244,7 @@ fn read_block(bits: &mut Bits, size: usize, block: &mut Vec<u32>) -> Option<usiz
                 }
                 if run > 0 {
                     counts[usize::from(bytes[0])] += run as u32;
+                    block.try_reserve(run + IN_A_ROW).ok()?;
                     block.resize(block.len() + run, bytes[0].into());
                     (run, digit) = (0, 1);
                 }
@@ -279,13 +282,14 @@ fn read_block(bits: &mut Bits, size: usize, block: &mut Vec<u32>) -> Option<usiz
 
 /// Write the bytes of a block in their own order. After four equal ones comes the number of others that are equal too.
 fn write_block(block: &[u32], first: usize, most: usize, out: &mut Vec<u8>) -> Option<()> {
-    out.reserve(block.len());
+    out.try_reserve(block.len()).ok()?;
     let (mut place, mut last, mut n) = (first, 0, 0);
-    for _ in block {
+    for left in (0..block.len()).rev() {
         let entry = block[place];
         let byte = entry as u8;
         place = (entry >> 8) as usize;
         if n == 4 {
+            out.try_reserve(usize::from(byte) + left).ok()?;
             out.resize(out.len() + usize::from(byte), last);
             n = 0;
             if out.len() > most {

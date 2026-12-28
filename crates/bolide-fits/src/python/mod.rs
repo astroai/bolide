@@ -51,9 +51,12 @@ pub fn raised(error: Error) -> PyErr {
 /// this way, because it ends with the warnings about those that are [`cut`].
 fn detached<T: Send>(py: Python<'_>, work: impl FnOnce() -> T + Send) -> PyResult<T> {
     let done = py.detach(work);
-    let category = || py.get_type::<PyUserWarning>();
-    cut::tell(|text| PyErr::warn(py, &category(), &CString::new(text)?, 1))?;
+    cut::tell(|text| warn(py, text))?;
     Ok(done)
+}
+
+fn warn(py: Python<'_>, text: &str) -> PyResult<()> {
+    PyErr::warn(py, &py.get_type::<PyUserWarning>(), &CString::new(text)?, 1)
 }
 
 /// The same for what can go wrong.

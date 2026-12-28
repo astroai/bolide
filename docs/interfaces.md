@@ -82,8 +82,11 @@ image = bolide.open(path, hdu=None, index=None, cell_px=None, keep=True, readers
 image.shape, image.tile                                         # one number per axis, the fastest axis last
 image.dtype, image.stored                                       # the types of the values and of the stored numbers
 image.hdu, image.compression                                    # its number, counted from 0, and "RICE_1", .. or None
+image.header                                                    # as text, for astropy.io.fits.Header.fromstring and WCS
 image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=None, fill=None)  # a box, or n for n starts
 image.cutouts(corners, height, width, out=None, threads=None, dtype=None, fill=None)  # [n, ..., height, width]
+bolide.cutouts(images, which, corners, height, width, out=None, threads=None, dtype=None, fill=None)  # of many images
+bolide.keep_unpacked(bytes)                                     # the limit for unpacked pixels in this process, 256 MB
 image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
 image.build_index(threads=None)                                 # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back

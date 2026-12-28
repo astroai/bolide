@@ -18,20 +18,33 @@ const PART: usize = 256 << 10;
 pub enum DType {
     /// One byte, which is 0 or 1. Whoever fills an array has to keep that.
     Bool,
+    /// An integer of 1 byte without a sign.
     UInt8,
+    /// An integer of 1 byte.
     Int8,
+    /// An integer of 2 bytes without a sign.
     UInt16,
+    /// An integer of 2 bytes.
     Int16,
+    /// An integer of 4 bytes without a sign.
     UInt32,
+    /// An integer of 4 bytes.
     Int32,
+    /// An integer of 8 bytes without a sign.
     UInt64,
+    /// An integer of 8 bytes.
     Int64,
+    /// A real number of 2 bytes, with 5 bits for the exponent.
     Float16,
     /// The first half of a `Float32`.
     BFloat16,
+    /// A real number of 4 bytes.
     Float32,
+    /// A real number of 8 bytes.
     Float64,
+    /// Two `Float32`, the real part first.
     Complex64,
+    /// Two `Float64`, the real part first.
     Complex128,
 }
 

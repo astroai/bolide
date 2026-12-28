@@ -27,7 +27,8 @@ new version, or an error if its shape, type or tiles are others. If another file
 stays with the old file. docs/when-something-goes-wrong.md names two ways of writing that nobody can see.
 
 - **`path`**: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody
-  should change the bytes as long as the image exists.
+  should change the bytes as long as the image exists. If gzip or bzip2 has packed the whole file, all of it is unpacked
+  into memory at once, and again in each process that opens it.
 - **`hdu`**: the number of the HDU, counted from 0, or its name, which is EXTNAME or HDUNAME in letters of any size, or
   its name and its EXTVER as in ("SCI", 2), where 0 stands for any version. The first image that fits counts. None takes
   the one that the index is about, or the first HDU that holds pixels of an image. `bolide.info` lists them.
@@ -37,7 +38,7 @@ stays with the old file. docs/when-something-goes-wrong.md names two ways of wri
 - **`keep`**: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as
   much, so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
   cache is mapped instead. Pixels of compressed images that were wanted often stay unpacked, 256 MB of them for all
-  images together.
+  images together, unless `bolide.keep_unpacked` has set another limit.
 - **`readers`**: how many reads there are at the same time. None lets the last reads decide: one for every thread when
   the page cache has the file, up to 8 on a disk, and 64 on shared storage.
 - **`gap`**: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from
@@ -60,6 +61,8 @@ Its files stay open as long as it exists, or until `close`, or to the end of a `
 - **`compression`**: the codec of its tiles, as ZCMPTYPE calls it, such as "RICE_1", or None
 - **`bytepix`**, **`block`**: with RICE_1, the bytes of a number before it was packed, and how many numbers make a block
 - **`cell_px`**: with RICE_1, the pixels between two places in a tile where the index lets a decoder begin
+- **`header`**: the header as text, for `astropy.io.fits.Header.fromstring` and `astropy.wcs.WCS`. For a compressed
+  image, it is the one that the image had before, as `astropy.io.fits.getheader` returns it
 
 ### `image.close`
 
@@ -168,13 +171,56 @@ Take a function of another shared library to decode or to convert pixels, for wh
 - **`path`**: the shared library
 - **`symbol`**: the name of the function in it
 
+## `bolide.cutouts`
+
+```python
+bolide.cutouts(
+    images: Sequence[Image],
+    which: Any,
+    corners: Any,
+    height: SupportsIndex,
+    width: SupportsIndex,
+    out: Any = None,
+    threads: SupportsIndex | None = None,
+    dtype: Any = None,
+    fill: float | None = None,
+) -> Any
+```
+
+Read cutouts from many images as [n, height, width], in the order of `corners`. Missing pixels are NaN.
+
+The cutouts of an image are read together, in whatever order they are, and `threads` share the images. All other
+arguments are those of `Image.cutouts`.
+
+- **`images`**: open images of any height and width. If they have more axes, those are the same for all.
+- **`which`**: integers [n], the number of the image in this list for each cutout, counted from 0, in a list or in a
+  tensor of any library.
+- **`out`**: a tensor for the result. None makes one of the framework of the first image.
+- **`dtype`**: None takes the type that `Image.cutouts` has for these images. If it is not the same for all, say which.
+
 ## `bolide.info`
 
 ```python
-bolide.info(path: str | os.PathLike[str]) -> list[Hdu]
+bolide.info(path: str | os.PathLike[str] | IO[bytes] | Any) -> list[Hdu]
 ```
 
 All HDUs of a file. This reads their headers, and the tables of compressed images.
+
+- **`path`**: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file, as in
+  `bolide.open`. If gzip or bzip2 has packed the whole file, all of it is unpacked once.
+
+## `bolide.keep_unpacked`
+
+```python
+bolide.keep_unpacked(bytes: SupportsIndex)
+```
+
+Let all images of this process together keep no more than this many bytes of unpacked pixels.
+
+Pixels that were wanted often stay unpacked, so that the next cutouts from the same place need no decoding. What was not
+used for the longest time goes first, and what is there above the new limit goes now. Before anyone calls this, the
+limit is 256 MB. More of it helps if the places that are read again and again have more pixels than that, for example in
+an epoch of a training, and 0 keeps none. Each worker of a DataLoader is a process of its own.
 
 ## `bolide.contents.Hdu`
 

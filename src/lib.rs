@@ -6,11 +6,12 @@
 //! [`image`] carries the plan out. [`kernels`] is the border to the code that decodes, and [`rice`] is the built-in
 //! decoder. [`tiles`] reads tiles that have no cells, with the codecs [`plio`] and [`hcompress`], and [`numbers`] turns
 //! stored numbers into values of any type. [`bands`] keeps the rows of a compressed image that were wanted often.
-//! [`plain`] finds the rows of boxes in images that are not compressed, and `edges` is for boxes that reach out of an
-//! image. [`encode`] compresses images, and [`blocks`] has the codecs of compressed tables. The crate `bolide-pack` has
-//! DEFLATE and BZIP2 for all of them. [`disk`] reads bytes from a file or from memory, [`dither`] holds the random
-//! numbers of dithered images, and `c_api` is the way in from C, with `held` for images that stay open while other
-//! programs write to their files.
+//! [`plain`] finds the rows of boxes in images that are not compressed, `edges` is for boxes that reach out of an
+//! image, and `many` for those of many images. [`encode`] compresses images, and [`blocks`] has the codecs of
+//! compressed tables. The crate `bolide-pack` has DEFLATE and BZIP2 for all of them, and [`packed`] unpacks files that
+//! something like gzip has packed as a whole. [`disk`] reads bytes from a file or from memory, [`dither`] holds the
+//! random numbers of dithered images, and `c_api` is the way in from C, with `held` for images that stay open while
+//! other programs write to their files.
 //!
 //! Files and indexes are untrusted, so everything except [`kernels`] and `c_api` is safe Rust.
 //!
@@ -18,19 +19,11 @@
 //! of 64 x 64 pixels:
 //!
 //! ```no_run
-//! use bolide::disk::{Keep, Reading};
 //! use bolide::image::{Image, Options};
 //! use bolide::numbers::Type;
 //!
-//! let options = Options {
-//!     hdu: None, // the first one with pixels
-//!     header: None,
-//!     index: None,
-//!     cell_px: None,
-//!     keep: Keep::Copied,
-//!     reading: Reading::default(),
-//! };
-//! let image = Image::open("stk-r.fits".as_ref(), &options)?;
+//! // The first image of the file. `Options { hdu: Some(2), ..Options::default() }` takes the one in HDU 2.
+//! let image = Image::open("stk-r.fits".as_ref(), &Options::default())?;
 //! assert_eq!(image.layout().grid.shape.len(), 2); // a box has a number for each axis
 //! let starts = [3000, 2000, 10, 4500]; // the row and the column of the lowest pixel of the first box, and of the second
 //! let mut pixels = vec![0u8; 2 * 64 * 64 * size_of::<f32>()];
@@ -44,6 +37,7 @@ pub mod bands;
 pub mod blocks;
 #[allow(unsafe_code)]
 mod c_api;
+mod cards;
 pub mod disk;
 pub mod dither;
 mod edges;
@@ -57,7 +51,9 @@ pub mod index;
 #[allow(unsafe_code)]
 pub mod kernels;
 pub mod layout;
+mod many;
 pub mod numbers;
+pub mod packed;
 pub mod plain;
 pub mod plan;
 pub mod plio;
@@ -93,6 +89,15 @@ impl From<bolide_base::Error> for Error {
             bolide_base::Error::Argument(text) => Error::Argument(text),
             other => Error::File(other.text().to_owned()),
         }
+    }
+}
+
+/// The same error for [`steady`](bolide_base::steady::steady), which belongs to the crate below. With a `From` for it, the
+/// compiler would not know any more which error a `?` makes in the crates above.
+pub(crate) fn below(error: Error) -> bolide_base::Error {
+    match error {
+        Error::Argument(text) => bolide_base::Error::Argument(text),
+        Error::File(text) => bolide_base::Error::File(text),
     }
 }
 

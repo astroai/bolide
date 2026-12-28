@@ -12,7 +12,8 @@ use crate::numbers::Kind;
 use crate::{Result, file_error};
 
 const BLOCK: u64 = 2880;
-const CARD: usize = 80;
+pub(crate) const CARD: usize = 80;
+pub(crate) type Card = [u8; CARD];
 const CARDS: usize = BLOCK as usize / CARD;
 /// The highest number that a keyword such as NAXIS or TFIELDS can have.
 const MOST: u64 = 999;
@@ -41,14 +42,18 @@ impl Header {
     pub fn read(disk: &Disk, start: u64) -> Result<Header> {
         let first = if start == 0 { b"SIMPLE  " } else { b"XTENSION" };
         let (mut names, mut size) = (Vec::new(), 0);
-        // What is shorter than any header still shows what it is, such as a small file that gzip has packed.
+        let check_start = |bytes: &[u8]| match bytes.starts_with(first) {
+            true => Ok(()),
+            false => Err(file_error!("there is no FITS header at byte {start}")),
+        };
+        // What is shorter than any header still shows that it is none, such as the message of a server.
         if (1..BLOCK).contains(&disk.size.saturating_sub(start)) {
-            check_start(&disk.read(start..disk.size)?, first, start)?;
+            check_start(&disk.read(start..disk.size)?)?;
         }
         loop {
             let bytes = disk.read(start..start + size + BLOCK)?.with_the_rest();
             if size == 0 {
-                check_start(&bytes, first, start)?;
+                check_start(&bytes)?;
             }
             let (blocks, _) = bytes[size as usize..].as_chunks::<{ BLOCK as usize }>();
             names.reserve(blocks.len().min(FIRST_BLOCKS) * CARDS);
@@ -77,7 +82,7 @@ impl Header {
     }
 
     /// The cards before END.
-    fn cards(&self) -> &[[u8; CARD]] {
+    pub(crate) fn cards(&self) -> &[Card] {
         &self.bytes.as_chunks().0[..self.names.len()]
     }
 
@@ -266,22 +271,9 @@ impl Header {
     }
 }
 
-/// Whether a header begins here, and if not, what a user can do about it.
-fn check_start(bytes: &[u8], first: &[u8], start: u64) -> Result<()> {
-    const PACKERS: [(&[u8], &str); 3] = [(b"\x1f\x8b", "gzip"), (b"BZh", "bzip2"), (b"\x1f\x9d", "compress")];
-    if bytes.starts_with(first) {
-        return Ok(());
-    }
-    let packer = PACKERS.iter().find(|(magic, _)| start == 0 && bytes.starts_with(magic));
-    Err(packer.map_or_else(
-        || file_error!("there is no FITS header at byte {start}"),
-        |(_, packer)| file_error!("{packer} has packed the whole file, so unpack it first"),
-    ))
-}
-
 /// Whether the first card of a header says that this is one of a table. The name can be without quotes, but a quote only
 /// at its end belongs to the name.
-fn is_table(card: &[u8; CARD]) -> bool {
+fn is_table(card: &Card) -> bool {
     let text = value(card, "XTENSION").unwrap_or_default();
     let name = text
         .strip_prefix('\'')
@@ -313,7 +305,7 @@ fn name_of(word: u64) -> u64 {
 
 /// Take the names of the cards in a block, see [`name_of`], and find out which one is END.
 struct Names<'a> {
-    cards: &'a [[u8; CARD]],
+    cards: &'a [Card],
     names: &'a mut [u64; CARDS],
 }
 
@@ -382,7 +374,7 @@ impl Deref for Numbered {
 /// What a card with this name says: a number or a word without the comment, or text with its quotes. None when the card
 /// has another name. A `=` belongs into the ninth column, but if none is there, this takes the first one like CFITSIO,
 /// wherever it is. And like there, a card ends at a zero byte.
-fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
+pub(crate) fn value<'a>(card: &'a Card, name: &str) -> Option<&'a str> {
     let text = card.split(|&byte| byte == 0).next().unwrap_or_default();
     let rest = text.strip_prefix(name.as_bytes())?;
     if !matches!(rest.first(), Some(b' ' | b'=') | None) {
@@ -666,18 +658,7 @@ mod tests {
             let disk = Disk::from_memory(Arc::new(bytes.to_vec()));
             Header::read(&disk, 0).err().unwrap().to_string()
         };
-        for size in [20, 2879, 2880, 9000] {
-            for (start, packer) in [
-                (&b"\x1f\x8b\x08"[..], "gzip"),
-                (b"BZh9", "bzip2"),
-                (b"\x1f\x9d\x90", "compress"),
-            ] {
-                let bytes = [start, &vec![7; size - start.len()]].concat();
-                assert_eq!(
-                    error(&bytes),
-                    format!("{packer} has packed the whole file, so unpack it first")
-                );
-            }
+        for size in [1, 20, 2879, 2880, 9000] {
             assert_eq!(error(&vec![b'<'; size]), "there is no FITS header at byte 0");
         }
         assert_eq!(error(b"SIMPLE  ="), "the file ends at byte 9, before byte 2880");

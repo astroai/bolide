@@ -56,7 +56,7 @@ def path(tmp_path_factory):
     pixels = np.arange(600, dtype="i2").reshape(20, 30)
     names = {"packed": "RICE_1", "other": "GZIP_1"}
     images = [fits.CompImageHDU(pixels, name=name, compression_type=codec) for name, codec in names.items()]
-    fits.HDUList([fits.PrimaryHDU(), *images]).writeto(path)
+    fits.HDUList([fits.PrimaryHDU(), *images, fits.ImageHDU(pixels)]).writeto(path)
     return path
 
 
@@ -108,6 +108,8 @@ def test_an_image_has_a_name_and_a_codec(run, path):
     CHECK(bl_open(path, &options, &image), BL_ARGUMENT, "give neither its number nor its header");
     options.name = NULL;
     options.hdu = 0;
+    CHECK(bl_open(path, &options, &image), BL_FILE, "HDU 0 has no pixels. The HDUs are 0: no pixels, 1 \\"PACKED\\": ");
+    options.hdu = 3;
     CHECK(bl_open(path, &options, &image), BL_OK, "");
     CHECK(bl_describe(image, &about), BL_OK, "");
     CHECK(about.compression == NULL, 1, "");
@@ -163,6 +165,26 @@ def test_null_is_an_error_and_no_crash(run, path):
     CHECK(bl_read_filled(image, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "the number for pixels");
     CHECK(bl_read_filled(image, BL_F32, 0, start, 1, shape, 1, out, NULL), BL_ARGUMENT, "the output is NULL");
     CHECK(bl_read_filled(NULL, BL_F32, 0, start, 1, shape, 1, out, out), BL_ARGUMENT, "the image is NULL");
+    const bl_image *images[2] = {image, NULL};
+    int64_t first = 0, second = 1;
+    CHECK(bl_read_many(images, 2, &first, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_OK, "");
+    CHECK(out[1], 1, "");
+    CHECK(bl_read_many(images, 2, &first, BL_F32, 0, start, 1, shape, 1, &out[1], out), BL_OK, "");
+    CHECK(bl_read_many(NULL, 0, NULL, BL_F32, 0, NULL, 0, shape, 1, NULL, NULL), BL_OK, "");
+    CHECK(bl_read_many(images, 2, &second, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "image 1 is NULL");
+    CHECK(bl_read_many(images, 1, &second, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "there is no");
+    CHECK(bl_read_many(images, -1, &first, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "n_images = -1");
+    CHECK(bl_read_many(NULL, 1, &first, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "the list of images");
+    CHECK(bl_read_many(images, 2, NULL, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "the image of each");
+    CHECK(bl_read_many(images, 2, &first, 99, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "no such type");
+    CHECK(bl_read_many(images, 2, &first, BL_F32, 0, NULL, 1, shape, 1, NULL, out), BL_ARGUMENT, "the start of the");
+    CHECK(bl_read_many(images, 2, &first, BL_F32, 0, start, 1, NULL, 1, NULL, out), BL_ARGUMENT, "the shape of the");
+    CHECK(bl_read_many(images, 2, &first, BL_F32, 0, start, 1, shape, 1, NULL, NULL), BL_ARGUMENT, "the output");
+    const char *header;
+    CHECK(bl_header(NULL, &header), BL_ARGUMENT, "the image is NULL");
+    CHECK(bl_header(image, NULL), BL_ARGUMENT, "the place for the header is NULL");
+    CHECK(bl_header(image, &header), BL_OK, "");
+    CHECK(strncmp(header, "XTENSION= ", 10), 0, "");
     CHECK(bl_explain(image, start, 1, shape, NULL), BL_ARGUMENT, "the place for the cost is NULL");
     CHECK(bl_describe_tile(image, 0, NULL), BL_ARGUMENT, "the place for the description is NULL");
     CHECK(bl_read_tile(image, 0, NULL), BL_ARGUMENT, "the output is NULL");

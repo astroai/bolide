@@ -7,13 +7,14 @@ use bolide::Image;
 use bolide_base::{Array, Version, pool, steady};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyDict, PyList, PySlice, PyTuple};
 
 use super::headers::{card_texts, keywords, table_info};
 use super::images::{give, integer};
 use super::tables::Table;
-use super::{VersionTuple, away, from_files, raised, version_tuple};
-use crate::{Fits, Hdu, Held, Kind, Which, about, cards, images};
+use super::{VersionTuple, away, from_files, raised, version_tuple, warn};
+use crate::{Fits, Hdu, Held, Kind, Which, about, cards, cut, images};
 
 const CLOSED: &str = "FITSFile is closed";
 
@@ -58,15 +59,32 @@ impl PyFile {
     }
 }
 
+/// What a file is opened from.
+#[derive(FromPyObject)]
+enum Name {
+    Path(String),
+    Bytes(PyBackedBytes),
+}
+
 #[pymethods]
 impl PyFile {
+    /// `path` is the name of a file, or the bytes of one.
     #[new]
-    fn new(py: Python<'_>, path: &str) -> PyResult<PyFile> {
-        let fits = from_files(py, || Fits::open(path))?;
+    fn new(py: Python<'_>, path: Name) -> PyResult<PyFile> {
+        let (fits, name) = match path {
+            Name::Path(path) => (from_files(py, || Fits::open(&path))?, path),
+            Name::Bytes(bytes) => {
+                let (fits, is_cut) = away(py, || Fits::from_bytes(Arc::new(bytes)))?;
+                if is_cut {
+                    warn(py, cut::END_IS_MISSING)?;
+                }
+                (fits, "bytes in memory".to_owned())
+            }
+        };
         Ok(PyFile {
             first: fits.version(),
-            held: Held::new(fits, path),
-            name: path.to_owned(),
+            held: Held::new(fits, &name),
+            name,
         })
     }
 
@@ -218,6 +236,13 @@ impl PyFile {
 
     fn is_compressed_image(&self, py: Python<'_>, hdu: i64) -> PyResult<bool> {
         Ok(self.at(py, hdu)?.kind == Kind::CompressedImage)
+    }
+
+    /// The type that holds all values of an image and the codec of its tiles, as `bolide.open` has them, or None if it cannot
+    /// read this image.
+    fn type_of_values(&self, py: Python<'_>, hdu: i64) -> PyResult<Option<(String, Option<&'static str>)>> {
+        let found = self.with(py, |fits| fits.type_of_values(hdu))?;
+        Ok(found.map(|(values, codec)| (values.to_string(), codec.and_then(|codec| codec.to_str().ok()))))
     }
 
     fn close(&self) {

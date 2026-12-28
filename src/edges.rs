@@ -4,6 +4,8 @@
 //! Most boxes of a request are inside, and all of them stay one request. Those that are not are moved until they are,
 //! and once everything is read, their pixels go where they belong.
 
+use bolide_base::slow;
+
 use crate::image::Image;
 use crate::numbers::Type;
 use crate::{Error, Result};
@@ -54,6 +56,38 @@ impl Image {
                 Ok(())
             }
         }
+    }
+}
+
+impl Image {
+    /// Like [`read_apart`](Image::read_apart), for boxes anywhere.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_apart_filled(
+        &self,
+        to: Type,
+        is_raw: bool,
+        starts: &[i64],
+        shape: &[usize],
+        threads: usize,
+        fill: &[u8],
+        is_long: bool,
+        outs: &mut [&mut [u8]],
+    ) -> Result<()> {
+        let layout = self.layout();
+        let (mut inside, mut to_inside, mut others) = (Vec::with_capacity(starts.len()), Vec::new(), Vec::new());
+        for (start, out) in starts.chunks(shape.len()).zip(outs) {
+            if layout.has(start, shape) {
+                inside.extend_from_slice(start);
+                to_inside.push(&mut **out);
+            } else {
+                others.push((start, &mut **out));
+            }
+        }
+        self.read_apart(to, is_raw, &inside, shape, threads, is_long, &mut to_inside)?;
+        // They are few, so each of them is a request of its own.
+        slow::run_each(others, 1, |(start, out)| {
+            self.read_filled(to, is_raw, start, shape, threads, fill, out)
+        })
     }
 }
 

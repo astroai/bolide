@@ -197,8 +197,11 @@ def test_images_without_pixels(tmp_path):
     for shape in (0, 5), (5, 0), (2, 0, 3):
         fits.PrimaryHDU(np.zeros(shape, "i2")).writeto(path, overwrite=True)
         assert equal(open_image(path, 0).read(), torchfits.read_tensor(str(path), 0))
+    # For torchfits, as for CFITSIO, an HDU without axes is an image as well.
     fits.PrimaryHDU().writeto(path, overwrite=True)
-    assert equal(open_image(path, 0).read(), torchfits.read_tensor(str(path), 0))
+    assert torchfits.read_tensor(str(path), 0).shape == (0,)
+    with pytest.raises(OSError, match="HDU 0 has no pixels"):
+        open_image(path, 0)
 
 
 def test_tiles_of_bzip2_with_several_blocks(tmp_path):

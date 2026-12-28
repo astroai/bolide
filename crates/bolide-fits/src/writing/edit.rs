@@ -15,13 +15,14 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use bolide::packed;
 use bolide_base::publish::Draft;
 use bolide_base::{Error, Result, Version, changing, copying, pool};
 use bolide_compat::errors::{Done, Fail};
 use bolide_compat::file::File;
 use bolide_compat::storage::Storage;
 use bolide_compat::structure::{DATA_UNDEFINED, IMAGE_HDU, RECORD, whole_records};
-use bolide_compat::{errors, packed, status};
+use bolide_compat::{errors, status};
 
 use super::failed;
 use super::sums::{Sums, What};
@@ -37,6 +38,7 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 /// Where somebody changes a file, and how.
 #[derive(Clone, Copy, Debug)]
 pub struct At<'a> {
+    /// The name of the file.
     pub path: &'a str,
     /// The number of the HDU, counted from the one that the name asks for.
     pub hdu: usize,

@@ -3,10 +3,10 @@
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from bolide.contents import info
-    from bolide.core import Image, open
+    from bolide.core import Image, cutouts, keep_unpacked, open
 
 __version__ = "0.1.0"
-__all__ = ["Image", "info", "open"]
+__all__ = ["Image", "cutouts", "info", "keep_unpacked", "open"]
 
 
 def __getattr__(name):
@@ -21,7 +21,7 @@ def __getattr__(name):
         return info
     from bolide import core
 
-    globals().update({"Image": core.Image, "open": core.open})
+    globals().update({name: getattr(core, name) for name in __all__ if name != "info"})
     return globals()[name]
 
 

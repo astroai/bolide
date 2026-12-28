@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
+import io
 import os
 from typing import NamedTuple
 
 from bolide import core
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import IO, Any
 
 KINDS = {"IMAGE": "image", "BINARY_TABLE": "table", "ASCII_TABLE": "ascii table", "RANDOM_GROUPS": "random groups"}
 
@@ -45,20 +51,32 @@ class Hdu(NamedTuple):
         )
 
 
-def info(path: str | os.PathLike[str]) -> list[Hdu]:
-    """All HDUs of a file. This reads their headers, and the tables of compressed images."""
+def info(path: str | os.PathLike[str] | IO[bytes] | Any) -> list[Hdu]:
+    """All HDUs of a file. This reads their headers, and the tables of compressed images.
+
+    path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file, as in
+        `bolide.open`. If gzip or bzip2 has packed the whole file, all of it is unpacked once.
+    """
     from bolide import _native  # it takes longer to load than `core`, which does not need it
 
-    path = core.file_name(path, "path")
+    path = path.getvalue() if isinstance(path, io.BytesIO) else path
+    source = core.source_of(path)
+    name = source  # for errors
+    if isinstance(source, int):
+        name, source = str(getattr(path, "name", path)), f"/dev/fd/{source}"  # which every system has for it
+    elif not isinstance(source, str):
+        source = path if isinstance(path, bytes) else ctypes.string_at(source.address, source.size)
     try:
-        with _native.FitsFile(path) as file:
-            return [_hdu(path, file, number) for number in range(file.num_hdus())]
+        with _native.FitsFile(source) as file:
+            return [_hdu(file, number) for number in range(file.num_hdus())]
     except (RuntimeError, ValueError) as why:
-        os.stat(path)  # raises FileNotFoundError or PermissionError
-        raise OSError(str(why)) from None
+        if isinstance(source, bytes):
+            raise OSError(str(why)) from None
+        os.stat(source)  # raises FileNotFoundError or PermissionError
+        raise OSError(str(why).replace(source, name)) from None
 
 
-def _hdu(path, file, number):
+def _hdu(file, number):
     header, kind = file.header_values(number), KINDS[file.hdu_type(number)]
     name = header.get("EXTNAME") or header.get("HDUNAME")
     dtype = codec = None
@@ -73,12 +91,7 @@ def _hdu(path, file, number):
         shape = _sides(file, header, number, "ZNAXIS" if is_compressed else "NAXIS")
         codec = header.get("ZCMPTYPE") if is_compressed else None
         shape = () if 0 in shape else shape
-        try:
-            image = core.open(path, hdu=number, framework=None) if shape else None
-        except OSError:
-            image = None
-        if image:
-            dtype, codec = image.dtype, image.compression
+        dtype, codec = (file.type_of_values(number) if shape else None) or (None, codec)
     return Hdu(number, name, version(header), kind, shape, dtype, codec)
 
 

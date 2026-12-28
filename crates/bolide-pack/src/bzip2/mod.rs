@@ -5,12 +5,35 @@ mod rotations;
 mod together;
 mod unpack;
 
-use std::io::Read;
+use std::io::{self, Read};
 
 use bzip2::bufread::BzDecoder;
 
 pub use pack::Packer;
 pub use together::{Run, unpack_together};
+
+/// Put the content of one stream behind `out`, and say how many bytes the stream has. This is for a stream that
+/// [`unpack_together`] has left: it can be from before 1997, and otherwise the error says what is wrong. If that is
+/// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof), the end of the stream is missing, and `out` has what came before.
+pub fn unpack_more(packed: &[u8], out: &mut Vec<u8>) -> io::Result<usize> {
+    let mut stream = BzDecoder::new(packed);
+    read_all(&mut stream, out)?;
+    Ok(packed.len() - stream.into_inner().len())
+}
+
+/// Like `read_to_end`, which ends the process when there is no memory for some of what it has read.
+fn read_all(stream: &mut impl Read, out: &mut Vec<u8>) -> io::Result<()> {
+    let mut some = [0; 1 << 13];
+    loop {
+        match stream.read(&mut some)? {
+            0 => return Ok(()),
+            n => {
+                out.try_reserve(n)?;
+                out.extend_from_slice(&some[..n]);
+            }
+        }
+    }
+}
 
 /// Unpacks one stream after the other, in the same memory.
 #[derive(Default)]
@@ -29,7 +52,7 @@ impl Unpacker {
         out.clear();
         // One more, to see whether there are too many. Nobody has room for all that a `usize` can say.
         let one_more = (most as u64).saturating_add(1);
-        BzDecoder::new(packed).take(one_more).read_to_end(out).ok()?;
+        read_all(&mut BzDecoder::new(packed).take(one_more), out).ok()?;
         (out.len() <= most).then_some(())
     }
 

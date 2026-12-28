@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use bolide_base::steady::steady;
 use bolide_base::{Array, DType, Element, Result};
 use bolide_fits::tables::{self, Choice, Values};
-use bolide_fits::{Fits, Hdu, about, cards, images};
+use bolide_fits::{Fits, images};
 
 const THREADS: usize = 4;
 
@@ -42,7 +42,7 @@ fn look(path: &str) -> Result<Found> {
                     ));
                     table = table.or(Some(number));
                 }
-                if let Some(seconds) = keyword(&hdu, "EXPTIME")? {
+                if let Some(seconds) = hdu.real(b"EXPTIME") {
                     lines.push(format!("  EXPTIME = {seconds}"));
                 }
             }
@@ -51,17 +51,6 @@ fn look(path: &str) -> Result<Found> {
             Ok((lines, pixels.transpose()?, columns.transpose()?))
         })
     })
-}
-
-/// A number from a header, if it is there. For text and for integers, there are `Hdu::string` and `Hdu::integer`.
-fn keyword(hdu: &Hdu, name: &str) -> Result<Option<f64>> {
-    let header = cards::text(hdu.header.cards());
-    let found = about::keywords(&header, &[name], true)?;
-    Ok(found.first().and_then(|(_, entry)| match entry.value {
-        cards::Value::Real(number) => Some(number),
-        cards::Value::Integer(number) => Some(number as f64),
-        _ => None,
-    }))
 }
 
 /// All rows of the first three columns with numbers. `Choice::List` is for some of the rows, in any order.

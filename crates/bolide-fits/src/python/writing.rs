@@ -797,7 +797,7 @@ type OfPacked = (usize, usize, u64, Vec<usize>, Vec<&'static str>);
 fn pack_gzip(py: Python<'_>, path: PathBuf, target: PathBuf) -> PyResult<()> {
     let pack = |bytes: &[u8]| {
         let (draft, file) = Draft::with_its_name(&target)?;
-        bolide_compat::packed::pack(bytes, &file)?;
+        bolide::packed::pack(bytes, &file)?;
         draft.publish(false)
     };
     let done = py.detach(|| match std::fs::read(&path) {

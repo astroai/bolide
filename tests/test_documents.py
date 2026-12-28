@@ -3,6 +3,7 @@ are right, and their links lead somewhere."""
 
 import gzip
 import importlib.util
+import lzma
 import os
 import platform
 import re
@@ -200,7 +201,7 @@ def test_the_table_of_types(table):
             assert [str(one) for one in found] == types_of, (bitpix, cards)
 
 
-@pytest.mark.filterwarnings("error:.*ignoring")
+@pytest.mark.filterwarnings("error:.*ignoring", "error:.*the end of this packed file")
 def test_errors(tmp_path, monkeypatch):
     """Each error of the page has the text that stands there."""
     fits = pytest.importorskip("astropy.io.fits")
@@ -250,10 +251,13 @@ def test_errors(tmp_path, monkeypatch):
             finally:
                 resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
-    def closed():
+    def is_closed():
         with look(plain) as image:
-            pass
-        image.read()
+            return image
+
+    def many(images, which):
+        """One cutout from many images."""
+        bolide.cutouts(images, which, [(0, 0)], 8, 8)
 
     halves = types.ModuleType("halves")  # a library that is like JAX without `jax_enable_x64`
     halves.from_dlpack = lambda tensor: np.from_dlpack(tensor).astype("f4")
@@ -261,10 +265,16 @@ def test_errors(tmp_path, monkeypatch):
     cases = {
         "No such file or directory": lambda: look(None, "nothing.fits"),
         "there is no FITS header at byte 0": lambda: look(b"<html>" * 1000),
-        "gzip has packed the whole file, so unpack it first": lambda: look(gzip.compress(rice)),
+        "… has packed the whole file, so unpack it first": lambda: look(lzma.compress(rice)),
+        "… has packed the whole file, and it is damaged": lambda: look(gzip.compress(rice)[:-8] + bytes(8)),
+        "… has packed the whole file, and nothing of it is there": lambda: look(gzip.compress(rice)[:20]),
+        "the end of this packed file is missing, so nobody could check its content": lambda: look(
+            gzip.compress(rice)[:-8]
+        ),
         "the file ends at byte …, in the middle of the image": lambda: look(plain[:9000]).read(),
         "the file ends at byte …, before byte …": lambda: look(plain[:1000]),
         "the file ends after … HDUs, without an image": lambda: look(None, "table.fits"),
+        "HDU … has no pixels": lambda: look(rice, hdu=0),
         "HDU … is not an image": lambda: look(None, "table.fits", hdu=1),
         'there is no image "…"': lambda: look(plain, hdu="DQ"),
         "the file ends after … HDUs, without HDU …": lambda: look(plain, hdu=3),
@@ -287,7 +297,10 @@ def test_errors(tmp_path, monkeypatch):
         "made float32 of float64, which changes numbers": lambda: look(image_of("f8"), framework=halves).read(),
         "there is no room for … bytes": lambda: look(plain, framework=None).read((0, 0), (1 << 24, 1 << 24), fill=0),
         "Unable to allocate …": lambda: look(plain).read((0, 0), (1 << 24, 1 << 24), fill=0),
-        "the image is closed": closed,
+        "which should be integers, one for each cutout": lambda: many([look(plain)], [0.5]),
+        "which has … numbers for … corners": lambda: many([look(plain)], [0, 0]),
+        "the image is closed": lambda: is_closed().read(),
+        "image … is closed": lambda: many([look(plain), is_closed()], [1]),
         "the compressed data are damaged": damaged,
         "it does not end where the index says": lambda: look(other, index="rice.index").cutouts([(0, 100)], 4, 100),
         "it belongs to another image": lambda: look(plain, index="rice.index"),
@@ -298,11 +311,16 @@ def test_errors(tmp_path, monkeypatch):
     if is_here("import torch"):
         cases["can't allocate memory"] = lambda: look(plain, framework="torch").read((0, 0), (1 << 24, 1 << 24), fill=0)
     # These would take longer than all others together.
-    elsewhere = {"another program changes the file all the time": "crates/bolide-base/src/steady.rs"}
+    elsewhere = {
+        "another program changes the file all the time": "crates/bolide-base/src/steady.rs",
+        "there is no memory for what … has packed in this file": "src/disk.rs",
+        "corners has no numbers yet, because JAX traces this function": "python/bolide/tensors.py",
+    }
     quotes = re.findall(r"\*\*`([^`]+)`\*\*", page)
     assert {*cases, *elsewhere, "can't allocate memory"} == {*quotes}
     for quote, case in cases.items():
         with pytest.raises(Exception, match=re.escape(quote).replace("…", ".+")):
             case()
     for quote, path in elsewhere.items():
+        quote = quote.replace("…", "{packer}").replace("corners has", "{name} has")
         assert quote in (ROOT / path).read_text()

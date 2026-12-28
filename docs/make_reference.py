@@ -35,7 +35,9 @@ A command for the shell. It prints a line for each HDU of a file, as `print(hdu)
 PUBLIC = {
     "bolide.open": bolide.open,
     "bolide.Image": bolide.Image,
+    "bolide.cutouts": bolide.cutouts,
     "bolide.info": bolide.info,
+    "bolide.keep_unpacked": bolide.keep_unpacked,
     "bolide.contents.Hdu": contents.Hdu,
     "bolide.core.built_in_kernels": core.built_in_kernels,
     "bolide.tensors.Numbers": tensors.Numbers,

@@ -4,6 +4,7 @@
 //! this version of the file, and nobody has to go there again.
 
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,11 @@ use std::slice;
 use std::sync::Arc;
 
 use bolide::Image;
-use bolide::disk::{self, Disk, Keep, Reading};
+use bolide::disk::{self, Disk, Keep, Reading, Shared};
 use bolide::image::Options;
+use bolide::layout::Rules;
+use bolide::numbers::Type;
+use bolide::packed::{self, Unpacked};
 use bolide_base::file::Bytes;
 use bolide_base::files::{self, Fact};
 use bolide_base::lock::{Lock, Once, process};
@@ -22,13 +26,13 @@ use bolide_base::{Error, File, Result, Source, Version};
 use bolide_compat::cards::Card;
 use bolide_compat::errors::{self, Done, Fail};
 use bolide_compat::header::Header;
-use bolide_compat::packed::{self, Unpacked};
 use bolide_compat::structure::{self, ASCII_TBL, Column, IMAGE_HDU};
 use bolide_compat::{cards, names as compat_names, open, status};
 
 use crate::about::{self, Columns};
 use crate::cut;
 use crate::guess::Guess;
+use crate::images;
 use crate::names;
 use crate::skim::Skim;
 use crate::tables::{self, Reader, Table};
@@ -66,8 +70,13 @@ pub enum Needs<'a> {
     All,
     /// Some of them, or nobody knows.
     Some,
-    /// So many columns and rows from each of these corners. A corner is a column and a row.
-    Boxes { corners: &'a [i64], size: [i64; 2] },
+    /// Boxes of one size.
+    Boxes {
+        /// The first column and the first row of each box.
+        corners: &'a [i64],
+        /// So many columns and rows.
+        size: [i64; 2],
+    },
 }
 
 /// What a name can lack, in the order in which CFITSIO tries it.
@@ -500,6 +509,26 @@ impl Fits {
         }
     }
 
+    /// A file of which somebody has all bytes, maybe packed as a whole. The second result says whether it was, and its end is
+    /// missing.
+    pub fn from_bytes(bytes: Shared) -> Result<(Fits, bool)> {
+        let start = (*bytes).as_ref().first_chunk().copied();
+        let (source, is_cut) = if start.is_some_and(packed::is_packed) {
+            let unpacked = packed::unpack((*bytes).as_ref());
+            let Unpacked { bytes, is_cut } =
+                unpacked.map_err(|_| Error::File("failed to uncompress a file in memory".into()))?;
+            (Bytes(Arc::new(bytes)), is_cut)
+        } else {
+            (Bytes(bytes), false)
+        };
+        let fits = Fits {
+            source: Arc::new(source),
+            ..Fits::in_memory(Vec::new())
+        };
+        fits.check("bytes in memory", &[])?;
+        Ok((fits, is_cut))
+    }
+
     /// A file of which somebody has all bytes already.
     pub fn in_memory(bytes: Vec<u8>) -> Fits {
         Fits {
@@ -685,6 +714,21 @@ impl Fits {
         }
     }
 
+    /// The type that holds all values of an image, and the codec of its tiles, as `bolide.open` has them. That follows the
+    /// [standard](Rules::Standard), and [`Fits::image`] follows CFITSIO. None for what cannot be read.
+    pub fn type_of_values(&self, number: i64) -> Result<Option<(Type, Option<&'static CStr>)>> {
+        let hdu = self.hdu(number, "")?;
+        let options = Options {
+            hdu: Some(hdu.index),
+            header: Some(hdu.start),
+            ..Options::default()
+        };
+        let image = self
+            .disk()
+            .and_then(|disk| Image::by_rules(disk, &options, Rules::Standard));
+        Ok(image.ok().map(|image| (image.layout().values, image.layout().codec)))
+    }
+
     /// The table in an HDU, counted from [`Fits::first`], ready to give its rows.
     pub fn table(&self, number: i64) -> Result<Arc<Table>> {
         let index = self.index(number);
@@ -733,7 +777,9 @@ impl Fits {
     /// Where an image reads its bytes.
     fn disk(&self) -> bolide::Result<Disk> {
         match (self.source.whole(), &self.file) {
-            (Some(bytes), _) => Ok(Disk::from_memory(bytes)),
+            (Some(bytes), None) => Ok(Disk::from_memory(bytes)),
+            // It was packed, and all of it is in memory now.
+            (Some(bytes), Some(file)) => Ok(Disk::from_memory(bytes).named(file.path())),
             (None, Some(file)) => Ok(Disk::of(file, Reading::default())),
             (None, None) => Err(bolide::Error::File("its bytes are not here".into())),
         }
@@ -743,10 +789,8 @@ impl Fits {
         let options = Options {
             hdu: Some(index),
             header: start,
-            index: None,
-            cell_px: None,
             keep: self.keep,
-            reading: Reading::default(),
+            ..Options::default()
         };
         Image::from(disk, &options)
     }
@@ -762,7 +806,7 @@ impl Fits {
         }
         if hdu.axes.len() > bolide::layout::MOST_AXES {
             return Error::File(format!(
-                "torchfits supports FITS images with at most {} axes; got NAXIS={}",
+                "an image can have at most {} axes; got NAXIS={}",
                 bolide::layout::MOST_AXES,
                 hdu.axes.len()
             ));
@@ -781,13 +825,14 @@ impl Fits {
         };
         let declared = cells.saturating_add(hdu.heap_size);
         let (end, size) = (declared.saturating_add_unsigned(hdu.data.start), self.source.size());
+        let about = images::about_pixels(number, self.file.as_ref().map(|file| file.path()));
         if end > size as i64 {
             return Error::File(format!(
-                "FITS image is truncated: its header declares {declared} data bytes through offset {end} but the file \
+                "{about}: it is truncated: its header declares {declared} data bytes through offset {end} but the file \
                  holds only {size} bytes; the copy is incomplete or the header is corrupt"
             ));
         }
-        Error::File(format!("Error reading image data: {error}"))
+        Error::File(format!("{about}: {error}"))
     }
 
     /// Find out where the HDU behind this one begins. That needs little of the header if it is a usual one.
@@ -1209,6 +1254,13 @@ impl Hdu {
     /// card, or if its value is no number.
     pub fn integer(&self, name: &[u8]) -> Option<i64> {
         cards::integer(&self.value(name)?).ok()
+    }
+
+    /// The value of the first card with this name as a number that need not be whole, such as an exposure time. An
+    /// integer and a number in a string count too, and T is 1. None if there is no such card, or if its value is no
+    /// number.
+    pub fn real(&self, name: &[u8]) -> Option<f64> {
+        cards::real(&self.value(name)?).ok()
     }
 
     /// What the header of a compressed table would say if it were not compressed.

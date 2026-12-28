@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use bolide_base::lock::Lock;
 use bolide_base::{File, Source, Version};
 
+/// What to tell the user.
+pub(crate) const END_IS_MISSING: &str = "the end of this packed file is missing, so nobody could check its content";
+
 /// Whether the user does not know about one of them yet. This is all that anybody looks at with whole files.
 static IS_NEW: AtomicBool = AtomicBool::new(false);
 static FILES: Lock<Files> = Lock::new(Files {
@@ -28,7 +31,7 @@ pub(crate) fn found(file: &File) {
     };
     let mut files = FILES.lock();
     if !files.told.contains(&version) && files.new.iter().all(|&(new, _)| new != version) {
-        let text = format!("{path}: the end of this packed file is missing, so nobody could check its content");
+        let text = format!("{path}: {END_IS_MISSING}");
         files.new.push((version, text));
         IS_NEW.store(true, Relaxed);
     }

@@ -10,8 +10,9 @@ mod ahead;
 use std::cell::RefCell;
 use std::fs::File;
 use std::hint::black_box;
+use std::io::ErrorKind;
 use std::ops::{Deref, Range};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,11 +23,13 @@ use bolide_base::file::{self, Source as _, Version, fill, look_up, read_from_afa
 use bolide_base::lock::{Lock, Once};
 use bolide_base::lost::{self, Since};
 use bolide_base::memory::{ALIGNED, Buffer};
+use bolide_base::steady::{print, steady_by};
 use bolide_base::{pool, steady};
 use bolide_map::Map;
 
 use crate::kernels::PADDING;
-use crate::{Error, Result, file_error};
+use crate::packed::{Unpacked, packer, unpack};
+use crate::{Error, Result, below, file_error};
 
 /// Longer ranges are read in parts of this size, so that all readers have work.
 const LONGEST_READ: usize = 1 << 20;
@@ -267,6 +270,8 @@ enum Origin {
 
 pub struct Disk {
     origin: Origin,
+    /// What somebody has called the file, for errors.
+    path: Option<PathBuf>,
     pub size: u64,
     /// So many bytes from the start on were in memory or on their way when somebody opened the file.
     begun: u64,
@@ -289,6 +294,9 @@ pub struct Disk {
     has_changed: AtomicBool,
     /// Whether the file has been shorter than it was when it was opened.
     was_cut: AtomicBool,
+    /// What came out of a packed file is in memory of its own: how many bytes, and whether the end of the file is missing.
+    unpacked: usize,
+    is_cut: bool,
 }
 
 /// Bytes of a file from `start` on. Pieces of the same read share their memory.
@@ -373,8 +381,19 @@ impl Disk {
         Disk {
             begun: file.begun(),
             is_young: file.is_young(),
-            ..Disk::new(origin, file.size(), file.is_far(), reading)
+            ..Disk::new(origin, file.size(), file.is_far(), reading).named(file.path())
         }
+    }
+
+    /// The same with the name of the file, for errors.
+    pub fn named(self, path: &Path) -> Disk {
+        let path = Some(path.to_owned()).filter(|path| !path.as_os_str().is_empty());
+        Disk { path, ..self }
+    }
+
+    /// The name of the file, if somebody has given it.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// The same for somebody who has the first bytes of the file already.
@@ -393,10 +412,63 @@ impl Disk {
         Disk::new(Origin::Memory(bytes), size, false, Reading::default())
     }
 
+    /// What is in a file that something like gzip has packed as a whole, or None if nothing has. All of it is in memory then,
+    /// and whatever happens to the file does not matter any more. It looks for that when a file turns out to be no FITS
+    /// file as it is, so nobody else has to wait for the answer. `open` gives the file as it is.
+    pub fn unpacked(open: impl Fn() -> Result<Disk>) -> Result<Option<Disk>> {
+        let open = || {
+            let disk = open()?;
+            let start = disk.read(0..disk.size.min(8))?;
+            let packed = packer(&start).map(|packer| Ok((packer, disk.all()?)));
+            disk.look_at_file();
+            packed.transpose()
+        };
+        let print = |packed: &Option<(_, Shared)>| packed.as_ref().map_or(0, |(_, bytes)| print((**bytes).as_ref()));
+        let packed = steady_by(|| open().map_err(below), print)?;
+        let Some((packer, packed)) = packed else {
+            return Ok(None);
+        };
+        let unpacked = unpack((*packed).as_ref());
+        let Unpacked { bytes, is_cut } = unpacked.map_err(|error| match error.kind() {
+            ErrorKind::Unsupported => file_error!("{packer} has packed the whole file, so unpack it first"),
+            ErrorKind::OutOfMemory => file_error!("there is no memory for what {packer} has packed in this file"),
+            ErrorKind::UnexpectedEof => file_error!("{packer} has packed the whole file, and nothing of it is there"),
+            _ => file_error!("{packer} has packed the whole file, and it is damaged"),
+        })?;
+        Ok(Some(Disk {
+            unpacked: bytes.len(),
+            is_cut,
+            ..Disk::from_memory(Arc::new(bytes))
+        }))
+    }
+
+    /// All bytes of the file.
+    fn all(&self) -> Result<Shared> {
+        match &self.origin {
+            Origin::Memory(bytes) => Ok(bytes.clone()),
+            Origin::File(..) => {
+                let all = 0..self.size;
+                Ok(Arc::new(All(self.read_many(vec![all])?, self.size)))
+            }
+        }
+    }
+
+    /// Whether this is what was there of a packed file whose end is missing. Its checksum stood there, so nobody could check
+    /// these bytes.
+    pub fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+
+    /// So many bytes were [unpacked](Disk::unpacked) into memory.
+    pub fn memory(&self) -> usize {
+        self.unpacked
+    }
+
     fn new(origin: Origin, size: u64, is_remote: bool, reading: Reading) -> Disk {
         let (window, source, far, direct, has_changed, was_cut) = Default::default();
         Disk {
             origin,
+            path: None,
             size,
             begun: 0,
             is_remote,
@@ -409,6 +481,8 @@ impl Disk {
             since: Since::now(),
             has_changed,
             was_cut,
+            unpacked: 0,
+            is_cut: false,
         }
     }
 
@@ -1213,6 +1287,15 @@ impl Bytes {
             Memory::Loaded(loaded) => loaded.iter().map(Loaded::room).sum(),
             _ => 0,
         }
+    }
+}
+
+/// All bytes of a file with this size.
+struct All(Bytes, u64);
+
+impl AsRef<[u8]> for All {
+    fn as_ref(&self) -> &[u8] {
+        self.0.get(0..self.1)
     }
 }
 

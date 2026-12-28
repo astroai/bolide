@@ -81,9 +81,9 @@ def test_boxes_can_be_as_far_away_as_numbers_go(tmp_path):
     assert image.cutouts([], 100, 100, fill=0).shape == (0, 100, 100)
 
 
-def test_an_image_without_pixels_has_none_to_give(tmp_path):
-    fitsio.write(tmp_path / "image.fits", np.zeros((3, 4), "i2"), compress="RICE_1")
-    image = open_image(tmp_path / "image.fits", hdu=0)
+def test_an_image_without_pixels_has_none_to_give():
+    cards = "SIMPLE  =                    T", "BITPIX  = 8", "NAXIS   = 1", "NAXIS1  = 0", "END"
+    image = open_image("".join(card.ljust(80) for card in cards).ljust(2880).encode(), hdu=0)
     assert image.shape == (0,) and image.read([-1], [3], fill=7).tolist() == [7, 7, 7]
 
 

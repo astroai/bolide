@@ -7,11 +7,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use bolide::packed;
+
 use crate::cards;
 use crate::errors::{self, Done, Fail, fail, push, push_line};
 use crate::file::{ANY_HDU, File};
 use crate::names::{Existing, Extension, New};
-use crate::packed;
 use crate::section;
 use crate::status;
 use crate::storage::Storage;

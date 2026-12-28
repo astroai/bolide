@@ -17,10 +17,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use bolide::disk::in_parallel;
+use bolide::packed;
 use bolide_base::changing::take_room;
 use bolide_base::direct::write_new;
-
-use crate::packed;
 
 /// Windows at the same time.
 const MOST_WINDOWS: usize = 4;

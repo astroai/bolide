@@ -1,7 +1,8 @@
 # From a catalogue to cutouts
 
 You have a table with positions on the sky, and images. This page makes a cutout around each position. The images are
-those of [the first steps](first-steps.md). Astropy knows where on the sky a pixel is, and bolide reads the pixels.
+those of [the first steps](first-steps.md). bolide reads the header and the pixels, and Astropy knows from the header
+where on the sky a pixel is.
 
 ```python
 import math
@@ -9,7 +10,6 @@ import math
 import bolide
 import numpy as np
 from astropy.coordinates import SkyCoord
-from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
 
@@ -19,7 +19,7 @@ table = Table.read("made-up-sky/catalogue.csv")
 sky = SkyCoord(table["ra"], table["dec"], unit="deg")
 
 with bolide.open(path, hdu="SCI") as image:
-    wcs = WCS(fits.getheader(path, image.hdu))
+    wcs = WCS(image.header)
     rows, columns = wcs.world_to_array_index(sky)
     height, width = image.shape
     is_inside = (rows >= 0) & (rows < height) & (columns >= 0) & (columns < width)
@@ -44,8 +44,7 @@ rounds to whole pixels, and bolide does not shift an image by parts of one.
 
 **Rows first.** A corner is (y, x), and in torchfits it is (x, y). `world_to_array_index` returns rows and columns, in
 this order. `world_to_pixel` returns x and y, which is the other one. Both come as two arrays, and
-`np.stack(.., axis=1)` makes pairs of them. If you forget it, that is an error, except for exactly two objects:
-`(rows, columns)` then looks like two corners, and nobody can notice.
+`np.stack(.., axis=1)` makes pairs of them. If you forget it, that is an error.
 
 **Over the edge.** With `fill`, a cutout may reach out of the image, or lie beside it, and the pixels that the image
 does not have get this number. NaN is a good choice for floats, because missing pixels inside of the image are NaN as
@@ -69,12 +68,40 @@ returns all its planes.
 **Masks.** Read them with the same corners, and with a `fill` that means "bad", such as 1. They come in their own type
 if that has 32 bits or more, and else as float32, unless you add `dtype=mask.dtype`.
 
+## Single planes of a cube
+
+`cutouts` returns all planes at each corner. To choose the planes as well, use `read`. It takes a start for each box,
+with a number for every axis, and the sides of all boxes:
+
+```python
+from astropy.io import fits
+
+made_up = np.arange(5, dtype="f4")[:, None, None] * np.ones((300, 200), "f4")
+fits.writeto("cube.fits", made_up, overwrite=True)
+
+with bolide.open("cube.fits") as cube:
+    starts = [(3, 100, 20), (0, 100, 20), (3, 230, 90)]  # plane, y, x
+    boxes = cube.read(starts, (1, SIZE, SIZE), fill=math.nan)
+
+print(tuple(boxes.shape), "from planes", boxes[:, 0, 0, 0].tolist())
+```
+
+```text
+(3, 1, 64, 64) from planes [3.0, 0.0, 3.0]
+```
+
+With `(5, SIZE, SIZE)`, each box has five planes, from the one in its start on. Nothing is read of the planes that no
+box needs, unless a compressed image has several of them in one tile: `image.tile` says so.
+
 ## How many at once
 
 Ask for all cutouts of an image in one call. Each of them then takes a third of the time of a call of its own, and
 bolide reads in the order of the file, whatever the order of the corners is. The result needs `4 * SIZE * SIZE` bytes
 for each cutout, 1.6 GB for 100,000 of 64 x 64 pixels. If this is too much, take some thousand at a time, sorted by
 their rows.
+
+If the images can stay open, `bolide.cutouts(images, which, corners, SIZE, SIZE, fill=math.nan)` reads from many of them
+with one call: cutout `i` comes from the image `images[which[i]]`. [The page about training](training.md) uses it.
 
 `threads=4` shares the work among four threads. If the images are on a network, or their tiles are large, read about
 [storage and the index](storage-and-index.md).

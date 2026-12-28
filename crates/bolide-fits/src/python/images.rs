@@ -175,7 +175,7 @@ fn bring_images<'py>(
     let (py, hdu) = (device.py(), hdu.map(Which::Number));
     let hdu = hdu.as_ref();
     let open = |path: &str| images::open_or_first(path, hdu);
-    let wrong = |path: &str, error: Error| raised(error.at(format_args!("Error reading {path}")));
+    let wrong = |path: &str, error: Error| raised(images::in_file(path, error));
     let Some(first) = paths.first() else {
         return Ok(None);
     };
@@ -696,6 +696,9 @@ fn read_images_and_headers<'py>(
     Ok((give_all(py, arrays)?, headers.collect::<PyResult<_>>()?))
 }
 
+/// What an image that somebody has closed answers.
+const CLOSED: &str = "the image is closed";
+
 /// An image for somebody who reads many parts of it. If another program writes to the file, the next call sees that.
 ///
 /// With `shares`, it uses what other readers have found out about the file, and they use what this one does.
@@ -728,10 +731,10 @@ impl ImageReader {
     fn image(&self) -> bolide_base::Result<Arc<Image>> {
         let changed = |error: Error| {
             let what = "was truncated or changed after it was opened";
-            Error::File(format!("SubsetReader: {} {what}: {error}", self.path))
+            Error::File(format!("{} {what}: {error}", self.path))
         };
         let fits = self.held.now().map_err(changed)?;
-        let fits = fits.ok_or_else(|| Error::File("SubsetReader is closed".into()))?;
+        let fits = fits.ok_or_else(|| Error::File(CLOSED.into()))?;
         self.image_of(&fits).map_err(changed)
     }
 
@@ -789,7 +792,7 @@ impl ImageReader {
     /// `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` of the file, or None if it is in memory.
     fn version(&self, py: Python<'_>) -> PyResult<Option<VersionTuple>> {
         let version = |fits: &Fits| Ok(version_tuple(fits.version()));
-        away(py, || self.held.make("SubsetReader is closed", version))
+        away(py, || self.held.make(CLOSED, version))
     }
 
     /// As the function `read_window`.

@@ -527,7 +527,9 @@ def test_the_first_image_with_pixels_is_taken(tmp_path):
         fits.HDUList([*others, image, fits.ImageHDU(np.zeros((3, 3)))]).writeto(path, overwrite=True)
         assert open_image(path).hdu == 3
         check(path, pixels.astype("f4"), rng)
-        assert [open_image(path, hdu).shape for hdu in (0, 2, 3)] == [(0,), (0, 3), (12, 13)]
+        assert [open_image(path, hdu).shape for hdu in (2, 3)] == [(0, 3), (12, 13)]
+        with pytest.raises(OSError, match="HDU 0 has no pixels. The HDUs are .* 3.*: an image of 12 x 13"):
+            open_image(path, 0)
         with pytest.raises(OSError, match="HDU 1 is not an image"):
             open_image(path, 1)
     fits.HDUList(others).writeto(path, overwrite=True)

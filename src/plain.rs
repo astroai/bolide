@@ -98,16 +98,16 @@ impl<'a> Boxes<'a> {
             .unwrap_or(0..0)
     }
 
-    /// The boxes in pieces of up to `most` rows, for an output with numbers of `size` bytes.
-    pub fn pieces<'o>(&self, most: usize, size: usize, out: &'o mut [u8]) -> Vec<Piece<'o>> {
+    /// The boxes in pieces of up to `most` rows, for outputs with numbers of `size` bytes, one for each box.
+    pub fn pieces<'o>(&self, most: usize, size: usize, outs: &'o mut [&mut [u8]]) -> Vec<Piece<'o>> {
         let of_box: usize = self.shape[..self.outer].iter().product();
         let (of_plane, most) = (self.shape.iter().product::<usize>() / of_box, most.min(self.rows));
         let of_piece = most * self.row * size;
-        let mut pieces = Vec::with_capacity(out.len() / of_piece + 1);
-        let mut planes = out.chunks_exact_mut(of_plane * size);
-        for start in self.starts.chunks_exact(self.shape.len()) {
+        let bytes = outs.len() * of_box * of_plane * size;
+        let mut pieces = Vec::with_capacity(bytes / of_piece + 1);
+        for (start, out) in self.starts.chunks_exact(self.shape.len()).zip(outs) {
             let (mut first, mut done) = (self.corner(start), [0; MOST_AXES]);
-            for plane in planes.by_ref().take(of_box) {
+            for plane in out.chunks_exact_mut(of_plane * size) {
                 for (i, out) in plane.chunks_mut(of_piece).enumerate() {
                     pieces.push((self.range(first + i * most * self.pitch, out.len() / size), out));
                 }

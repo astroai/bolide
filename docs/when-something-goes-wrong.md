@@ -14,8 +14,17 @@ download the file first. It also takes no brackets as in `image.fits[1]`: say `h
 **`there is no FITS header at byte 0`** The file is something else, such as a web page with a message that came in the
 place of a download: `head -c 300 FILE` shows it.
 
-**`gzip has packed the whole file, so unpack it first`** Do it once with `gunzip`, or each time in memory:
-`bolide.open(gzip.open(path).read())`. The same goes for files that `bzip2` or `compress` has packed.
+**`… has packed the whole file, so unpack it first`** bolide unpacks what gzip, bzip2 and compress have packed. For zip,
+xz and zstd, there are programs of the same names.
+
+**`… has packed the whole file, and it is damaged`**, **`… has packed the whole file, and nothing of it is there`** Some
+bytes of the file are wrong, or it ends too early. `gzip -t FILE` says the same. Download it again.
+
+**`there is no memory for what … has packed in this file`** All of it would have to be in memory. Unpack it on a disk, with
+`gunzip`, and open the file that comes out.
+
+**`the end of this packed file is missing, so nobody could check its content`** This is a warning. What is there can be
+read, but the checksum stood at the end, so pixels may be wrong. Download the file again.
 
 **`the file ends at byte …, in the middle of the image`**, **`the file ends at byte …, before byte …`** The file is not
 complete. Download it again, or wait until the program that writes it is done.
@@ -23,9 +32,9 @@ complete. Download it again, or wait until the program that writes it is done.
 **`the file ends after … HDUs, without an image`** There are only tables in it, or images without pixels. The error
 lists what there is. For tables, use astropy or torchfits.
 
-**`HDU … is not an image`**, **`there is no image "…"`**, **`the file ends after … HDUs, without HDU …`** The error
-lists the HDUs of the file, and `bolide.info(path)` shows more about them. Numbers count from 0, and the first HDU is
-often empty.
+**`HDU … is not an image`**, **`HDU … has no pixels`**, **`there is no image "…"`**,
+**`the file ends after … HDUs, without HDU …`** The error lists the HDUs of the file, and `bolide.info(path)` shows more
+about them. Numbers count from 0, and often the first HDU has nothing but a header.
 
 **`hdu should be a number counted from 0, a name, or a name and a version`** For example `hdu=1`, `hdu="SCI"` or
 `hdu=("SCI", 2)`. Negative numbers do not count from the end.
@@ -53,8 +62,11 @@ the right order.
 
 - floats: round them, with `np.rint(corners).astype(int)`
 - one pair without a list around it: `[(y, x)]`
-- rows and columns as two arrays: `np.stack((rows, columns), axis=1)`
-- a tensor inside of `jax.jit`, which has no numbers yet: read the cutouts outside of it, and pass them to the function.
+- rows and columns as two arrays, as `np.nonzero` returns them: `np.stack((rows, columns), axis=1)`.
+
+**`corners has no numbers yet, because JAX traces this function`** Inside of `jax.jit` and `jax.vmap`, tensors stand for
+numbers that come later, and nobody can read a file for them. Read the cutouts outside, and pass them to the function.
+[`jax_cutouts.py`](../examples/jax_cutouts.py) does this.
 
 **`height should be a whole number from 0 on`** The same is said of other arguments. `65 / 2` is a float, and `65 // 2`
 is not.
@@ -79,7 +91,11 @@ or begin the program with `jax.config.update("jax_enable_x64", True)`.
 **`there is no room for … bytes`**, **`Unable to allocate …`**, **`can't allocate memory`** The result would not fit
 into the memory. Read fewer cutouts at a time.
 
-**`the image is closed`** Somebody has called `close`, or the `with` block has ended. Open it again.
+**`which should be integers, one for each cutout`**, **`which has … numbers for … corners`** `bolide.cutouts` needs to
+know for each corner which of the `images` it is for: `images[which[i]]`, counted from 0.
+
+**`the image is closed`**, **`image … is closed`** Somebody has called `close`, or the `with` block has ended. Open it
+again.
 
 ## Reading the file
 
@@ -125,8 +141,6 @@ For all of these, let the other program write a new file, and give it the old na
 
 **The cutouts show something else.** Corners are (y, x), counted from 0, and are the lowest pixel of a cutout and not
 its middle. [Cutouts](cutouts.md#what-to-decide) has all of this. Also look which HDU was read: `print(image)`.
-
-**The shape is `(0,)`.** `hdu=0` was asked for, and the first HDU has no pixels.
 
 **The pixels are NaN.** They are missing in the image, or lie outside of it.
 

@@ -1,9 +1,11 @@
 """Quick ways to a window of an open image, and to an image with its header."""
 
+import gzip
 import random
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 from astropy.io import fits
 
@@ -216,3 +218,50 @@ def test_an_open_image_takes_little_memory(tmp_path):
         for _ in range(8):
             assert all(torch.equal(torch.as_tensor(use(image))[0], pixels[5:13, 3:11]) for image in images)
         assert taken() - before < 30 * len(images)
+
+
+@pytest.mark.parametrize("name", ["image.fits", "image.fits.gz"])
+def test_an_error_about_pixels_says_which_ones(tmp_path, name):
+    """It is the same for one file as for many, and names it only once."""
+    path, pixels = str(tmp_path / name), np.random.default_rng(1).integers(0, 9999, (64, 64)).astype("i2")
+    images = [fits.CompImageHDU(pixels, compression_type="GZIP_1", tile_shape=(8, 64)) for _ in range(2)]
+    fits.HDUList([fits.PrimaryHDU(), *images]).writeto(tmp_path / "whole.fits")
+    file = bytearray((tmp_path / "whole.fits").read_bytes())
+    last = file.rindex(b"\x1f\x8b\x08")  # the last tile of HDU 2
+    file[last + 10 : last + 200] = b"\xff" * 190
+    Path(path).write_bytes(gzip.compress(file) if name.endswith("gz") else file)
+    text = f"Error reading image data of HDU 2 in {path}: compressed tile data is truncated or corrupt: tile 7: "
+    for read in (
+        lambda: _native.read_image(path, 2),
+        lambda: _native.read_images([path], 2),
+        lambda: _native.read_hdus(path, [1, 2]),
+        lambda: _native.read_cutouts(path, 2, [(3, 50)], 9, 9),
+        lambda: _native.FitsFile(path).read_image(2),
+        lambda: _native.FitsFile(path).read_window(2, 0, 50, 20, 64),
+        lambda: _native.ImageReader(path, 2).read(0, 50, 20, 64),
+        lambda: _native.ImageReader(path, 2).read_cutouts([(3, 50)], 9, 9),
+    ):
+        with pytest.raises(RuntimeError) as error:
+            read()
+        assert str(error.value).startswith(text) and str(error.value).count(path) == 1
+    # And the same if the last of its bytes are missing.
+    Path(path).write_bytes(gzip.compress(file[:last]) if name.endswith("gz") else file[:last])
+    for read in (
+        lambda: _native.read_image(path, 2),
+        lambda: _native.read_images([path], 2),
+        lambda: _native.read_hdus(path, [1, 2]),
+        lambda: _native.read_cutouts(path, 2, [(3, 3)], 9, 9),
+        lambda: _native.FitsFile(path).read_image(2),
+    ):
+        with pytest.raises(RuntimeError, match=f"^Error reading image data of HDU 2 in {path}: it is truncated: "):
+            read()
+
+
+def test_a_box_that_an_image_does_not_have(tmp_path):
+    """The errors say which image it is, and what it has."""
+    path = str(tmp_path / "image.fits")
+    fits.HDUList([fits.PrimaryHDU(np.zeros((40, 30))), fits.ImageHDU(np.zeros(9))]).writeto(path)
+    with pytest.raises(ValueError, match=r"reaches outside of the image with 30 x 40 pixels\. With a number"):
+        _native.read_cutouts(path, 0, [(25, 3)], 9, 9)
+    with pytest.raises(RuntimeError, match=r"a cutout needs an image with two axes or more, and HDU 1 has none"):
+        _native.read_cutouts(path, 1, [(3, 3)], 2, 2)

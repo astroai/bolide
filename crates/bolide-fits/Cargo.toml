@@ -21,6 +21,7 @@ pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
 libc = "0.2"
 
 [lints.rust]
+missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]

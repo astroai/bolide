@@ -93,18 +93,21 @@ A cube works in the same way, with a number more for each axis: `read((3, 10, 20
 
 ## Headers, tables, and writing
 
-bolide has nothing for them. Use astropy or torchfits, and `image.hdu` for the number of the HDU:
+`image.header` is the header as text, from which astropy makes one with values and comments. `WCS(image.header)` of
+`astropy.wcs` knows where on the sky a pixel is.
 
 ```python
 from astropy.io import fits
 
-header = fits.getheader(path, image.hdu)
+header = fits.Header.fromstring(image.header)
 print(header["OBJECT"])
 ```
 
 ```text
 field 0
 ```
+
+For tables, and to write files, use astropy or torchfits. There, `image.hdu` is the number of the HDU.
 
 ## Close it
 

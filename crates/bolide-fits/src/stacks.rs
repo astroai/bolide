@@ -266,7 +266,7 @@ pub fn open_files(names: &[String], hdu: Option<&Which>) -> Result<Vec<Arc<Image
     slow::map_each(names.iter().collect(), pool::available(), |name| {
         // If another program writes to the file now, whoever reads the image finds that out.
         let open = steady::steady_by(|| images::open_or_first(name, hdu), |_| 0);
-        open.map_err(|error| error.at(format_args!("Error reading {name}")))
+        open.map_err(|error| images::in_file(name, error))
     })
 }
 
@@ -321,7 +321,7 @@ pub fn read_files(names: &[String], hdu: Option<&Which>) -> Result<Vec<Array>> {
             let image = images::open_or_first(name, hdu)?;
             read_one_of(names.len(), &image, false, of_each)
         });
-        read.map_err(|error| error.at(format_args!("Error reading {name}")))
+        read.map_err(|error| images::in_file(name, error))
     })
 }
 
@@ -329,7 +329,7 @@ pub fn read_files(names: &[String], hdu: Option<&Which>) -> Result<Vec<Array>> {
 pub fn from_headers<T: Hash + Send>(names: &[String], work: impl Fn(&Fits) -> Result<T> + Sync) -> Result<Vec<T>> {
     slow::map_each(names.iter().collect(), pool::available(), |name| {
         let made = steady(|| Fits::open(name)?.make_from_headers(&work));
-        made.map_err(|error| error.at(format_args!("Error reading {name}")))
+        made.map_err(|error| images::in_file(name, error))
     })
 }
 
@@ -357,7 +357,7 @@ pub fn read_windows(windows: &[Window]) -> Result<Vec<Array>> {
             let image = images::open_with_two_axes(name, hdu, Needs::Boxes { corners, size })?;
             images::read_window(&image, *window)
         });
-        read.map_err(|error| error.at(format_args!("Error reading {name}")))
+        read.map_err(|error| images::in_file(name, error))
     })
 }
 

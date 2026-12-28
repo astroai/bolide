@@ -12,7 +12,9 @@ use bolide_base::memory::populate;
 use bolide_base::{Array, DType, pool, recent, stores};
 
 use crate::bands::Bands;
+use crate::cards;
 use crate::disk::{Bytes, Disk, First, Keep, Numbers, Reading, Store, in_parallel, merge, middle_of};
+use crate::fits::Header;
 use crate::index::{Index, LONG_TILE, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout, Rules};
@@ -81,7 +83,8 @@ const fn tiles_side_by_side(coding: Coding) -> usize {
     }
 }
 
-/// How to open an image.
+/// How to open an image. The default is what `bolide.open` does: the first image, a copy in memory once that pays, and reads
+/// as the storage likes them.
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
     /// The HDU, counted from 0, or None for the one that the index is about, or for the first one that holds pixels of
@@ -93,8 +96,23 @@ pub struct Options<'a> {
     pub index: Option<&'a Path>,
     /// Pixels per cell when there is no saved index. None lets the index choose.
     pub cell_px: Option<usize>,
+    /// Which copy of the compressed image stays, once that has paid off.
     pub keep: Keep,
+    /// How many reads there are at the same time, and how large they are.
     pub reading: Reading,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options {
+            hdu: None,
+            header: None,
+            index: None,
+            cell_px: None,
+            keep: Keep::Copied,
+            reading: Reading::default(),
+        }
+    }
 }
 
 /// `bl_cost`: what a request takes when the index is complete and the image is not in memory.
@@ -210,9 +228,14 @@ fn find(disk: &Disk, options: &Options, rules: Rules) -> Result<(Layout, Index)>
 }
 
 impl Image {
-    /// Open an image in the file with this name.
+    /// Open an image in the file with this name, which something like gzip can have packed as a whole.
     pub fn open(path: &Path, options: &Options) -> Result<Image> {
-        let image = Disk::open(path, options.reading).and_then(|disk| Image::from(disk, options));
+        let disk = || Disk::open(path, options.reading);
+        let image = disk().and_then(|disk| Image::from(disk, options));
+        let image = image.or_else(|error| match Disk::unpacked(disk)? {
+            Some(disk) => Image::from(disk, options),
+            None => Err(error),
+        });
         image.map_err(|error| match error {
             Error::File(text) => file_error!("{}: {text}", path.display()),
             error => error,
@@ -288,7 +311,7 @@ impl Image {
     /// About how many bytes of memory the image takes, without what is in [`Kept`] and [`Bands`], which have a limit of
     /// their own.
     pub fn memory(&self) -> usize {
-        self.layout.memory() + self.index.memory() + self.store.copied()
+        self.layout.memory() + self.index.memory() + self.store.copied() + self.disk().memory()
     }
 
     /// Complete the index, on up to `threads` threads. As for [`read`](Self::read), they are never more than
@@ -438,18 +461,31 @@ impl Image {
         is_long: bool,
         out: &mut [u8],
     ) -> Result<()> {
-        let (layout, size, threads) = (&self.layout, to.size(), as_many_as_there_are(threads));
-        layout.check_type(to, is_raw)?;
+        let size = to.size();
+        self.layout.check_type(to, is_raw)?;
         self.layout.check_boxes(starts, shape)?;
-        let pixels = (starts.len() / shape.len()).checked_mul(shape.iter().product());
-        if Some(out.len()) != pixels.and_then(|pixels| pixels.checked_mul(size)) {
-            let text = "the output does not have the size of the boxes";
-            return Err(Error::Argument(text.to_string()));
-        }
-        if out.is_empty() {
+        let mut outs = output_of_each(starts.len() / shape.len(), shape, size, out)?;
+        self.read_apart(to, is_raw, starts, shape, threads, is_long, &mut outs)
+    }
+
+    /// The same for boxes whose pixels go to different places. The image has all of them, and numbers of this type, and
+    /// each box has an output of its size.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_apart(
+        &self,
+        to: Type,
+        is_raw: bool,
+        starts: &[i64],
+        shape: &[usize],
+        threads: usize,
+        is_long: bool,
+        outs: &mut [&mut [u8]],
+    ) -> Result<()> {
+        if outs.first().is_none_or(|out| out.is_empty()) {
             return self.look_at_file();
         }
-        if out.as_ptr().align_offset(size) != 0 {
+        let (layout, threads) = (&self.layout, as_many_as_there_are(threads));
+        if outs.iter().any(|out| out.as_ptr().align_offset(to.size()) != 0) {
             return Err(Error::Argument("the output is not aligned".to_string()));
         }
         let request = Request {
@@ -461,13 +497,37 @@ impl Image {
             kept: self.kept.as_ref(),
         };
         if layout.is_compressed {
-            let done = self.read_tiles(request, starts, shape, threads, out);
+            let done = self.read_tiles(request, starts, shape, threads, outs);
             // An error can come from bytes of another version of the file.
             done.inspect_err(|_| drop(self.look_at_file()))
         } else {
-            let done = self.read_plain(&request, starts, shape, threads, out);
+            let done = self.read_plain(&request, starts, shape, threads, outs);
             self.store.check().and(done)
         }
+    }
+
+    /// The header of the image as it is in the file now: cards of 80 characters with nothing between them, and END as
+    /// the last one. For a compressed image, it is the header that the image had before, and not that of the table that
+    /// holds its tiles.
+    pub fn header(&self) -> Result<String> {
+        let header = Header::read(self.disk(), self.layout.head.start)?;
+        let text = cards::text(&header, self.layout.is_compressed)?;
+        self.look_at_file()?;
+        Ok(text)
+    }
+
+    /// How many threads have enough to do with so many boxes of so many pixels each.
+    pub(crate) fn threads_for(&self, boxes: usize, pixels: usize, size: usize) -> f64 {
+        let coding = self
+            .layout
+            .tiles
+            .first()
+            .map_or(Coding::Plain(self.layout.kind), |tile| tile.coding);
+        let pixels = match coding {
+            Coding::Plain(_) | Coding::Rice | Coding::Hcompress { .. } => pixels,
+            Coding::Gzip { .. } | Coding::Bzip2(_) | Coding::Plio { .. } => pixels.max(self.layout.grid.pixels(0)),
+        };
+        boxes as f64 * pixels as f64 / pixels_per_thread(coding, size) as f64
     }
 
     /// Let go of the bytes from which the image was opened. This is for an image that stays open without a request.
@@ -488,19 +548,25 @@ impl Image {
         self.store.disk().has_changed()
     }
 
-    /// The same as [`Image::read`] for the tiles of a compressed image. The output is not empty.
+    /// The same as [`Image::read_apart`] for the tiles of a compressed image.
     fn read_tiles(
         &self,
         request: Request,
         starts: &[i64],
         shape: &[usize],
         threads: usize,
-        out: &mut [u8],
+        outs: &mut [&mut [u8]],
     ) -> Result<()> {
         let grid = &self.layout.grid;
         let (places, width) = (places(grid, starts, shape), shape[shape.len() - 1]);
         let of_place = places[0].rows * width * request.to.size();
-        let mut jobs: Vec<Job> = places.into_iter().zip(out.chunks_exact_mut(of_place)).collect();
+        let mut jobs: Vec<Job> = if places.len() == outs.len() {
+            places.into_iter().zip(outs.iter_mut().map(|out| &mut **out)).collect()
+        } else {
+            // A box with several planes has a place for each of them.
+            let outs = outs.iter_mut().flat_map(|out| out.chunks_exact_mut(of_place));
+            places.into_iter().zip(outs).collect()
+        };
         jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
         let bands = match self.kept.is_some() && !request.is_raw && !self.has_guests.load(Relaxed) {
             true if Bands::are_for(width, grid.width) => Some(self.bands.get_or_init(|| Bands::new(grid))),
@@ -749,20 +815,21 @@ impl Image {
         starts: &[i64],
         shape: &[usize],
         threads: usize,
-        out: &mut [u8],
+        outs: &mut [&mut [u8]],
     ) -> Result<()> {
         let (layout, store, writer) = (&self.layout, &self.store, request.writer(0));
-        let (bytes, size) = (out.len(), request.to.size());
+        let size = request.to.size();
+        let bytes: usize = outs.iter().map(|out| out.len()).sum();
         let threads = threads.min(bytes / COPIED_PER_THREAD + 1);
         let boxes = Boxes::new(layout, starts, shape);
         let span = boxes.span();
         if let Some(bytes) = store.in_memory() {
             boxes.fetch(bytes);
         }
-        let copy = |held: &Bytes, shows_all: bool, out: &mut [u8]| {
+        let copy = |held: &Bytes, shows_all: bool, outs: &mut [&mut [u8]]| {
             let parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
             let rows = (bytes / size / boxes.row).div_ceil(parts);
-            let mut pieces = boxes.pieces(rows, size, out);
+            let mut pieces = boxes.pieces(rows, size, outs);
             let each = pieces.len().div_ceil(parts);
             let pieces = pool::far_apart(pieces.chunks_mut(each).collect(), threads);
             in_parallel(threads, pieces, |pieces| {
@@ -774,10 +841,10 @@ impl Image {
             })
         };
         if let Some(held) = store.all(&span, |sample, samples| boxes.place(sample, samples))? {
-            return copy(held, false, out);
+            return copy(held, false, outs);
         }
-        let is_one = starts.len() == shape.len() && boxes.is_whole;
-        if is_one {
+        let is_one = outs.len() == 1 && boxes.is_whole;
+        if let ([out], true) = (&mut *outs, is_one) {
             let (_work, is_alone) = AtWork::begin();
             let length = span.end - span.start;
             let [least, least_if_slow] = if is_alone { MAPPED_ALONE } else { MAPPED_WITH_OTHERS };
@@ -790,7 +857,7 @@ impl Image {
             };
             if let Some(held) = store.pay(&span, slice::from_ref(&span), first)? {
                 // Where the system shows pages slowly, threads that ask for many at once wait for each other.
-                return copy(held, shows_quickly || is_alone && threads == 1, out);
+                return copy(held, shows_quickly || is_alone && threads == 1, outs);
             }
             let (kind, turn) = (layout.kind, |numbers: &mut [u8]| writer.turn(numbers));
             let write = |stored: &[u8], out: &mut [u8]| {
@@ -816,7 +883,7 @@ impl Image {
                 return Ok(());
             }
         }
-        let mut rows = boxes.pieces(1, size, out);
+        let mut rows = boxes.pieces(1, size, outs);
         let ranges = |rows: &[Piece]| {
             merge(
                 rows.iter().map(|(range, _)| range.clone()).collect(),
@@ -1054,8 +1121,26 @@ impl Image {
 
 /// The threads that a request gets when somebody asks for so many. Memory and work are shared out by this number, so it
 /// is never larger than what the pool can give.
-fn as_many_as_there_are(threads: usize) -> usize {
+pub(crate) fn as_many_as_there_are(threads: usize) -> usize {
     if threads > 1 { threads.min(pool::available()) } else { 1 }
+}
+
+/// The part of an output that each of `n` boxes gets, when numbers have `size` bytes.
+pub(crate) fn output_of_each<'o>(
+    n: usize,
+    shape: &[usize],
+    size: usize,
+    out: &'o mut [u8],
+) -> Result<Vec<&'o mut [u8]>> {
+    let bytes = shape.iter().try_fold(n * size, |bytes, &side| bytes.checked_mul(side));
+    match out.len() {
+        len if bytes != Some(len) => {
+            let text = "the output does not have the size of the boxes";
+            Err(Error::Argument(text.to_string()))
+        }
+        0 => Ok((0..n).map(|_| <&mut [u8]>::default()).collect()),
+        len => Ok(out.chunks_exact_mut(len / n).collect()),
+    }
 }
 
 /// There is nothing to prepare.

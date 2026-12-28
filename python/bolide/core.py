@@ -5,6 +5,7 @@ It needs nothing but Python, and the library whose tensors it should return.
 
 from __future__ import annotations
 
+import array
 import ctypes as C
 import functools
 import importlib
@@ -17,7 +18,7 @@ import warnings
 from pathlib import Path
 
 from bolide import tensors
-from bolide.tensors import CODES, TYPES, integers, packed, type_name, view_of, whole
+from bolide.tensors import CODES, TYPES, integers, packed, should_have_numbers, type_name, view_of, whole
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -48,7 +49,8 @@ def open(
     image stays with the old file. docs/when-something-goes-wrong.md names two ways of writing that nobody can see.
 
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody should
-        change the bytes as long as the image exists.
+        change the bytes as long as the image exists. If gzip or bzip2 has packed the whole file, all of it is unpacked
+        into memory at once, and again in each process that opens it.
     hdu: the number of the HDU, counted from 0, or its name, which is EXTNAME or HDUNAME in letters of any size, or its
         name and its EXTVER as in ("SCI", 2), where 0 stands for any version. The first image that fits counts. None
         takes the one that the index is about, or the first HDU that holds pixels of an image. `bolide.info` lists them.
@@ -58,7 +60,7 @@ def open(
     keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as much,
         so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
         cache is mapped instead. Pixels of compressed images that were wanted often stay unpacked, 256 MB of them for
-        all images together.
+        all images together, unless `bolide.keep_unpacked` has set another limit.
     readers: how many reads there are at the same time. None lets the last reads decide: one for every thread when the
         page cache has the file, up to 8 on a disk, and 64 on shared storage.
     gap: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from shared
@@ -68,6 +70,69 @@ def open(
         its name. None returns `bolide.tensors.Numbers`, for which this function of any library makes a tensor.
     """
     return Image(path, hdu, index, cell_px, keep, readers, gap, header, framework)
+
+
+def cutouts(
+    images: Sequence[Image],
+    which: Any,
+    corners: Any,
+    height: SupportsIndex,
+    width: SupportsIndex,
+    out: Any = None,
+    threads: SupportsIndex | None = None,
+    dtype: Any = None,
+    fill: float | None = None,
+) -> Any:
+    """Read cutouts from many images as [n, height, width], in the order of `corners`. Missing pixels are NaN.
+
+    The cutouts of an image are read together, in whatever order they are, and `threads` share the images. All other
+    arguments are those of `Image.cutouts`.
+
+    images: open images of any height and width. If they have more axes, those are the same for all.
+    which: integers [n], the number of the image in this list for each cutout, counted from 0, in a list or in a tensor
+        of any library.
+    out: a tensor for the result. None makes one of the framework of the first image.
+    dtype: None takes the type that `Image.cutouts` has for these images. If it is not the same for all, say which.
+    """
+    first = opened(images, 0)
+    box, (where, n, _owner) = first._box(height, width), first._corners(corners)
+    numbers = one_for_each(n, which)
+    handles, handles_in_use = (C.c_void_p * len(images))(), []
+    for number in set(numbers):
+        if not 0 <= number < len(images):
+            continue  # The core has an error for it.
+        image = opened(images, number)
+        if image.shape[:-2] != first.shape[:-2]:
+            text = f"image {number} has the shape {image.shape}, and image 0 has {first.shape}"
+            raise ValueError(f"{text}. Only the last two sides may differ")
+        if (handle := image._handle) is None:
+            raise ValueError(f"image {number} is closed")
+        handles[number] = handle
+        handles_in_use.append(handle)  # so that nobody closes it now
+    if dtype is None:
+        # Those of all images, so that the type does not depend on which of them these cutouts need.
+        dtypes = sorted({opened(images, number)._of_cutouts for number in range(len(images))})
+        if len(dtypes) > 1:
+            raise ValueError(f"some of these images have cutouts of {' and some of '.join(dtypes)}, so choose a dtype")
+        dtype = dtypes[0]
+    dtype = type_name(dtype)
+    made, to, _view, fill = first._room(dtype, (n, *box), out, fill)
+    listed = handles, len(images), numbers.buffer_info()[0]
+    boxes = where, n, (C.c_int64 * len(box))(*box)
+    threads = 0 if threads is None else number_of(threads)
+    first._lib.bl_read_many(*listed, CODES[dtype], False, *boxes, threads, fill, to)
+    return first._finished(made, out)
+
+
+def keep_unpacked(bytes: SupportsIndex) -> None:
+    """Let all images of this process together keep no more than this many bytes of unpacked pixels.
+
+    Pixels that were wanted often stay unpacked, so that the next cutouts from the same place need no decoding. What was
+    not used for the longest time goes first, and what is there above the new limit goes now. Before anyone calls this,
+    the limit is 256 MB. More of it helps if the places that are read again and again have more pixels than that, for
+    example in an epoch of a training, and 0 keeps none. Each worker of a DataLoader is a process of its own.
+    """
+    library().bl_keep_unpacked(whole(bytes, "bytes"))
 
 
 def built_in_kernels() -> str:
@@ -88,6 +153,8 @@ class Image:
     compression: the codec of its tiles, as ZCMPTYPE calls it, such as "RICE_1", or None
     bytepix, block: with RICE_1, the bytes of a number before it was packed, and how many numbers make a block
     cell_px: with RICE_1, the pixels between two places in a tile where the index lets a decoder begin
+    header: the header as text, for `astropy.io.fits.Header.fromstring` and `astropy.wcs.WCS`. For a compressed image,
+        it is the one that the image had before, as `astropy.io.fits.getheader` returns it
     """
 
     hdu: int
@@ -120,8 +187,10 @@ class Image:
         )
         handle = Handle()
         where = C.byref(options), C.byref(handle)
-        if isinstance(path, (str, os.PathLike)):
-            path = file_name(path, "path")
+        path = path.getvalue() if isinstance(path, io.BytesIO) else path
+        source = source_of(path)
+        if isinstance(source, str):
+            path = source
             try:
                 self._lib.bl_open(os.fsencode(path), *where)
             except OSError:
@@ -129,15 +198,11 @@ class Image:
                     if file is not None:
                         os.stat(file)  # raises FileNotFoundError or PermissionError
                 raise
+        elif isinstance(source, int):
+            self._lib.bl_open_file(source, *where)
         else:
-            path = path.getvalue() if isinstance(path, io.BytesIO) else path
-            if hasattr(path, "fileno"):
-                self._lib.bl_open_file(descriptor_of(path), *where)
-            else:
-                handle.bytes = view = view_of(path)
-                if view is None:
-                    raise TypeError(f"{NEEDED}, and not {reprlib.repr(path)}")
-                self._lib.bl_open_memory(view.address, view.size, *where)
+            handle.bytes = source
+            self._lib.bl_open_memory(source.address, source.size, *where)
         self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
         self._handle = handle
         self._lib.bl_describe(handle, C.byref(about))
@@ -148,9 +213,8 @@ class Image:
         # float32 has 24 bits for whole numbers, and a mask often uses all of its 32.
         self._of_cutouts = self._values if about.is_whole and self._stored[-2:] in ("32", "64") else "float32"
         self.bytepix, self.block, self.cell_px = about.bytepix, about.block, about.cell_px
-        if about.unread:
-            cards = " and ".join(name for bit, name in UNREAD.items() if about.unread & bit)
-            warnings.warn(f"{self}: ignoring {cards}, because no number can be read there", stacklevel=3)
+        if warning := self._lib.bl_warning(handle):
+            warnings.warn(f"{self}: {warning.decode()}", stacklevel=3)
 
     def close(self) -> None:
         """Close the files and give back the memory, as soon as no other thread is in a call.
@@ -208,6 +272,12 @@ class Image:
     def stored(self) -> Any:
         return getattr(self._framework, self._stored) if self._framework else self._stored
 
+    @property
+    def header(self) -> str:
+        text = C.c_char_p()
+        self._lib.bl_header(self._handle, C.byref(text))
+        return text.value.decode()
+
     def read(
         self,
         start: Any = None,
@@ -264,36 +334,46 @@ class Image:
             the edges, or lie beside the image. Without it, that is an error.
         """
         dtype = self._of_cutouts if dtype is None else type_name(dtype)
-        return self._read(*self._boxes(corners, height, width), dtype, False, out, threads, fill)
+        box = self._box(height, width)
+        return self._read(self._corners(corners), box, dtype, False, out, threads, fill)
 
-    def _boxes(self, corners, height, width):
-        """Cutouts as boxes on all axes."""
-        outer = self.shape[:-2]
+    def _box(self, height, width):
+        """The shape of a cutout on all axes."""
         if len(self.shape) < 2:
             raise ValueError(f"cutouts need an image with two axes or more, and not one of shape {self.shape}")
-        box = *outer, whole(height, "height"), whole(width, "width")
-        return integers(corners, 2, "corners", zeros=len(outer)), box
+        return *self.shape[:-2], whole(height, "height"), whole(width, "width")
 
-    def _read(self, starts, box, dtype, raw, out, threads, fill):
-        where, n, _ = starts
-        shape = box if n is None else (n, *box)
+    def _corners(self, corners):
+        """The start of each cutout on all axes."""
+        return integers(corners, 2, "corners", zeros=max(len(self.shape) - 2, 0))
+
+    def _room(self, dtype, shape, out, fill):
+        """Where pixels go, and what those outside get: a tensor, its address, what holds its memory, and the bytes of
+        `fill`."""
         if dtype not in CODES:
             raise ValueError(f"dtype should be one of {', '.join(CODES)}, and not {dtype}")
         if fill is not None:
             fill = packed(fill, dtype, "fill")
-        framework = self._framework if out is None else None
         if out is None:
-            out, to = tensors.new(framework, dtype, shape)
-        else:
-            view = tensors.output(out, dtype, shape)  # it holds the memory
-            to = view.address
+            made, to = tensors.new(self._framework, dtype, shape)
+            return made, to, None, fill
+        view = tensors.output(out, dtype, shape)
+        return out, view.address, view, fill
+
+    def _finished(self, made, out):
+        """The result, once the pixels are there. It is `out` if the caller has given one."""
+        return out if out is not None else tensors.finished(self._framework, made)
+
+    def _read(self, starts, box, dtype, raw, out, threads, fill):
+        where, n, _ = starts
+        made, to, _view, fill = self._room(dtype, box if n is None else (n, *box), out, fill)
         n, sides = 1 if n is None else n, (C.c_int64 * len(box))(*box)
         threads = 0 if threads is None else number_of(threads)
         if fill is None:
             self._lib.bl_read(self._handle, CODES[dtype], raw, where, n, sides, threads, to)
         else:
             self._lib.bl_read_filled(self._handle, CODES[dtype], raw, where, n, sides, threads, fill, to)
-        return tensors.finished(framework, out)
+        return self._finished(made, out)
 
     def explain(self, corners: Any, height: SupportsIndex, width: SupportsIndex) -> dict[str, int | float]:
         """What `cutouts` with these arguments takes when the index is complete and the image is not in memory.
@@ -304,7 +384,7 @@ class Image:
         cells: how many cells are decoded
         decoded_per_wanted: the pixels in these cells, divided by the pixels of the cutouts
         """
-        ((where, n, _owner), box), cost = self._boxes(corners, height, width), Cost()
+        box, (where, n, _owner), cost = self._box(height, width), self._corners(corners), Cost()
         self._lib.bl_explain(self._handle, where, n, (C.c_int64 * len(box))(*box), C.byref(cost))
         wanted = max(n * math.prod(box), 1)
         return {
@@ -351,6 +431,31 @@ def which(hdu):
         raise ValueError(f"{needed}, and not {reprlib.repr(hdu)}") from None
 
 
+def opened(images, number):
+    """One of many images."""
+    try:
+        image = images[number]
+    except (TypeError, KeyError, IndexError):
+        raise ValueError(f"images should be a list of open images, and not {reprlib.repr(images)}") from None
+    if not isinstance(image, Image):
+        raise TypeError(f"images should be a list of open images, but images[{number}] is {reprlib.repr(image)}")
+    return image
+
+
+def one_for_each(n, which):
+    """The number of the image of each cutout, as int64."""
+    try:
+        numbers = array.array("q", which.tolist() if hasattr(which, "tolist") else list(which))
+    except (TypeError, OverflowError) as error:
+        should_have_numbers(error, "which")
+        numbers = None
+    if numbers is None or type_name(getattr(which, "dtype", "")) == "bool":
+        raise ValueError(f"which should be integers, one for each cutout, and not {reprlib.repr(which)}")
+    if len(numbers) != n:
+        raise ValueError(f"which has {len(numbers)} numbers for {n} corners")
+    return numbers
+
+
 def name_of_module(framework):
     try:
         return framework.__name__
@@ -358,12 +463,20 @@ def name_of_module(framework):
         raise TypeError(f"framework should be a module or its name, and not {reprlib.repr(framework)}") from None
 
 
-def descriptor_of(file):
-    try:
-        return file.fileno()
-    except io.UnsupportedOperation:
-        why = "which has no descriptor. Its `read()` gives the bytes"
-        raise TypeError(f"{NEEDED}, and not {reprlib.repr(file)}, {why}") from None
+def source_of(path):
+    """What a file is read from: its name from the root, the descriptor of one that is open, or the `View` of its bytes."""
+    if isinstance(path, (str, os.PathLike)):
+        return file_name(path, "path")
+    if hasattr(path, "fileno"):
+        try:
+            return path.fileno()
+        except io.UnsupportedOperation:
+            why = "which has no descriptor. Its `read()` gives the bytes"
+            raise TypeError(f"{NEEDED}, and not {reprlib.repr(path)}, {why}") from None
+    view = view_of(path)
+    if view is None:
+        raise TypeError(f"{NEEDED}, and not {reprlib.repr(path)}")
+    return view
 
 
 def file_name(path, name):
@@ -434,9 +547,6 @@ class About(C.Structure):
     ]
 
 
-UNREAD = {1: "BSCALE", 2: "BZERO", 4: "BLANK"}  # the bits of `unread`
-
-
 class Cost(C.Structure):
     _fields_ = [(name, C.c_int64) for name in ("bytes", "requests", "cells", "pixels")]
 
@@ -476,6 +586,8 @@ def library():
         (lib.bl_save_index, image, C.c_char_p),
         (lib.bl_read, image, int_, int_, array, long, C.POINTER(long), int_, array),
         (lib.bl_read_filled, image, int_, int_, array, long, C.POINTER(long), int_, C.c_char_p, array),
+        (lib.bl_read_many, array, long, array, int_, int_, array, long, C.POINTER(long), int_, C.c_char_p, array),
+        (lib.bl_header, image, C.POINTER(C.c_char_p)),
         (lib.bl_explain, image, array, long, C.POINTER(long), C.POINTER(Cost)),
         *((getattr(lib, f"bl_use_{operation}"), image, C.c_void_p) for operation in KERNELS),
         (lib.bl_describe_tile, image, long, C.POINTER(Tile)),
@@ -486,6 +598,7 @@ def library():
     lib.bl_describe.argtypes = [image, C.POINTER(About)]  # it cannot fail for an image that is open
     for text in lib.bl_error, lib.bl_built_in_kernels:
         text.argtypes, text.restype = [], C.c_char_p
+    lib.bl_warning.argtypes, lib.bl_warning.restype = [image], C.c_char_p
     lib.bl_close.argtypes, lib.bl_close.restype = [image], None
     lib.bl_keep_unpacked.argtypes, lib.bl_keep_unpacked.restype = [long], None
     return lib

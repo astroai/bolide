@@ -7,9 +7,8 @@
 //! something is written there.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 
-use ::bzip2::bufread::BzDecoder;
 use bolide_base::{memory, pool};
 use bolide_pack::bzip2;
 use bolide_pack::deflate::{self, Job, Jobs, Packer, Parts, Trouble, Unpacker, Wrapper};
@@ -23,6 +22,23 @@ const OTHERS: [&[u8]; 3] = [b"PK", &[0x1f, 0x1e], &[0x1f, 0xa0]];
 /// Whether a file that begins with these bytes is packed.
 pub fn is_packed(start: [u8; 2]) -> bool {
     [GZIP, BZIP2, COMPRESS].contains(&&start[..]) || OTHERS.contains(&&start[..])
+}
+
+/// What has packed a file that begins with these bytes. This is stricter than [`is_packed`], and knows some packers of today
+/// as well, for whoever tells a user what the file is.
+pub fn packer(start: &[u8]) -> Option<&'static str> {
+    const PACKERS: [(&[u8], &str); 8] = [
+        (GZIP, "gzip"),
+        (b"BZh", "bzip2"),
+        (COMPRESS, "compress"),
+        (b"PK\x03\x04", "zip"),
+        (&[0x1f, 0x1e], "pack"),
+        (&[0x1f, 0xa0], "lzh"),
+        (b"\xfd7zXZ", "xz"),
+        (b"\x28\xb5\x2f\xfd", "zstd"),
+    ];
+    let found = PACKERS.iter().find(|(magic, _)| start.starts_with(magic));
+    found.map(|&(_, name)| name)
 }
 
 /// What came out of a packed file.
@@ -171,10 +187,9 @@ fn unpack_bzip2(packed: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
         if !rest.starts_with(BZIP2) {
             break;
         }
-        // The next one is damaged, or cut, or from before 1997. The library knows which.
-        let mut member = BzDecoder::new(rest);
-        match member.read_to_end(out) {
-            Ok(_) => rest = member.into_inner(),
+        // The next one is damaged, or cut, or from before 1997.
+        match bzip2::unpack_more(rest, out) {
+            Ok(read) => rest = &rest[read..],
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(true),
             Err(error) => return Err(error),
         }

@@ -2,7 +2,6 @@
 
 import ctypes as C
 import functools
-import gzip
 import io
 import os
 import pickle
@@ -571,6 +570,33 @@ def test_an_image_in_the_page_cache_is_mapped(compress, tmp_path):
         image.cutouts([[0, 0]], 64, 64)
 
 
+def test_no_more_pixels_stay_unpacked_than_somebody_allows(tmp_path):
+    """Those that do are still there after somebody has destroyed the bytes from which they came."""
+    pixels = np.arange(8, dtype="i4").repeat(1 << 16).reshape(8 << 8, 1 << 8)
+    fitsio.write(tmp_path / "image.fits", pixels, compress="GZIP_1", tile_dims=(1 << 8, 1 << 8))
+    file = (tmp_path / "image.fits").read_bytes()
+    first = file.index(b"\x1f\x8b\x08")  # with which gzip begins
+
+    def is_there(image, tile):
+        try:
+            return image.cutouts([(256 * tile, 5)], 4, 4)[0, 0, 0] == tile
+        except OSError:
+            return False
+
+    for limit, count in ((1 << 30, 8), (600_000, 2), (0, 0)):  # a tile has 262,144 bytes
+        bolide.keep_unpacked(limit)
+        content = bytearray(file)
+        image = open_image(content)
+        assert all(is_there(image, tile) for tile in [*range(8)] * 3)
+        content[first:] = b"\xff" * (len(content) - first)
+        assert [is_there(image, tile) for tile in range(8)] == [tile >= 8 - count for tile in range(8)]
+        bolide.keep_unpacked(0)
+        assert not is_there(image, 7)
+    for wrong in -1, 0.5, "1":
+        with pytest.raises(ValueError, match="^bytes should be a whole number from 0 on, and not "):
+            bolide.keep_unpacked(wrong)
+
+
 def test_no_byte_follows_the_last_pixel(tmp_path):
     """Neither in the file nor in its last page."""
     pixels = np.random.default_rng(4).integers(0, 256, (63, 2880), "u1")
@@ -827,26 +853,36 @@ def test_corners_can_be_any_integers(path):
         assert same_bits(image.cutouts(same, 5, 6), expected).all()
 
 
+def row(pixels):
+    """A FITS file with one axis, which can have the length 0."""
+    cards = "SIMPLE  =                    T", "BITPIX  = 8", "NAXIS   = 1", f"NAXIS1  = {len(pixels)}", "END"
+    return "".join(card.ljust(80) for card in cards).ljust(2880).encode() + pixels + bytes(-len(pixels) % 2880)
+
+
 def test_mistakes_have_clear_errors(path, tmp_path):
     image = open_image(path)
     assert image.cutouts([], 5, 5).shape == (0, 5, 5)
     for corner in [-1, 0], [0, -1], [96, 0], [0, 346], [2**62, 0]:
         with pytest.raises(ValueError, match="reaches out of the image"):
             image.cutouts([corner], 5, 5)
-    for size in (0, 5), (5, 0), (101, 5), (5, 351):
-        with pytest.raises(ValueError, match="do not fit"):
+    for size, text in (
+        ((0, 5), "have none$"),
+        ((5, 0), "have none$"),
+        ((101, 5), "do not fit"),
+        ((5, 351), "do not fit"),
+    ):
+        with pytest.raises(ValueError, match=text):
             image.cutouts([[0, 0]], *size)
     with pytest.raises(FileNotFoundError):
         open_image(tmp_path / "nothing.fits")
-    assert open_image(path, hdu=0).read().shape == (0,)
+    # It has nothing but a header, as the first HDU often does.
+    with pytest.raises(OSError, match=r"HDU 0 has no pixels\. The HDUs are 0: no pixels, 1: an image of 100 x 350"):
+        open_image(path, hdu=0)
     with pytest.raises(OSError, match="2 HDUs"):
         open_image(path, hdu=2)
     (tmp_path / "other.fits").write_bytes(path.read_bytes().replace(b"RICE_1  ", b"LZMA_1  "))
     with pytest.raises(OSError, match="LZMA_1"):
         open_image(tmp_path / "other.fits")
-    (tmp_path / "other.fits.gz").write_bytes(gzip.compress(path.read_bytes()))
-    with pytest.raises(OSError, match="unpack it"):
-        open_image(tmp_path / "other.fits.gz")
 
 
 def test_errors_say_what_is_needed_and_what_came(path):
@@ -883,6 +919,7 @@ def test_errors_say_what_is_needed_and_what_came(path):
         ([(0, 1 << 70)], r"but corners\[0\] is \(0, "),
         (([1, 2, 3], [4, 5, 6]), rf"but corners\[0\] is \[1, 2, 3\]{stack}"),
         (np.zeros((2, 3), "i8"), rf"and not int64 of shape \(2, 3\){stack}"),
+        (np.nonzero(np.eye(3)), "and not a tuple with an array for each axis, "),
         (np.zeros((3, 2)), r"and not float64 of shape \(3, 2\)$"),
         (np.zeros((3, 2), "?"), r"and not bool of shape \(3, 2\)$"),
         (None, "and not None$"),
@@ -901,12 +938,19 @@ def test_errors_say_what_is_needed_and_what_came(path):
             lambda: image.read((0, 0, 0), (5, 5)),
             r"^start should be integers of shape \(2,\) or \(n, 2\), and not \(0, 0",
         ),
+        (
+            lambda: image.read(np.nonzero(np.eye(2)), (5, 5)),
+            "^start should be .* and not a tuple with an array for each ",
+        ),
         (lambda: image.read(one), "^boxes with many starts need a shape$"),
         (lambda: image.save_index(f"{path}\0.index"), "^path should be the name of a file without null characters, "),
         (lambda: image.read(None, 5), "^shape should have 2 whole numbers, one for each axis of the image, and not 5$"),
         (lambda: image.read(None, (5,)), r"^shape should have 2 whole numbers, .* and not \(5,\)$"),
         (lambda: image.read(None, (5, 0.5)), rf"^shape\[1\] {number} 0.5$"),
-        (lambda: open_image(path, hdu=0).cutouts(one, 5, 5), r"^cutouts need an image with two .* of shape \(0,\)$"),
+        (
+            lambda: open_image(row(b""), hdu=0).cutouts(one, 5, 5),
+            r"^cutouts need an image with two .* of shape \(0,\)$",
+        ),
     ):
         with pytest.raises(ValueError, match=text):
             call()
@@ -964,10 +1008,10 @@ def test_a_call_of_another_thread_ends_before_an_image_closes(path):
 def test_an_image_says_what_it_is(path):
     image, name = open_image(path), re.escape(repr(str(path)))
     assert re.fullmatch(f"<bolide.Image {name}, HDU 1: 100 x 350 float32, RICE_1>", repr(image))
-    assert (image.compression, open_image(path, hdu=0).compression) == ("RICE_1", None)
+    assert (image.compression, open_image(row(b"abc")).compression) == ("RICE_1", None)
     image.close()
     assert repr(image).endswith("RICE_1, closed>")
-    assert repr(open_image(path.read_bytes(), hdu=0)).startswith("<bolide.Image b'SIMPLE")
+    assert repr(open_image(path.read_bytes())).startswith("<bolide.Image b'SIMPLE")
     with path.open("rb") as file:
         assert repr(open_image(file)).startswith(f"<bolide.Image {file.name!r}, HDU 1: ")
 

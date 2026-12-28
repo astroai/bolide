@@ -14,3 +14,6 @@ crc32fast = "1.5"
 [dev-dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 libc = "0.2"
+
+[lints.rust]
+missing_docs = "warn"

@@ -41,10 +41,7 @@ pub fn image(hdu: &Hdu) -> Result<(i32, &[i64])> {
     }
     let axes = &hdu.axes[..];
     if axes.len() > MOST_AXES {
-        let text = format!(
-            "torchfits supports FITS images with at most 9 axes; got NAXIS={}",
-            axes.len()
-        );
+        let text = format!("an image can have at most {MOST_AXES} axes; got NAXIS={}", axes.len());
         return Err(Error::File(text));
     }
     Ok((hdu.bitpix, axes))

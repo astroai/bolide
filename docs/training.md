@@ -30,11 +30,8 @@ class Stamps(Dataset):
 
     def __getitems__(self, numbers):  # a whole batch at once
         numbers = torch.tensor(numbers)
-        pixels = torch.empty(len(numbers), SIZE, SIZE)
-        for image in self.image[numbers].unique().tolist():
-            here = self.image[numbers] == image
-            pixels[here] = self.images[image].cutouts(self.corners[numbers[here]], SIZE, SIZE, fill=0)
-        return pixels, self.labels[numbers]
+        which, corners = self.image[numbers], self.corners[numbers]
+        return bolide.cutouts(self.images, which, corners, SIZE, SIZE, fill=0), self.labels[numbers]
 
 
 if __name__ == "__main__":
@@ -53,9 +50,12 @@ if __name__ == "__main__":
 
 ## The parts of a Dataset
 
-**`__getitems__`** gets the numbers of a whole batch. PyTorch calls it if a `Dataset` has it, and one call to `cutouts`
-for many places takes a third of the time of many calls. The batch is complete then, so `collate_fn=default_convert`
-keeps PyTorch from putting it together once more.
+**`__getitems__`** gets the numbers of a whole batch. PyTorch calls it if a `Dataset` has it. The batch is complete
+then, so `collate_fn=default_convert` keeps PyTorch from putting it together once more.
+
+**`bolide.cutouts`** reads the whole batch with one call: cutout `i` is at `corners[i]` in the image
+`images[which[i]]`. For 64 objects that come from 64 images, this takes a third of the time of a call for each image,
+and a tenth if their pixels are in memory already. The images need not have the same size, but the same type.
 
 **Images are opened once**, in `__init__` or when the first object needs them, and not in `__getitems__`. Each open
 image takes one of the files that a process may have open. This is often 1,024, and `ulimit -n` shows it. With more
@@ -91,8 +91,17 @@ An image takes little memory by itself. What grows is what bolide keeps for late
 - the compressed bytes of an image, if the file is not in the memory of the system, and once its cutouts have cost about
   as much as to read it as a whole
 - unpacked pixels that were wanted often, up to 256 MB in each process for all images together.
+  `bolide.keep_unpacked(1 << 30)` allows 1 GB, and `bolide.keep_unpacked(0)` nothing. Workers that `fork` starts have
+  the limit of their parent, and all others need a call of their own, in the `worker_init_fn` of the DataLoader.
 
 With `bolide.open(path, keep=False)`, an image keeps neither of them. Then it reads the file each time.
+
+**Files that gzip has packed as a whole**, such as `image.fits.gz`, are another matter. bolide opens them, but nobody can
+begin in the middle of them. So each worker that opens one unpacks all of it, which takes about a second for 250 MB on
+four cores and ten times as long for bzip2, and keeps all of it in memory as long as the image is open, also with
+`keep=False`. For a training, unpack them once with `gunzip`. If they have to be small, `fpack` packs images in tiles,
+from which bolide reads any part. If you cannot do either, open the images before the workers start, and take `fork`:
+then they share the memory.
 
 ## From the images, or from a file of cutouts
 
