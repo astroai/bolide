@@ -51,6 +51,7 @@ name = "bolide-gather"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
+ "libc",
  "smallvec",
 ]
 

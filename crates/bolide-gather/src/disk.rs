@@ -415,6 +415,7 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::{fs, thread};
 
+    use bolide_base::file::Bytes;
     use bolide_base::pool;
 
     use super::*;
@@ -485,6 +486,71 @@ mod tests {
         read(&file, |_| ()).0.unwrap();
         assert_eq!(read(&file, |_| ()).1, 1);
         fs::remove_file(file.0.get().file().path()).unwrap();
+    }
+
+    #[test]
+    fn a_disk_says_the_same_as_its_file() {
+        let path = temporary("same");
+        fs::write(&path, vec![7; 1 << 15]).unwrap();
+        let disk = Disk::open(&path).unwrap();
+        assert_eq!(disk.version(), Some(disk.file().opened()));
+        assert_eq!(disk.is_far(), disk.file().is_far());
+        assert!(disk.view(0..1).is_none() && disk.whole().is_none());
+        // Up to this length, all of it comes at once.
+        assert_eq!(disk.with_bytes().unwrap().bytes.map(|bytes| bytes.len()), Some(1 << 15));
+        fs::write(&path, vec![7; (1 << 15) + 1]).unwrap();
+        assert!(Disk::open(&path).unwrap().with_bytes().unwrap().bytes.is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn only_what_is_in_memory_and_as_it_was_is_shown() {
+        let (file, other) = file("shown");
+        let disk = file.0.get();
+        let all = 0..BYTES.len() as u64;
+        if disk.is_far() || seems_cached(disk.file().file(), slice::from_ref(&all)) != Some(true) {
+            return;
+        }
+        assert!(disk.is_ready(slice::from_ref(&all)));
+        assert_eq!(disk.look(all.clone()).unwrap().bytes(), BYTES);
+        write(&other, &[1], 0);
+        assert!(disk.look(all).is_none());
+        fs::remove_file(disk.file().path()).unwrap();
+    }
+
+    #[test]
+    fn a_plan_knows_where_its_values_go_and_whether_something_is_missing() {
+        let mut memory = vec![0; 100];
+        assert_eq!(
+            Goal::Read(&mut memory).part(10..30).memory().map(|out| out.len()),
+            Some(20)
+        );
+        assert_eq!(Goal::Past(&mut memory).memory().map(|out| out.len()), Some(100));
+        assert!(Goal::Ask.memory().is_none());
+
+        let source = |size: usize| Arc::new(Bytes(Arc::new(vec![0; size]))) as Arc<dyn Origin>;
+        let (one, other) = (source(100), source(100));
+        let plain = Encoding::Plain { size: 1, swapped: None };
+        // The first block at 40 and the second one behind it, for the memory from byte 5 + 7 on.
+        let plan = |sources: [&Arc<dyn Origin>; 2], second: u64| {
+            let mut plan = Plan::default();
+            let mut goal = Goal::Plan(&mut plan, 5);
+            for (source, at) in sources.into_iter().zip([40, second]) {
+                let mut gather = crate::Gather::new(source, plain, goal.part(7..20));
+                gather.add(Block::run(0, at, 0, 10)).unwrap();
+                gather.finish().unwrap();
+            }
+            plan
+        };
+        let good = plan([&one, &one], 90);
+        assert!(good.is_complete);
+        assert_eq!(good.reads.iter().map(|read| read.start).collect::<Vec<_>>(), [12, 12]);
+        assert_eq!(ranges(&[good]), [40..50, 90..100]);
+        // From another file, and past the end.
+        assert!(!plan([&one, &other], 90).is_complete);
+        assert!(!plan([&other, &one], 90).is_complete);
+        let mut plan = Plan::default();
+        assert!(Goal::Plan(&mut plan, 0).memory().is_none() && !plan.is_complete);
     }
 
     /// On many systems, the clock for the times of files goes on every few milliseconds.
