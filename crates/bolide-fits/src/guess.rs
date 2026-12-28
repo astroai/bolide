@@ -230,8 +230,7 @@ mod tests {
         }
 
         /// A file with an image of 16-bit integers in the first HDU, which has so many blocks of cards. Its pixels
-        /// count from
-        /// `first` on.
+        /// count from `first` on.
         fn image(&self, name: &str, blocks: usize, [rows, columns]: [usize; 2], first: usize) -> String {
             let card = |text: String| format!("{text:<80}");
             let mut bytes: String = [

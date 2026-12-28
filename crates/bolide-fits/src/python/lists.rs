@@ -82,8 +82,7 @@ fn split_tensor<'py>(
 
 /// Tensors of PyTorch with the same type and shape as the rows of a new one, in memory that is used again. `room` can
 /// make the new one, out of the shape and the name of the type. It is None if there is any reason to ask `torch.stack`:
-/// see
-/// `bolide_base::python::stack`.
+/// see `bolide_base::python::stack`.
 #[pyfunction]
 #[pyo3(signature = (tensors, room=None))]
 fn stack_tensors<'py>(
@@ -94,8 +93,7 @@ fn stack_tensors<'py>(
 }
 
 /// The same for tensors of different sizes. Each has as much room as the largest one needs, and behind it comes the
-/// number in
-/// `gap`, a tensor of the same type and the shape (1,), or 0.
+/// number in `gap`, a tensor of the same type and the shape (1,), or 0.
 #[pyfunction]
 #[pyo3(signature = (tensors, gap=None, room=None))]
 fn pad_tensors<'py>(

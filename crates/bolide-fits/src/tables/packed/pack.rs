@@ -176,8 +176,7 @@ impl Reader<'_> {
 
     /// Compress a column in the rows of a tile, of which this is the number of the first one, and their bytes. If the
     /// column has arrays of variable length, the block has only what the rows say about them. All arrays together may
-    /// have
-    /// `left` bytes, because rows can have theirs at the same place.
+    /// have `left` bytes, because rows can have theirs at the same place.
     fn pack_block(
         &self,
         index: usize,
