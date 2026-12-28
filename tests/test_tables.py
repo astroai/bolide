@@ -488,10 +488,13 @@ def test_random_tables_of_text(tmp_path):
                 values = values.astype("i2" if width <= 4 else "i4" if width < 10 else "i8")
             else:
                 numbers = random.normal(size=rows) * 10.0 ** random.integers(-3, 4)
-                texts = [f"{x:{width}.{digits}{'f' if letter == 'F' else 'E'}}" for x in numbers]
+                # The standard has neither these nor small letters, but there are programs that write them.
+                numbers[random.random(rows) < 0.05] = random.choice([np.nan, np.inf, -np.inf])
+                how = "f" if letter == "F" else random.choice(["E", "e"])
+                texts = [f"{x:{width}.{digits}{how}}" for x in numbers]
                 values = np.array([float(text) for text in texts])
                 if letter == "D":
-                    texts = [text.replace("E", "D") for text in texts]
+                    texts = [text.replace("E", "D").replace("e", "d") for text in texts]
             is_single = letter == "E" and digits <= 6 or letter == "F" and width <= 7
             if letter != "A" and random.random() < 0.4:
                 scale, zero = float(random.choice([2.0, 0.1])), float(random.choice([0.0, 1.5]))

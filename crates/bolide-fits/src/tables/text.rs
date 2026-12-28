@@ -65,7 +65,7 @@ impl<'a> Usual<'a> {
             out.behind = Some(i32::try_from(behind).ok()?);
             count += behind;
         }
-        if let [b'E' | b'D', more @ ..] = rest {
+        if let [b'E' | b'D' | b'e' | b'd', more @ ..] = rest {
             rest = more;
             let (is_negative, mut exponent) = (is_negative(&mut rest), 0);
             if !(1..=4).contains(&digits(&mut rest, &mut exponent)) {
@@ -101,7 +101,11 @@ impl<'a> Usual<'a> {
             return None;
         }
         room.clear();
-        room.extend(self.text.iter().map(|&c| if c == b'D' { b'E' } else { c }));
+        room.extend(
+            self.text
+                .iter()
+                .map(|&c| if matches!(c, b'D' | b'd') { b'E' } else { c }),
+        );
         std::str::from_utf8(room).ok()
     }
 }
@@ -156,7 +160,9 @@ macro_rules! integers {
                 if digits.iter().all(u8::is_ascii_digit) && !digits.is_empty() {
                     return std::str::from_utf8(field).ok()?.parse().ok();
                 }
-                // CFITSIO also takes blanks between the digits, a decimal point and an exponent.
+                // CFITSIO also takes blanks between the digits, a decimal point and an exponent, but no small letters.
+                let capital = Usual::read(field).map(|_| field.to_ascii_uppercase());
+                let field = capital.as_deref().unwrap_or(field);
                 let how = Fields {
                     width: field.len(),
                     meaning: numbers::Meaning { scale: 1.0, zero: 0.0 },
@@ -191,8 +197,9 @@ macro_rules! reals {
             }
 
             fn read(field: &[u8], decimals: i32, room: &mut Vec<u8>) -> Option<$type> {
-                spell(field, decimals, room)?;
-                std::str::from_utf8(room).ok()?.parse().ok()
+                // Rust also knows NaN and infinity, in letters of any size.
+                let text = spell(field, decimals, room).map_or(trimmed(field), |()| room);
+                std::str::from_utf8(text).ok()?.parse().ok()
             }
 
             fn is(self, _null: i64) -> bool {
@@ -205,7 +212,8 @@ reals!(f32 f64);
 
 /// Write a real number the way that Rust reads it, which rounds once. CFITSIO rounds up to three times, so its last
 /// digit can be another one. There can be blanks anywhere, the decimal point can be a comma, and the exponent follows
-/// after E or D.
+/// after E or D. The standard wants these to be capital letters, but some programs write small ones, and those only
+/// count between digits.
 fn spell(field: &[u8], decimals: i32, out: &mut Vec<u8>) -> Option<()> {
     out.clear();
     // A zero byte ends the text.
@@ -230,9 +238,12 @@ fn spell(field: &[u8], decimals: i32, out: &mut Vec<u8>) -> Option<()> {
             power -= 1;
         }
     }
-    if rest.next_if(|c| b"ED".contains(c)).is_some() {
+    if let Some(letter) = rest.next_if(|c| b"EDed".contains(c)) {
         let is_negative = rest.next_if(|c| b"+-".contains(c)) == Some(b'-');
         let mut exponent = 0;
+        if letter.is_ascii_lowercase() && (out.len() == start || !rest.peek().is_some_and(u8::is_ascii_digit)) {
+            return None;
+        }
         while let Some(digit) = rest.next_if(u8::is_ascii_digit) {
             // More digits change nothing any more.
             if exponent < 1_000_000 {
@@ -411,7 +422,7 @@ mod tests {
                 text += &digits(next(most), &mut next);
             }
             if next(2) > 0 {
-                text += ["E", "D", "E+", "E-", "D+", "D-"][next(6) as usize];
+                text += ["E", "D", "E+", "E-", "D+", "D-", "e", "d-"][next(8) as usize];
                 let most = [2, 3, 6][next(3) as usize];
                 text += &digits(next(most), &mut next);
             }
@@ -478,11 +489,50 @@ mod tests {
             ("3.5E38", f32::INFINITY),
             ("1E-45", 1e-45),
             ("-0", -0.0),
+            // Not as the standard has them.
+            ("1e5", 1e5),
+            (" -1.5 d-3", -1.5e-3),
+            ("16777217.0000000001d0", 16777218.0),
+            ("NaN", f32::NAN),
+            (" -inf ", f32::NEG_INFINITY),
+            ("Infinity", f32::INFINITY),
         ] {
             let field = text.as_bytes();
             let found = <f32 as Number>::usual(field, 0, &mut room);
             let found = found.or_else(|| <f32 as Number>::read(field, 0, &mut room));
             assert_eq!(found.map(f32::to_bits), Some(f32::to_bits(number)), "{text}");
+        }
+    }
+
+    #[test]
+    fn whole_numbers_and_what_is_none() {
+        let mut room = Vec::new();
+        let mut read = |text: &str| {
+            let field = text.as_bytes();
+            let found = <i32 as Number>::usual(field, 0, &mut room);
+            found.or_else(|| <i32 as Number>::read(field, 0, &mut room))
+        };
+        for (text, number) in [
+            ("12", 12),
+            (" 1 2 ", 12),
+            ("12E2", 1200),
+            (" 12e2 ", 1200),
+            ("-1.2d1", -12),
+            ("", 0),
+            ("E", 0),
+            ("12E", 12),
+        ] {
+            assert_eq!(read(text), Some(number), "{text}");
+        }
+        for text in ["nan", "inf", "0x10", "e", "1f3", "12e", "3000000000", "1,2,3"] {
+            assert_eq!(read(text), None, "{text}");
+        }
+        for text in [
+            "nano", "in f", "0x10", "1f3", "1.2.3", "1e5e5", "- -1", "e nan", "e", "3d", "-e5", "3e-",
+        ] {
+            let field = text.as_bytes();
+            assert!(<f64 as Number>::usual(field, 0, &mut room).is_none(), "{text}");
+            assert!(<f64 as Number>::read(field, 0, &mut room).is_none(), "{text}");
         }
     }
 }
