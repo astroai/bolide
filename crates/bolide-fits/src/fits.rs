@@ -912,31 +912,35 @@ impl Fits {
         };
         errors::clear();
         let mut skim = Skim::default();
-        let (count, end) = loop {
+        let (count, end, wrong) = loop {
             let (count, end) = {
                 let facts = self.known.facts.lock();
                 (facts.hdus.len(), facts.next)
             };
             if end >= self.source.size() {
-                break (count, end);
+                break (count, end, None);
             }
             match self.pass(count, end, &mut skim) {
                 Ok(()) => {}
                 Err(fail @ Fail(status::READ_ERROR)) => return Err(error("Could not count the HDUs", fail)),
-                Err(_) => break (count, end),
+                Err(fail) => break (count, end, Some(fail)),
             }
         };
         let mut start = [0; 9];
         if end.saturating_add(9) <= self.source.size() {
             self.source.read_at(&mut start, end)?;
         }
-        if !is_cut && (&start == b"SIMPLE  =" || &start == b"XTENSION=") {
-            let name = self.file.as_ref().map(|file| file.path().display().to_string());
-            return Err(Error::File(format!(
+        if let Some(fail) = wrong
+            && !is_cut
+            && (&start == b"SIMPLE  =" || &start == b"XTENSION=")
+        {
+            let name = self.file.as_ref().map(|file| format!(" of {}", file.path().display()));
+            let what = format!(
                 "FITS file appears truncated or corrupt: the HDU scan parsed {count} HDU(s) but another HDU header at \
-                 byte {end} could not be parsed: {}",
+                 byte {end}{} could not be parsed",
                 name.unwrap_or_default()
-            )));
+            );
+            return Err(error(what, fail));
         }
         let mut facts = self.known.facts.lock();
         facts.count = Some(count);
@@ -980,7 +984,7 @@ impl Fits {
         let hdus = facts.hdus.iter().filter_map(|(_, hdu)| hdu.as_ref());
         let named = hdus.filter_map(|hdu| Some((hdu.index as i64 - self.first as i64, hdu.name()?)));
         let mut names: Vec<_> = named
-            .map(|(number, name)| format!("{number} '{name}'"))
+            .map(|(number, name)| format!("{number} '{}'", about::printable(&name)))
             .take(MOST + 1)
             .collect();
         if names.len() > MOST {
@@ -1052,7 +1056,7 @@ impl Fits {
             let fits = kind
                 .and_then(|kind| KINDS.get(kind))
                 .is_none_or(|kinds| kinds.contains(&hdu.kind));
-            if fits && hdu.is_named(name) && (version == 0 || hdu.integer(b"EXTVER").unwrap_or(1) == version) {
+            if fits && hdu.is_named(name) && (version == 0 || hdu.version() == version) {
                 return Ok(index);
             }
         }
@@ -1283,10 +1287,17 @@ impl Hdu {
         })
     }
 
-    /// What it is called, for a message.
-    fn name(&self) -> Option<String> {
-        let name = self.string(b"EXTNAME").or_else(|| self.string(b"HDUNAME"))?;
-        Some(about::printable(&name)).filter(|name| !name.is_empty())
+    /// EXTNAME, or HDUNAME if that is absent or empty. [`Fits::find`] finds the HDU by both of them.
+    pub fn name(&self) -> Option<Vec<u8>> {
+        let mut names = [&b"EXTNAME"[..], b"HDUNAME"]
+            .into_iter()
+            .filter_map(|key| self.string(key));
+        names.find(|name| !name.is_empty())
+    }
+
+    /// EXTVER, which is 1 in a header without it, or without a number there.
+    pub fn version(&self) -> i64 {
+        self.integer(b"EXTVER").unwrap_or(1)
     }
 
     fn is_named(&self, name: &[u8]) -> bool {

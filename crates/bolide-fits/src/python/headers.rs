@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_int;
+use std::sync::Arc;
 
 use bolide_base::files::Fact;
 use bolide_base::intern;
@@ -12,9 +13,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{IntoPyObjectExt, ffi, wrap_pyfunction};
 
-use super::{VersionTuple, detached, from_headers, hdu_of, raised, version_tuple};
+use super::file::Name;
+use super::{VersionTuple, away, detached, from_files, from_headers, hdu_of, raised, version_tuple, warn};
 use crate::cards::{self, Entry, Value};
-use crate::{Fits, Hdu, Which, about, names, stacks};
+use crate::{Fits, Hdu, Which, about, cut, names, stacks};
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(check_open_name, module)?)?;
@@ -30,6 +32,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(find_hdu, module)?)?;
     module.add_function(wrap_pyfunction!(first_with_data, module)?)?;
     module.add_function(wrap_pyfunction!(read_num_hdus, module)?)?;
+    module.add_function(wrap_pyfunction!(contents, module)?)?;
     module.add_function(wrap_pyfunction!(read_hdu_type, module)?)?;
     module.add_function(wrap_pyfunction!(read_nrows, module)?)?;
     module.add_function(wrap_pyfunction!(read_colnames, module)?)?;
@@ -402,6 +405,38 @@ fn first_with_data(py: Python<'_>, filename: &str) -> PyResult<Option<i64>> {
 #[pyfunction]
 fn read_num_hdus(py: Python<'_>, filename: &str) -> PyResult<usize> {
     from_headers(py, filename, Fits::count)
+}
+
+/// An HDU as [`about::Content`] has it: name, version, type, shape, type of the values, and codec.
+type Content = (
+    Option<String>,
+    i64,
+    &'static str,
+    Vec<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+/// What is in the HDUs of a file, up to the first one that is damaged, and what is wrong with that, or None. `source`
+/// is the path of the file, in which brackets mean nothing, or its bytes.
+#[pyfunction]
+fn contents(py: Python<'_>, source: Name) -> PyResult<(Vec<Content>, Option<String>)> {
+    let (all, wrong) = match source {
+        Name::Path(path) => from_files(py, || Fits::open_path(&path)?.make(about::contents))?,
+        Name::Bytes(bytes) => {
+            let (found, is_cut) = away(py, || {
+                let (fits, is_cut) = Fits::from_bytes(Arc::new(bytes))?;
+                Ok((about::contents(&fits)?, is_cut))
+            })?;
+            if is_cut {
+                warn(py, cut::END_IS_MISSING)?;
+            }
+            found
+        }
+    };
+    let all = all.into_iter();
+    let all = all.map(|one| (one.name, one.version, one.kind, one.shape, one.values, one.codec));
+    Ok((all.collect(), wrong))
 }
 
 #[pyfunction]

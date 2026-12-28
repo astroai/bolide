@@ -147,9 +147,39 @@ impl Header {
         Some(unquoted(value).trim()).filter(|text| !text.is_empty())
     }
 
-    /// The same for text that can hold a quote, which a card has twice.
-    pub(crate) fn text_with_quotes(&self, name: &str) -> Option<String> {
-        self.text(name).map(|text| text.replace("''", "'"))
+    /// The text of EXTNAME or HDUNAME, or None when it is absent or empty. The first card counts, and it can have the
+    /// keyword in small letters, as for CFITSIO. Blanks at the end of the text do not matter, but those at its beginning
+    /// do.
+    pub(crate) fn title(&self, name: &str) -> Option<String> {
+        let value = self.value_of_any_case(name)?;
+        // A quote in a text is there twice.
+        let is_quoted = value.starts_with('\'');
+        let text = if is_quoted {
+            unquoted(value).replace("''", "'")
+        } else {
+            value.into()
+        };
+        let text = text.trim_end_matches(' ');
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// EXTVER, whatever it is written as: `2`, `'2'`, or `2.0`. As for CFITSIO, T is 1, and digits behind the point do
+    /// not count. None when there is no such card, or no number on it.
+    pub(crate) fn version(&self) -> Option<i64> {
+        const LIMIT: f64 = -(i64::MIN as f64);
+        let value = self.value_of_any_case("EXTVER")?;
+        let loose = || loose_number(value).filter(|number| number.abs() < LIMIT);
+        whole(value).or_else(|| loose().map(|number| number as i64))
+    }
+
+    /// What is on the first card with this name of up to 8 letters, which can be small ones there.
+    fn value_of_any_case(&self, name: &str) -> Option<&str> {
+        // The bit in which small letters differ from others.
+        const SMALL: u64 = u64::from_le_bytes([b' '; 8]);
+        let wanted = first_bytes(name.as_bytes()) | SMALL;
+        let place = self.names.iter().position(|there| there | SMALL == wanted)?;
+        let card = &self.cards()[place];
+        value(card, std::str::from_utf8(&card[..name.len()]).ok()?)
     }
 
     /// The first number with this name, as CFITSIO reads it for compressed images. None when there is no such card, or

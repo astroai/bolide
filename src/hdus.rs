@@ -40,7 +40,8 @@ pub fn hdus(disk: &Disk, number: usize, start: u64) -> impl Iterator<Item = Resu
     })
 }
 
-/// The name of an image, which is EXTNAME or HDUNAME, in letters of any size.
+/// The name of an image, which is EXTNAME or HDUNAME, in letters of any size. `Fits::find` of the crate bolide-fits
+/// finds HDUs of all kinds by the same rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     text: String,
@@ -50,7 +51,7 @@ pub struct Name {
 
 impl Name {
     pub fn new(text: &str, version: Option<i64>) -> Result<Name> {
-        let text = text.trim().to_owned();
+        let text = text.trim_end_matches(' ').to_owned();
         if text.is_empty() {
             return Err(Error::Argument("the name of an HDU cannot be empty".to_owned()));
         }
@@ -59,10 +60,10 @@ impl Name {
 
     pub fn is_of(&self, header: &Header) -> bool {
         let is_same = |key| {
-            let name = header.text_with_quotes(key);
+            let name = header.title(key);
             name.is_some_and(|name| name.eq_ignore_ascii_case(&self.text))
         };
-        let version = || header.integer("EXTVER").ok().flatten().unwrap_or(1);
+        let version = || header.version().unwrap_or(1);
         (is_same("EXTNAME") || is_same("HDUNAME")) && self.version.is_none_or(|wanted| wanted == version())
     }
 
@@ -99,14 +100,13 @@ pub fn listed(disk: &Disk) -> String {
             Ok(None) => "a table".to_owned(),
             Ok(Some(shape)) if shape.contains(&0) => "no pixels".to_owned(),
             Ok(Some(shape)) => format!("an image of {}", by(&shape)),
-            Err(_) => "an image that is damaged".to_owned(),
+            // It can be damaged, or have more axes than anybody reads.
+            Err(why) => format!("an image that nobody can read ({why})"),
         };
-        let text = ["EXTNAME", "HDUNAME"]
-            .iter()
-            .find_map(|key| hdu.header.text_with_quotes(key));
+        let text = ["EXTNAME", "HDUNAME"].iter().find_map(|key| hdu.header.title(key));
         let name = text.map(|text| Name {
             text,
-            version: hdu.header.integer("EXTVER").ok().flatten(),
+            version: hdu.header.version(),
         });
         let name = name.map_or(String::new(), |name| format!(" {name}"));
         all.push(format!("{}{name}: {kind}", hdu.number));

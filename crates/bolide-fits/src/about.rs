@@ -1,6 +1,6 @@
 //! Questions about an HDU.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use bolide::layout::MOST_AXES;
 use bolide_base::{Error, Result};
@@ -100,6 +100,78 @@ pub fn first_with_data(fits: &Fits) -> Result<Option<i64>> {
     // The image can be in what the file lacks, and then this is an error.
     fits.count()?;
     Ok(table.or(empty))
+}
+
+/// What is in an HDU, for somebody who wants to choose one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Content {
+    /// See [`Hdu::name`]. What is no text there has other characters in its place.
+    pub name: Option<String>,
+    /// EXTVER, or 1.
+    pub version: i64,
+    /// The same as [`kind`] says.
+    pub kind: &'static str,
+    /// The sides of an image, the fastest axis last, or the rows and the columns of a table. An image without pixels
+    /// has none.
+    pub shape: Vec<i64>,
+    /// The type that holds all values of an image, or None if nobody can read it.
+    pub values: Option<String>,
+    /// The codec of a compressed image, or those of the columns of a compressed table.
+    pub codec: Option<String>,
+}
+
+/// What is in all HDUs of a file. If one of them is damaged, there are only those before it, and what is wrong with it.
+pub fn contents(fits: &Fits) -> Result<(Vec<Content>, Option<String>)> {
+    let mut all = Vec::new();
+    while let Some(hdu) = fits.hdu_if_there(all.len() as i64)? {
+        match content(fits, all.len() as i64, &hdu) {
+            Ok(content) => all.push(content),
+            Err(why) => {
+                let path = fits.file().map(|file| format!(" of {}", file.path().display()));
+                let wrong = format!("HDU {}{} is damaged ({why})", all.len(), path.unwrap_or_default());
+                return Ok((all, Some(wrong)));
+            }
+        }
+    }
+    Ok((all, fits.count().err().map(|why| why.text().to_owned())))
+}
+
+fn content(fits: &Fits, number: i64, hdu: &Hdu) -> Result<Content> {
+    let text = |name: &str| Some(printable(&hdu.string(name.as_bytes())?));
+    let (mut values, mut codec) = (None, None);
+    let shape = if hdu.is_image() {
+        let is_empty = hdu.axes.contains(&0);
+        let known = if is_empty { None } else { fits.type_of_values(number)? };
+        codec = known
+            .and_then(|(_, codec)| codec)
+            .map(|codec| codec.to_string_lossy().into_owned());
+        values = known.map(|(values, _)| values.to_string());
+        if known.is_none() && hdu.kind == Kind::CompressedImage {
+            codec = text("ZCMPTYPE");
+        }
+        if is_empty {
+            Vec::new()
+        } else {
+            hdu.axes.iter().rev().copied().collect()
+        }
+    } else {
+        let columns = columns(hdu, "read_table_info")?.names.len();
+        if is_packed(hdu) {
+            let codecs: BTreeSet<_> = (1..=columns)
+                .filter_map(|column| text(&format!("ZCTYP{column}")))
+                .collect();
+            codec = Some(codecs.into_iter().collect::<Vec<_>>().join(", ")).filter(|codecs| !codecs.is_empty());
+        }
+        vec![rows(hdu, "read_nrows")?, columns as i64]
+    };
+    Ok(Content {
+        name: hdu.name().map(|name| String::from_utf8_lossy(&name).into_owned()),
+        version: hdu.version(),
+        kind: kind(hdu),
+        shape,
+        values,
+        codec,
+    })
 }
 
 /// The names of the columns, and their formats.

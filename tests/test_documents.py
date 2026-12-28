@@ -278,6 +278,7 @@ def test_errors(tmp_path, monkeypatch):
         "HDU … is not an image": lambda: look(None, "table.fits", hdu=1),
         'there is no image "…"': lambda: look(plain, hdu="DQ"),
         "the file ends after … HDUs, without HDU …": lambda: look(plain, hdu=3),
+        "another HDU header at byte … could not be parsed": lambda: bolide.info(rice.replace(b"ZCMPTYPE", b"ZCMPTIPE")),
         "hdu should be a number counted from 0, a name, or a name and a version": lambda: look(plain, hdu=1.5),
         "Too many open files": without_a_free_descriptor,
         "… is not here to make tensors of the pixels": lambda: look(plain, framework="nothing").read(),

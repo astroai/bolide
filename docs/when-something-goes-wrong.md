@@ -36,6 +36,9 @@ lists what there is. For tables, use astropy or torchfits.
 **`the file ends after … HDUs, without HDU …`** The error lists the HDUs of the file, and `bolide.info(path)` shows more
 about them. Numbers count from 0, and often the first HDU has nothing but a header.
 
+**`another HDU header at byte … could not be parsed`** `bolide.info` cannot say more about the file, because the cards of
+this HDU are damaged. The error names the card, and lists the HDUs before it, which can be read.
+
 **`hdu should be a number counted from 0, a name, or a name and a version`** For example `hdu=1`, `hdu="SCI"` or
 `hdu=("SCI", 2)`. Negative numbers do not count from the end.
 

@@ -5,6 +5,7 @@ import re
 import sys
 import tomllib
 from pathlib import Path
+from random import Random
 
 import fitsio
 import numpy as np
@@ -12,7 +13,7 @@ import pytest
 from astropy.io import fits
 
 import bolide
-from bolide import cli
+from bolide import _native, cli
 
 open_image = functools.partial(bolide.open, framework="numpy")
 TABLE = np.zeros(3, dtype=[("a", "i4"), ("b", "f8")])
@@ -63,6 +64,59 @@ def test_info_and_open_agree_about_names_and_versions(tmp_path):
         assert open_image(data, hdu=name).read() == open_image(data, hdu=(name, version)).read() == number
     with pytest.raises(OSError, match='no image "it\'s"\\. The HDUs are 0 "O\'Brien" of version 0: .*, 3 "\'" of ver'):
         open_image(data, hdu="it's")
+
+
+# What can be on the cards of a name and of a version, and what that means.
+NAMES = {"'SCI'": "SCI", "'sci   ' / x": "sci", "SCI": "SCI", "' SCI'": " SCI", "'O''Brien'": "O'Brien", "O''B": "O''B"}
+NAMES |= {"'ERR'": "ERR", "'ERR": "ERR", "''": "", "'  '": "", "": "", "'SCI*'": "SCI*", "'S&'": "S&"}
+VERSIONS = {"1": 1, "2": 2, "2.": 2, "2.9": 2, "'2'": 2, "+2 / x": 2, "-3": -3, "1D1": 10, "T": 1, "F": 0, "junk": 1}
+VERSIONS |= {"": 1, "''": 0, "'x'": 1, "(1,2)": 1, "99999999999999999999": 1}
+
+
+def test_everybody_finds_the_same_hdu_by_its_name(tmp_path):
+    """The first card counts if a keyword is there twice, as in old files of the CFHT. CFITSIO goes on behind the last
+    card that it has read, so its answer for these is another one now and then."""
+    path, random = tmp_path / "names.fits", Random(4)
+    keywords = {"EXTNAME": NAMES, "extname": NAMES, "HDUNAME": NAMES, "EXTVER": VERSIONS, "extver": VERSIONS}
+    image = "NAXIS   = 1", "NAXIS1  = 1", "PCOUNT  = 0", "GCOUNT  = 1"
+    table = "NAXIS   = 2", "NAXIS1  = 1", "NAXIS2  = 1", "PCOUNT  = 0", "GCOUNT  = 1", "TFIELDS = 1", "TFORM1  = 'B'"
+    for _ in range(150):
+        data, hdus, is_twice = b"", [], False
+        for number in range(4):
+            is_table, says = number > 0 and random.random() < 0.3, {}
+            cards = [f"XTENSION= '{'BINTABLE' if is_table else 'IMAGE'}'" if number else "SIMPLE  = T", "BITPIX  = 8"]
+            cards += table if is_table else image
+            for keyword in random.choices([*keywords], k=random.randint(0, 4)):
+                value = random.choice([*keywords[keyword]])
+                cards.append(random.choice([f"{keyword:8}= {value}", f"{keyword}= {value}"]))
+                is_twice |= keyword.upper() in says
+                says.setdefault(keyword.upper(), keywords[keyword][value])
+            data += "".join(card.ljust(80) for card in [*cards, "END"]).ljust(2880).encode() + b"\1".ljust(2880, b"\0")
+            names = [name for name in (says.get("EXTNAME"), says.get("HDUNAME")) if name]
+            hdus.append((is_table, names, says.get("EXTVER", 1)))
+        path.write_bytes(data)
+        assert [(hdu.name, hdu.version) for hdu in bolide.info(path)] == [
+            (names[0] if names else None, version) for _, names, version in hdus
+        ]
+        with fitsio.FITS(path) as file:
+            for wanted, version in ("sci", 0), ("SCI  ", 2), (" Sci", 0), ("O'BRIEN", 1), ("o''b", 0), ("ERR", 10):
+                named = [wanted.rstrip().upper() in map(str.upper, names) for _, names, _ in hdus]
+                found = [i for i, (_, _, own) in enumerate(hdus) if named[i] and version in (0, own)]
+                opened = answer(open_image, path, hdu=(wanted, version))
+                assert opened == next((i for i in found if not hdus[i][0]), None)
+                assert version or answer(_native.find_hdu, str(path), wanted) == next(iter(found), None)
+                if not is_twice:
+                    of_cfitsio = answer(file._FITS.movnam_hdu, -1, wanted, version)
+                    assert of_cfitsio == next((i + 1 for i in found), None)
+
+
+def answer(find, *args, **options):
+    """The number of an HDU, or None if there is none with this name."""
+    try:
+        found = find(*args, **options)
+    except (OSError, RuntimeError):
+        return None
+    return getattr(found, "hdu", found)
 
 
 def test_a_name_without_an_image_is_an_error_that_lists_all(path):
@@ -179,8 +233,13 @@ def test_info_shows_images_that_nobody_can_read(tmp_path):
         ((3, *[1] * 11, 2), None),
         ((3, 4), "int16"),
     ]
-    with pytest.raises(OSError, match="NAXIS = 13, but an image can have 9 axes at most"):
+    why = "NAXIS = 13, but an image can have 9 axes at most"
+    with pytest.raises(OSError, match=why):
         open_image(tmp_path / "axes.fits", hdu="MANY")
+    # It is not damaged.
+    listed = f": an image that nobody can read ({why}), 2: an image of 3 x 4"
+    with pytest.raises(OSError, match=re.escape(listed)):
+        open_image(tmp_path / "axes.fits", hdu="SCI")
 
 
 def test_info_counts_the_rows_that_a_compressed_table_stands_for(tmp_path):
@@ -203,6 +262,28 @@ def test_damage_makes_info_fail_with_the_name_of_the_file(tmp_path):
         (tmp_path / "image.fits").write_bytes(content[:2880] + content[2880:].replace(old, new, 1))
         with pytest.raises(OSError, match="image.fits"):
             bolide.info(tmp_path / "image.fits")
+
+
+def test_info_shows_what_is_in_front_of_damage(path, capsys):
+    """And it says what is wrong there. What follows is lost, because nobody knows where it begins."""
+    content = path.read_bytes()
+    header = content.index(b"XTENSION= 'BINTABLE'", content.index(b"XTENSION= 'BINTABLE'") + 1)
+    lines = [str(hdu) for hdu in bolide.info(content)[:2]]
+    for old, new, why in (
+        (b"PCOUNT  =", b"PCOUMT  =", "found keyword PCOUMT"),
+        (b"ZCMPTYPE= 'GZIP_2", b"ZCMPTYPE= 'GZIP_7", "Unknown image compression type:; GZIP_7"),
+        (b"TFIELDS =  ", b"TFIELDS = -", "found keyword TFIELDS with value -"),
+    ):
+        damaged = content[:header] + content[header:].replace(old, new, 1)
+        path.write_bytes(damaged)
+        with path.open("rb") as opened:
+            for source, name in (path, f" of {path}"), (opened, f" of {path}"), (damaged, ""):
+                with pytest.raises(OSError) as error:
+                    bolide.info(source)
+                first, *others = str(error.value).splitlines()
+                assert f"another HDU header at byte {header}{name} could not be parsed (" in first and why in first
+                assert others == lines
+    assert cli.main(["info", str(path)]) == 2 and lines[1] in capsys.readouterr().err
 
 
 def test_the_package_knows_its_version():

@@ -61,7 +61,7 @@ impl PyFile {
 
 /// What a file is opened from.
 #[derive(FromPyObject)]
-enum Name {
+pub(super) enum Name {
     Path(String),
     Bytes(PyBackedBytes),
 }
@@ -236,13 +236,6 @@ impl PyFile {
 
     fn is_compressed_image(&self, py: Python<'_>, hdu: i64) -> PyResult<bool> {
         Ok(self.at(py, hdu)?.kind == Kind::CompressedImage)
-    }
-
-    /// The type that holds all values of an image and the codec of its tiles, as `bolide.open` has them, or None if it
-    /// cannot read this image.
-    fn type_of_values(&self, py: Python<'_>, hdu: i64) -> PyResult<Option<(String, Option<&'static str>)>> {
-        let found = self.with(py, |fits| fits.type_of_values(hdu))?;
-        Ok(found.map(|(values, codec)| (values.to_string(), codec.and_then(|codec| codec.to_str().ok()))))
     }
 
     fn close(&self) {

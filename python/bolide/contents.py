@@ -42,6 +42,7 @@ class Hdu(NamedTuple):
     def __str__(self) -> str:
         """A line for people."""
         name = "" if self.name is None else self.name if self.version == 1 else f"{self.name}, {self.version}"
+        name = "".join(letter if letter.isprintable() else "?" for letter in name)
         if self.kind.endswith("table"):
             what = "{} rows, {} columns".format(*self.shape)
         else:
@@ -54,6 +55,8 @@ class Hdu(NamedTuple):
 def info(path: str | os.PathLike[str] | IO[bytes] | Any) -> list[Hdu]:
     """All HDUs of a file. This reads their headers, and the tables of compressed images.
 
+    If one of them is damaged, nobody knows what follows, and the `OSError` says what is wrong and lists those before it.
+
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file, as in
         `bolide.open`. If gzip or bzip2 has packed the whole file, all of it is unpacked once.
     """
@@ -65,48 +68,19 @@ def info(path: str | os.PathLike[str] | IO[bytes] | Any) -> list[Hdu]:
     if isinstance(source, int):
         name, source = str(getattr(path, "name", path)), f"/dev/fd/{source}"  # which every system has for it
     elif not isinstance(source, str):
-        source = path if isinstance(path, bytes) else ctypes.string_at(source.address, source.size)
+        name = source = path if isinstance(path, bytes) else ctypes.string_at(source.address, source.size)
     try:
-        with _native.FitsFile(source) as file:
-            return [_hdu(file, number) for number in range(file.num_hdus())]
+        found, wrong = _native.contents(source)
     except (RuntimeError, ValueError) as why:
-        if isinstance(source, bytes):
-            raise OSError(str(why)) from None
-        os.stat(source)  # raises FileNotFoundError or PermissionError
-        raise OSError(str(why).replace(source, name)) from None
-
-
-def _hdu(file, number):
-    header, kind = file.header_values(number), KINDS[file.hdu_type(number)]
-    name = header.get("EXTNAME") or header.get("HDUNAME")
-    dtype = codec = None
-    if kind.endswith("table"):
-        table = file.table_info(number)
-        shape = table["nrows"], len(table["colnames"])
-        if header.get("ZTABLE", "").startswith("T"):
-            codecs = {header.get(f"ZCTYP{column}") for column in range(1, shape[1] + 1)} - {None}
-            codec = ", ".join(sorted(codecs)) or None
-    else:
-        is_compressed = file.is_compressed_image(number)
-        shape = _sides(file, header, number, "ZNAXIS" if is_compressed else "NAXIS")
-        codec = header.get("ZCMPTYPE") if is_compressed else None
-        shape = () if 0 in shape else shape
-        dtype, codec = (file.type_of_values(number) if shape else None) or (None, codec)
-    return Hdu(number, name, version(header), kind, shape, dtype, codec)
-
-
-def _sides(file, header, number, keyword):
-    """The sides of an image, also if it has more axes than anybody reads. The header can have up to 999 of them."""
-    try:
-        return tuple(file.shape(number))
-    except RuntimeError:
-        return tuple(int(header[f"{keyword}{axis}"]) for axis in range(int(header[keyword]), 0, -1))
-
-
-def version(header):
-    """EXTVER as `bolide.open` understands it, which can have a decimal point."""
-    try:
-        number = float(header.get("EXTVER", 1))
-    except ValueError:
-        return 1
-    return int(number) if number.is_integer() else 1
+        if isinstance(source, str):
+            os.stat(source)  # raises FileNotFoundError or PermissionError
+        found, wrong = [], str(why)
+    hdus = [
+        Hdu(number, title, version, KINDS[kind], tuple(shape), dtype, codec)
+        for number, (title, version, kind, shape, dtype, codec) in enumerate(found)
+    ]
+    if wrong is None:
+        return hdus
+    if isinstance(source, str):
+        wrong = wrong.replace(source, name)
+    raise OSError("\n".join([f"{wrong}. Before it are:", *map(str, hdus)] if hdus else [wrong]))
