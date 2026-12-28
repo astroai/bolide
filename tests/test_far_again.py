@@ -1,5 +1,6 @@
 """Files that somebody closes, child processes, odd file systems, and questions without an answer: bolide-far again."""
 
+import asyncio
 import concurrent.futures
 import gc
 import gzip
@@ -17,6 +18,7 @@ import pytest
 from servers import BYTES
 
 fsspec = pytest.importorskip("fsspec")
+from fsspec.asyn import AsyncFileSystem  # noqa: E402
 from fsspec.spec import AbstractFileSystem  # noqa: E402
 
 MB = 1 << 20
@@ -58,6 +60,27 @@ def test_nobody_waits_for_ever_after_a_question_that_nobody_needs(far):
     file.begin([(0, 40 * MB), (41 * MB, 60 * MB)])
     file.begin([(61 * MB, 90 * MB)])
     assert in_time(5, lambda: file.read(41 * MB, 41 * MB + 5)) == bytes(5)
+
+
+def test_what_nobody_needs_does_not_have_to_come(far):
+    class Slow(AsyncFileSystem):
+        protocol, cachable, ended = "slow", False, 0
+
+        async def _info(self, path, **_):
+            return {"name": path, "size": 100, "type": "file"}
+
+        async def _cat_file(self, path, start=None, end=None, **_):
+            try:
+                await asyncio.sleep(60)
+            finally:
+                self.ended += 1
+
+    system = Slow()
+    far.ask_and_leave(Source(system, "x"))
+    end = time.monotonic() + 10
+    while not system.ended and time.monotonic() < end:
+        time.sleep(0.01)
+    assert system.ended, "it is still asleep"
 
 
 @pytest.mark.parametrize("wrong", ["too few", "panic"])
