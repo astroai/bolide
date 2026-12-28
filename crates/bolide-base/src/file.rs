@@ -920,8 +920,8 @@ fn at_byte(at: u64, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("reading byte {at}: {error}"))
 }
 
-/// The same for a file that [is far away](is_far). If a program brings them, the system asks for one part
-/// after the other during a read, but for all of them at the same time when it knows about them before.
+/// The same for a file that [is far away](is_far). If a program brings them, the system asks for one part after the
+/// other during a read, but for all of them at the same time when it knows about them before.
 pub fn read_from_afar(file: &std::fs::File, out: &mut [u8], at: u64) -> io::Result<()> {
     if out.len() > AT_ONCE_FROM_PROGRAM && is_from_program(file) {
         hint(file, at..at.saturating_add(out.len() as u64), AT_ONCE_FROM_PROGRAM);

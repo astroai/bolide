@@ -215,8 +215,7 @@ impl Disk {
     }
 
     /// So many bytes came past the page cache, and all of them together cost a request so many nanoseconds. For each
-    /// one,
-    /// `limit` is as much as they may.
+    /// one, `limit` is as much as they may.
     pub fn note_past(&self, counts: Counts, bytes: u64, cost: f64, limit: f64) {
         let is_good = |past| past <= limit;
         self.past[counts as usize]

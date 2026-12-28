@@ -683,8 +683,7 @@ impl Layout {
     }
 
     /// Where the file has what these boxes need, in its order. Compressed tiles count as a whole. Ranges that are
-    /// closer than
-    /// `gap` become one.
+    /// closer than `gap` become one.
     pub fn ranges_of(&self, starts: &[i64], shape: &[usize], gap: u64) -> Result<Vec<Range<u64>>> {
         self.check_boxes(starts, shape)?;
         let (mut places, mut ranges) = (places(&self.grid, starts, shape), Vec::new());
