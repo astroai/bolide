@@ -168,3 +168,54 @@ def test_several_texts_in_a_cell(tmp_path):
         texts = np.asarray(_native.Table(path, 1).read()["COL1"])
         assert texts.tobytes().replace(b"\0", b" ") == cell.replace(b"\0", b" ")
         assert _native.Table(path, 1).read_arrow(["COL1"]) is not None
+
+
+def test_an_extension_that_nobody_knows(tmp_path):
+    """IRAF packs any file into an extension with the name FOREIGN, and the satellite IUE had its own IUEIMAGE."""
+    data = b"#!/bin/sh\n" * 300
+    foreign = cards(
+        "XTENSION= 'FOREIGN '",
+        "BITPIX  =                    8",
+        "NAXIS   =                    0",
+        f"PCOUNT  = {len(data):20}",
+        "GCOUNT  =                    1",
+        "EXTNAME = 'SCRIPT  '",
+    )
+    last = table("BINTABLE", 2, 1, "TFIELDS = 1", "TFORM1  = 'I'")
+    path = write(tmp_path, EMPTY, foreign, block(data), last, block(b"\x01\x02"))
+    # For CFITSIO, all that is no table is an image. This one has no pixels, and its bytes hide nothing behind it.
+    assert [(one.kind, one.name, one.shape) for one in bolide.info(path)][1:] == [
+        ("image", "SCRIPT", ()),
+        ("table", None, (1, 1)),
+    ]
+    assert np.size(_native.read_image(path, 1)) == 0
+    assert _native.Table(path, 2).read()["COL1"].tolist() == [0x102]
+
+
+def test_a_header_alone(tmp_path):
+    """People keep the header of an image, and throw the pixels away. It can be read, and the image cannot."""
+    first = cards("SIMPLE  = T", "BITPIX  = -32", "NAXIS   = 2", "NAXIS1  = 4096", "NAXIS2  = 4096", "CRVAL1  = 1.5")
+    path = write(tmp_path, first)
+    assert header(path)[-1] == ("CRVAL1", 1.5, "")
+    assert _native.read_shape(path, 0) == (-32, (4096, 4096))
+    assert _native.read_keys(path, 0, ["CRVAL1"]) == {"CRVAL1": 1.5}
+    with pytest.raises((RuntimeError, ValueError, OSError)):
+        _native.read_image(path, 0)
+
+
+def test_columns_without_any_bytes(tmp_path):
+    """Pipelines keep columns in their tables that they have nothing for, as `0D`. The standard allows that."""
+    more = "TFIELDS = 3", "TFORM1  = '0D'", "TFORM2  = 'I'", "TFORM3  = '0A'"
+    path = write(tmp_path, EMPTY, table("BINTABLE", 2, 3, *more), block(np.arange(3, dtype=">i2").tobytes()))
+    nothing, numbers, texts = _native.Table(path, 1).read().values()
+    assert np.shape(nothing) == (3, 0) and numbers.tolist() == [0, 1, 2]
+    assert np.size(texts) == 0 or not any(np.ravel(texts))
+
+
+@pytest.mark.parametrize("dim", ["(3,3)", "(2,", "", "(-2,-3)", "(6)", "(2,3)"])
+def test_a_shape_that_does_not_fit_its_cells(tmp_path, dim):
+    """Programs that change the length of a column forget its TDIM. Only the last two of these fit."""
+    more = "TFIELDS = 1", "TFORM1  = '6I'", f"TDIM1   = '{dim}'"
+    path = write(tmp_path, EMPTY, table("BINTABLE", 12, 2, *more), block(np.arange(12, dtype=">i2").tobytes()))
+    cells = np.asarray(_native.Table(path, 1).read()["COL1"])
+    assert cells.shape[0] == 2 and cells.ravel().tolist() == [*range(12)]
