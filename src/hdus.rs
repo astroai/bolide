@@ -28,11 +28,6 @@ impl Hdu {
             header,
         })
     }
-
-    /// Whether this is an image, maybe without any pixels. A compressed image is a table that says so.
-    pub fn is_image(&self) -> bool {
-        !self.header.is_table || self.header.is_true("ZIMAGE")
-    }
 }
 
 /// The HDUs from this one on, which has this number and starts at this byte. The first error ends them.
@@ -77,7 +72,7 @@ impl Name {
     pub fn find(&self, disk: &Disk) -> Result<Hdu> {
         for hdu in hdus(disk, 0, 0) {
             let hdu = hdu?;
-            if hdu.is_image() && self.is_of(&hdu.header) {
+            if hdu.header.is_image() && self.is_of(&hdu.header) {
                 return Ok(hdu);
             }
         }
