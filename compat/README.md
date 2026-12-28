@@ -69,6 +69,8 @@ crash, or read memory that is not its own.
 | blocks behind the last HDU that are no HDU, such as one from `ffiblk`, when rows need more room | moves them if that is one block, and writes over them if it is more | always moves them |
 | a gap between the rows and the heap, as THEAP can leave it | counts it on top of PCOUNT, although the standard counts it in PCOUNT. So it does not find the HDUs behind, and writes over them | the next HDU is where one begins, first of all where the standard says. The gap goes away before rows move or the heap gets longer. Then both mean the same |
 | a column goes away whose unit is a text of several cards | leaves the cards CONTINUE, which then belong to the text of the card before | removes them, too |
+| a table that gets more than one new block | goes to all HDUs behind on the way, and closes the table for that. So `maxhdu`, the length of the longest array in TFORM and the end that `ffghadll` gives are up to date | they are when the table is closed or left |
+| rows of a new table, or columns, that move before anybody has written the rows | 107 or 108, because the rows are not in the file yet | works. They are 0 |
 | a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
 | a THEAP that points into the rows | ends the HDU there, so that it does not find the next one | the next HDU is where one begins, first of all where the standard says |
 | the same, when the heap is empty | puts the heap there, and new rows can overwrite the next HDU | the heap begins behind the rows |
@@ -78,6 +80,9 @@ crash, or read memory that is not its own.
 | what nobody has written, in new rows and arrays | can be what was there before | is 0 |
 | integers with 64 bits that do not fit into 32 | lose their upper bits, without an error | become the limit, with 412 (NUM_OVERFLOW), as other types do in both |
 | numbers in a column of bits with variable length (`PX`) | the descriptor counts bytes | the descriptor counts bits, as the FITS standard wants |
+| `ffgdessll` for rows or columns that the table does not have | gives what is there in the file, or in memory | 307 (BAD_ROW_NUM) or 302 (BAD_COL_NUM) |
+| missing numbers from `ffpcn` in a column of complex ones | puts them where a complex number with that index would be, which can be in a new row | each is where the number would be |
+| `ffpclu` for several texts in one row, such as in a column `12A4` | only the first one becomes a missing one | all of them do |
 | `ffpclu` that goes on behind the end of an array of variable length | writes somewhere behind it | stops at its end |
 | columns with the codes S, U and V (signed bytes, unsigned numbers of 16 and 32 bits) | reads the codes, and cannot write the numbers | writes them |
 | values of a type that the column cannot take | an error after the table has grown | the same error before |

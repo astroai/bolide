@@ -1,8 +1,10 @@
 """Tables: creating them, their columns, and the values in them."""
 
+import contextlib
 import ctypes
 import random
 import re
+import struct
 from ctypes import c_double, c_int, c_long, c_longlong
 
 import pytest
@@ -316,3 +318,90 @@ def test_a_scale_stays_when_rows_need_more_blocks(tmp_path):
     both.ffclos()
     theirs, ours = (path.read_bytes()[2 * 2880 :][:4] for path in both.paths)
     assert (theirs, ours) == (b"\0\0\0\x0a", b"\0\0\0\x05")
+
+
+@pytest.mark.parametrize("change", [("ffdrow", 182, 1), ("ffirow", 110, 50), ("ffdcol", 1)])
+def test_rows_that_nobody_has_written(tmp_path, change):
+    """A new table has its rows in the header alone. CFITSIO does not find them in the file when they have to move. Here
+    they are 0, as if somebody had written that."""
+    both = Both(tmp_path)
+    for is_written in (False, True):
+        both.create("!{}")
+        create(both, ["100E", "J"], 200)
+        if is_written:
+            both.ffptbb(1, 1, 404 * 200, bytes(404 * 200))
+            getattr(both, change[0])(*change[1:])
+            both.close()
+        else:
+            with pytest.raises(Differs, match=r"CFITSIO:  \((107|108), .*\n  bolide: \(0, "):
+                getattr(both, change[0])(*change[1:])
+            both.call("ffclos", only_good=True) if change[0] == "ffdcol" else close(both)
+            alone = both.paths[1].read_bytes()
+    assert alone == both.paths[1].read_bytes()
+
+
+def close(both):
+    """Close both files, which are different, and may give different answers."""
+    with contextlib.suppress(Differs):
+        both.ffclos()
+    both.handles = [None, None]
+
+
+def test_descriptors_of_rows_that_are_not_there(tmp_path):
+    """CFITSIO gives what is there instead of a row, if the file goes on for so long."""
+    both = Both(tmp_path, image(3) + table(5) + image(3, primary=False))
+    both.ffmahd(2, None)
+    both.ffgdessll(3, 1, 5, Out(c_longlong, 5), Out(c_longlong, 5))
+    for row, count, theirs in [(6, 1, 0), (5, 2, 0), (0, 1, 0), (10**6, 1, 107)]:
+        with pytest.raises(Differs, match=rf"CFITSIO:  \({theirs}, .*\n  bolide: \(307, 307, "):
+            both.ffgdessll(3, row, count, Out(c_longlong, 2), Out(c_longlong, 2))
+    both.close()
+
+
+def test_many_new_blocks_before_other_hdus(tmp_path):
+    """On its way through all HDUs behind, CFITSIO counts them, and closes the table, so that TFORM is right again.
+    Here both happen when the table is left."""
+    both = Both(tmp_path)
+    both.create()
+    create(both, ["PJ"], 300)
+    both.ffcrim(8, 0, None)
+    both.close()
+    both.open()
+    both.ffmahd(2, None)
+    both.ffpcl(41, 1, 1, 1, 9, (c_long * 9)(*range(9)))
+    both.ffirow(300, 1000)
+    with pytest.raises(Differs, match=r"'maxhdu': 2, .*'PJ\(9\)'.*\n.*'maxhdu': 1, .*'PJ'"):
+        both.members()
+    both.ffmahd(3, None)
+    both.ffmahd(2, None)
+    both.members()
+    both.close()
+
+
+def test_missing_numbers_in_a_column_of_complex_ones(tmp_path):
+    """CFITSIO counts in complex numbers where the missing ones are, and in plain ones where the others are."""
+    both = Both(tmp_path)
+    both.create()
+    create(both, ["2M"], 2)
+    numbers = (c_long * 4)(5, 6, 7, 8)
+    both.ffpcn(41, 1, 1, 1, 4, numbers, (c_long * 1)(6))
+    both.ffpcn(41, 1, 2, 1, 4, numbers, (c_long * 1)(8))
+    both.ffclos()
+    theirs, ours = (path.read_bytes() for path in both.paths)
+    assert [b"NAXIS2  =                    3" in content for content in (theirs, ours)] == [True, False]
+    nan = b"\xff" * 8
+    first, second, third, last = (struct.pack(">d", number) for number in numbers)
+    assert ours[2 * 2880 :][:64] == first + nan + third + last + first + second + third + nan
+
+
+def test_missing_texts(tmp_path):
+    """Of several texts in one row, only the first becomes a missing one in CFITSIO."""
+    both = Both(tmp_path)
+    both.create()
+    create(both, ["12A4"], 2)
+    both.ffptbb(1, 1, 24, b"some" * 6)
+    both.ffpclu(1, 1, 2, 4)
+    both.ffclos()
+    theirs, ours = (path.read_bytes()[2 * 2880 :][:24] for path in both.paths)
+    assert theirs == b"some\0   some" + b"\0   somesome"
+    assert ours == b"some\0   \0   " + b"\0   \0   some"
