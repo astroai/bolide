@@ -63,7 +63,7 @@ mod tests {
     fn keys_that_look_alike_get_different_places() {
         for length in 0..24 {
             let start = "/".repeat(length);
-            for end in ["", "s", ".fits", ".fits.fz"] {
+            for end in ["", "s", ".data", ".data.gz"] {
                 let places = places(|i| OsString::from(format!("{start}{i:03}{end}")));
                 assert!(places > 550, "{places} for {start}000{end}");
             }

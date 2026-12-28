@@ -1,57 +1,14 @@
-[build-system]
-requires = ["setuptools>=77", "setuptools-rust>=1.12"] # 1.12 is the first that does not link a module to one Python
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "bolide"
-version = "0.1.0"
-description = "Reads pixels of FITS images without reading or decoding the rest"
-readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE", "LICENSE-CFITSIO", "LICENSE-CRATES"]
-requires-python = ">=3.11"
-dependencies = []
-
-[project.optional-dependencies]
-gate = ["astropy", "fitsio", "numpy>=1.26"]
-
-[project.scripts]
-bolide = "bolide.cli:main"
-
-[tool.setuptools]
-package-dir = { "" = "python" }
-packages = ["bolide"]
-package-data = { bolide = ["*.c", "*.toml", "machine.x86_64", "_native.pyi", "py.typed"] }
-
-# A plain C library next to core.py, so one wheel serves every Python from 3.11 on.
-[[tool.setuptools-rust.ext-modules]]
-target = "bolide._core"
-binding = "NoBinding"
-debug = false # also for `pip install -e .`, which would otherwise build it without any optimization
-
-# Arrays, threads and FITS files for Python, with the stable interface of Python 3.11.
-[[tool.setuptools-rust.ext-modules]]
-target = "bolide._native"
-path = "crates/bolide-python/Cargo.toml"
-binding = "PyO3"
-debug = false
-
-[tool.distutils.bdist_wheel]
-py-limited-api = "cp311"
-
+# Only for the tests and for what is written in Python in them. bolide itself is a workspace of Cargo.
 [tool.ruff]
 line-length = 120
-src = ["python", "tests"]
-extend-exclude = ["*.md"] # the examples in docs/ are aligned by hand
+target-version = "py311"
+src = ["tests"]
 
 [tool.ruff.lint]
 select = ["B", "E4", "E7", "E9", "F", "I", "RUF100", "UP"]
 ignore = [
     "B905", # zip() without strict= is fine where the lengths are equal by construction
-    "E402", # some files can also run alone, and set the path first
 ]
-per-file-ignores = { "gpu/run.py" = ["B023"] } # its lambdas are called before the loop goes on
 
 [tool.pytest.ini_options]
-pythonpath = ["python"]
 testpaths = ["tests"]

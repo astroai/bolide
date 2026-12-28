@@ -290,8 +290,8 @@ impl View {
         &self.strides
     }
 
-    /// Whether the bytes of each number are in the order that this machine does not have, as in arrays that come from
-    /// a FITS file.
+    /// Whether the bytes of each number are in the order that this machine does not have, as in arrays that
+    /// NumPy has mapped from a file with the highest byte first.
     pub fn is_swapped(&self) -> bool {
         self.is_swapped
     }

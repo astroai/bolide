@@ -15,7 +15,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -24,30 +24,19 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy -p bolide-base --all-targets --features python -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       # The oldest Rust that we promise.
-      - run: cargo +1.89 check --workspace --all-targets
-      - run: python crates/licences.py --check
+      - run: cargo +1.89 check --workspace --all-targets --all-features
       - run: cargo test --workspace --release
-      - run: pip install -e '.[gate]' pytest ruff
+      - run: pip install pytest ruff numpy torch jax pyarrow fsspec aiohttp s3fs
+      - run: ruff format --check && ruff check
+      - run: pytest
 
-      # The gate needs bubblewrap, and bubblewrap needs to make namespaces.
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
-          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-          ruff format --check
-          ruff check
-          pytest
-
-      # The gate and its tools only work on Linux.
-      - if: runner.os == 'macOS'
-        run: pytest tests/test_core.py tests/test_codecs.py tests/test_tensors.py tests/test_base.py tests/test_native_types.py
-
-      - run: pip wheel --no-deps --wheel-dir dist .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-${{ matrix.os }}
-          path: dist
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --workspace --exclude npy_reader --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude npy_reader --exclude bolide-checks --release

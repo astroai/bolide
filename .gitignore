@@ -1,10 +1,8 @@
-/ledger/
 /target
+/fuzz/target
+/fuzz/found
 __pycache__/
 *.so
-*.o
 .ruff_cache/
 .pytest_cache/
-/build/
-*.egg-info/
-/made-up-sky/
+.venv/

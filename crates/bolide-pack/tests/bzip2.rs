@@ -29,10 +29,10 @@ impl Random {
 /// Data of many kinds, `n` numbers each.
 fn kinds(n: usize) -> Vec<(&'static str, Vec<u8>)> {
     let mut random = Random(0x1234_5678_9abc_def1);
-    let sky: Vec<i16> = (0..n).map(|_| 1000 + random.noise(30) as i16).collect();
-    let high: Vec<u8> = sky.iter().map(|x| x.to_be_bytes()[0]).collect();
-    let low: Vec<u8> = sky.iter().map(|x| x.to_be_bytes()[1]).collect();
-    let text = |i: usize| format!("star {:05} at {}\n", i * 7919 % 10_007, i % 24);
+    let counts: Vec<i16> = (0..n).map(|_| 1000 + random.noise(30) as i16).collect();
+    let high: Vec<u8> = counts.iter().map(|x| x.to_be_bytes()[0]).collect();
+    let low: Vec<u8> = counts.iter().map(|x| x.to_be_bytes()[1]).collect();
+    let text = |i: usize| format!("site {:05} at {}\n", i * 7919 % 10_007, i % 24);
     vec![
         ("zeros", vec![0; n]),
         ("the same", vec![7; n]),
@@ -41,8 +41,8 @@ fn kinds(n: usize) -> Vec<(&'static str, Vec<u8>)> {
             "rare",
             (0..n).map(|_| u8::from(random.next().is_multiple_of(100))).collect(),
         ),
-        ("sky", sky.iter().flat_map(|x| x.to_be_bytes()).collect()),
-        ("shuffled sky", [high, low].concat()),
+        ("counts", counts.iter().flat_map(|x| x.to_be_bytes()).collect()),
+        ("shuffled counts", [high, low].concat()),
         ("counter", (0..n as i64).flat_map(i64::to_be_bytes).collect()),
         ("floats", (0..n).flat_map(|i| (i as f64).sqrt().to_be_bytes()).collect()),
         ("text", (0..n / 10).flat_map(|i| text(i).into_bytes()).collect()),

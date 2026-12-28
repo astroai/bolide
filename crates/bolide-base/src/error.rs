@@ -94,8 +94,8 @@ mod tests {
             Error::Internal,
         ];
         for kind in kinds {
-            let (before, after) = (kind("why".into()), kind("why".into()).at("HDU 3"));
-            assert_eq!((before.text(), after.to_string().as_str()), ("why", "HDU 3: why"));
+            let (before, after) = (kind("why".into()), kind("why".into()).at("table 3"));
+            assert_eq!((before.text(), after.to_string().as_str()), ("why", "table 3: why"));
             assert_eq!(
                 std::mem::discriminant(&before),
                 std::mem::discriminant(&after),
@@ -106,9 +106,9 @@ mod tests {
 
     #[test]
     fn what_the_system_says_has_a_kind() {
-        let path = Path::new("a.fits");
+        let path = Path::new("a.data");
         let of = |number| Error::io(path, &io::Error::from_raw_os_error(number));
-        assert!(matches!(of(libc::ENOENT), Error::Missing(text) if text.starts_with("a.fits: ")));
+        assert!(matches!(of(libc::ENOENT), Error::Missing(text) if text.starts_with("a.data: ")));
         assert!(matches!(of(libc::EACCES), Error::Forbidden(_)) && matches!(of(libc::EPERM), Error::Forbidden(_)));
         assert!(matches!(of(libc::ENOMEM), Error::Memory(_)));
         assert!(matches!(of(libc::EIO), Error::File(_)) && matches!(of(libc::ENOSPC), Error::File(_)));

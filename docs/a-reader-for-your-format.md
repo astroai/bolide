@@ -1,11 +1,12 @@
 # A reader for your format
 
-This page is for somebody who has files of another kind, and wants them in PyTorch, JAX or NumPy as quickly as FITS
-files. The crate `bolide-base` has what any reader needs: files that stay open, threads, memory, arrays for each of
-these libraries, and answers that never mix two versions of a file. You write what only you know: where the numbers are.
+This page is for somebody who has files of some kind, and wants them in PyTorch, JAX or NumPy as quickly as the disk or
+the server can give them. The crates of bolide have what any reader needs: files that stay open, threads, memory, arrays
+for each of these libraries, and answers that never mix two versions of a file. You write what only you know: where the
+numbers are.
 
-[`examples/npy_reader`](../examples/npy_reader/src/lib.rs) is a complete one for the `.npy` files of NumPy. You need
-Rust 1.89 or later. In a copy of this repository:
+[`examples/npy_reader`](../examples/npy_reader/src/lib.rs) is a complete one for the `.npy` files of NumPy, on a disk or
+on a server. You need Rust 1.89 or later. In a copy of this repository:
 
     cd examples/npy_reader
     pip install .
@@ -13,23 +14,25 @@ Rust 1.89 or later. In a copy of this repository:
 
 ```text
 the same numbers: True
+the same from a file that is open: True
 whole versions of a file that changes: True
 ```
 
 To begin your own, copy this folder to a place outside of this repository, and replace `npy_reader` by another name in
 both `.toml` files, in the last function of `src/lib.rs` and in `try_it.py`. Then replace what reads the header. The
-rest of this page goes through it.
+rest of this page goes through it, and [the last part](#what-is-here-for-which-format) says what is here for which
+format.
 
 ## 1. `Cargo.toml`
 
-A module for Python is a `cdylib`, and stands on PyO3 and `bolide-base`:
+A module for Python is a `cdylib`, and stands on PyO3 and the crates of bolide:
 
 ```toml
 [lib]
 crate-type = ["cdylib"]
 ```
 
-Outside of this repository, the crate comes from a commit of it, and not from a path:
+Outside of this repository, these come from a commit of it, and not from a path:
 
 ```toml
 bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features = ["python"] }
@@ -44,26 +47,38 @@ anywhere, so whatever is in them may lead to an error, but never to a panic, or 
 `file.read_range` looks at the size of the file before it asks for memory, and the next function does the same:
 
 ```rust
-    if size.is_none_or(|size| size > file.size() - start) {
-        return Err(damaged("it ends within its numbers"));
-    }
+    let size = shape
+        .iter()
+        .try_fold(dtype.size() as u64, |size, &side| size.checked_mul(side as u64));
+    let size = size.filter(|size| *size <= file.size() - start);
+    let size = size.ok_or_else(|| damaged("it ends within its numbers"))?;
 ```
 
 ## 3. Read them with all threads
 
 ```rust
     let mut array = Array::for_bytes_at(start, dtype, &shape)?;
+    let parts: Vec<_> = array.bytes_mut().chunks_mut(PART).enumerate().collect();
+    let place = |number: usize| start + (number * PART) as u64;
+    // Where every read is a wait, the next parts are on their way before somebody needs them.
+    let ranges =
+        |number: usize, each: &mut dyn FnMut(Range<u64>)| each(place(number)..place(number + 1).min(start + size));
+    let soon = Soon::of_copies(file, parts.len(), size, &ranges);
     // The threads take one part after the other. No two of them write to the same bytes.
-    let parts = array.bytes_mut().chunks_mut(PART).enumerate().collect();
     pool::run_each(parts, pool::available(), |(number, part)| {
-        file.read_at(part, start + (number * PART) as u64)
+        soon.ask(number);
+        file.read_at(part, place(number))
     })?;
 ```
 
+`file` is a `Source`: a file on a disk, one on a server, or bytes in memory. A read from a disk takes microseconds, and
+one from a server many milliseconds, so there, all has to be on its way at the same time. `Soon` finds out which of them
+it is, and asks for the next parts only where that helps.
+
 If your numbers are compressed, or in chunks, this is where the work is. `bolide-pack` unpacks DEFLATE and BZIP2,
-`bolide-codecs` has zstd, Blosc and more of them, `recent` keeps chunks that are wanted again, and `slow` asks a disk or
-a network for the next bytes in time. The type of an `Array` is one of the 15 of `DType`, in the order of bytes of this
-machine.
+`bolide-codecs` has zstd, Blosc and more of them, and `recent` keeps chunks that are wanted again. If somebody wants
+only some of the numbers, `bolide-gather` reads just these. The type of an `Array` is one of the 15 of `DType`, in the
+order of bytes of this machine.
 
 ## 4. One version of the file
 
@@ -73,30 +88,42 @@ Another program can write to the file at any moment. `check` leaves a note then,
     steady(|| {
         // If somebody has read this file before, it is still open.
         let file = files::open(path)?;
-        let made = numbers_of(&file);
+        let made = numbers_of(&*file);
         // This comes last, and also after an error, because half of a new file looks like a damaged one.
         file.check()?;
         made
     })
 ```
 
-Open the file inside of the closure, because the next try needs its new version. Mind the `?`: if `numbers_of(&file)?`
+Open the file inside of the closure, because the next try needs its new version. Mind the `?`: if `numbers_of(&*file)?`
 returned at once, nobody would ask whether the file has changed, and the user would hear of a damaged file.
 
-## 5. Hand them to Python
+## 5. Take what people have, and hand it to Python
 
 ```rust
 #[pyfunction]
-#[pyo3(signature = (path, library=Library::NumPy))]
-fn read(py: Python<'_>, path: PathBuf, library: Library) -> PyResult<Py<PyAny>> {
-    // Other threads of Python run meanwhile.
-    let array = py.detach(|| load(&path)).map_err(|error| match error {
-        Error::Missing(_) | Error::Forbidden(_) => error, // These name the file already.
-        error => error.at(path.display()),
+#[pyo3(signature = (source, library=Library::NumPy))]
+fn read(source: &Bound<'_, PyAny>, library: Library) -> PyResult<Py<PyAny>> {
+    let py = source.py();
+    let given = Given::of(source)?;
+    // Other threads of Python run meanwhile, and Ctrl-C ends the wait for a server.
+    let array = away(py, || match given {
+        Given::Path(path) => load(&path).map_err(|error| match error {
+            Error::Missing(_) | Error::Forbidden(_) => error, // These name the file already.
+            error => error.at(path.display()),
+        }),
+        Given::Bytes(bytes) => numbers_of(&Bytes(bytes)),
+        Given::Store(store, name) => FarFile::open(store)
+            .and_then(|file| numbers_of(&file))
+            .map_err(|error| error.at(name)),
     })?;
     Ok(array.into_python(py, library)?.unbind())
 }
 ```
+
+`Given::of` takes a path, an address such as `https://…` or `s3://…`, a file that is open in Python, or bytes. For
+addresses, `fsspec` and what it needs for them have to be installed. A file on a server has no version, so it has to
+stay as it is meanwhile. If you do not want any of this, take a `PathBuf`, and leave out `bolide-far`.
 
 `into_python` copies nothing. It gives the memory of the array to the library that `library` names. An `Error` becomes
 the exception of Python that fits, such as `OSError` for `Error::File`.
@@ -132,6 +159,36 @@ bytes can change while you look at them.
 **One module or several.** Crates that go into the same module have to name the same commit of bolide. Several modules
 in one process do not disturb each other.
 
-[The crates](crates.md) says more about files, threads, memory and loops, with what we have measured. [The README of
-`bolide-base`](../crates/bolide-base/README.md) lists all of its parts, and torchhdf5, a reader for HDF5, is a large one
-on the same crates.
+## What is here for which format
+
+Formats of all fields are made of the same parts, and most of them are here:
+
+| If your files have | use |
+| --- | --- |
+| numbers in a row, or in records | `Array`, `file.look()` and `bolide-gather`, which also turns around the order of bytes |
+| chunks or tiles with DEFLATE, gzip or bzip2 | `bolide-pack`, which is made for many short streams |
+| chunks with zstd, LZ4, LZF, Blosc, szip (CCSDS 121.0), zfp or JPEG-LS | `bolide-codecs` |
+| numbers of any number of bits | `bolide_codecs::bits` |
+| columns for tables, with missing values and texts | `bolide_base::arrow`, for pyarrow, Polars, DuckDB and pandas |
+| a list of parts, or many small files on a server | `bolide-far` |
+| something to write | `bolide_base::publish` for new files, and `bolide_base::changing` for changes inside of one |
+
+Not here so far are LZW, LERC, JPEG and JPEG 2000, and lengths of runs with dictionaries as in Parquet, for which Arrow
+has a quick reader already.
+
+So a reader for another field is often only what looks at the headers. For example:
+
+- **GeoTIFF**, for images of the earth from satellites and aircraft: tiles with DEFLATE or zstd are here, and so is the
+  way to read a few of them from a server. The differences between neighbours, which many of these files keep instead of
+  the numbers, are a short loop. Tiles with LZW or JPEG need a decoder.
+- **GRIB2**, for weather models: fields that are packed with CCSDS, as those of ECMWF are, come out of
+  `bolide_codecs::Szip`. Each is a whole number, to which the header gives a scale and an offset. Those that are packed
+  as differences of groups of numbers, as in the HRRR of NOAA, take a loop on `bolide_codecs::bits`.
+- **netCDF**, for climate and oceans: files of version 4 are HDF5, so torchhdf5 reads them. The older kind has numbers
+  in a row with the highest byte first, for which `bolide-gather` is made.
+- **Zarr**, for all of them in the cloud: `bolide-codecs` has its codecs, and `bolide-far` asks for many chunks at the
+  same time. torchvisibility has a reader for versions 2 and 3.
+
+[The crates](crates.md) says more about files, threads, memory and loops, with what we have measured. [The front page of
+`bolide-base`](../crates/bolide-base/README.md) lists all of its parts, and torchhdf5 is a large reader on the same
+crates.

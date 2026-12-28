@@ -13,8 +13,6 @@ repository = "https://github.com/astroai/bolide"
 [workspace.dependencies]
 bolide-base = { path = "crates/bolide-base" }
 bolide-codecs = { path = "crates/bolide-codecs" }
-bolide-far = { path = "crates/bolide-far" }
-bolide-gather = { path = "crates/bolide-gather" }
 bolide-map = { path = "crates/bolide-map" }
 bolide-pack = { path = "crates/bolide-pack" }
 bzip2 = "0.6.1"

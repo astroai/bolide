@@ -4,7 +4,7 @@
 #   fuzz/run.sh HOURS CORES [TARGET..]
 #
 # It brings along what is missing: nightly Rust and cargo-fuzz. A C compiler has to be there, and with clang the
-# sanitizer also sees what the engines in C do. Everything that a run leaves is in fuzz/found, or in the folder $FOUND:
+# sanitizer also sees what the libraries in C do. Everything that a run leaves is in fuzz/found, or in the folder $FOUND:
 #
 #   finds/TARGET/    a file for each find. `fuzz/README.md` says what to do with them
 #   corpus/TARGET/   the cases that reach other lines than those before. The next run in this folder goes on with them
@@ -64,7 +64,7 @@ SHARE=$(((END - $(date +%s)) * CORES / ${#TARGETS[@]}))
 fuzz() { # fuzz TARGET FOLDER.. OPTION..: runs libFuzzer, and is false after a find
     local process result=0
     BOLIDE_TARGET=$1 "$FOUND/program" "${@:2}" -rss_limit_mb="$MEMORY" -malloc_limit_mb="$MEMORY" -timeout=60 \
-        -report_slow_units=60 -dict="$HERE/fits.dict" -print_final_stats=1 &
+        -report_slow_units=60 -print_final_stats=1 &
     process=$!
     wait $process || result=$?
     # What it had no time to delete.
@@ -75,9 +75,9 @@ fuzz() { # fuzz TARGET FOLDER.. OPTION..: runs libFuzzer, and is false after a f
 ulimit -c 0
 export ASAN_OPTIONS=${ASAN_OPTIONS:-allocator_may_return_null=1}
 # Not every container lets one process look into another one, as the search for lost memory does.
-if ! fuzz cards -runs=100 > "$FOUND/logs/start.log" 2>&1; then
+if ! fuzz deflate -runs=100 > "$FOUND/logs/start.log" 2>&1; then
     ASAN_OPTIONS+=:detect_leaks=0
-    fuzz cards -runs=100 > "$FOUND/logs/start.log" 2>&1 || { tail "$FOUND/logs/start.log" >&2; exit 2; }
+    fuzz deflate -runs=100 > "$FOUND/logs/start.log" 2>&1 || { tail "$FOUND/logs/start.log" >&2; exit 2; }
 fi
 
 turn() { # turn TARGET NUMBER: lets a target run until its time is over, and once more after each find

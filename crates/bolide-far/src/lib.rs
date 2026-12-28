@@ -360,11 +360,9 @@ mod tests {
         fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
             self.questions.fetch_add(wanted.len(), Relaxed);
             let answer = |wanted: &Wanted| {
-                let fails = self
-                    .failures
-                    .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
-                    .is_ok();
-                if fails {
+                let left = self.failures.load(Relaxed);
+                self.failures.store(left.saturating_sub(1), Relaxed);
+                if left > 0 {
                     return Err(Error::File("the server is busy".into()));
                 }
                 if self.is_lost.load(Relaxed) || wanted.path == "nothing" {

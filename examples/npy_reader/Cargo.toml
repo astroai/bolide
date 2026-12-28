@@ -7,8 +7,13 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
-# Outside of the repository of bolide, name a commit of it instead of a path:
+# Outside of the repository of bolide, name a commit of it instead of a path, the same one for all of its crates:
 # bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features = ["python"] }
+# bolide-far = { git = "https://github.com/astroai/bolide", rev = "…", features = ["python"] }
 [dependencies]
 bolide-base = { path = "../../crates/bolide-base", features = ["python"] }
+bolide-far = { path = "../../crates/bolide-far", features = ["python"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
+
+# None of those of the workspace, so that this file works outside of it as well.
+[lints]

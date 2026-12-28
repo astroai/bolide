@@ -1,9 +1,9 @@
 # bolide-pack
 
-Packs and unpacks blocks of numbers with DEFLATE and BZIP2. Formats for measurements, such as FITS and HDF5, cut their
-data into blocks of some KB up to some MB, and all bytes of a block are in memory. This crate is made for that: it needs
-no time to get ready, and does not look for repeats that noise does not have. Any other program unpacks what it writes,
-and it unpacks what any other program has written.
+Packs and unpacks blocks of numbers with DEFLATE and BZIP2. Many formats for measurements cut their data into blocks of
+some KB up to some MB, and all bytes of a block are in memory. This crate is made for that: it needs no time to get
+ready, and does not look for repeats that noise does not have. Any other program unpacks what it writes, and it unpacks
+what any other program has written.
 
 - `deflate`: DEFLATE, bare or inside of zlib or gzip. `unpack` is for one block, `Unpacker::unpack_each` for many, and
   `Parts` lets several threads unpack one long gzip stream. `Packer` packs, at one level.

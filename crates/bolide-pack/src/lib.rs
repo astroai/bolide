@@ -1,6 +1,6 @@
-//! Packs and unpacks bytes for formats that hold numbers from measurements, such as FITS and HDF5.
+//! Packs and unpacks bytes for formats that hold numbers from measurements.
 //!
-//! These formats cut their data into blocks of some KB up to some MB, and all bytes of a block are in memory. A library
+//! Many of them cut their data into blocks of some KB up to some MB, and all bytes of a block are in memory. A library
 //! for streams takes as long to get ready as such a block needs, and one that was made for text and programs looks for
 //! repeats that noise does not have. The packers here give about the same sizes in a fraction of the time, and any
 //! other program unpacks what they write.

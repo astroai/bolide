@@ -2,7 +2,7 @@
 
 pip install .
 python try_it.py                 # a file that it makes itself
-python try_it.py numbers.npy     # yours
+python try_it.py numbers.npy     # yours, also from a server: https://… or s3://… with fsspec
 """
 
 import io
@@ -50,4 +50,6 @@ if __name__ == "__main__":
         made = np.random.default_rng(6).normal(size=(1000, 2000))
         np.save("numbers.npy", made)
         print("the same numbers:", np.array_equal(npy_reader.read("numbers.npy"), made))
+        with open("numbers.npy", "rb") as file:
+            print("the same from a file that is open:", np.array_equal(npy_reader.read(file), made))
         print("whole versions of a file that changes:", are_whole_versions("changing.npy"))

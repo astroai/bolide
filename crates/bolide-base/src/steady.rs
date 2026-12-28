@@ -7,7 +7,7 @@
 //! it within [`steady`], from opening the file to this last look, and that does it again then.
 //!
 //! Two ways to change a file do not always show in its times, and nobody can wait for them: writes to the memory in
-//! which a program has mapped the file, as astropy does with `mode="update"`, and writes to old bytes that go around
+//! which a program has mapped the file, as `numpy.memmap` does with `mode="r+"`, and writes to old bytes that go around
 //! the memory of the system (`O_DIRECT`). Readers can get some of the old and some of the new bytes then, and nobody
 //! notices. So a program that changes files in such a way while others read them has to write a new file and give it
 //! the old name.

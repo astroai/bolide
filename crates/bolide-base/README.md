@@ -50,6 +50,10 @@ On the way to somebody else:
 - `python::gpu`: numbers go to a GPU in pieces, through pinned memory that is used again and again.
 
 And `Error`: what goes wrong. In Python each kind is the built-in exception that fits.
+
+Codecs are in [`bolide-pack`](../bolide-pack/README.md) and [`bolide-codecs`](../bolide-codecs/README.md), many small
+pieces of a file in [`bolide-gather`](../bolide-gather/README.md), and files on servers in
+[`bolide-far`](../bolide-far/README.md).
 [docs/crates.md](../../docs/crates.md) says when to use what, and what we have learnt on the way.
 
 The feature `python` turns on everything that needs Python. A crate for a format has the same feature, and a function

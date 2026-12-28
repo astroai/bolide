@@ -1,15 +1,19 @@
-//! A module for Python that reads `.npy` files, as an example of a reader on `bolide-base`.
+//! A module for Python that reads `.npy` files, as an example of a reader on the crates of bolide.
 //!
 //! The format is a line of text that says what the numbers are, and then the numbers. Everything else is what any
-//! reader needs, and comes from `bolide-base`: files that stay open, threads, an answer from a single version of the
-//! file, and arrays for PyTorch, JAX and NumPy.
+//! reader needs. `bolide-base` has files that stay open, threads, an answer from a single version of the file, and
+//! arrays for PyTorch, JAX and NumPy. `bolide-far` has files on servers, and those that are open in Python.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use bolide_base::file::Bytes;
 use bolide_base::python::Library;
+use bolide_base::slow::Soon;
 use bolide_base::steady::steady;
-use bolide_base::{Array, DType, Error, File, Result, Source, files, pool};
+use bolide_base::{Array, DType, Error, Result, Source, files, pool};
+use bolide_far::FarFile;
+use bolide_far::python::{Given, away};
 use pyo3::prelude::*;
 
 /// A thread reads so many bytes at a time.
@@ -28,7 +32,7 @@ fn damaged(what: &str) -> Error {
     Error::File(format!("the file is damaged: {what}"))
 }
 
-fn header_of(file: &File) -> Result<Header> {
+fn header_of(file: &dyn Source) -> Result<Header> {
     let read = |range: Range<u64>| {
         // This looks at the size of the file before it asks for memory.
         file.read_range(range).map_err(|_| damaged("it ends within its header"))
@@ -80,19 +84,24 @@ fn header_of(file: &File) -> Result<Header> {
     Ok(Header { dtype, shape, start })
 }
 
-fn numbers_of(file: &File) -> Result<Array> {
+fn numbers_of(file: &dyn Source) -> Result<Array> {
     let Header { dtype, shape, start } = header_of(file)?;
     let size = shape
         .iter()
         .try_fold(dtype.size() as u64, |size, &side| size.checked_mul(side as u64));
-    if size.is_none_or(|size| size > file.size() - start) {
-        return Err(damaged("it ends within its numbers"));
-    }
+    let size = size.filter(|size| *size <= file.size() - start);
+    let size = size.ok_or_else(|| damaged("it ends within its numbers"))?;
     let mut array = Array::for_bytes_at(start, dtype, &shape)?;
+    let parts: Vec<_> = array.bytes_mut().chunks_mut(PART).enumerate().collect();
+    let place = |number: usize| start + (number * PART) as u64;
+    // Where every read is a wait, the next parts are on their way before somebody needs them.
+    let ranges =
+        |number: usize, each: &mut dyn FnMut(Range<u64>)| each(place(number)..place(number + 1).min(start + size));
+    let soon = Soon::of_copies(file, parts.len(), size, &ranges);
     // The threads take one part after the other. No two of them write to the same bytes.
-    let parts = array.bytes_mut().chunks_mut(PART).enumerate().collect();
     pool::run_each(parts, pool::available(), |(number, part)| {
-        file.read_at(part, start + (number * PART) as u64)
+        soon.ask(number);
+        file.read_at(part, place(number))
     })?;
     Ok(array)
 }
@@ -102,21 +111,30 @@ fn load(path: &Path) -> Result<Array> {
     steady(|| {
         // If somebody has read this file before, it is still open.
         let file = files::open(path)?;
-        let made = numbers_of(&file);
+        let made = numbers_of(&*file);
         // This comes last, and also after an error, because half of a new file looks like a damaged one.
         file.check()?;
         made
     })
 }
 
-/// Read a whole file. `library` is "numpy", "torch" or "jax".
+/// Read a whole file: a path, an address such as `https://…` or `s3://…`, a file that is open in Python, or bytes.
+/// `library` is "numpy", "torch" or "jax".
 #[pyfunction]
-#[pyo3(signature = (path, library=Library::NumPy))]
-fn read(py: Python<'_>, path: PathBuf, library: Library) -> PyResult<Py<PyAny>> {
-    // Other threads of Python run meanwhile.
-    let array = py.detach(|| load(&path)).map_err(|error| match error {
-        Error::Missing(_) | Error::Forbidden(_) => error, // These name the file already.
-        error => error.at(path.display()),
+#[pyo3(signature = (source, library=Library::NumPy))]
+fn read(source: &Bound<'_, PyAny>, library: Library) -> PyResult<Py<PyAny>> {
+    let py = source.py();
+    let given = Given::of(source)?;
+    // Other threads of Python run meanwhile, and Ctrl-C ends the wait for a server.
+    let array = away(py, || match given {
+        Given::Path(path) => load(&path).map_err(|error| match error {
+            Error::Missing(_) | Error::Forbidden(_) => error, // These name the file already.
+            error => error.at(path.display()),
+        }),
+        Given::Bytes(bytes) => numbers_of(&Bytes(bytes)),
+        Given::Store(store, name) => FarFile::open(store)
+            .and_then(|file| numbers_of(&file))
+            .map_err(|error| error.at(name)),
     })?;
     Ok(array.into_python(py, library)?.unbind())
 }
