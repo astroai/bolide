@@ -143,7 +143,8 @@ def built_in_kernels() -> str:
 class Image:
     """An image. Any number of threads can use it at the same time.
 
-    Its files stay open as long as it exists, or until `close`, or to the end of a `with` block.
+    Its files stay open as long as it exists, or until `close`, or to the end of a `with` block. `numpy.asarray(image)`
+    reads all of it, whatever its framework is, and so does all else that makes arrays of NumPy, such as Matplotlib.
 
     hdu: the number of its HDU, counted from 0
     shape, tile: the sides of the image and of its tiles, the fastest axis last
@@ -313,6 +314,14 @@ class Image:
         shape = sides_of(shape, len(self.shape))
         dtype = type_name(dtype) if dtype is not None else self._stored if raw else self._values
         return self._read((where, n, owner), shape, dtype, bool(raw), out, threads, fill)
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> Any:
+        """The whole image for `numpy.asarray`, whatever its framework is. Each call reads it again."""
+        if copy is False:
+            raise ValueError("an array of these pixels is always a new one, so copy should not be False")
+        numpy = importlib.import_module("numpy")
+        pixels = self.read(out=numpy.empty(self.shape, self._values))
+        return pixels if dtype is None else pixels.astype(dtype, copy=False)
 
     def cutouts(
         self,

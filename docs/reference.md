@@ -51,7 +51,8 @@ stays with the old file. docs/when-something-goes-wrong.md names two ways of wri
 
 An image. Any number of threads can use it at the same time.
 
-Its files stay open as long as it exists, or until `close`, or to the end of a `with` block.
+Its files stay open as long as it exists, or until `close`, or to the end of a `with` block. `numpy.asarray(image)`
+reads all of it, whatever its framework is, and so does all else that makes arrays of NumPy, such as Matplotlib.
 
 - **`hdu`**: the number of its HDU, counted from 0
 - **`shape`**, **`tile`**: the sides of the image and of its tiles, the fastest axis last

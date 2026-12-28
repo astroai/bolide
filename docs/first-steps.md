@@ -33,7 +33,8 @@ torch.Size([2, 64, 64]) torch.float32
 ```
 
 The cutouts are one tensor of PyTorch, with a place for each corner. `bolide.open(path, framework="numpy")` gives arrays
-of NumPy, and `framework="jax"` those of JAX.
+of NumPy, and `framework="jax"` those of JAX. Whatever it is, `np.asarray(image)` reads the whole image as an array, and
+`plt.imshow(image)` shows it.
 
 ## Which image
 

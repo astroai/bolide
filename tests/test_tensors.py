@@ -274,6 +274,23 @@ def test_pixels_go_into_a_tensor(library, path):
             image.cutouts(corners, 10, 7, out=out.requires_grad_())
 
 
+def test_numpy_takes_an_image_as_it_is(library, path):
+    numpy, image = pytest.importorskip("numpy"), bolide.open(path, framework=library)
+    whole = numpy.asarray(image)
+    assert type(whole) is numpy.ndarray and whole.dtype == "int16" and whole.tolist() == pixels()
+    # It has memory of its own, whatever somebody asks for.
+    assert whole.flags.writeable and not numpy.shares_memory(whole, numpy.array(image))
+    halves = numpy.asarray(image, dtype="float32") / 2
+    assert halves.dtype == "float32" and halves[1, 3] == 51.5
+    assert numpy.array(image, dtype="uint8")[50, 60] == 5060 % 256
+    # NumPy asks for that from its version 2 on. Before that, `copy=False` stood for "if it is needed".
+    with pytest.raises(ValueError, match="copy should not be False"):
+        image.__array__(copy=False)
+    image.close()
+    with pytest.raises(ValueError, match="closed"):
+        numpy.asarray(image)
+
+
 def test_a_file_in_memory(library, path):
     data = path.read_bytes()
     with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
