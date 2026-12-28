@@ -8,7 +8,8 @@ and it unpacks what any other program has written.
 - `deflate`: DEFLATE, bare or inside of zlib or gzip. `unpack` is for one block, `Unpacker::unpack_each` for many, and
   `Parts` lets several threads unpack one long gzip stream. `Packer` packs, at one level.
 - `bzip2`: the same for BZIP2, with an `Unpacker` and a `Packer`.
-- `wide`: lets a loop of yours use the wide registers that only some processors have.
+- `wide`: lets a loop of yours use the wide registers that only some processors have, and `pick` puts 16 bytes in any
+  order with one instruction.
 
 What it unpacks may come from anywhere. Damage gives an error, and nobody gets more bytes than they ask for.
 

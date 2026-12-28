@@ -1,0 +1,24 @@
+[package]
+name = "bolide-codecs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Encoders and decoders for chunks of arrays: zstd, lz4, lzf, blosc, szip, zfp, JPEG-LS, and the filters that sort bytes and bits"
+license = "MIT"
+
+[dependencies]
+bolide-base = { path = "../bolide-base" }
+bolide-pack = { path = "../bolide-pack" }
+bzip2 = "0.6.1"
+libdeflater = "1.27.1"
+lz4_flex = { version = "1.0.0", default-features = false, features = ["std"] }
+snap = "1.1.2"
+zstd-safe = { version = "8.5.0", default-features = false }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

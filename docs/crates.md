@@ -9,6 +9,7 @@ and this page has what a large one needs to know.
 | [`bolide-map`](../crates/bolide-map/src/lib.rs) | files in memory without a copy, and an error instead of a crash when somebody cuts them off | |
 | [`bolide-base`](../crates/bolide-base/README.md) | arrays for PyTorch, JAX and NumPy, open files, threads, memory, batches for other processes and GPUs, errors | `bolide-map` |
 | [`bolide-pack`](../crates/bolide-pack/README.md) | DEFLATE and BZIP2 for blocks of numbers, and loops for wide registers | |
+| [`bolide-codecs`](../crates/bolide-codecs/README.md) | the other codecs for chunks of arrays: zstd, LZ4, LZF, Blosc, szip, zfp, JPEG-LS, and sorted bytes and bits | `bolide-base`, `bolide-pack` |
 | [`bolide`](interfaces.md), in `src/` | pixels of FITS images: which bytes to read, which cells to decode, and the encoders | all above |
 | [`bolide-compat`](../compat/README.md), in `compat/` | what the header of a FITS file means, and how to write one. It follows CFITSIO to the bit | `bolide` |
 | [`bolide-fits`](../crates/bolide-fits/src/lib.rs) | FITS files as a whole: headers, images, tables, checksums, writing and changing | all above |
@@ -20,7 +21,7 @@ and this page has what a large one needs to know.
   torchfits, and [`_native.pyi`](../python/bolide/_native.pyi) has its functions. `bolide.open` is for everybody.
 - **torchhdf5** compiles `bolide-base` and `bolide-pack` into a module of its own, and **torchvisibility** `bolide-base`
   and the crates of torchhdf5. Neither needs the wheel of bolide.
-- All of it works on Linux and macOS. The first three crates also do on Windows, where torchhdf5 needs them. There,
+- All of it works on Linux and macOS. The first four crates also do on Windows, where torchhdf5 needs them. There,
   files are read and never mapped, and none stays open, since nobody could replace a file that is open.
 
 A crate is a dependency like any other. None is on crates.io yet, so name a commit:

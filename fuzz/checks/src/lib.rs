@@ -7,6 +7,7 @@
 
 mod changes;
 mod choices;
+mod chunks;
 mod codecs;
 mod conditions;
 #[allow(unsafe_code)]
@@ -39,6 +40,8 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("deflate_parts", codecs::deflate_parts),
     ("bzip2", codecs::bzip2),
     ("packed_file", codecs::packed_file),
+    ("chunks", chunks::chunks),
+    ("packed_chunks", chunks::packed_chunks),
     ("floats", codecs::floats),
     ("cards", headers::cards),
     ("headers", headers::headers),

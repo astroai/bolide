@@ -49,7 +49,7 @@ what a `fork` does to them.
    and never a panic, a wrong number, or memory that its size does not explain. In Rust, `unsafe` lives only where
    memory from outside comes in, and each block says why it is sound.
 3. **What torchfits 2.0 calls keeps its name, its arguments and its results**, and so do the public functions of
-   `bolide-base`, `bolide-map` and `bolide-pack`, on which other libraries stand.
+   `bolide-base`, `bolide-map`, `bolide-pack` and `bolide-codecs`, on which other libraries stand.
 4. **Say why in comments, not what.** Name things so that the code reads like the contract. No dead code, no options
    that nothing uses, no log of past attempts.
 5. **Only the gate says that an engine is good.** Do not quote a speed of one that the gate did not measure.
@@ -69,11 +69,12 @@ Without `--workspace` or `-p`, cargo only looks at the crate in `src/`. Lines ar
 clang-format breaks some lines in another way. `compat/include/fitsio.h` has the layout of CFITSIO's own header, so
 `.clang-format-ignore` names it. The library needs nothing but Python. The gate also needs NumPy, fitsio and astropy.
 
-torchhdf5 needs `bolide-map`, `bolide-base` and `bolide-pack` on Windows as well. After a change there, a compiler for
-it sees most of what can go wrong, and needs no Windows:
+torchhdf5 needs `bolide-map`, `bolide-base`, `bolide-pack` and `bolide-codecs` on Windows as well. After a change there,
+a compiler for it sees most of what can go wrong, and needs no Windows:
 
     rustup target add x86_64-pc-windows-gnu
-    cargo clippy --target x86_64-pc-windows-gnu -p bolide-map -p bolide-base -p bolide-pack --all-targets -- -D warnings
+    cargo clippy --target x86_64-pc-windows-gnu -p bolide-map -p bolide-base -p bolide-pack -p bolide-codecs \
+        --all-targets -- -D warnings
 
 After a change to how files are read or written, `BOLIDE_FILES=5000 pytest tests/test_random_files.py
 tests/test_random_writes.py` goes through many more random files than a normal run, and `BOLIDE_SEED=2` through others.

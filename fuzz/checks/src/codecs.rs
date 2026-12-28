@@ -20,7 +20,7 @@ use crate::engines;
 use crate::limits::{USUAL, within};
 
 /// Change some bytes, or cut the end off, or add something behind it.
-fn damage(choices: &mut Choices, bytes: &mut Vec<u8>) {
+pub fn damage(choices: &mut Choices, bytes: &mut Vec<u8>) {
     for _ in 0..choices.below(4) {
         let at = choices.below(bytes.len() + 1);
         match choices.below(8) {
@@ -295,7 +295,7 @@ fn inflate(stream: &[u8], wrapper: Wrapper, room: usize) -> (Vec<u8>, Result<usi
 }
 
 /// Some bytes that a packer can make smaller: the ones that are there, more than once.
-fn content(choices: &mut Choices) -> Vec<u8> {
+pub fn content(choices: &mut Choices) -> Vec<u8> {
     let (times, step) = (choices.pick(&[1, 1, 2, 40, 300]), choices.byte());
     let some = choices.rest();
     (0..times)

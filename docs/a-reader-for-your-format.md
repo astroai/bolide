@@ -61,8 +61,9 @@ anywhere, so whatever is in them may lead to an error, but never to a panic, or 
 ```
 
 If your numbers are compressed, or in chunks, this is where the work is. `bolide-pack` unpacks DEFLATE and BZIP2,
-`recent` keeps chunks that are wanted again, and `slow` asks a disk or a network for the next bytes in time. The type of
-an `Array` is one of the 15 of `DType`, in the order of bytes of this machine.
+`bolide-codecs` has zstd, Blosc and more of them, `recent` keeps chunks that are wanted again, and `slow` asks a disk or
+a network for the next bytes in time. The type of an `Array` is one of the 15 of `DType`, in the order of bytes of this
+machine.
 
 ## 4. One version of the file
 
