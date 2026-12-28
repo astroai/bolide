@@ -278,8 +278,8 @@ pub fn has_no_rooms() -> bool {
     ROOMS.lock().ours().is_empty()
 }
 
-/// Bytes of a range of a file. At least a page of others follows them. A child process does not get their memory, so it may
-/// drop what its parent has read, but not look at the bytes.
+/// Bytes of a range of a file. At least a page of others follows them. A child process does not get their memory, so it
+/// may drop what its parent has read, but not look at the bytes.
 pub struct Loaded {
     /// Ranges that are close to each other come with one read, and share its memory.
     room: Arc<Room>,

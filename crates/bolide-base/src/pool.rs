@@ -504,7 +504,7 @@ impl Pool {
                 }
                 self.work();
             };
-            // Where no more threads are allowed, there are fewer, and the caller does the rest. Later, there may be some.
+            // Where no more threads are allowed, there are fewer, and the caller does the rest until later.
             AWAKE.fetch_add(1, Ordering::Relaxed);
             if !begin(work) {
                 AWAKE.fetch_sub(1, Ordering::Relaxed);

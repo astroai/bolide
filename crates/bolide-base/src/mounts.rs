@@ -135,8 +135,8 @@ pub(crate) fn is_near(device: u64) -> bool {
     static KNOWN: OfDevices<bool> = OfDevices::new();
     KNOWN.get(device, || {
         let number = number(device);
-        // The system has a folder for each of its disks. The number alone does not say that there is one, because Lustre
-        // makes its number from the name of a server, and it looks like that of a disk.
+        // The system has a folder for each of its disks. The number alone does not say that there is one, because
+        // Lustre makes its number from the name of a server, and it looks like that of a disk.
         cfg!(target_os = "linux")
             && (Path::new("/sys/dev/block").join(&number).exists()
                 || names_in(&list(), &number).any(|name| NEAR.contains(&name)))
@@ -190,8 +190,8 @@ fn times_in(mounts: &str, number: &str, release: &str) -> Times {
     }
 }
 
-/// Whether this is the number of no disk. File systems on a disk have its number, and those of programs and memory, and of
-/// most servers, have one of their own, whose first part is 0. Other systems do not tell.
+/// Whether this is the number of no disk. File systems on a disk have its number, and those of programs and memory, and
+/// of most servers, have one of their own, whose first part is 0. Other systems do not tell.
 fn has_no_disk(device: u64) -> bool {
     #[cfg(target_os = "linux")]
     return libc::major(device as libc::dev_t) == 0;
