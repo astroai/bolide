@@ -493,37 +493,32 @@ fn move_heap(file: &mut File, bytes: i64) {
     let _ = file.change_key(b"THEAP", Value::Integer(start), None);
 }
 
-/// Move the heap up to the rows, if THEAP says that there is a gap between them.
+/// Move the heap up to the rows, if THEAP says that there is a gap between them. The heap has as many bytes then as
+/// PCOUNT says.
 ///
 /// The FITS standard counts the gap in PCOUNT. CFITSIO takes all that PCOUNT counts for the heap behind the gap, so
 /// whatever it adds to such a table can get into the next HDU, and other programs do not find that any more. Without a
 /// gap, all of them agree.
 pub fn close_gap(file: &mut File) -> Done {
     file.define()?;
-    let gap = file.layout.gap();
-    if file.layout.hdutype != BINARY_TBL || gap <= 0 {
+    let (gap, layout) = (file.layout.gap(), &file.layout);
+    if layout.hdutype != BINARY_TBL || gap <= 0 {
         return Ok(());
     }
-    if file.is_cut_off {
-        return fail(status::END_OF_FILE, "the file ends before the end of this table");
-    }
-    check_heap(file)?;
-    let heap = file.layout.datastart + file.layout.heapstart;
-    // The file does not say which of both has counted here. So all moves that can belong to the heap.
-    let size = file.layout.heapsize.min(file.next_start() - heap);
-    if size < 0 || size == 0 && file.layout.heapsize > 0 {
-        return fail(status::BAD_HEAP_PTR, "the heap of this table starts behind its end");
-    }
+    check(file)?;
+    let layout = &file.layout;
+    let (heap, size) = (layout.datastart + layout.heapstart, layout.heapsize);
     if size > 0 {
-        file.shift(heap, size, -gap)?;
+        // The file does not say which of both has counted here. So all moves that can belong to the heap.
+        let there = size.min(file.next_start().min(file.size()) - heap);
+        if there <= 0 {
+            return fail(status::BAD_HEAP_PTR, "the heap of this table starts behind its end");
+        }
+        file.shift(heap, there, -gap)?;
+        file.remove_blocks((file.next_start() - whole_records(heap - gap + size)) / RECORD)?;
     }
-    let blocks = (file.next_start() - whole_records(heap + size - gap)) / RECORD;
-    file.remove_blocks(blocks)?;
-    file.layout.heapsize = size;
     move_heap(file, -gap);
-    file.header.next = 0;
-    file.change_key(b"PCOUNT", Value::Integer(size), None)?;
-    file.redefine()
+    Ok(())
 }
 
 fn set_rows(file: &mut File, rows: i64) -> Done {

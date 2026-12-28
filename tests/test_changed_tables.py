@@ -1,6 +1,7 @@
 """Rows and columns of tables after any changes, next to a model in memory. Astropy and CFITSIO read the same."""
 
 import os
+from pathlib import Path
 
 import fitsio
 import numpy as np
@@ -76,6 +77,16 @@ class Table:
         assert _native.append_rows(self.path, 1, self.for_writing(rows), **self.most_heap())
         self.replace(self.count, 0, rows)
 
+    def stream(self):
+        """Rows that come in several batches."""
+        stream = _native.TableStream(self.path, 1)
+        for _ in range(int(self.draw.integers(0, 4))):
+            rows = self.new(int(self.draw.integers(1, 40)))
+            stream.write(self.for_writing(rows))
+            self.replace(self.count, 0, rows)
+            assert stream.num_rows == self.count
+        stream.close()
+
     def insert(self):
         first, rows = int(self.draw.integers(0, self.count + 1)), self.new(int(self.draw.integers(1, 90)))
         assert _native.insert_rows(self.path, 1, first, self.for_writing(rows), **self.most_heap())
@@ -93,6 +104,25 @@ class Table:
         first, count = int(self.draw.integers(0, self.count)), int(self.draw.integers(1, 90))
         _native.delete_rows(self.path, 1, first, count)
         self.replace(first, count, dict.fromkeys(self.forms, []))
+
+    def fail(self):
+        """What cannot be done leaves the file as it was."""
+        before, name = Path(self.path).read_bytes(), next(iter(self.forms))
+        rows = self.for_writing(self.new(3))
+        for change in (
+            lambda: _native.append_rows(self.path, 1, {"other": rows[name]}),
+            lambda: _native.append_rows(self.path, 1, rows | {name: np.zeros((3, 2, 2, 2), "c16")}),
+            lambda: _native.insert_rows(self.path, 1, 0, rows | {"other": rows[name]}),
+            lambda: _native.update_rows(self.path, 1, self.count, rows),
+            lambda: _native.delete_rows(self.path, 1, self.count, 1),
+            lambda: _native.drop_columns(self.path, 1, [name, "other"]),
+            lambda: _native.rename_columns(self.path, 1, {name: "A", "other": "B"}),
+            lambda: _native.TableStream(self.path, 1).write({"other": rows[name]}),
+        ):
+            with pytest.raises((RuntimeError, ValueError, TypeError)):
+                change()
+        _native.TableStream(self.path, 1).close()
+        assert Path(self.path).read_bytes() == before
 
     def drop(self):
         names = list(self.draw.permutation(list(self.forms))[: int(self.draw.integers(1, len(self.forms)))])
@@ -112,7 +142,7 @@ class Table:
 
     def change(self, name=None):
         """Do this, or something at random, and tell what it was."""
-        names = ["append", "insert", "rename", "write_cards"]
+        names = ["append", "stream", "insert", "rename", "write_cards", "fail"]
         names += ["update", "delete"] * (self.count > 0) + ["drop"] * (len(self.forms) > 1)
         name = name or str(self.draw.choice(names))
         getattr(self, name)()
@@ -181,7 +211,8 @@ def test_random_changes(tmp_path, kind):
         has_sums, is_followed = seed % 2 == 0, seed % 4 < 2
         rows = table.for_writing(table.rows)
         _native.write_table(str(path), rows, schema=schema, ascii=kind == "ASCII", checksum=has_sums, replace=True)
-        gap = str(draw.choice(["", "counted", "not counted"])) if kind == "binary" else ""
+        has_arrays = any(form[0] == "P" for form in table.forms.values())
+        gap = str(draw.choice(["", "counted", "not counted"])) if has_arrays else ""
         if gap:
             put_gap(path, int(draw.integers(1, 7000)), gap == "counted")
             if has_sums:

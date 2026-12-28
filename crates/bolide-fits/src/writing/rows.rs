@@ -148,6 +148,7 @@ fn carry_out(file: &mut File, plan: Plan<'_>, threads: usize, what: &str) -> Res
     let Plan {
         rows, mut ready, heap, ..
     } = plan;
+    close_gap(file)?;
     if plan.is_wider {
         widen(file).map_err(|fail| failed("Failed to make room for long arrays", fail))?;
         ready.iter_mut().for_each(|column| column.follow(&file.columns));
@@ -165,6 +166,11 @@ fn carry_out(file: &mut File, plan: Plan<'_>, threads: usize, what: &str) -> Res
         done.map_err(|fail| failed(format_args!("Failed to write rows of a FITS table ({what})"), fail))?;
     }
     put(file, ready, rows, heap, None, threads, what)
+}
+
+/// This has to come before rows move, and changes the first bytes of the file.
+fn close_gap(file: &mut File) -> Result<()> {
+    tables::close_gap(file).map_err(|fail| failed("Failed to close the gap before the heap of a table", fail))
 }
 
 /// Bring what the caller has into the form that the columns need.
@@ -567,7 +573,11 @@ fn table(at: At<'_>) -> Result<(Edit, usize)> {
 /// tell.
 fn moves(file: &File, first: usize, old: usize, new: usize) -> What {
     let layout = &file.layout;
-    if layout.heapsize > 0 || file.is_cut_off || file.columns.iter().any(|column| column.tdatatype < 0) {
+    if layout.heapsize > 0
+        || layout.gap() != 0
+        || file.is_cut_off
+        || file.columns.iter().any(|column| column.tdatatype < 0)
+    {
         return What::Anything;
     }
     let moves = || {
@@ -583,19 +593,6 @@ fn moves(file: &File, first: usize, old: usize, new: usize) -> What {
         })
     };
     moves().map_or(What::Anything, What::Rows)
-}
-
-/// Get a table ready before some rows make room for `new` ones: its checksums are remembered, and its heap comes right
-/// behind its rows.
-fn get_ready(file: &mut Edit, first: usize, old: usize, new: usize) -> Result<()> {
-    let has_gap = file.layout.hdutype == BINARY_TBL && file.layout.gap() > 0;
-    let what = if has_gap {
-        What::Anything
-    } else {
-        moves(file, first, old, new)
-    };
-    file.keep_sums(what)?;
-    tables::close_gap(file).map_err(|fail| failed("Failed to close the gap before the heap of a table", fail))
 }
 
 /// Add rows behind the last one. It is false, and nothing has changed, when the descriptors have to get longer first and
@@ -645,7 +642,7 @@ fn append_to(file: &mut Edit, first: usize, batch: Batch<'_>, way: Way) -> Resul
         count: batch.rows,
         are_new: true,
     };
-    get_ready(file, first, 0, batch.rows)?;
+    file.keep_sums(moves(file, first, 0, batch.rows))?;
     write(file, batch, rows, way, "append_rows")
 }
 
@@ -664,7 +661,7 @@ pub fn insert(at: At<'_>, first: usize, batch: Batch<'_>, way: Way) -> Result<bo
         are_new: true,
     };
     edit.change_if("inserting rows", |file| {
-        get_ready(file, first, 0, batch.rows)?;
+        file.keep_sums(moves(file, first, 0, batch.rows))?;
         write(file, batch, rows, way, "insert_rows")
     })
 }
@@ -687,7 +684,7 @@ pub fn update(at: At<'_>, first: usize, batch: Batch<'_>, way: Way) -> Result<bo
         are_new: false,
     };
     edit.change_if("updating rows", |file| {
-        get_ready(file, first, batch.rows, batch.rows)?;
+        file.keep_sums(moves(file, first, batch.rows, batch.rows))?;
         write(file, batch, rows, way, "update_rows")
     })
 }
@@ -705,7 +702,8 @@ pub fn delete(at: At<'_>, first: usize, count: usize) -> Result<()> {
     }
     let count = count.min(there - first);
     edit.change("deleting rows", |file| {
-        get_ready(file, first, count, 0)?;
+        file.keep_sums(moves(file, first, count, 0))?;
+        close_gap(file)?;
         let done = tables::remove_rows(file, first as i64 + 1, count as i64);
         done.and_then(|()| heap::compact(file, false))
             .map_err(|fail| failed("Failed to delete rows from FITS table", fail))
@@ -765,12 +763,12 @@ pub fn drop(at: At<'_>, columns: &[String]) -> Result<()> {
     edit.change("dropping columns", |file| {
         file.keep_sums(What::Anything)?;
         let mut drop = || {
-            tables::close_gap(file)?;
             // Whatever is wrong with the header shows before a row changes.
             let mut header = file.header_alone();
             for &number in numbers.iter().rev() {
                 tables::forget_column(&mut header, number)?;
             }
+            tables::close_gap(file)?;
             numbers
                 .iter()
                 .rev()
@@ -799,7 +797,8 @@ impl Stream {
     /// Open the table in this HDU, to add rows behind those that it has.
     pub fn open(at: At<'_>) -> Result<Stream> {
         let (mut file, rows) = table(at)?;
-        get_ready(&mut file, rows, 0, 0)?;
+        let moves = moves(&file, rows, 0, 0);
+        file.keep_sums(moves)?;
         Ok(Stream {
             file,
             old: rows,
@@ -841,6 +840,7 @@ impl Stream {
             is_last_without_heap(&self.file),
         );
         make_ready(&mut self.file, rows, heap, false, is_behind_all).map_err(cannot)?;
+        close_gap(&mut self.file)?;
         let done = tables::write_bytes(&mut self.file, rows.first as i64 + 1, 1, bytes);
         self.count(rows, is_behind_all, done.map_err(cannot))
     }
