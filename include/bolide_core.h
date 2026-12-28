@@ -126,7 +126,7 @@ typedef enum { BL_U8 = 1, BL_I8, BL_U16, BL_I16, BL_U32, BL_I32, BL_U64, BL_I64,
 
 #define BL_MOST_AXES 9
 
-/* What the header says. An HDU without an image (NAXIS = 0) has one axis of length 0. */
+/* What the header says. An HDU with nothing but a header (NAXIS = 0) is no image, so bl_open has an error for it. */
 typedef struct {
     int64_t hdu;
     int32_t bitpix; /* BITPIX, or ZBITPIX of a compressed image */

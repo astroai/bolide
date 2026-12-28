@@ -272,7 +272,7 @@ def sides_of(tensor):
 
 
 def should_have_numbers(error: Exception, name: str) -> None:
-    """Whether this came from JAX while it traces a function. Then there are no numbers for the argument with this name."""
+    """An error if this one is from JAX, which traces a function. Then the argument has no numbers yet."""
     if type(error).__module__.partition(".")[0] == "jax":
         text = f"{name} has no numbers yet, because JAX traces this function, for example for jax.jit"
         raise ValueError(f"{text}. Read the pixels outside of it, and pass them to it") from None

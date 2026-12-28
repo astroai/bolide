@@ -434,6 +434,10 @@ impl Layout {
                 continue;
             }
             match shape_of(&hdu)? {
+                // For CFITSIO, this is an image without pixels.
+                Some(_) if wanted.is_some() && rules == Rules::Standard && has_no_axes(&hdu)? => {
+                    return Err(file_error!("HDU {} has no pixels{}", hdu.number, listed(disk)));
+                }
                 Some(shape) if wanted.is_some() || !shape.contains(&0) => {
                     let read = if hdu.header.is_table {
                         Layout::compressed
@@ -754,12 +758,24 @@ fn check_end(disk: &Disk, grid: &Grid, end: u64) -> Result<()> {
 
 /// The axes of the image in an HDU, the fastest one last, or None if there is no image.
 pub(crate) fn shape_of(hdu: &Hdu) -> Result<Option<Vec<usize>>> {
-    let (name, most) = match (hdu.is_image(), hdu.header.is_table) {
-        (false, _) => return Ok(None),
-        (true, false) => ("NAXIS", MOST_AXES),
-        (true, true) => ("ZNAXIS", MOST_COMPRESSED_AXES),
-    };
+    if !hdu.is_image() {
+        return Ok(None);
+    }
+    let (name, most) = axes_of(hdu);
     shape(&hdu.header, name, most).map(Some)
+}
+
+/// The keyword with the number of axes of an image, and how many there can be.
+fn axes_of(hdu: &Hdu) -> (&'static str, usize) {
+    match hdu.header.is_table {
+        false => ("NAXIS", MOST_AXES),
+        true => ("ZNAXIS", MOST_COMPRESSED_AXES),
+    }
+}
+
+/// Many files begin with such an HDU, which holds nothing but a header.
+fn has_no_axes(hdu: &Hdu) -> Result<bool> {
+    Ok(hdu.header.size(axes_of(hdu).0, None)? == 0)
 }
 
 /// The same from keywords that begin with this name. An image without any axes has one that is empty.

@@ -33,9 +33,9 @@ something else, such as a short web page with a message.
 **`the file ends after … HDUs, without an image`** There are only tables in it, or images without pixels. The error
 lists what there is. For tables, use astropy or torchfits.
 
-**`HDU … is not an image`**, **`there is no image "…"`**, **`the file ends after … HDUs, without HDU …`** The error
-lists the HDUs of the file, and `bolide.info(path)` shows more about them. Numbers count from 0, and the first HDU is
-often empty.
+**`HDU … is not an image`**, **`HDU … has no pixels`**, **`there is no image "…"`**,
+**`the file ends after … HDUs, without HDU …`** The error lists the HDUs of the file, and `bolide.info(path)` shows more
+about them. Numbers count from 0, and often the first HDU has nothing but a header.
 
 **`hdu should be a number counted from 0, a name, or a name and a version`** For example `hdu=1`, `hdu="SCI"` or
 `hdu=("SCI", 2)`. Negative numbers do not count from the end.
@@ -138,8 +138,6 @@ For all of these, let the other program write a new file, and give it the old na
 
 **The cutouts show something else.** Corners are (y, x), counted from 0, and are the lowest pixel of a cutout and not
 its middle. [Cutouts](cutouts.md#what-to-decide) has all of this. Also look which HDU was read: `print(image)`.
-
-**The shape is `(0,)`.** `hdu=0` was asked for, and the first HDU has no pixels.
 
 **The pixels are NaN.** They are missing in the image, or lie outside of it.
 

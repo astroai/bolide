@@ -56,7 +56,7 @@ def path(tmp_path_factory):
     pixels = np.arange(600, dtype="i2").reshape(20, 30)
     names = {"packed": "RICE_1", "other": "GZIP_1"}
     images = [fits.CompImageHDU(pixels, name=name, compression_type=codec) for name, codec in names.items()]
-    fits.HDUList([fits.PrimaryHDU(), *images]).writeto(path)
+    fits.HDUList([fits.PrimaryHDU(), *images, fits.ImageHDU(pixels)]).writeto(path)
     return path
 
 
@@ -108,6 +108,8 @@ def test_an_image_has_a_name_and_a_codec(run, path):
     CHECK(bl_open(path, &options, &image), BL_ARGUMENT, "give neither its number nor its header");
     options.name = NULL;
     options.hdu = 0;
+    CHECK(bl_open(path, &options, &image), BL_FILE, "HDU 0 has no pixels. The HDUs are 0: no pixels, 1 \\"PACKED\\": ");
+    options.hdu = 3;
     CHECK(bl_open(path, &options, &image), BL_OK, "");
     CHECK(bl_describe(image, &about), BL_OK, "");
     CHECK(about.compression == NULL, 1, "");

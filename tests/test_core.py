@@ -826,6 +826,12 @@ def test_corners_can_be_any_integers(path):
         assert same_bits(image.cutouts(same, 5, 6), expected).all()
 
 
+def row(pixels):
+    """A FITS file with one axis, which can have the length 0."""
+    cards = "SIMPLE  =                    T", "BITPIX  = 8", "NAXIS   = 1", f"NAXIS1  = {len(pixels)}", "END"
+    return "".join(card.ljust(80) for card in cards).ljust(2880).encode() + pixels + bytes(-len(pixels) % 2880)
+
+
 def test_mistakes_have_clear_errors(path, tmp_path):
     image = open_image(path)
     assert image.cutouts([], 5, 5).shape == (0, 5, 5)
@@ -842,7 +848,9 @@ def test_mistakes_have_clear_errors(path, tmp_path):
             image.cutouts([[0, 0]], *size)
     with pytest.raises(FileNotFoundError):
         open_image(tmp_path / "nothing.fits")
-    assert open_image(path, hdu=0).read().shape == (0,)
+    # It has nothing but a header, as the first HDU often does.
+    with pytest.raises(OSError, match=r"HDU 0 has no pixels\. The HDUs are 0: no pixels, 1: an image of 100 x 350"):
+        open_image(path, hdu=0)
     with pytest.raises(OSError, match="2 HDUs"):
         open_image(path, hdu=2)
     (tmp_path / "other.fits").write_bytes(path.read_bytes().replace(b"RICE_1  ", b"LZMA_1  "))
@@ -912,7 +920,10 @@ def test_errors_say_what_is_needed_and_what_came(path):
         (lambda: image.read(None, 5), "^shape should have 2 whole numbers, one for each axis of the image, and not 5$"),
         (lambda: image.read(None, (5,)), r"^shape should have 2 whole numbers, .* and not \(5,\)$"),
         (lambda: image.read(None, (5, 0.5)), rf"^shape\[1\] {number} 0.5$"),
-        (lambda: open_image(path, hdu=0).cutouts(one, 5, 5), r"^cutouts need an image with two .* of shape \(0,\)$"),
+        (
+            lambda: open_image(row(b""), hdu=0).cutouts(one, 5, 5),
+            r"^cutouts need an image with two .* of shape \(0,\)$",
+        ),
     ):
         with pytest.raises(ValueError, match=text):
             call()
@@ -970,10 +981,10 @@ def test_a_call_of_another_thread_ends_before_an_image_closes(path):
 def test_an_image_says_what_it_is(path):
     image, name = open_image(path), re.escape(repr(str(path)))
     assert re.fullmatch(f"<bolide.Image {name}, HDU 1: 100 x 350 float32, RICE_1>", repr(image))
-    assert (image.compression, open_image(path, hdu=0).compression) == ("RICE_1", None)
+    assert (image.compression, open_image(row(b"abc")).compression) == ("RICE_1", None)
     image.close()
     assert repr(image).endswith("RICE_1, closed>")
-    assert repr(open_image(path.read_bytes(), hdu=0)).startswith("<bolide.Image b'SIMPLE")
+    assert repr(open_image(path.read_bytes())).startswith("<bolide.Image b'SIMPLE")
     with path.open("rb") as file:
         assert repr(open_image(file)).startswith(f"<bolide.Image {file.name!r}, HDU 1: ")
 

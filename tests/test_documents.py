@@ -271,6 +271,7 @@ def test_errors(tmp_path, monkeypatch):
         "the file ends at byte …, in the middle of the image": lambda: look(plain[:9000]).read(),
         "the file ends at byte …, before byte …": lambda: look(plain[:1000]),
         "the file ends after … HDUs, without an image": lambda: look(None, "table.fits"),
+        "HDU … has no pixels": lambda: look(rice, hdu=0),
         "HDU … is not an image": lambda: look(None, "table.fits", hdu=1),
         'there is no image "…"': lambda: look(plain, hdu="DQ"),
         "the file ends after … HDUs, without HDU …": lambda: look(plain, hdu=3),
