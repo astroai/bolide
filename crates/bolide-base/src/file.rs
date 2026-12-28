@@ -399,7 +399,7 @@ impl File {
             first.iter().for_each(|range| self.prepare(range.clone()));
         } else if !more.is_empty() {
             // This is what the first read will take. It should not wait for the rest.
-            self.prepare(start..start + AROUND);
+            self.prepare(start..start.saturating_add(AROUND));
         }
         more.into_iter().for_each(|range| self.prepare(range));
         None
@@ -773,7 +773,7 @@ impl Ahead {
     fn next(&mut self, wanted: Range<u64>, size: u64) -> Range<u64> {
         let known = &mut self.known;
         if !(known.start..=known.end).contains(&wanted.start) || known.is_empty() {
-            *known = wanted.start / AROUND * AROUND..wanted.end.next_multiple_of(AROUND).min(size);
+            *known = wanted.start / AROUND * AROUND..wanted.end.min(size).next_multiple_of(AROUND).min(size);
             self.more = AROUND;
             return known.clone();
         }
@@ -815,7 +815,8 @@ pub fn will_need_from_afar(file: &std::fs::File, range: Range<u64>) {
         Kind::Other => AT_ONCE_FAR,
     };
     // No request needs two pieces of what the servers keep.
-    let first = range.start..range.end.min((range.start + 1).next_multiple_of(at_once as u64));
+    let piece = range.start / at_once as u64 * at_once as u64;
+    let first = range.start..range.end.min(piece.saturating_add(at_once as u64));
     hint(file, first.clone(), at_once);
     hint(file, first.end..range.end, at_once);
 }
@@ -972,6 +973,22 @@ mod tests {
             }
         });
         assert!(wrong.is_empty(), "{wrong:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Offsets come from files, which can say anything.
+    #[test]
+    fn nothing_comes_ahead_of_time_from_behind_the_end_of_a_file() {
+        let path = temporary("behind", b"some");
+        let mut file = File::open(&path).unwrap();
+        file.ahead = Some(Lock::default());
+        for start in [AROUND, 1 << 63, u64::MAX - 1, u64::MAX] {
+            let next = Ahead::default().next(start..u64::MAX, 4);
+            assert!(next.is_empty(), "{next:?}");
+            file.prepare(start..u64::MAX);
+            will_need_from_afar(file.file(), start..start);
+            assert!(file.read_at(&mut [0; 2], start).is_err());
+        }
         std::fs::remove_file(path).unwrap();
     }
 
