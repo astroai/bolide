@@ -3,6 +3,7 @@ that are no arrays any more, names that are blank or very long, and calls that a
 
 import os
 import random
+import resource
 import struct
 from ctypes import byref, c_int, c_long, c_longlong, c_short, c_ubyte, c_void_p
 
@@ -107,8 +108,10 @@ def test_lengths_of_the_longest_arrays(tmp_path):
 
 def test_descriptors_at_their_limits(tmp_path):
     """Arrays behind a very large heap, whose place has no room in 32 bits, and formats with room for no descriptor."""
+    longest = resource.getrlimit(resource.RLIMIT_FSIZE)[0]
     for heap in (2**31 - 9, 2**31, 2**32 - 40, 2**32 - 4, 2**32, 2**40):
-        for column in (2, 3):
+        # Somebody can have a limit for this process, so that a mistake does not fill the disk.
+        for column in (2, 3) if longest < 0 or heap < longest - 2**20 else ():
             both = Both(tmp_path / str(heap), binary(4))
             both.call("ffclos")
             for path in both.paths:

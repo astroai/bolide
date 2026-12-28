@@ -19,13 +19,15 @@ torch.set_num_threads(1)
 plain, packed, table, new = (f"{sys.argv[1]}/{name}.fits" for name in ("plain", "packed", "table", "new"))
 corners = [(37 * i % 900, 97 * i % 900) for i in range(40)]
 image, parts = torch.ones(700, 1000), [torch.full((40, 400), float(i)) for i in range(20)]
+# PyTorch does some things only once, and a child waits for ever if another thread was about to do them. That is not ours.
+assert torch.stack(parts)[3, 0, 0] == 3
 
 def child_ends_well(work):
     # A child that has to wait for a thread that it does not have ends with a signal.
     child = os.fork()
     if child == 0:
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
-        signal.alarm(5)
+        signal.alarm(20)
         try:
             os._exit(0 if work() else 1)
         except BaseException as error:
