@@ -84,7 +84,7 @@ def write_fits(path, *images):
 
 
 def fits_of(*images):
-    """The bytes of a FITS file with images that are not compressed, each of them its pixels, or None, and more cards."""
+    """The bytes of a FITS file with images that are not compressed, each of them its pixels or None, and more cards."""
     parts = []
     for number, (pixels, more) in enumerate(images):
         kind = {"XTENSION": "IMAGE"} if number else {"SIMPLE": True}

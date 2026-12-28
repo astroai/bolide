@@ -7,9 +7,9 @@
     python train.py list.csv --workers 8 --start spawn          # with processes that read, started in this way
 
 list.csv has a line `image,y,x,label` for each object: a file, the pixel of the object there, counted from 0, and what
-the network should learn to tell, as a number or a word. `cutouts_for_a_catalogue.py` makes such a list from positions on
-the sky. A mask is another HDU of the same file, in which every pixel that is not 0 is a bad one. If masks have files of
-their own, add a column `mask`.
+the network should learn to tell, as a number or a word. `cutouts_for_a_catalogue.py` makes such a list from positions
+on the sky. A mask is another HDU of the same file, in which every pixel that is not 0 is a bad one. If masks have files
+of their own, add a column `mask`.
 """
 
 import argparse

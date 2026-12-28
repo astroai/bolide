@@ -11,7 +11,7 @@ You need Python 3.11 or later, Rust 1.89 or later and a C compiler. In a copy of
     pip install -e '.[gate]' pytest ruff
 
 Changes in Python count at once. After one in Rust, or in an engine that `build.rs` lists, run `pip install -e .` again.
-These settings make that much quicker, for tests and not for measurements:
+With these settings, that takes some seconds and not three minutes, for tests and not for measurements:
 
     export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_INCREMENTAL=true
 
