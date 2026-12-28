@@ -68,6 +68,31 @@ returns all its planes.
 **Masks.** Read them with the same corners, and with a `fill` that means "bad", such as 1. They come in their own type
 if that has 32 bits or more, and else as float32, unless you add `dtype=mask.dtype`.
 
+## Single planes of a cube
+
+`cutouts` returns all planes at each corner. To choose the planes as well, use `read`. It takes a start for each box,
+with a number for every axis, and the sides of all boxes:
+
+```python
+from astropy.io import fits
+
+made_up = np.arange(5, dtype="f4")[:, None, None] * np.ones((300, 200), "f4")
+fits.writeto("cube.fits", made_up, overwrite=True)
+
+with bolide.open("cube.fits") as cube:
+    starts = [(3, 100, 20), (0, 100, 20), (3, 230, 90)]  # plane, y, x
+    boxes = cube.read(starts, (1, SIZE, SIZE), fill=math.nan)
+
+print(tuple(boxes.shape), "from planes", boxes[:, 0, 0, 0].tolist())
+```
+
+```text
+(3, 1, 64, 64) from planes [3.0, 0.0, 3.0]
+```
+
+With `(5, SIZE, SIZE)`, each box has five planes, from the one in its start on. Nothing is read of the planes that no
+box needs, unless a compressed image has several of them in one tile: `image.tile` says so.
+
 ## How many at once
 
 Ask for all cutouts of an image in one call. Each of them then takes a third of the time of a call of its own, and

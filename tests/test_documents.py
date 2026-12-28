@@ -251,10 +251,13 @@ def test_errors(tmp_path, monkeypatch):
             finally:
                 resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
-    def closed():
+    def is_closed():
         with look(plain) as image:
-            pass
-        image.read()
+            return image
+
+    def many(images, which):
+        """One cutout from many images."""
+        bolide.cutouts(images, which, [(0, 0)], 8, 8)
 
     halves = types.ModuleType("halves")  # a library that is like JAX without `jax_enable_x64`
     halves.from_dlpack = lambda tensor: np.from_dlpack(tensor).astype("f4")
@@ -294,7 +297,10 @@ def test_errors(tmp_path, monkeypatch):
         "made float32 of float64, which changes numbers": lambda: look(image_of("f8"), framework=halves).read(),
         "there is no room for … bytes": lambda: look(plain, framework=None).read((0, 0), (1 << 24, 1 << 24), fill=0),
         "Unable to allocate …": lambda: look(plain).read((0, 0), (1 << 24, 1 << 24), fill=0),
-        "the image is closed": closed,
+        "which should be integers, one for each cutout": lambda: many([look(plain)], [0.5]),
+        "which has … numbers for … corners": lambda: many([look(plain)], [0, 0]),
+        "the image is closed": lambda: is_closed().read(),
+        "image … is closed": lambda: many([look(plain), is_closed()], [1]),
         "the compressed data are damaged": damaged,
         "it does not end where the index says": lambda: look(other, index="rice.index").cutouts([(0, 100)], 4, 100),
         "it belongs to another image": lambda: look(plain, index="rice.index"),

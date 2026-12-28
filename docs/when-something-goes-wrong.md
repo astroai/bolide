@@ -92,7 +92,11 @@ or begin the program with `jax.config.update("jax_enable_x64", True)`.
 **`there is no room for … bytes`**, **`Unable to allocate …`**, **`can't allocate memory`** The result would not fit
 into the memory. Read fewer cutouts at a time.
 
-**`the image is closed`** Somebody has called `close`, or the `with` block has ended. Open it again.
+**`which should be integers, one for each cutout`**, **`which has … numbers for … corners`** `bolide.cutouts` needs to
+know for each corner which of the `images` it is for: `images[which[i]]`, counted from 0.
+
+**`the image is closed`**, **`image … is closed`** Somebody has called `close`, or the `with` block has ended. Open it
+again.
 
 ## Reading the file
 
