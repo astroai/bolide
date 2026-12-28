@@ -232,8 +232,9 @@ def test_an_error_is_no_missing_file(far, server, status):
     file, folder = far.File(server / "numbers"), far.Folder(server / "")
     server.change = lambda path, times, body: (status, b"")
     for read in lambda: file.read(5, 9), lambda: folder.read(["a"], 5):
-        with pytest.raises(OSError, match=str(status)):
+        with pytest.raises(OSError, match=str(status)) as caught:
             read()
+        assert not isinstance(caught.value, FileNotFoundError)
     # What went wrong once is asked for again.
     server.change = lambda path, times, body: None
     assert file.read(5, 9) == BYTES[5:9] and folder.read(["a"], 5) == [b"a"]

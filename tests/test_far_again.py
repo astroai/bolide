@@ -241,6 +241,19 @@ def test_what_is_wrong_for_good_is_not_asked_again(far):
         assert time.monotonic() - begin < 0.4
 
 
+@pytest.mark.parametrize("kind", [PermissionError, FileNotFoundError, MemoryError, ValueError])
+def test_an_error_stays_of_its_kind(far, kind):
+    class Odd(Plain):
+        def cat_file(self, *_, **__):
+            raise kind("no")
+
+    file = far.File(Source(Odd(), "x"))
+    with pytest.raises((OSError, MemoryError)) as caught:
+        file.read(0, 5)
+    # What Python has no better word for is an OSError. Nobody may take it for a file that is not there.
+    assert type(caught.value) is (OSError if kind is ValueError else kind)
+
+
 def test_there_is_no_file_in_a_file(far):
     assert far.Folder(io.BytesIO(b"numbers")).read(["a", "", "b"], 100) == [None, b"numbers", None]
 
