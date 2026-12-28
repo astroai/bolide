@@ -527,6 +527,27 @@ def test_every_change_waits_for_whoever_makes_the_file(tmp_path):
             assert without_sums(path.read_bytes()) == without_sums(after), name
 
 
+@pytest.mark.parametrize("is_atomic", [False, True])
+def test_a_change_finds_the_hdu_that_has_the_name_when_its_turn_comes(tmp_path, is_atomic):
+    def tables(*names):
+        given = [{"_raw_data": {"n": np.arange(3)}, "header": {"EXTNAME": name}} for name in names]
+        _native.write_file(str(tmp_path / "new.fits"), [{"data": np.ones(3)}, *given], replace=True)
+        return (tmp_path / "new.fits").read_bytes()
+
+    path = tmp_path / "a.fits"
+    path.write_bytes(tables("A", "B"))
+    with ThreadPoolExecutor(1) as pool, open(path, "r+b", 0) as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        done = pool.submit(_native.write_cards, f"{path}[B]", 0, [("NOTE", 1)], atomic=is_atomic)
+        with pytest.raises(TimeoutError):
+            done.result(0.05)
+        file.write(tables("B", "A"))
+        fcntl.flock(file, fcntl.LOCK_UN)
+        done.result(60)
+    with fits.open(path) as hdus:
+        assert [(hdu.name, hdu.header.get("NOTE")) for hdu in hdus[1:]] == [("B", 1), ("A", None)]
+
+
 @pytest.mark.filterwarnings("ignore:This process:DeprecationWarning")
 def test_programs_that_append_to_one_file_lose_no_row(tmp_path):
     path = str(tmp_path / "a.fits")

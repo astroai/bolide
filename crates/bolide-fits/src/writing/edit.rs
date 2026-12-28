@@ -117,14 +117,15 @@ impl Edit {
             let why = "an edit cannot be limited to the section of an image; see write_subset";
             return names::refuse(path, why);
         }
+        let begin = Instant::now();
+        let cannot = |why: &dyn Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
+        let mut file = changing::open(name.path.as_ref(), PATIENCE).map_err(|error| cannot(&error))?;
+        // The change before this one can have moved the HDU with this name.
         let hdu = if name.rest.is_empty() {
             hdu
         } else {
             hdu.saturating_add(Fits::open(path)?.first())
         };
-        let begin = Instant::now();
-        let cannot = |why: &dyn Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
-        let mut file = changing::open(name.path.as_ref(), PATIENCE).map_err(|error| cannot(&error))?;
         let (mut draft, mut original) = (None, None);
         if is_atomic {
             let copied = copy_beside(&file, name.path.as_ref());

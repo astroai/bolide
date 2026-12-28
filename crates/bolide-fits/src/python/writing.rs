@@ -886,11 +886,16 @@ fn change<T: Send>(
     work: impl FnOnce(At<'_>) -> bolide_base::Result<T> + Send,
 ) -> PyResult<T> {
     away(py, || {
-        files::forget(path);
+        files::forget(on_disk(path));
         let done = work(At { path, hdu, is_atomic });
-        files::changed(path);
+        files::changed(on_disk(path));
         done
     })
+}
+
+/// The file that a name leads to, which can end with the name of an HDU.
+fn on_disk(name: &str) -> &str {
+    names::parse(name).map_or(name, |name| name.path)
 }
 
 /// Rows for a table, taken from Python.
@@ -1380,7 +1385,7 @@ impl TableStream {
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         self.stream.close(py, "the stream", |stream| {
             let done = stream.finish();
-            files::changed(&self.path);
+            files::changed(on_disk(&self.path));
             done
         })
     }
