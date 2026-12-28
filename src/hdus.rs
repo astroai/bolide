@@ -31,7 +31,7 @@ impl Hdu {
 
     /// Whether this is an image, maybe without any pixels. A compressed image is a table that says so.
     pub fn is_image(&self) -> bool {
-        !self.header.is_table() || self.header.is_true("ZIMAGE")
+        !self.header.is_table || self.header.is_true("ZIMAGE")
     }
 }
 

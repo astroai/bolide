@@ -31,6 +31,8 @@ pub struct Header {
     names: Vec<u64>,
     /// Bytes in the file.
     pub size: u64,
+    /// Whether this is the header of a table, which its first card says. CFITSIO takes every other extension for an image.
+    pub is_table: bool,
 }
 
 impl Header {
@@ -54,7 +56,13 @@ impl Header {
                 let end = with_widest_vectors(Names { cards, names: &mut all });
                 names.extend_from_slice(&all[..end.unwrap_or(CARDS)]);
                 if end.is_some() {
-                    let header = Header { bytes, names, size };
+                    let is_table = is_table(bytes.first_chunk().expect("a block has more than one card"));
+                    let header = Header {
+                        bytes,
+                        names,
+                        size,
+                        is_table,
+                    };
                     header.check()?;
                     return Ok(header);
                 }
@@ -84,7 +92,7 @@ impl Header {
             let number = number.filter(|number| allowed.contains(number));
             number.ok_or_else(|| file_error!("card {} should be {name} with a number that fits", place + 1))
         };
-        let is_table = self.is_table();
+        let is_table = self.is_table;
         expect(1, "BITPIX", if is_table { 8..=8 } else { -64..=64 })?;
         let axes = expect(2, "NAXIS", if is_table { 2..=2 } else { 0..=MOST as i64 })? as usize;
         for axis in 1..=axes {
@@ -96,13 +104,6 @@ impl Header {
             expect(7, "TFIELDS", 0..=MOST as i64)?;
         }
         Ok(())
-    }
-
-    /// Whether this is the header of a table, which its first card says. CFITSIO takes every other extension for an image.
-    pub fn is_table(&self) -> bool {
-        let first = self.cards().first().and_then(|card| value(card, "XTENSION"));
-        let name = first.map(|text| text.trim_matches(['\'', ' ']));
-        name.is_some_and(|name| ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name))
     }
 
     /// What is on the cards with this keyword, in the order of the file: numbers and words without the comment, and
@@ -175,7 +176,7 @@ impl Header {
                 .map_err(|_| file_error!("{name} = {count} is not a count")),
         };
         // Those of a table have their places.
-        let counts = self.values(name).take(if self.is_table() { 1 } else { usize::MAX });
+        let counts = self.values(name).take(if self.is_table { 1 } else { usize::MAX });
         counts.map(read).try_fold(default, |_, count| count)
     }
 
@@ -232,6 +233,12 @@ impl Header {
         }
         Ok(columns)
     }
+}
+
+/// Whether the first card of a header says that this is one of a table.
+fn is_table(card: &[u8; CARD]) -> bool {
+    let name = value(card, "XTENSION").map(|text| text.trim_matches(['\'', ' ']));
+    name.is_some_and(|name| ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name))
 }
 
 /// The first 8 bytes as a number. There can be fewer, and it has zeros for the others.
