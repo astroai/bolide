@@ -17,6 +17,8 @@ struct Watched {
     /// Which bytes, and where in memory they went.
     reads: Mutex<Vec<(Range<u64>, usize)>>,
     questions: Mutex<Vec<Range<u64>>>,
+    /// The range, the reads and the parts of whoever could have looked at the file instead.
+    looks: Mutex<Vec<(Range<u64>, u64, u64)>>,
 }
 
 fn byte(at: u64) -> u8 {
@@ -38,7 +40,12 @@ impl Source for Watched {
     }
 }
 
-impl Origin for Watched {}
+impl Origin for Watched {
+    fn pays_to_look(&self, range: &Range<u64>, reads: u64, parts: u64) -> bool {
+        self.looks.lock().unwrap().push((range.clone(), reads, parts));
+        false
+    }
+}
 
 /// Reads runs of bytes, which are next to each other in memory. The result has the reads, and which of them went
 /// straight to their place.
@@ -340,4 +347,43 @@ fn a_box_that_is_a_whole_array_is_one_run() {
     assert_eq!(block(&[(5, 1, 2)]), (1, vec![(5, 1, 2)]));
     assert_eq!(block(&[(5, 2, 1)]), (1, vec![(5, 2, 1)]));
     assert_eq!(block(&[(1, 9, 9), (5, 1, 1), (1, 7, 7)]), (5, vec![]));
+}
+
+/// What a file is told about blocks before it says whether they are to be read or shown.
+fn costs(encoding: Encoding, blocks: &[Block]) -> Vec<(Range<u64>, u64, u64)> {
+    let file = Arc::new(Watched::default());
+    let source: Arc<dyn Origin> = file.clone();
+    let mut out = vec![0; 1 << 20];
+    let mut gather = Gather::new(&source, encoding, Goal::Read(&mut out));
+    blocks.iter().for_each(|block| gather.add(block.clone()).unwrap());
+    gather.finish().unwrap();
+    file.looks.lock().unwrap().clone()
+}
+
+#[test]
+fn a_file_knows_how_much_there_is_to_read() {
+    let run = |at: u64, len: usize| Block::run(at, 0, 0, len);
+    let rows = |at: u64, count: usize, step: u64, len: usize| {
+        let mut block = run(at, len);
+        block.repeat(count, step, len);
+        block
+    };
+    // One read for each short run, though two of them come together.
+    let short = [run(0, 100), run(200, 100), run(MB, 8000)];
+    assert_eq!(costs(PLAIN, &short), [(0..MB + 8000, 3, 3)]);
+    // What is between the rows is read as well, 63 times 3 KB.
+    assert_eq!(
+        costs(PLAIN, &[rows(0, 64, 4 * KB, 1024)]),
+        [(0..253 * KB, 1 + 63 * 3 / 4, 4)]
+    );
+    // Long runs are read in any case.
+    let long = [run(0, 100_000), run(MB, 200), run(2 * MB, 100_000)];
+    assert_eq!(costs(PLAIN, &long), [(0..2 * MB + 100_000, 1, 1)]);
+    assert_eq!(costs(PLAIN, &long[..1]), []);
+    // Nobody asks for a short range.
+    assert_eq!(costs(PLAIN, &short[..2]), []);
+    // Eight bits are a byte.
+    let mut bits = run(0, 8 << 10);
+    bits.repeat(16, 64 << 10, 8 << 10);
+    assert_eq!(costs(Encoding::Bits, &[bits]), [(0..121 * KB, 1 + 15 * 7 / 4, 2)]);
 }

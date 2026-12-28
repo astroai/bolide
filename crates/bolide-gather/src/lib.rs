@@ -64,6 +64,8 @@ const DIRECT: u64 = 1 << 13;
 /// If the blocks of a file go over so many bytes, they are not read. The system shows the file, if they are in memory. For
 /// less, that takes longer than to copy everything.
 const SHOWN: u64 = 1 << 16;
+/// To copy so many bytes takes as long as to ask for a few.
+const PAGE: u64 = 1 << 12;
 /// What is between two pieces is read as well when they are closer than this, because one more read takes as long as
 /// so many bytes.
 const GAP: u64 = 1 << 14;
@@ -392,6 +394,11 @@ fn read(
     let ranges = |i: usize, each: &mut dyn FnMut(Range<u64>)| each(questions[i].1.clone());
     let span = blocks.first().zip(blocks.last()).map(|(first, last)| first.0..last.1);
     let span = span.filter(|span| span.end - span.start >= SHOWN && !is_slow());
+    let span = span.filter(|span| {
+        let (reads, parts) = costs(encoding, blocks);
+        // What goes past the caches takes one copy less if the system shows it.
+        is_past || reads > 0 && source.pays_to_look(span, reads, parts)
+    });
     let look = span.and_then(|span| source.look(span));
     let soon = Soon::of_copies(source, questions.len(), bytes, &ranges);
     let (mut i, mut question) = (0, 0);
@@ -448,6 +455,28 @@ fn read(
         look.check()?;
     }
     Ok(())
+}
+
+/// What it takes to read blocks, as so many reads of a few bytes, and in how many parts of a file they lie at most.
+/// Long pieces do not count, because they are read in any case.
+fn costs(encoding: Encoding, blocks: &[Placed]) -> (u64, u64) {
+    let (mut reads, mut parts) = (0_u64, 0_u64);
+    for (start, end, block) in blocks {
+        let extent = end - start;
+        let count = |count: u64, repeat: &Repeat| count.saturating_mul(repeat.count as u64);
+        let count = block.repeats.iter().fold(block.run as u64, count);
+        let wanted = match encoding {
+            Encoding::Plain { size, .. } => count.saturating_mul(size as u64),
+            Encoding::Bits => count / 8,
+        };
+        if block.repeats.is_empty() && extent >= DIRECT {
+            continue;
+        }
+        // A read brings what lies between the pieces, too, and that takes as long as another read for each page.
+        reads = reads.saturating_add(1 + extent.saturating_sub(wanted) / PAGE);
+        parts = parts.saturating_add(extent.div_ceil(SHOWN));
+    }
+    (reads, parts)
 }
 
 /// Whether one read should bring this range and the next block, because the gap between them is short, and both

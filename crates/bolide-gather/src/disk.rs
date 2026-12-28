@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use bolide_base::array::Shared;
 use bolide_base::direct::{Direct, LEAST, Loaded, Way, seems_cached};
@@ -15,7 +16,7 @@ use bolide_base::lock::Latest;
 use bolide_base::slow::Timed;
 use bolide_base::{Error, File, Result, Source, Version, steady};
 
-use crate::{Block, Encoding, Placed, is_close, scatter};
+use crate::{Block, Encoding, Placed, SHOWN, is_close, scatter};
 
 /// Bytes that can have a way past the page cache. [`Disk`] is one for a file, [`Bytes`] for what is in memory, and
 /// [`Timed`] makes one of every other [`Source`], such as a file on a server.
@@ -37,9 +38,15 @@ pub trait Origin: Source {
         None
     }
 
-    /// The file where the system shows it, if this range is in memory.
+    /// The file where the system shows it, if this range is in memory. It [may not be worth it](Origin::pays_to_look).
     fn look(&self, _range: Range<u64>) -> Option<Look<'_>> {
         None
+    }
+
+    /// Whether that is quicker than to read pieces of this range. To read them takes as long as so many `reads` of a
+    /// few bytes, and they lie in no more than so many `parts` of 64 KB.
+    fn pays_to_look(&self, _range: &Range<u64>, _reads: u64, _parts: u64) -> bool {
+        true
     }
 
     /// Whether it is of no use for these ranges, because memory has them already, as far as a few places tell.
@@ -50,6 +57,11 @@ pub trait Origin: Source {
 
 impl Origin for Bytes {}
 impl<S: Source> Origin for Timed<S> {}
+
+/// The system shows a file to a program in parts of 64 KB, each when the program first looks there. That takes as long
+/// as this many short reads, 4 to 7 µs if the page cache has the file in single pages. From then on, a piece takes a
+/// third of the time of a read.
+const PRICE: u64 = 10;
 
 /// An open file.
 ///
@@ -62,6 +74,8 @@ pub struct Disk {
     direct: Direct,
     /// All of them, if the file is short.
     bytes: Option<Vec<u8>>,
+    /// So many times has something been read that the system could have shown.
+    reads: AtomicU64,
 }
 
 impl Disk {
@@ -114,6 +128,7 @@ impl From<Arc<File>> for Disk {
             direct: Direct::new(0..file.size()),
             file: Timed(file),
             bytes: None,
+            reads: AtomicU64::new(0),
         }
     }
 }
@@ -184,6 +199,15 @@ impl Origin for Disk {
         let look = is_here.then(|| file.look()).flatten()?;
         // Once a page was gone, it is never shown again.
         look.check().is_ok().then_some(look)
+    }
+
+    /// To look at a file that stays open is quicker, but nobody knows whether this one does. So the pieces are read until
+    /// that has taken as long as to be shown all of the file, and nobody waits for more than twice of what is best. If
+    /// so much of a part is read that it takes longer than to be shown it, that pays at once.
+    fn pays_to_look(&self, range: &Range<u64>, reads: u64, parts: u64) -> bool {
+        let price = |bytes: u64| bytes.div_ceil(SHOWN).saturating_mul(PRICE);
+        let here = price(range.end.saturating_sub(range.start));
+        reads >= here.min(parts.saturating_mul(PRICE)) || self.reads.fetch_add(reads, Relaxed) >= price(self.size())
     }
 
     fn is_ready(&self, ranges: &[Range<u64>]) -> bool {
@@ -516,6 +540,27 @@ mod tests {
         write(&other, &[1], 0);
         assert!(disk.look(all).is_none());
         fs::remove_file(disk.file().path()).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_shown_once_it_has_been_read_for_as_long_as_that_takes() {
+        let (path, all) = (temporary("rent"), 0..100 * SHOWN);
+        fs::File::create(&path).unwrap().set_len(all.end).unwrap();
+        let new = || Disk::open(&path).unwrap();
+
+        // 100 parts, each for the price of ten reads. The reads before count.
+        let disk = new();
+        assert!((0..10).all(|_| !disk.pays_to_look(&all, 100, 100)));
+        assert!(disk.pays_to_look(&all, 1, 1));
+        // Somebody who reads as much as that takes does not wait for others.
+        assert!(!new().pays_to_look(&all, 999, 100));
+        assert!(new().pays_to_look(&all, 1000, 100));
+        // It is enough to be shown the parts that somebody needs, or the range if there are more pieces than parts.
+        assert!(!new().pays_to_look(&all, 29, 3));
+        assert!(new().pays_to_look(&all, 30, 3));
+        assert!(!new().pays_to_look(&(SHOWN..2 * SHOWN + 1), 19, 50));
+        assert!(new().pays_to_look(&(SHOWN..2 * SHOWN + 1), 20, 50));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

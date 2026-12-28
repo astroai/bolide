@@ -7,7 +7,10 @@ decides how to read them:
 - Pieces that lie less than 16 KB apart come with one read, and what is between them is thrown away.
 - Long pieces go straight to their place in the result.
 - A slow disk hears of all pieces before the first one is needed, with as few questions as make sense.
-- Where the system can show the file, and has it in memory, nothing is read into other memory first.
+- If the system has the file in memory and can show it, nothing is read into other memory first, once there is enough to
+  read. It takes 4 to 7 µs to be shown 64 KB of a file, and a short read 0.4. So a file that was just opened is read,
+  unless many pieces lie close together. For one that stays open, being shown pays sooner or later, and then a piece
+  takes a third of the time.
 - A long request on a quick disk can go past the page cache, if you ask for that with `past_the_cache`.
 
 A `Block` says where values are: so many in a row, from a place in the file to a place in memory, and how that repeats.
