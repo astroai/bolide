@@ -48,6 +48,7 @@ crash, or read memory that is not its own.
 | a closed file: closing it again, or using it | reads memory that it has given back | 114, until 1,000 others are closed |
 | **Damage and limits** | | |
 | the disk is full when a header, a table or its heap has to grow | has overwritten data by then | the file stays as it was, because the room for new blocks is taken before anything moves |
+| the disk fails while HDUs are counted, looked for or added | the file ends there for it, and a new HDU takes the place of others | an error, because nobody knows then which HDUs there are |
 | a header that points backwards to the next HDU | can go in circles | the next HDU always starts behind the header of this one |
 | a header without END, because the file was cut | sometimes accepts it once, without its last card | an error every time |
 | more than 2^20 cards in a header | writes and reads them | no search for END goes on that far, so `ffhdef` and all that adds a card or a block there give 203 (KEY_OUT_BOUNDS) |
