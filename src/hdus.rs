@@ -101,7 +101,9 @@ pub fn listed(disk: &Disk) -> String {
             Ok(Some(shape)) => format!("an image of {}", by(&shape)),
             Err(_) => "an image that is damaged".to_owned(),
         };
-        let text = ["EXTNAME", "HDUNAME"].iter().find_map(|key| hdu.header.text_with_quotes(key));
+        let text = ["EXTNAME", "HDUNAME"]
+            .iter()
+            .find_map(|key| hdu.header.text_with_quotes(key));
         let name = text.map(|text| Name {
             text,
             version: hdu.header.integer("EXTVER").ok().flatten(),

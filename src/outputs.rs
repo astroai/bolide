@@ -49,11 +49,13 @@ impl<'a, 'o> Outputs<'a, 'o> {
 
     /// Each of these with the next one of the [`Outputs::parts`].
     pub fn for_each<T>(&mut self, all: Vec<T>, bytes: usize) -> Vec<(T, &mut [u8])> {
-        if self.apart.is_empty() {
-            // With many small boxes, this step takes a tenth of all the time if the next part can be in two places.
-            return all.into_iter().zip(self.together.chunks_exact_mut(bytes)).collect();
+        // With many small boxes, this step takes a tenth of all the time if the next part can be in two places.
+        let all = all.into_iter();
+        match self.apart {
+            [] => all.zip(self.together.chunks_exact_mut(bytes)).collect(),
+            [one, ..] if one.len() == bytes => all.zip(self.apart.iter_mut().map(|out| &mut **out)).collect(),
+            _ => all.zip(self.parts(bytes)).collect(),
         }
-        all.into_iter().zip(self.parts(bytes)).collect()
     }
 
     /// The bytes of one box after the other, in parts of so many. A box has one or more of them.

@@ -626,11 +626,6 @@ impl Layout {
         sides.all(|(&at, (&most, &side))| (0..=(most - side) as i64).contains(&at))
     }
 
-    /// Whether the image has all pixels of a box.
-    pub fn has(&self, start: &[i64], shape: &[usize]) -> bool {
-        self.fits(shape) && start.len() == shape.len() && self.is_inside(start, shape)
-    }
-
     /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.
     pub fn check_boxes(&self, starts: &[i64], shape: &[usize]) -> Result<()> {
         let each = starts.chunks(shape.len().max(1)).enumerate();
