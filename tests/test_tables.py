@@ -2,6 +2,7 @@
 
 import itertools
 import operator
+import os
 import subprocess
 import sys
 import threading
@@ -246,7 +247,9 @@ def run_alone(lines, *paths):
     start = """
 import resource, sys
 resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
+sys.path.append(sys.argv.pop(1))
 from bolide import _native
+from most_memory import most
 _native.set_library("numpy")
 
 def outcome(work):
@@ -255,7 +258,7 @@ def outcome(work):
     except (ValueError, RuntimeError) as error:
         return type(error).__name__
 """
-    command = [sys.executable, "-c", start + lines, *map(str, paths)]
+    command = [sys.executable, "-c", start + lines, os.path.dirname(__file__), *map(str, paths)]
     done = subprocess.run(command, capture_output=True, text=True, timeout=20)
     assert done.returncode == 0, done.stderr
     return done.stdout.splitlines()
@@ -288,7 +291,7 @@ for path in sys.argv[1:]:
     made = _native.Table(path)
     size = lambda names: sum(values.nbytes for values, _ in made.read(names).values())
     print(outcome(lambda: size(["A"])), outcome(lambda: size(["A", "B", "C"])))
-print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 20, "GB")
+print(most() >> 30, "GB")
 """
     size, most = 1 << 16, 120 << 20
     kinds = {"PX(1)": (8 * size, {}), "PB(1)": (size, {"TSCAL": 0.5})}

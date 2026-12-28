@@ -5,7 +5,6 @@ import gc
 import importlib
 import os
 import platform
-import resource
 import shutil
 import subprocess
 import sys
@@ -14,6 +13,8 @@ import warnings
 from pathlib import Path
 
 import pytest
+
+from most_memory import begin_again, most
 
 ROOT = Path(__file__).parents[1]
 DTYPES = (
@@ -251,10 +252,6 @@ def test_bytes_of_others_are_shared(base, library, module):
 
 def test_the_memory_comes_back(base, library, module):
     size = 32 << 20
-
-    def most():
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-
     ways = (
         lambda: base.counted((size,), "uint8", library),
         lambda: base.counted((size,), "uint8").__dlpack__(),
@@ -264,6 +261,7 @@ def test_the_memory_comes_back(base, library, module):
     )
     for way in ways:
         way()
+    begin_again()
     before = most()
     for _ in range(5):
         for way in ways:

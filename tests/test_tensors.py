@@ -6,7 +6,6 @@ import importlib
 import io
 import mmap
 import pickle
-import resource
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +14,7 @@ import pytest
 
 import bolide
 from bolide.tensors import Numbers
+from most_memory import begin_again, most
 
 HEIGHT, WIDTH = 60, 70
 
@@ -121,9 +121,6 @@ def test_memory_is_given_back(library):
     """Also when no library takes it over, or when one only asks for the struct."""
     size, module = 64 << 20, module_of(library)
 
-    def most():  # in bytes
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-
     def use(way):
         numbers = Numbers("uint8", (size,))
         ctypes.memset(numbers.address, 1, size)
@@ -132,6 +129,7 @@ def test_memory_is_given_back(library):
     ways = (lambda numbers: None, lambda numbers: numbers.__dlpack__(), lambda numbers: module.from_dlpack(numbers)[-1])
     for way in ways:
         use(way)
+    begin_again()
     before = most()
     for way in ways:
         for _ in range(10):

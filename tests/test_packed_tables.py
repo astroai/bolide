@@ -314,7 +314,7 @@ def test_a_small_table_does_not_become_a_large_one(tmp_path):
 import os
 for path in sys.argv[1:]:
     print(outcome(lambda: _native.pack_table(path, 1, path + ".out", 0, ["GZIP_1"], 1)), os.path.getsize(path + ".out"))
-print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 20, "GB")
+print(most() >> 30, "GB")
 """
     table(tmp_path / "0", [("A", "0J", {})], [b""], count=10**8)
     table(tmp_path / "1", [("A", "0J", {})], [b""], count=2**62)
