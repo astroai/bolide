@@ -68,7 +68,9 @@ def test_random_cards_are_what_astropy_says():
         value = any_value(random).rjust(random.choice([0, 0, 20]))
         comment = "".join(random.choices("abc /=&(1.", k=random.randint(0, 20)))
         slash = random.choice(["", " / ", "/", " /", "   /  "])
-        card = f"{name:8}{equals}{value}{slash and slash + comment}"
+        # Some programs put the `=` right behind the name.
+        width = random.choice([8, 8, 8, 0])
+        card = f"{name:{width}}{equals}{value}{slash and slash + comment}"
         if len(card) > 80:
             continue
         try:
@@ -78,6 +80,34 @@ def test_random_cards_are_what_astropy_says():
         assert repr(cards_of(card.ljust(80))) == repr([expected]), card
         compared += 1
     assert compared > 3000
+
+
+def test_random_long_strings_are_what_astropy_says():
+    """Some programs fill their texts up with blanks, and then whole cards have nothing else."""
+    random = Random(5)
+    for _ in range(3000):
+        parts = ["".join(random.choices(["a", "b/", "''", " ", "   ", "&"], k=random.randint(0, 20))) for _ in range(4)]
+        parts = [random.choice([part, "", " " * len(part), f"{part:40}"]) for part in parts[: random.randint(1, 4)]]
+        # A `&` at the end of the last part belongs to the text, says the standard. Astropy drops it.
+        parts[-1] = parts[-1].rstrip("& ") + random.choice(["", "  "])
+        ends = [random.choice(["", "", " / note"]) for _ in parts]
+        starts, more = ["KEY     = ", *["CONTINUE  "] * (len(parts) - 1)], [*["&"] * (len(parts) - 1), ""]
+        cards = [f"{start}'{part}{go_on}'{end}" for start, part, go_on, end in zip(starts, parts, more, ends)]
+        text = "".join(card.ljust(80) for card in cards)
+        assert repr(cards_of(text)) == repr([as_astropy_says(text)]), cards
+
+
+def test_quotes_that_astropy_cuts_in_two():
+    """A list of names without any blank is such a text: the two quotes that stand for one are on two cards."""
+    random, cut = Random(6), 0
+    quotes = "'", "''", "'''", "'/'", "'&'"
+    texts = ["x" * count + some + "y" * 70 for count in range(55, 75) for some in quotes]
+    texts += ["".join(random.choices(["name", "'", "''", "/", "&", ","], k=100)) + "." for _ in range(1000)]
+    for text in texts:
+        cards = str(fits.Card("KEY", text, "note"))
+        cut += any(cards[start : start + 80].count("'") % 2 for start in range(0, len(cards), 80))
+        assert cards_of(cards) == [("KEY", text, "note")], cards
+    assert cut > 100
 
 
 def test_tables_in_comments_keep_their_form(tmp_path):

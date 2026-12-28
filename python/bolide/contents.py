@@ -69,8 +69,9 @@ def _hdu(path, file, number):
             codecs = {header.get(f"ZCTYP{column}") for column in range(1, shape[1] + 1)} - {None}
             codec = ", ".join(sorted(codecs)) or None
     else:
-        shape = tuple(file.shape(number))
-        codec = header.get("ZCMPTYPE") if file.is_compressed_image(number) else None
+        is_compressed = file.is_compressed_image(number)
+        shape = _sides(file, header, number, "ZNAXIS" if is_compressed else "NAXIS")
+        codec = header.get("ZCMPTYPE") if is_compressed else None
         shape = () if 0 in shape else shape
         try:
             image = core.open(path, hdu=number, framework=None) if shape else None
@@ -79,6 +80,14 @@ def _hdu(path, file, number):
         if image:
             dtype, codec = image.dtype, image.compression
     return Hdu(number, name, version(header), kind, shape, dtype, codec)
+
+
+def _sides(file, header, number, keyword):
+    """The sides of an image, also if it has more axes than anybody reads. The header can have up to 999 of them."""
+    try:
+        return tuple(file.shape(number))
+    except RuntimeError:
+        return tuple(int(header[f"{keyword}{axis}"]) for axis in range(int(header[keyword]), 0, -1))
 
 
 def version(header):

@@ -119,8 +119,7 @@ fn one_card(card: &Card) {
 /// Where the data of an HDU that begins at this byte are, and whether it is an image, by the core.
 fn core(disk: &Disk, start: u64) -> bolide::Result<(u64, u64, bool)> {
     let header = Header::read(disk, start)?;
-    let data = start + header.size;
-    Ok((data, data.saturating_add(header.data_size()?), header.is_image()))
+    Ok((start + header.size, header.next(disk, start)?, header.is_image()))
 }
 
 /// The places of the HDUs of a file, by everybody who looks for them.

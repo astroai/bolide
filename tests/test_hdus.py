@@ -151,6 +151,19 @@ def test_info_has_no_type_for_what_nobody_can_read(path, tmp_path, capsys):
     assert out.startswith(f"{path}\n   0  SCI") and error.startswith("no answer: ") and "Traceback" not in error
 
 
+def test_info_shows_images_that_nobody_can_read(tmp_path):
+    """The standard allows 999 axes, and no reader here has more than 9. The HDUs around such an image are fine."""
+    many = fits.ImageHDU(np.ones((3, *[1] * 11, 2), "i2"), name="MANY")
+    fits.HDUList([fits.PrimaryHDU(), many, fits.ImageHDU(np.ones((3, 4), "i2"))]).writeto(tmp_path / "axes.fits")
+    assert [(hdu.shape, hdu.type) for hdu in bolide.info(tmp_path / "axes.fits")] == [
+        ((), None),
+        ((3, *[1] * 11, 2), None),
+        ((3, 4), "int16"),
+    ]
+    with pytest.raises(OSError, match="NAXIS = 13, but an image can have 9 axes at most"):
+        open_image(tmp_path / "axes.fits", hdu="MANY")
+
+
 def test_info_counts_the_rows_that_a_compressed_table_stands_for(tmp_path):
     path = tmp_path / "table.fits"
     cards = {"ZTABLE": True, "ZTILELEN": 400, "ZNAXIS1": 12, "ZNAXIS2": 1000, "ZPCOUNT": 0, "EXTVER": "new"}

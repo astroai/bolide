@@ -20,15 +20,10 @@ pub struct Hdu {
 impl Hdu {
     pub fn read(disk: &Disk, number: usize, start: u64) -> Result<Hdu> {
         let header = Header::read(disk, start)?;
-        let [end, other] = header
-            .data_sizes()?
-            .map(|size| (start + header.size).saturating_add(size));
-        // Only one of them is where another header begins.
-        let is_right = end == other || end >= disk.size || disk.read(end..end + 8)?.starts_with(b"XTENSION");
         Ok(Hdu {
             number,
             start,
-            end: if is_right { end } else { other },
+            end: header.next(disk, start)?,
             header,
         })
     }

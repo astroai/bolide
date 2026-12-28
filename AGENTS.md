@@ -78,5 +78,9 @@ Lines are at most 120 characters. The library needs nothing but Python. The gate
 
 Test images are looked up in `$BOLIDE_DATA`, by default `~/.cache/bolide/data`.
 
+After a change to how files are read or written, `BOLIDE_FILES=5000 pytest tests/test_random_files.py
+tests/test_random_writes.py` goes through many more random files than a normal run, and `BOLIDE_SEED=2` through others.
+With `$CFITSIO_TREE`, the source of CFITSIO, its `fitsverify` has a look at them, too.
+
 **Timing needs a quiet machine.** Wrap every timed run in `flock /tmp/bolide-timing.lock`, so that two of them never
 overlap, and keep other work light meanwhile.

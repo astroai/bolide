@@ -84,10 +84,18 @@ impl Work for IsClean<'_> {
     }
 }
 
+/// To do something with eight characters at once.
+const EACH: u64 = u64::from_le_bytes([1; 8]);
+
+/// Bits that say where a `=` is among eight characters. The lowest of them is right, and there are none without a `=`.
+fn equals_among(word: u64) -> u64 {
+    let other = word ^ (EACH * u64::from(b'='));
+    other.wrapping_sub(EACH) & !other & (EACH << 7)
+}
+
 /// The same for nothing but those cards that can have one of these names, whatever the case of their letters, and maybe
 /// some others. Cards that go on with the string of another one stay with it.
 pub fn text_with(cards: &[Card], names: &[&str]) -> String {
-    const EACH: u64 = u64::from_le_bytes([1; 8]);
     const CASE: u64 = EACH << 5;
     let first = |text: &[u8]| {
         let mut word = [b' '; 8];
@@ -113,7 +121,8 @@ pub fn text_with(cards: &[Card], names: &[&str]) -> String {
         }
         // Characters below the blank, and those that are not ASCII. All of them can count as a blank.
         let is_odd = (word | (word.wrapping_sub(EACH * u64::from(b' ')) & !word)) & (EACH << 7) != 0;
-        is_with_it = is_odd || word == long || wanted.contains(&(word | CASE));
+        // A name can end at a `=`.
+        is_with_it = is_odd || equals_among(word) != 0 || word == long || wanted.contains(&(word | CASE));
         is_with_it
     });
     let some: Vec<Card> = some.copied().collect();
@@ -152,6 +161,8 @@ pub struct Raw<'a> {
     pub key: &'a str,
     kind: Kind,
     card: &'a str,
+    /// Where the value begins, if there is one.
+    value: usize,
     /// The cards CONTINUE behind it.
     more: &'a str,
 }
@@ -178,6 +189,18 @@ impl<'a> Cards<'a> {
     }
 }
 
+/// Where a card has the `=` that ends its name. That belongs into column 9, but some programs put it right behind the
+/// name, and CFITSIO reads that as well.
+fn equals_behind_name(card: &str) -> Option<usize> {
+    let Some(name) = card.as_bytes().first_chunk() else {
+        return card.find('=');
+    };
+    match equals_among(u64::from_le_bytes(*name)) {
+        0 => (card.as_bytes().get(8) == Some(&b'=')).then_some(8),
+        bits => Some(bits.trailing_zeros() as usize / 8),
+    }
+}
+
 fn is_segment(card: &str) -> bool {
     card.starts_with("CONTINUE") && card.as_bytes().get(8) != Some(&b'=')
 }
@@ -190,23 +213,30 @@ impl<'a> Iterator for Cards<'a> {
             let card = self.card()?;
             let bytes = card.as_bytes();
             let is_text = card.starts_with("COMMENT ") || card.starts_with("HISTORY ");
+            // A name begins in the first column.
+            let equals = equals_behind_name(card).filter(|&at| at > 0 && bytes[0] != b' ' && !is_text);
+            let mut value = equals.map_or(0, |at| at + 1);
             let (kind, key) = if is_segment(card) {
                 (Kind::Orphan, "CONTINUE")
-            } else if bytes.get(8) == Some(&b'=') && bytes[0] != b' ' && !is_text && !card.starts_with("END     ") {
-                (Kind::Value, strip(&card[..8]))
+            } else if let Some(key) = equals.map(|at| strip(&card[..at])).filter(|&key| key != "END") {
+                // The text of these begins in column 9, where it always does.
+                let is_text = key == "COMMENT" || key == "HISTORY";
+                (if is_text { Kind::Text } else { Kind::Value }, key)
             } else if card.starts_with("END     ") {
                 self.text = "";
                 return None;
             } else if card.bytes().all(is_space) {
                 continue;
             } else if bytes[0] == b' ' {
-                // A name begins in the first column, so this is text.
                 (Kind::Nameless, "")
             } else if is_text {
                 // Also with a `=` in column 9.
                 (Kind::Text, &card[..7])
-            } else if card.starts_with("HIERARCH") && card.contains('=') {
-                let key = strip(&card[8..card.find('=').unwrap_or(card.len()).max(8)]);
+            } else if card.starts_with("HIERARCH")
+                && let Some(at) = card.find('=')
+            {
+                value = at + 1;
+                let key = strip(&card[8..at]);
                 (Kind::Long, if key.is_empty() { "HIERARCH" } else { key })
             } else {
                 match strip(tail_to(card, 8)) {
@@ -218,6 +248,7 @@ impl<'a> Iterator for Cards<'a> {
                 key,
                 kind,
                 card,
+                value,
                 more: "",
             };
             if matches!(kind, Kind::Value | Kind::Long) && is_segment(self.text) && !key.is_empty() {
@@ -238,12 +269,7 @@ impl<'a> Iterator for Cards<'a> {
 impl<'a> Raw<'a> {
     /// Where the value and the comment are, for a card that has a value.
     fn field(&self) -> &'a str {
-        let start = if self.kind == Kind::Long {
-            self.card.find('=').map_or(CARD, |at| at + 1)
-        } else {
-            9
-        };
-        tail(self.card, start)
+        tail(self.card, self.value)
     }
 
     /// The value of the first card, and whether its string goes on.
@@ -270,7 +296,7 @@ impl<'a> Raw<'a> {
             // Blanks before a text can be the form of a table.
             Kind::Text | Kind::Nameless => return entry(strip_end(tail(self.card, 8))),
             Kind::Orphan => {
-                let (mut text, goes_on, comment) = segment(self.card);
+                let (mut text, goes_on, comment) = segment(tail(self.card, 8));
                 if goes_on {
                     text.to_mut().push('&');
                 }
@@ -283,11 +309,19 @@ impl<'a> Raw<'a> {
             Kind::Value | Kind::Long => {}
         }
         let (mut value, mut goes_on) = self.own_value();
-        let mut comment = Cow::from(split(self.field()).1);
+        let mut field = self.field();
+        let mut comment = Cow::from(split(field).1);
         if let Value::Text(text) = &mut value {
             let mut rest = Cards { text: self.more };
             while let Some(card) = rest.card() {
-                let (more, and_on, note) = segment(card);
+                let is_cut = ends_with_half_a_quote(strip_end(field));
+                field = tail(card, 8);
+                if is_cut {
+                    // A `&` in front of the half quote is no sign that the string goes on.
+                    text.to_mut().push_str(if goes_on { "&'" } else { "'" });
+                    field = field.split_once('\'').map_or("", |(_, second)| second);
+                }
+                let (more, and_on, note) = segment(field);
                 text.to_mut().push_str(&more);
                 goes_on = and_on;
                 if comment.is_empty() {
@@ -299,6 +333,11 @@ impl<'a> Raw<'a> {
             // Nothing followed, so that was a part of the text. A card without a name has nothing that could follow.
             if goes_on && !self.key.is_empty() {
                 text.to_mut().push('&');
+            }
+            // Blanks in front of a `&` matter only if more than blanks comes after it.
+            if !self.more.is_empty() {
+                let end = strip_end(text).len();
+                text.to_mut().truncate(end);
             }
         }
         Entry {
@@ -429,9 +468,15 @@ fn marked(text: Cow<'_, str>) -> (Cow<'_, str>, bool) {
     }
 }
 
-/// What a card CONTINUE adds to a string, whether that goes on, and its comment.
-fn segment(card: &str) -> (Cow<'_, str>, bool, &str) {
-    let (value, comment) = split(tail(card, 8));
+/// Whether the two quotes that stand for one are on two cards. Astropy cuts them like that when a string has more than
+/// 64 characters without a blank, and never writes a comment behind them.
+fn ends_with_half_a_quote(field: &str) -> bool {
+    field.ends_with("'&'") && field.bytes().filter(|&c| c == b'\'').count() % 2 == 1
+}
+
+/// What the text behind CONTINUE adds to a string, whether that goes on, and its comment.
+fn segment(field: &str) -> (Cow<'_, str>, bool, &str) {
+    let (value, comment) = split(field);
     let (text, goes_on) = if value.starts_with('\'') {
         marked(unquoted(value))
     } else {
@@ -529,7 +574,20 @@ mod tests {
             "B       = 5",
             "CONTINUE  'orphan&'",
             "C       = 'open&'",
+            "PADDED  = 'many blanks       &'",
+            "CONTINUE  '     &'",
+            "CONTINUE  '' / of a program that fills its texts up",
+            "CUT     = 'it'&'",
+            "CONTINUE  ''s / a'''&'",
+            "CONTINUE  ''quote''' / half here, half there",
             "HIERARCH ESO TEL AMBI = 12.5 / C",
+            "EXPTIME= 30.0 / s",
+            "FILTER='r &'",
+            "CONTINUE  'band'",
+            "HISTORY= text",
+            "======= text",
+            "END= 5",
+            "ENDDATE = 5",
             "HISTORY = not a value",
             "COMMENT   col1   col2",
             " text",
@@ -545,7 +603,15 @@ mod tests {
             ("B", Value::Integer(5), ""),
             ("CONTINUE", text("orphan&"), ""),
             ("C", text("open&"), ""),
+            ("PADDED", text("many blanks"), "of a program that fills its texts up"),
+            ("CUT", text("it's / a''quote'"), "half here, half there"),
             ("ESO TEL AMBI", Value::Real(12.5), "C"),
+            ("EXPTIME", Value::Real(30.0), "s"),
+            ("FILTER", text("r band"), ""),
+            ("HISTORY", text(" text"), ""),
+            ("=======", text("text"), ""),
+            ("END= 5", text(""), ""),
+            ("ENDDATE", Value::Integer(5), ""),
             ("HISTORY", text("= not a value"), ""),
             ("COMMENT", text("  col1   col2"), ""),
             ("", text(""), ""),
@@ -559,7 +625,7 @@ mod tests {
     /// Whoever looks for some names finds the same in the short text as in all of it, whatever the cards are.
     #[test]
     fn some_names_need_few_cards() {
-        const STARTS: [&[u8]; 20] = [
+        const STARTS: [&[u8]; 24] = [
             b"TELESCOP= ",
             b"telescop= ",
             b"EXPTIME = ",
@@ -578,6 +644,10 @@ mod tests {
             b"FILTER\0 = ",
             b"FIL\xe9ER  = ",
             b"OTHER   = ",
+            b"EXPTIME= ",
+            b"FILTER =",
+            b"COMMENT= ",
+            b"A=B     = ",
             b"END\xff\xff\xff\xff\xff ",
             b"",
         ];
