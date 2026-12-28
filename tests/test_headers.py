@@ -11,6 +11,7 @@ from astropy.io import fits
 from astropy.io.fits.card import Undefined
 from astropy.io.fits.verify import VerifyError
 
+import bolide
 from bolide import _native
 
 VALUES = """1.D5|1.0D+05|1d5|-0|-0.0|-0.|+0|1E400|-1E400|1E-400|.5|5.|1e5|1E5 / x|1.7976931348623159E308|4.9E-324|0.1
@@ -190,13 +191,31 @@ def odd_hdu(random, number):
 def answer(function, *args):
     try:
         return function(*args)
-    except (RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         return error
 
 
-def image_of(path, hdu):
-    pixels = np.asarray(_native.read_image(path, hdu))
+def image_of(path, hdu, raw=False):
+    pixels = np.asarray(_native.read_image(path, hdu, raw=raw))
     return pixels.shape, pixels.dtype.str, pixels.tobytes()
+
+
+def is_in_both(path, hdu):
+    """Whether `_native` and `bolide.open` can read an image. Then they find the same numbers."""
+
+    def opened(path, hdu):
+        with bolide.open(path, hdu=hdu, framework="numpy") as image:
+            pixels = image.read(raw=True)
+        return pixels.shape, pixels.dtype.str, pixels.tobytes()
+
+    native, core = answer(image_of, path, hdu, True), answer(opened, path, hdu)
+    if isinstance(core, Exception) and "has no pixels" in str(core):
+        # An image without axes, where `_native` gives an empty tensor.
+        assert isinstance(native, Exception) or native[0] == (0,)
+    else:
+        assert isinstance(native, Exception) == isinstance(core, Exception), (native, core)
+        assert isinstance(native, Exception) or native == core
+    return not isinstance(native, Exception)
 
 
 def test_everybody_understands_an_odd_header_in_the_same_way(tmp_path):
@@ -214,12 +233,96 @@ def test_everybody_understands_an_odd_header_in_the_same_way(tmp_path):
         file = answer(_native.FitsFile, path)
         for hdu, image in enumerate(quickly):
             assert str(answer(image_of, path, hdu)) == str(image)
+            is_in_both(path, hdu)
             shape = answer(_native.read_shape, path, hdu)
             if isinstance(shape, Exception):
                 assert isinstance(image, Exception), (hdu, shape)
                 refused += 1
-            elif "truncated" not in str(image):
+            elif "truncated" not in str(image) and "the file ends" not in str(image):
                 assert image[0] == (shape[1] or (0,)), (hdu, shape, image)
                 assert file.hdu_type(hdu) == "IMAGE" and len(file.scale_info(hdu)) == 4
                 agreed += 1
     assert agreed > 350 and refused > 70, (agreed, refused)
+
+
+# What can be on the cards that say how an image is compressed.
+KEYS = """ZIMAGE|ZBITPIX|ZNAXIS|ZTILE1|ZTILE2|ZCMPTYPE|ZNAME1|ZVAL1|ZNAME2|ZVAL2|ZQUANTIZ|ZDITHER0|ZBLANK|ZSCALE|ZZERO
+BSCALE|BZERO|BLANK|THEAP|PCOUNT|GCOUNT|NAXIS|NAXIS1|NAXIS2|TFIELDS|TTYPE1|TFORM1|TTYPE2|TFORM2|TNULL1|ZTABLE|XTENSION"""
+KEYS = KEYS.replace("\n", "|").split("|")
+CONTENTS = """0|1|2|-1|2.0|1.5|1D0|'2'|T|F||junk|'junk'|''|+2|2 / x|2/x|2 3|NaN|1E400|'2|0.0|32768|-32768|12|10|(1,2)|16|8|-32
+'RICE_1'|'RICE_ONE'|'GZIP_1'|'BLOCKSIZE'|'BYTEPIX'|'NO_DITHER'|'SUBTRACTIVE_DITHER_1'|'NONE'|rice_1|'ZBLANK'|'1PB(20)'"""
+CONTENTS = CONTENTS.replace("\n", "|").split("|")
+
+
+def odd_compressed(random, cards):
+    """The cards of a compressed image after somebody has changed up to three of them."""
+    cards = list(cards)
+    for _ in range(random.randint(1, 3)):
+        way, at, content = random.random(), random.randrange(8, len(cards)), random.choice(CONTENTS)
+        key = random.choice(KEYS)
+        if way < 0.5:
+            key = key.lower() if random.random() < 0.1 else key
+            cards.insert(at, f"{key:8}{random.choice(['= '] * 8 + ['=', '  '])}{content}")
+        elif way < 0.8:
+            cards[at] = f"{cards[at][:8]}= {content}"
+        elif len(cards) > 20:
+            del cards[at]
+    return cards
+
+
+@pytest.mark.filterwarnings("ignore:.*because no number can be read there")
+def test_everybody_understands_an_odd_compressed_image_in_the_same_way(tmp_path):
+    random, path = Random(2), str(tmp_path / "file.fits")
+    good = []
+    for codec, dtype in itertools.product(["RICE_1", "GZIP_1", "GZIP_2", "HCOMPRESS_1"], ["u1", "i2", "i4", "f4"]):
+        pixels = (np.arange(120).reshape(10, 12) % 50).astype(dtype)
+        fits.CompImageHDU(pixels, compression_type=codec, quantize_level=16).writeto(path, overwrite=True)
+        with open(path, "rb") as file, fits.open(path, disable_image_compression=True) as hdus:
+            place, header = hdus[1].fileinfo(), hdus[1].header
+            file.seek(place["datLoc"])
+            good.append(([str(card).rstrip() for card in header.cards], file.read()))
+    primary = "".join(card.ljust(80) for card in ("SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 0", "END")).ljust(2880)
+    agreed = 0
+    for _ in range(600):
+        cards, data = random.choice(good)
+        header = "".join(card.ljust(80) for card in [*odd_compressed(random, cards), "END"])
+        with open(path, "wb") as out:
+            out.write((primary + header.ljust(-(-len(header) // 2880) * 2880)).encode() + data)
+        agreed += is_in_both(path, 1)
+    assert 200 < agreed < 500
+
+
+NAMES = """KEY|key|OBJECT|EXTNAME|COMMENT|HISTORY|CONTINUE|HIERARCH|ENDX|DATE-OBS|A_1|A.B|LONGNAME1|KEY/|K'|| KEY|KEY A
+HIERARCH ESO DET|HIERARCH KEY|HIERARCH key|HIERARCH  A  B"""
+NAMES = NAMES.replace("\n", "|").split("|")
+ENDS = """1|-5|1.5|1E5|1D5|'text'|'it''s'|'a&'|'open|T|F||junk|'a' / c|1 / c|/ c|'a/b' / c / d|(1,2)|= 5|'a'b|''|'  x'|'x  '
+NaN|INF|0x10|1_0|+|'|/|'a'/c|9999999999999999999999999|T / c|TRUE|1.|.5|1 2"""
+ENDS = ENDS.replace("\n", "|").split("|")
+
+
+class Header(dict):
+    """What `read_header` fills."""
+
+
+def test_every_way_to_a_header_finds_the_same_cards(tmp_path):
+    random, path = Random(3), str(tmp_path / "file.fits")
+    start = ["SIMPLE  =                    T", "BITPIX  =                    8", "NAXIS   =                    1"]
+    for _ in range(600):
+        cards = [*start, "NAXIS1  =                    1"]
+        for _ in range(random.randint(1, 8)):
+            name, sign = random.choice(NAMES), random.choice(["= "] * 8 + ["=", " = ", "  ", " "])
+            cards.append(f"{name:{random.choice([8, 8, 8, 1])}}{sign}{random.choice(ENDS)}")
+        # As in CFITSIO, blank cards right in front of END are only room for others, so there are none here.
+        text = "".join(card.ljust(80) for card in [*cards, "LAST    = 1", "END"])
+        with open(path, "wb") as out:
+            out.write(text.encode().ljust(2880) + bytes(2880))
+        with bolide.open(path) as image, _native.FitsFile(path) as file:
+            texts = [image.header, file.header_text(0), _native.read_header_string(path, 0)]
+        assert texts[0] == texts[1] == texts[2], cards
+        header = _native.read_header(path, 0, Header, tuple)
+        assert repr(header._cards) == repr(tuple(_native.parse_header(texts[0], tuple, {}))), cards
+        # These have a meaning in the names of keywords that somebody asks for.
+        keys = [key for key in header if not set(key) & set("*?#")]
+        for key in keys:
+            assert repr(_native.read_keys(path, 0, [key])) == repr({key: header[key]}), (cards, key)
+        assert repr(_native.read_keys(path, 0, keys)) == repr({key: header[key] for key in keys}), cards

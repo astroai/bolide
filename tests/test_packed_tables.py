@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pytest
 from astropy.io import fits
 
@@ -162,7 +163,7 @@ def smooth(random, stored, values):
     return stored[rows], values[rows]
 
 
-def any_table(random, path):
+def any_table(random, path, any_cards=any_cards):
     """A table with columns and arrays of any kind, and codecs that go with them."""
     count = int(random.choice([1, 2, 5, 40, 300, 3000]))
     columns, cells, codecs, heap = [], [], [], bytearray()
@@ -235,6 +236,66 @@ def test_random_tables(tmp_path, funpack):
 
 
 # ---- what cannot be compressed, and damaged tables ----
+
+
+NUMBERS_OF_CARDS = [0, 1, 2, -1, 0.5, 1.0, 1e-3, -128, 32768, 2**31, 2**63, 1e300, True, "2", "", "junk"]
+# Cards that make no sense, or that nobody expects on a column of this type.
+ODD = {
+    "TSCAL": NUMBERS_OF_CARDS,
+    "TZERO": NUMBERS_OF_CARDS,
+    "TNULL": [0, 1, -1, 255, 300, -128, -32768, 1.0, 10**20, True, "1", "", "junk"],
+    "TDIM": ["(1,2)", "(3)", "(2,2)", "(0)", "junk", 2],
+}
+
+
+def odd_cards(random, _):
+    return {key: values[random.integers(0, len(values))] for key, values in ODD.items() if random.random() < 0.3}
+
+
+def rows_of(column):
+    """The value of each row, or its array."""
+    if not isinstance(column, tuple):
+        return list(np.asarray(column))
+    values, ends = map(np.asarray, column)
+    return [values[start:end] for start, end in itertools.pairwise(ends)]
+
+
+def test_every_way_to_an_odd_column_gives_the_same(tmp_path):
+    path, out = tmp_path / "a.fits", tmp_path / "packed.fits"
+    read = refused = 0
+    for seed in range(TABLES):
+        random = np.random.default_rng(seed)
+        plain, codecs = any_table(random, path, odd_cards)
+        pack(path, out, codecs, int(random.choice([7, 500])))
+        tables = plain, _native.Table(str(out))
+        for name in plain.columns:
+            wishes = {"nulls": random.random() < 0.7, "strip": random.random() < 0.5}
+            try:
+                whole = rows_of(plain.read([name], **wishes)[name])
+            except (RuntimeError, ValueError) as error:
+                with pytest.raises(type(error), match=re.escape(str(error))):
+                    tables[1].read([name], **wishes)
+                refused += 1
+                continue
+            read += 1
+            is_missing = "isnull", name
+            choices = [({"where": ("or", (*is_missing, True), (*is_missing, False))}, slice(None))]
+            is_complex = whole[0].dtype.kind == "c"
+            choices = [] if is_complex or np.ndim(whole[0]) else choices
+            everything = None if is_complex else pa.record_batch(plain.read_arrow([name], **wishes)).column(0)
+            for (how, chosen), made in itertools.product(choices + any_choice(random, len(whole)), tables):
+                found, expected = rows_of(made.read([name], **wishes, **how)[name]), np.arange(len(whole))[chosen]
+                assert len(found) == len(expected), (seed, name, how)
+                assert all(same(one, whole[row]) for one, row in zip(found, expected)), (seed, name, how)
+                if is_complex:
+                    continue
+                arrow = pa.record_batch(made.read_arrow([name], **wishes, **how)).column(0)
+                assert repr(arrow.to_pylist()) == repr(everything.take(pa.array(expected)).to_pylist()), (
+                    seed,
+                    name,
+                    how,
+                )
+    assert read > 2 * TABLES and refused > 0, (read, refused)
 
 
 def test_what_cannot_be_packed(tmp_path):
