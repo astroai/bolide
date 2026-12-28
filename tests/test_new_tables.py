@@ -67,7 +67,7 @@ class Column:
 
     def __init__(self, random):
         self.dtype = str(random.choice([*LETTERS, *OTHERS, "X", "A"]))
-        self.is_ragged = self.dtype != "X" and random.random() < 0.3
+        self.is_ragged = random.random() < 0.3
         self.repeat = int(random.choice([1, 1, 2, 3, 6, 9, 20]))
         self.letter = LETTERS.get(self.dtype) or WITH_OFFSET.get(self.dtype) or self.dtype
         self.raw = np.dtype(OTHERS.get(self.dtype) or (self.dtype if self.dtype not in ("X", "A") else "u1"))
@@ -185,7 +185,8 @@ def cells_of(path, columns):
         cells = [bytes(cell) for cell in table[:, at : at + width]]
         if letter:
             places = [np.frombuffer(cell, f">i{width // 2}").tolist() for cell in cells]
-            cells = [heap[place:][: size * column.raw.itemsize] for size, place in places]
+            in_bytes = (lambda size: (size + 7) // 8) if column.dtype == "X" else column.raw.itemsize.__mul__
+            cells = [heap[place:][: in_bytes(size)] for size, place in places]
         elif column.dtype == "A":
             cells = [cell.split(b"\0")[0] for cell in cells]
         at += width
@@ -332,6 +333,77 @@ def test_wrong_columns(tmp_path):
             assert not is_old or path.read_bytes() == b"old"
             path.write_bytes(b"old")
         path.unlink()
+
+
+def wrong_ascii_columns():
+    """What an ASCII table cannot have, though a binary table may have it."""
+    two, nan = np.arange(2, dtype="i4"), np.array([1.5, np.nan, 2.5])
+    for dtype in ("u2", "u4", "u8", "f2"):
+        yield two.astype(dtype), {}, f"Unsupported table dtype: {np.dtype(dtype).name}"
+    yield two.astype("c8"), {}, "ASCII table writing does not support complex columns"
+    yield two.astype("c16"), {}, "ASCII table writing does not support complex columns"
+    yield two.astype(bool), {}, r"ASCII table writing does not support logical \(bool\) columns"
+    yield [two, two], {}, "Illegal ASCII table TFORMn datatype: '1PJ'"
+    yield two, {"format": "J"}, "Illegal ASCII table TFORMn datatype: 'J'"
+    yield np.ones((2, 2)), {}, "write_table repeat mismatch for c: column repeat=1 payload width=2"
+    yield two * 1000, {"format": "I3"}, "The value 1000 of row 1 does not go into a column with TFORM = 'I3'"
+    for dtype in ("f4", "f8", ">f4", ">f8"):
+        yield np.array([1, -np.inf], dtype), {}, "column 'c': an ASCII table cannot store infinite values"
+        yield nan.astype(dtype), {}, "column 'c' has null values, .* and the column has no TNULLn; give it one"
+        short = {"format": "F8.2", "null": "NO NUMBER"}
+        yield nan.astype(dtype), short, r"its TNULLn 'NO NUMBER' \(9 characters\) does not fit its 8-character field"
+
+
+def test_ascii_tables(tmp_path):
+    """The fields of an ASCII table are wide enough for every number of a type, and both readers get it back. The error
+    for what it cannot have names the column or the type, and leaves no file."""
+    path = tmp_path / "a.fits"
+    columns, floats = {"t": ["a", "", "bcd", "ef"]}, {}
+    for order in "<>":
+        for name in ("u1", "i1", "i2", "i4", "i8"):
+            most = np.iinfo(name)
+            columns[f"{name}{'<>'.index(order)}"] = np.array([most.min, 0, 1, most.max], order + name)
+        for name in ("f4", "f8"):
+            most = np.finfo(name)
+            numbers = np.array([-most.max, np.nan, -most.tiny / 3, 1 / most.dtype.type(3)], order + name)
+            columns[f"{name}{'<>'.index(order)}"] = numbers
+            floats[f"{name}{'<>'.index(order)}"] = {"null": "NONE"}
+    schema = {name: floats.get(name, {}) for name in columns}
+    _native.write_table(str(path), columns, schema=schema, ascii=True)
+    with fits.open(path) as hdus:
+        assert isinstance(hdus[1], fits.TableHDU)
+        theirs = {name: np.array(hdus[1].data[name]) for name in columns}
+    ours = _native.Table(str(path), 1).read()
+    for name, values in columns.items():
+        if name == "t":
+            assert [text.rstrip() for text in theirs[name].tolist()] == values
+            continue
+        for found in (theirs[name], np.asarray(ours[name])):
+            # The field has the digits of the type, so a wider one has to be rounded to it.
+            np.testing.assert_array_equal(found.astype(values.dtype), values, err_msg=name)
+    path.unlink()
+
+    for values, wanted, why in wrong_ascii_columns():
+        with pytest.raises((RuntimeError, ValueError), match=why):
+            _native.write_table(str(path), {"c": values}, schema={"c": wanted}, ascii=True)
+        assert os.listdir(tmp_path) == [], why
+
+
+def test_a_schema_that_fits_no_table(tmp_path):
+    """A schema names the columns that there are, and all have the same rows."""
+    two, three = np.zeros(2), np.zeros(3)
+    wrong = [
+        ({"c": two}, {"c": {}, "d": {}}, "Schema column missing data: d"),
+        ({"c": two, "d": two}, {"c": {}}, "Schema/data column count mismatch"),
+        ({"c": two, "d": three}, None, "Column row count mismatch: 'd' has 3 rows, not 2"),
+        ({"c": two, "C": two}, None, "'C'.*another one has the same name, whatever the case of its letters"),
+        ({}, None, "a table needs at least one column"),
+    ]
+    for columns, schema, why in wrong:
+        for ascii in (False, True):
+            with pytest.raises((RuntimeError, ValueError), match=why):
+                _native.write_table(str(tmp_path / "a.fits"), columns, schema=schema, ascii=ascii)
+            assert os.listdir(tmp_path) == [], why
 
 
 def test_values_that_belong_to_no_row(tmp_path):
