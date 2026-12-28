@@ -51,9 +51,14 @@ impl Error {
         }
     }
 
-    /// The same error with something in front of its text, such as where in a file it happened.
+    /// The same error with something in front of its text, such as the name of the file. If its text begins with that
+    /// already, as in errors of opening a file, it stays as it is.
     pub fn at(self, place: impl std::fmt::Display) -> Error {
-        let put = |text| format!("{place}: {text}");
+        let place = format!("{place}: ");
+        if self.text().starts_with(&place) {
+            return self;
+        }
+        let put = |text: String| place + &text;
         match self {
             Error::Argument(text) => Error::Argument(put(text)),
             Error::Encoding(text) => Error::Encoding(put(text)),
@@ -102,6 +107,17 @@ mod tests {
                 "{before:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_place_is_named_once() {
+        let error = Error::io(Path::new("a.data"), &io::Error::from_raw_os_error(libc::EISDIR));
+        let text = error.text().to_string();
+        assert_eq!(error.at("a.data").text(), text);
+        assert_eq!(
+            Error::File("a.data is short".into()).at("a.data").text(),
+            "a.data: a.data is short"
+        );
     }
 
     #[test]

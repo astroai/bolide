@@ -219,7 +219,17 @@ impl Array {
         match library {
             Library::Nobody | Library::PyTorch => Ok(array.into_any()),
             Library::NumPy if dtype == DType::BFloat16 => Err(PyTypeError::new_err("NumPy has no bfloat16")),
-            Library::NumPy => function(py, &NUMPY, "numpy", "asarray")?.call1((array,)),
+            Library::NumPy => {
+                let axes = array.get().shape.len();
+                let made = function(py, &NUMPY, "numpy", "asarray")?.call1((array,))?;
+                // The most are 32 or 64, which depends on the version. An array with more comes back inside of another.
+                if axes > 32 && made.getattr(intern!(py, "ndim"))?.extract::<usize>()? != axes {
+                    return Err(PyTypeError::new_err(format!(
+                        "this NumPy has no arrays with {axes} axes"
+                    )));
+                }
+                Ok(made)
+            }
             Library::Jax => {
                 let made = function(py, &JAX, "jax.dlpack", "from_dlpack")?.call1((array,))?;
                 let size: usize = made
@@ -230,8 +240,8 @@ impl Array {
                     return Ok(made);
                 }
                 Err(PyTypeError::new_err(format!(
-                    "jax made {} of {}, which changes numbers. Ask for a dtype of 32 bits, or let JAX have 64: \
-                     jax.config.update(\"jax_enable_x64\", True)",
+                    "jax made {} of {}, which changes numbers. Let JAX have 64 bits, with \
+                     jax.config.update(\"jax_enable_x64\", True), or ask for 32 if you can",
                     made.getattr(intern!(py, "dtype"))?.getattr(intern!(py, "name"))?,
                     dtype.name()
                 )))

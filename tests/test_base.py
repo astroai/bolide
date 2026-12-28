@@ -254,6 +254,14 @@ def test_the_memory_comes_back(base, library, module):
     assert most() < before + 2 * size
 
 
+def test_more_axes_than_numpy_has(base):
+    numpy = pytest.importorskip("numpy")
+    most = 64 if numpy.lib.NumpyVersion(numpy.__version__) >= "2.0.0" else 32
+    assert base.counted((1,) * most, "int32", "numpy").shape == (1,) * most
+    with pytest.raises(TypeError, match=f"no arrays with {most + 1} axes"):
+        base.counted((1,) * (most + 1), "int32", "numpy")
+
+
 def test_jax_does_not_change_numbers(base):
     pytest.importorskip("jax")
     for dtype in "int64", "uint64", "float64", "complex128":
