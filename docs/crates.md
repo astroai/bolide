@@ -156,18 +156,18 @@ writes nothing, `rest()` says that the file is whole meanwhile, and `go_on()` co
 rows does so between two of its blocks. A new file that has its name from the beginning, from `Draft::with_its_name`, is
 not whole before `publish`.
 
+Both are locks on bytes so far behind that no file has them. They stop nobody who does not ask, such as CFITSIO, and
+they are gone when the program is, whatever has happened to that. One system call takes both, because on Ceph each of
+them is a question to a server, which takes longer than a small change. Only Linux has such locks, and only its own file
+systems and Ceph are asked for them. Elsewhere, `flock` keeps two changes apart, and whoever reads a file between two
+writes can get a part of both versions, without an error. The same goes for programs that write without a lock. When only
+rows or HDUs come behind the last ones, that is no more than a header with the new checksums and the old number of rows.
+`atomic=True` helps in all of these cases.
+
 **A small new file** needs none of that, and no hidden name either. `Draft::at_once` creates it under its name and gives
 it all of its bytes with one call to the system. Whoever opens it finds nothing or all of it, and looks again for some
 milliseconds as long as it is empty. On Ceph, this takes a third of the time. `Edit::create` keeps a new file in memory
 until it is complete, or too long for that: 64 KB, or 1 MB where the disk is at the other end of a network.
-
-Both are locks on bytes so far behind that no file has them. They stop nobody who does not ask, such as CFITSIO, and they
-are gone when the program is, whatever has happened to that. One system call takes both, because on Ceph each of them is
-a question to a server, which takes longer than a small change. Only Linux has such locks, and only its own file systems
-and Ceph are asked for them. Elsewhere, `flock` keeps two changes apart, and whoever reads a file between two writes can
-get a part of both versions, without an error. The same goes for programs that write without a lock. When only rows or
-HDUs come behind the last ones, that is no more than a header with the new checksums and the old number of rows.
-`atomic=True` helps in all of these cases.
 
 **HDUs that come behind others** need a file that ends where its last HDU does. In one that is cut off, the first new
 header would become the missing pixels, and behind anything else nobody would find it. `Edit::behind` refuses both.
