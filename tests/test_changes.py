@@ -485,6 +485,9 @@ def tell_of_everything(folder, hook):
         disk = Disk(folder, hook, kind)
         for name, change in BEHIND.items():
             assert (disk.run(change), disk.count > 0, disk.secrets) == (None, True, 0), (kind, name)
+        for lasts in (False, True):
+            assert disk.run(partial(one_more_hdu, lasts=lasts)) is None
+            assert disk.syncs == lasts, kind
     disk.path.unlink()
     path = folder / "b.fits"
     for name, make_file in NEW.items():
@@ -496,7 +499,8 @@ def tell_of_everything(folder, hook):
             hook.arm(number, 0)
             with pytest.raises((OSError, RuntimeError)):
                 make_file(str(path))
-            assert os.listdir(folder) == [], (name, number)
+            # Whoever has found a part of it already waits until nothing is left of that.
+            assert (os.listdir(folder), hook.count_secrets()) == ([], 0), (name, number)
     hook.arm(0, 0)
 
 

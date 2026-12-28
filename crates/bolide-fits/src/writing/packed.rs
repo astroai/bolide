@@ -1,13 +1,11 @@
 //! Compress a table of one file into another one, and the other way round.
 
-use std::io;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use bolide_base::{Error, Result, changing, pool};
+use bolide_base::{Error, Result, pool};
 
 use super::check_source;
-use super::edit::PATIENCE;
+use super::edit::Out;
 use crate::Fits;
 use crate::fits::BLOCK;
 use crate::tables::Table;
@@ -22,7 +20,7 @@ pub fn pack(path: &str, hdu: usize, out: &str, at: u64, codecs: &[String], rows:
     }
     let out = Out::open(out)?;
     let reader = fits.reader(&table, pool::available());
-    out.grow(|| {
+    out.grow(|_| {
         let made = reader.pack(codecs, rows, |bytes, place| out.write(bytes, at.saturating_add(place)))?;
         check_source(&fits, &out.file)?;
         Ok(made)
@@ -45,7 +43,7 @@ pub fn unpack(path: &str, hdu: usize, out: &str, at: u64) -> Result<u64> {
         .checked_next_multiple_of(BLOCK)
         .and_then(|size| start.checked_add(size));
     let end = end.ok_or_else(|| Error::Argument("no file can be as long as this table".into()))?;
-    out.grow(|| {
+    out.grow(|_| {
         out.write(&header, at)?;
         out.file.set_len(end).map_err(|error| out.failed(&error))?;
         fits.reader(&table, pool::available())
@@ -59,41 +57,4 @@ fn open(path: &str, hdu: usize) -> Result<(Fits, Arc<Table>)> {
     let fits = Fits::open(path)?;
     let table = fits.table(hdu as i64 - fits.first() as i64)?;
     Ok((fits, table))
-}
-
-struct Out<'a> {
-    file: std::fs::File,
-    path: &'a str,
-}
-
-impl Drop for Out<'_> {
-    fn drop(&mut self) {
-        changing::end(&self.file);
-        changing::let_go(&self.file);
-    }
-}
-
-impl Out<'_> {
-    fn open(path: &str) -> Result<Out<'_>> {
-        let file = changing::open(path.as_ref(), PATIENCE);
-        let file = file.map_err(|error| Error::io(path.as_ref(), &error))?;
-        Ok(Out { file, path })
-    }
-
-    /// Do something that makes the file longer. After an error, it ends where it did.
-    fn grow<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        let old = self.file.metadata().map_err(|error| self.failed(&error))?.len();
-        changing::begin(&self.file);
-        work().inspect_err(|_| {
-            let _ = self.file.set_len(old);
-        })
-    }
-
-    fn write(&self, bytes: &[u8], at: u64) -> Result<()> {
-        self.file.write_all_at(bytes, at).map_err(|error| self.failed(&error))
-    }
-
-    fn failed(&self, error: &io::Error) -> Error {
-        Error::io(self.path.as_ref(), error)
-    }
 }

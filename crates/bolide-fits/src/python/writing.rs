@@ -876,8 +876,9 @@ fn unpack_table(py: Python<'_>, path: &str, hdu: usize, out: &str, at: u64) -> P
 // reads.
 //
 // Only one of them at a time changes a file, also among all programs that use this. The others wait, as do those who
-// fill a box or put HDUs behind a file, and after ten seconds that is an error. Who only reads never waits. On a file
-// system without locks, nobody does, and it is up to the caller that no two changes meet.
+// fill a box or put HDUs behind a file, and whoever opens the file to read it between the first write and the last one.
+// After ten seconds that is an error. On a file system without locks, nobody waits, and it is up to the caller that no two
+// changes meet.
 
 /// Change a file. What is known about it is wrong from then on.
 fn change<T: Send>(

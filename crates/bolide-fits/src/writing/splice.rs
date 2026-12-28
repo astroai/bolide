@@ -6,10 +6,10 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
 use bolide_base::publish::Draft;
-use bolide_base::{Error, Result, changing, copying, file, pool};
+use bolide_base::{Error, Result, copying, file, pool};
 
 use super::check_source;
-use super::edit::PATIENCE;
+use super::edit::Out;
 use crate::Fits;
 use crate::tables::copy_cells;
 
@@ -90,36 +90,36 @@ pub fn places(fits: &Fits) -> Result<Vec<Place>> {
 
 /// Create a file of these pieces, or put them behind what a file has already. After an error, nothing is left of them.
 pub fn assemble(path: &str, pieces: &[Piece], at_end: bool) -> Result<()> {
-    let failed = |error: io::Error| Error::io(path.as_ref(), &error);
-    if !at_end {
-        let (draft, file) = Draft::with_its_name(path.as_ref()).map_err(failed)?;
-        Out { file, path, at: 0 }.write_all(pieces)?;
-        return draft.publish(false).map_err(failed);
+    if at_end {
+        let out = Out::open(path)?;
+        return out.grow(|at| {
+            End {
+                file: &out.file,
+                path,
+                at,
+            }
+            .write_all(pieces)
+        });
     }
-    let file = changing::open(path.as_ref(), PATIENCE).map_err(failed)?;
-    let at = file.metadata().map_err(failed)?.len();
-    changing::begin(&file);
-    let mut out = Out { file, path, at };
-    out.write_all(pieces).inspect_err(|_| {
-        let _ = out.file.set_len(at);
-    })
+    let failed = |error: io::Error| Error::io(path.as_ref(), &error);
+    let (draft, file) = Draft::with_its_name(path.as_ref()).map_err(failed)?;
+    let mut end = End {
+        file: &file,
+        path,
+        at: 0,
+    };
+    end.write_all(pieces)?;
+    draft.publish(false).map_err(failed)
 }
 
-/// A file that grows.
-struct Out<'a> {
-    file: fs::File,
+/// Where a file grows.
+struct End<'a> {
+    file: &'a fs::File,
     path: &'a str,
     at: u64,
 }
 
-impl Drop for Out<'_> {
-    fn drop(&mut self) {
-        changing::end(&self.file);
-        changing::let_go(&self.file);
-    }
-}
-
-impl Out<'_> {
+impl End<'_> {
     fn failed(&self, error: &io::Error) -> Error {
         Error::io(self.path.as_ref(), error)
     }
@@ -149,9 +149,9 @@ impl Out<'_> {
             // It was packed as a whole, and is in memory now.
             return self.write(&source.read_range(range)?);
         };
-        copying::copy(file.file(), range.clone(), &self.file, self.at, pool::available())
+        copying::copy(file.file(), range.clone(), self.file, self.at, pool::available())
             .map_err(|error| self.failed(&error))?;
-        check_source(&fits, &self.file)?;
+        check_source(&fits, self.file)?;
         self.at += range.end - range.start;
         Ok(())
     }
@@ -207,7 +207,7 @@ impl Out<'_> {
             }
             self.write(out)?;
         }
-        files.iter().try_for_each(|fits| check_source(fits, &self.file))
+        files.iter().try_for_each(|fits| check_source(fits, self.file))
     }
 }
 

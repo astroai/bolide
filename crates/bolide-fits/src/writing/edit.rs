@@ -13,6 +13,7 @@ use std::fmt::Display;
 use std::fs;
 use std::io;
 use std::ops::{Deref, DerefMut};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -326,14 +327,23 @@ impl Edit {
     }
 
     /// Give a draft its name, or the place of the file that it is a copy of. If it `lasts`, it survives a power
-    /// failure.
+    /// failure, and so does what has become of any other file.
     pub fn publish(mut self, lasts: bool) -> io::Result<()> {
         if let Some((original, version)) = &self.original
             && Version::now(original)? != *version
         {
             return Err(io::Error::other("another program has changed it meanwhile"));
         }
-        self.draft.take().map_or(Ok(()), |draft| draft.publish(lasts))
+        match self.draft.take() {
+            Some(draft) => draft.publish(lasts),
+            None if lasts => {
+                let disk = self.disk().try_clone()?;
+                // The disk can take long, and the file is whole for whoever waits for it.
+                drop(self);
+                disk.sync_all()
+            }
+            None => Ok(()),
+        }
     }
 
     /// Take everything back. The error says so if that is not possible any more.
@@ -365,6 +375,44 @@ impl Drop for Edit {
         self.file.rest();
         let file = self.original.as_ref().map(|(file, _)| file);
         changing::let_go(file.unwrap_or(self.disk()));
+    }
+}
+
+/// A file that exists, to which somebody only adds bytes, past everything else here.
+pub(super) struct Out<'a> {
+    pub file: fs::File,
+    path: &'a str,
+}
+
+impl Drop for Out<'_> {
+    fn drop(&mut self) {
+        changing::end(&self.file);
+        changing::let_go(&self.file);
+    }
+}
+
+impl Out<'_> {
+    pub fn open(path: &str) -> Result<Out<'_>> {
+        let file = changing::open(path.as_ref(), PATIENCE);
+        let file = file.map_err(|error| Error::io(path.as_ref(), &error))?;
+        Ok(Out { file, path })
+    }
+
+    /// Do something that makes the file longer. `work` gets the byte where it ends, and after an error it still does.
+    pub fn grow<T>(&self, work: impl FnOnce(u64) -> Result<T>) -> Result<T> {
+        let old = self.file.metadata().map_err(|error| self.failed(&error))?.len();
+        changing::begin(&self.file);
+        work(old).inspect_err(|_| {
+            let _ = self.file.set_len(old);
+        })
+    }
+
+    pub fn write(&self, bytes: &[u8], at: u64) -> Result<()> {
+        self.file.write_all_at(bytes, at).map_err(|error| self.failed(&error))
+    }
+
+    pub fn failed(&self, error: &io::Error) -> Error {
+        Error::io(self.path.as_ref(), error)
     }
 }
 
