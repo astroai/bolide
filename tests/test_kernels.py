@@ -2,20 +2,17 @@
 
 import functools
 import os
-import sys
 from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "python"), str(ROOT / "tests")]
-
 from bolide.batches import same_bits
 from kernels import cases, surveys
 from kernels.engines import Crash, Engine
 
+ROOT = Path(__file__).resolve().parents[1]
 RICE = sorted(p.parent for p in ROOT.glob("engines/rice_cells/*/engine.toml"))
 SCALE = sorted(p.parent for p in ROOT.glob("engines/to_float32/*/engine.toml"))
 LAYOUTS = (0, 1)

@@ -2,7 +2,7 @@
 
 Run as a script, this file prints what a normal draw covers:
 
-    python tests/test_probes.py [seed]
+    PYTHONPATH=python python tests/test_probes.py [seed]
 """
 
 import collections
@@ -17,12 +17,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
-
 from bolide import probes
 from bolide.batches import PADDING, same_bits
 
+ROOT = Path(__file__).resolve().parents[1]
 GENERATORS = tuple(probes.ENOUGH)
 
 

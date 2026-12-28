@@ -13,6 +13,7 @@ Out that is there twice is the same variable in C.
 
 import ctypes
 import gzip
+import os
 import re
 from ctypes import c_char_p, c_int, c_longlong, c_void_p
 from pathlib import Path
@@ -20,7 +21,7 @@ from pathlib import Path
 import reference
 
 HERE = Path(__file__).resolve().parent
-OURS = HERE.parents[1] / "target" / "release" / "libbolide_compat.so"
+OURS = HERE.parents[1] / os.environ.get("CARGO_TARGET_DIR", "target") / "release" / "libbolide_compat.so"
 
 NUMBERS = {
     "char": ctypes.c_char,

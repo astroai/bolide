@@ -42,8 +42,8 @@ The encoder is needed because CFITSIO chooses a number of low bits that suits th
 in its streams, and the longest runs of zero bits never do. `tests/test_probes.py` checks the encoder against CFITSIO,
 and it checks that typical mistakes in decoding and scaling are caught.
 
-`python tests/test_probes.py [seed]` prints what a draw covers and which part of the contract it misses. The test suite
-fails when anything is missing.
+`PYTHONPATH=python python tests/test_probes.py [seed]` prints what a draw covers and which part of the contract it
+misses. The test suite fails when anything is missing.
 
 The image of ZTF is in the corpus for `tests/test_core.py` and `benchmarks/times.py` only. One tile holds all of its 9.5
 million pixels. Readers that decode whole tiles are not wrong, but they would need minutes for each problem.

@@ -3,14 +3,11 @@
 import hashlib
 import http.server
 import re
-import sys
 import threading
 import urllib.request
 from pathlib import Path
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
 
 from bolide import corpus
 

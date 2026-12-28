@@ -19,8 +19,6 @@ import fitsio
 import numpy as np
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-
 from bolide import cli, engines, gate, ledger, problems, sandbox, sessions
 from bolide.batches import BoxBatch, CellBatch, CutoutBatch, ScaleBatch, boxes_of_cutout
 from bolide.sandbox import MB

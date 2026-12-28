@@ -4,14 +4,13 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
-
 from bolide import cli, ledger
+
+# A program of its own finds the same module.
+SAME = {"PYTHONPATH": os.pathsep.join(filter(None, sys.path))}
 
 
 @pytest.fixture(autouse=True)
@@ -112,23 +111,21 @@ def test_a_gate_that_stops_in_the_middle_of_a_line_does_no_harm(home, monkeypatc
 
     # This one is killed when it has written 100 bytes more.
     code = f"""if True:
-        import resource, signal, sys
-        sys.path.insert(0, {str(ROOT / "python")!r})
+        import resource, signal
         from bolide import ledger
         signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
         resource.setrlimit(resource.RLIMIT_FSIZE, 2 * ({len(before) + 100},))
         ledger.append({{"promoted": False, "words": "many " * 999}})
     """
-    limited = subprocess.run([sys.executable, "-c", code], check=False)
+    limited = subprocess.run([sys.executable, "-c", code], env=os.environ | SAME, check=False)
     assert limited.returncode < 0
     assert (home / "ledger.jsonl").read_text() == before
     assert add("two")["n"] == 2
 
 
 def test_gates_that_run_at_the_same_time_make_one_chain():
-    code = f"import sys; sys.path.insert(0, {str(ROOT / 'python')!r}); from bolide import ledger\n"
-    code += "for _ in range(20): ledger.append({'promoted': False})"
-    gates = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(4)]
+    code = "from bolide import ledger\nfor _ in range(20): ledger.append({'promoted': False})"
+    gates = [subprocess.Popen([sys.executable, "-c", code], env=os.environ | SAME) for _ in range(4)]
     assert [gate.wait() for gate in gates] == [0] * 4
     assert ledger.check()[0] == 80
 

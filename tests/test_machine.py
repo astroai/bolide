@@ -15,11 +15,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
 from bolide import core, limits, machine
 from bolide.batches import CellBatch, CutoutBatch, ScaleBatch
 
+ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = ROOT / "python/bolide/machine.py"
 MB = 1 << 20
 
