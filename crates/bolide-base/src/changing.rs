@@ -40,12 +40,15 @@ pub const UNDER_WAY: &str = "another program or thread is in the middle of a cha
 /// same id.
 type Who = (u32, ThreadId);
 
+/// The numbers of a file system and of a file there.
+type Place = [u64; 2];
+
 /// The files that this process is changing, and who began with each. Nobody else would end that while this one waits.
-static OURS: Lock<Vec<((u64, u64), Who)>> = Lock::new(Vec::new());
+static OURS: Lock<Vec<(Place, Who)>> = Lock::new(Vec::new());
 
 thread_local! {
     /// The file for which this thread has waited in vain, and when that was.
-    static IN_VAIN: Cell<Option<((u64, u64), Instant)>> = const { Cell::new(None) };
+    static IN_VAIN: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
 }
 
 /// Open a file to change it. Whoever else does so here has to wait until this one is closed, or until [`let_go`], and so
@@ -63,23 +66,22 @@ pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
             // There are no locks, so everybody goes on without them, unless it was only a signal.
             Err(TryLockError::Error(error)) => error.kind() != io::ErrorKind::Interrupted,
         };
-        // Whoever makes a new file has no other lock than the mark. This thread cannot end what it began while it waits.
-        let marked = place_with_marks(&file).filter(|_| is_marked(&file));
+        // Whoever makes a new file has no other lock than the mark.
+        let (place, is_far) = file::place_of(&file)?;
+        let is_marked = has_marks(place, is_far) && is_marked(&file);
         // The one before may have put another file in the place of this one, whose changes nobody would ever see.
-        if is_free && marked.is_none() && place(Version::now(&file)?) == place(Version::at_path(path)?) {
+        let is_still_there = || Version::at_path(path).map(|there| place == [there.device, there.inode]);
+        if is_free && !is_marked && is_still_there()? {
             return Ok(file);
         }
-        if marked.is_some_and(is_ours) || begin.elapsed() > patience {
+        // This thread cannot end what it began while it waits.
+        if is_marked && is_ours(place) || begin.elapsed() > patience {
             let why = "somebody else is changing it: another program, or a stream that is still open";
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
         }
         sleep(pause);
         pause = (2 * pause).min(PAUSES.1);
     }
-}
-
-fn place(version: Version) -> (u64, u64) {
-    (version.device, version.inode)
 }
 
 /// Let the next one change a file. To close it is not enough if there is a child process, which has it too.
@@ -138,15 +140,19 @@ fn this_one() -> Who {
 }
 
 /// Whether this thread is in the middle of a change to the file at this place.
-fn is_ours(place: (u64, u64)) -> bool {
+fn is_ours(place: Place) -> bool {
     OURS.lock().contains(&(place, this_one()))
 }
 
-/// Where a file is, if those who change it can tell others about it. A server may take long to answer that there are no
-/// locks.
-fn place_with_marks(file: &File) -> Option<(u64, u64)> {
-    let ([device, inode], is_far) = file::place_of(file).ok()?;
-    (!is_far || mounts::kind(device) == mounts::Kind::Ceph).then_some((device, inode))
+/// Where a file is, if those who change it can tell others about it.
+fn place_with_marks(file: &File) -> Option<Place> {
+    let (place, is_far) = file::place_of(file).ok()?;
+    has_marks(place, is_far).then_some(place)
+}
+
+/// Whether a file can have a mark. We do not ask a server that has no such locks, because the answer may take long.
+fn has_marks([device, _]: Place, is_far: bool) -> bool {
+    !is_far || mounts::kind(device) == mounts::Kind::Ceph
 }
 
 /// The lock on a byte that no file has, for a system call.
