@@ -546,7 +546,7 @@ fn compression(codec: Codec, options: Option<&Bound<'_, PyDict>>) -> PyResult<Co
             seed @ 0..=10_000 => seed,
             seed => {
                 return Err(PyValueError::new_err(format!(
-                    "dither_seed is at most 10000, not {seed}"
+                    "dither_seed is a number from 0 to 10000, not {seed}"
                 )));
             }
         },
