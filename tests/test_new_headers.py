@@ -1,7 +1,10 @@
 """Headers of new files: what comes first, which of two values wins, and that no text loses its end."""
 
 import random
+import re
+import sys
 import warnings
+from pathlib import Path
 
 import pytest
 
@@ -159,3 +162,18 @@ def test_a_name_without_room_for_its_value_is_an_error(tmp_path, value):
         else:
             assert values_of(path)[name] == value
     assert 20 < errors < 60
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux counts what a program writes")
+def test_data_do_not_move_for_the_checksums(tmp_path):
+    def written():
+        return int(re.search(r"wchar: (\d+)", Path("/proc/self/io").read_text())[1])
+
+    path, numbers = str(tmp_path / "file"), torch.zeros(300, 300)
+    for count in range(36):
+        cards = [(f"KEY{i}", i, "") for i in range(count)]
+        before = written()
+        _native.write_file(path, [Hdu(data=numbers, cards=cards)], checksum=True, replace=True)
+        _native.write_table(path, {"flux": numbers}, cards=cards, checksum=True, replace=True)
+        assert written() - before < 3 * numbers.nbytes, count
+        assert _native.verify_checksums(path, 1) == (1, 1)

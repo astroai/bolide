@@ -1,9 +1,10 @@
 //! Keywords that somebody wants to have in a header.
 
 use bolide_base::{Error, Result};
-use bolide_compat::file::File;
+use bolide_compat::errors::Done;
+use bolide_compat::file::{File, Insert};
 use bolide_compat::keys;
-use bolide_compat::structure::{ASCII_TBL, IMAGE_HDU};
+use bolide_compat::structure::{ASCII_TBL, CARD, IMAGE_HDU, RECORD, whole_records};
 use bolide_compat::{cards, errors, formats, status};
 
 use super::failed;
@@ -284,6 +285,19 @@ pub(super) fn put_keys<'a>(file: &mut File, header: Header<'a>) -> Result<Vec<&'
     }
     left.extend(cards);
     Ok(left)
+}
+
+/// End the header of a new HDU, with room for so many more cards, so that no data have to move when these come. All
+/// cards are understood then, also those that came after somebody had a first look at the columns.
+pub(super) fn end(file: &mut File, more: usize) -> Done {
+    file.redefine()?;
+    let there = file.layout.datastart - file.layout.headend;
+    // The card END needs room too.
+    let needed = i64::try_from(more)
+        .unwrap_or(i64::MAX)
+        .saturating_add(1)
+        .saturating_mul(CARD);
+    file.insert_blocks(whole_records(needed - there) / RECORD, Insert::Header)
 }
 
 /// Whether a keyword stands for text that no other text replaces.

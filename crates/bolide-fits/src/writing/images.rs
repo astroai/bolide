@@ -92,10 +92,7 @@ pub fn add(
     let left = cards::put_keys(file, header)?;
     cards::put_all(file, left)?;
     put_offset(file, offset.map(|(zero, _)| zero))?;
-    if has_checksums {
-        file.reserve(2).map_err(cannot)?;
-    }
-    file.define().map_err(cannot)?;
+    cards::end(file, if has_checksums { 2 } else { 0 }).map_err(cannot)?;
     let sum = has_checksums.then(Sum::default);
     if let Some(pixels) = pixels.filter(|pixels| pixels.count() > 0) {
         put_pixels(file, pixels, offset.is_some(), sum.as_ref(), threads)?;
@@ -307,8 +304,7 @@ impl Stream {
         file.header.next = 0;
         let rows = file.header.integer(format!("ZTILE{}", shape.len()).as_bytes());
         let rows = rows.map_err(|fail| failed("Error creating compressed image", fail))?;
-        file.reserve(reserve as i64)
-            .map_err(|fail| failed("Error reserving header space", fail))?;
+        cards::end(&mut file, reserve).map_err(|fail| failed("Error reserving header space", fail))?;
         let tile_rows = usize::try_from(rows).unwrap_or(1).clamp(1, shape[0]);
         Ok(Stream {
             file,

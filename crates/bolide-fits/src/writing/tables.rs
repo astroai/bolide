@@ -258,10 +258,7 @@ pub fn add(
         put_schema(file, number, &column.schema)?;
     }
     cards::put_all(file, left)?;
-    if has_checksums {
-        file.reserve(2).map_err(cannot)?;
-    }
-    file.define().map_err(cannot)?;
+    cards::end(file, if has_checksums { 2 } else { 0 }).map_err(cannot)?;
 
     let mut ready = Vec::new();
     for (index, column) in columns.into_iter().enumerate().filter(|_| rows > 0) {
