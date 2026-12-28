@@ -9,11 +9,11 @@ use bolide_compat::file::File;
 use bolide_fits::cards::Value;
 use bolide_fits::checksums::{self, Answer};
 use bolide_fits::tables::{Choice, Table, Values};
-use bolide_fits::writing::cards::{self, Put};
+use bolide_fits::writing::cards::{self, Header, Put};
 use bolide_fits::writing::columns::{Lists, Payload, Row};
 use bolide_fits::writing::rows::{self, Batch, Stored, Way};
 use bolide_fits::writing::sums::What;
-use bolide_fits::writing::{self, At, Edit, boxes, images, splice};
+use bolide_fits::writing::{self, At, Edit, boxes, images, splice, tables};
 use bolide_fits::{Fits, Which};
 use common::{BLOCK, Random, Temporary, hdu};
 use made::{all_kinds, ragged};
@@ -309,6 +309,28 @@ fn checksums_follow_from_what_changes() {
     assert!(!sums_are_right(name, 1));
     write_sums(name, 1);
     assert!(sums_are_right(name, 1));
+}
+
+/// It can be written into a header, but no table with it can be read.
+#[test]
+fn a_format_that_nobody_reads() {
+    let file = Temporary::new("format", b"");
+    fs::remove_file(file.name()).unwrap();
+    let row = Row {
+        dtype: DType::Int16,
+        bytes: vec![0; 4].into(),
+    };
+    let column = tables::New {
+        name: "A".into(),
+        payload: Payload::Arrays(Lists::Each(vec![row])),
+        schema: tables::Schema {
+            format: Some("3PI".into()),
+            ..Default::default()
+        },
+    };
+    let mut new = Edit::create(file.name()).unwrap();
+    let error = tables::add(&mut new, vec![column], Header::default(), false, false, 1).unwrap_err();
+    assert!(error.to_string().contains("Failed to create table"), "{error}");
 }
 
 #[test]
