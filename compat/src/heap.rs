@@ -7,7 +7,7 @@ use crate::file::{File, Insert};
 use crate::formats::{TBIT, TCOMPLEX};
 use crate::keys::Value;
 use crate::status;
-use crate::structure::{BINARY_TBL, Column, RECORD};
+use crate::structure::{BINARY_TBL, Column, RECORD, whole_records};
 use crate::tables;
 
 /// Bytes that are read or written at once.
@@ -206,6 +206,32 @@ fn make_room(file: &mut File, end: i64) -> Done {
             "Failed to extend the size of the variable length heap by {blocks} blocks."
         ));
     })
+}
+
+/// Move the heap right behind the rows, if THEAP leaves a gap between them. The standard counts the gap in PCOUNT, and
+/// CFITSIO takes PCOUNT for the size of the heap alone. So with a gap, they do not agree where the heap ends, and one of
+/// them does not find what somebody adds there. Without one, both mean the same.
+///
+/// CFITSIO has nothing like it. This is for whoever is about to change the rows or the heap.
+pub fn close_gap(file: &mut File) -> Done {
+    file.define()?;
+    if file.layout.hdutype != BINARY_TBL || file.layout.heapsize <= 0 {
+        return Ok(());
+    }
+    tables::check(file)?;
+    let layout = &file.layout;
+    let (start, size, rows) = (layout.heapstart, layout.heapsize, layout.rowlength * layout.numrows);
+    let end = |start: i64| whole_records(start.saturating_add(size));
+    if start == rows {
+        return Ok(());
+    } else if end(start) != end(rows) {
+        let message = "THEAP leaves a gap, and it is not clear where the next HDU starts";
+        return fail(status::BAD_HEAP_PTR, message);
+    }
+    // All of these bytes move, so that nothing gets lost if PCOUNT does not count the gap.
+    file.shift(file.layout.datastart + start, size, rows - start)?;
+    tables::move_heap(file, rows - start);
+    Ok(())
 }
 
 /// Remove from the heap what no row points to (`ffcmph`). Then it holds the arrays of one column after the other.

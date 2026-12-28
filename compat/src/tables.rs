@@ -467,7 +467,7 @@ pub fn remove_rows(file: &mut File, first: i64, count: i64) -> Done {
 }
 
 /// Nothing moves in a table of which a part is missing in the file, or whose heap does not come behind its rows.
-fn check(file: &mut File) -> Done {
+pub(crate) fn check(file: &mut File) -> Done {
     if file.is_cut_off {
         return fail(status::END_OF_FILE, "the file ends before the end of this table");
     }
@@ -487,7 +487,7 @@ pub fn check_heap(file: &File) -> Done {
 }
 
 /// The heap starts so many bytes further back now. THEAP says that too, if it is there.
-fn move_heap(file: &mut File, bytes: i64) {
+pub(crate) fn move_heap(file: &mut File, bytes: i64) {
     let start = file.layout.heapstart.saturating_add(bytes);
     file.layout.heapstart = start;
     let _ = file.change_key(b"THEAP", Value::Integer(start), None);

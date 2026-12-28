@@ -10,7 +10,7 @@ use bolide_fits::cards::Value;
 use bolide_fits::checksums::{self, Answer};
 use bolide_fits::tables::{Choice, Table, Values};
 use bolide_fits::writing::cards::{self, Put};
-use bolide_fits::writing::columns::Payload;
+use bolide_fits::writing::columns::{Lists, Payload, Row};
 use bolide_fits::writing::rows::{self, Batch, Stored, Way};
 use bolide_fits::writing::sums::What;
 use bolide_fits::writing::{self, At, Edit, boxes, images, splice};
@@ -309,6 +309,105 @@ fn checksums_follow_from_what_changes() {
     assert!(!sums_are_right(name, 1));
     write_sums(name, 1);
     assert!(sums_are_right(name, 1));
+}
+
+/// A table with an array and a number in each row, and THEAP that leaves a gap before the arrays. An image follows.
+fn with_gap(gap: usize, arrays: &[&[i32]]) -> Vec<u8> {
+    let (mut rows, mut heap) = (Vec::new(), vec![0x33; gap]);
+    for (i, array) in (0i16..).zip(arrays) {
+        let descriptor = [array.len(), heap.len() - gap].map(|n| (n as i32).to_be_bytes());
+        rows.extend([&descriptor.concat()[..], &i.to_be_bytes()].concat());
+        heap.extend(array.iter().flat_map(|number| number.to_be_bytes()));
+    }
+    let numbers = [
+        format!("NAXIS2  = {}", arrays.len()),
+        format!("PCOUNT  = {}", heap.len()),
+        format!("THEAP   = {}", rows.len() + gap),
+    ];
+    let cards = [
+        "XTENSION= 'BINTABLE'",
+        "BITPIX  = 8",
+        "NAXIS   = 2",
+        "NAXIS1  = 10",
+        &numbers[0],
+        &numbers[1],
+        "GCOUNT  = 1",
+        "TFIELDS = 2",
+        "TTYPE1  = 'ARRAYS'",
+        "TFORM1  = '1PJ(9)'",
+        "TTYPE2  = 'SHORT'",
+        "TFORM2  = '1I'",
+        &numbers[2],
+    ];
+    let first = hdu(&["SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 0"], &[]);
+    let mut last = image(16, &["PCOUNT  = 0", "GCOUNT  = 1"]);
+    last[..80].copy_from_slice(format!("{:80}", "XTENSION= 'IMAGE'").as_bytes());
+    [first, hdu(&cards, &[rows, heap].concat()), last].concat()
+}
+
+/// The standard counts the gap in PCOUNT, and CFITSIO does not.
+#[test]
+fn a_gap_before_the_heap() {
+    let found = |name: &str| {
+        let fits = Fits::open_path(name).unwrap();
+        let table = fits.table(1).unwrap();
+        assert!(fits.image(2).is_ok());
+        let index = table.index("ARRAYS").unwrap();
+        let mut values = fits
+            .reader(&table, 1)
+            .read(Choice::Span(0, table.rows), &[index])
+            .unwrap();
+        let Values::Ragged { values, offsets } = values.remove(0) else {
+            panic!("they are ragged")
+        };
+        let (values, offsets): (&[i32], &[i64]) = (values.numbers(), offsets.numbers());
+        let array = |at: &[i64]| values[at[0] as usize..at[1] as usize].to_vec();
+        offsets.windows(2).map(array).collect::<Vec<_>>()
+    };
+    let new = |name: &str| {
+        let row = |numbers: &[i32]| Row {
+            dtype: DType::Int32,
+            bytes: bytes_of(numbers, |v| v.to_ne_bytes()).into(),
+        };
+        Batch {
+            columns: vec![(name.to_owned(), Payload::Arrays(Lists::Each(vec![row(&[7, 8, 9, 10])])))],
+            rows: 1,
+            stored: Stored::All,
+        }
+    };
+    let (a, b, c, d) = (&[1, 2, 3][..], &[][..], &[4, 5][..], &[7, 8, 9, 10][..]);
+    let ways: [(Change<'_>, &[&[i32]]); 5] = [
+        (
+            &|name| rows::append(At::new(name, 1), new("ARRAYS"), WAY).is_ok(),
+            &[a, b, c, d],
+        ),
+        (
+            &|name| rows::insert(At::new(name, 1), 1, new("ARRAYS"), WAY).is_ok(),
+            &[a, d, b, c],
+        ),
+        (
+            &|name| rows::update(At::new(name, 1), 2, new("ARRAYS"), WAY).is_ok(),
+            &[a, b, d],
+        ),
+        (&|name| rows::delete(At::new(name, 1), 0, 1).is_ok(), &[b, c]),
+        (
+            &|name| rows::drop(At::new(name, 1), &["SHORT".into()]).is_ok(),
+            &[a, b, c],
+        ),
+    ];
+    for (change, expected) in ways {
+        for gap in [0, 1, 100] {
+            let file = Temporary::new("gap", &with_gap(gap, &[a, b, c]));
+            assert_eq!(found(file.name()), [a, b, c]);
+            assert!(change(file.name()));
+            assert_eq!(found(file.name()), expected, "a gap of {gap} bytes");
+        }
+        // Here, the two do not agree where the next HDU starts, so nobody touches anything.
+        let bytes = with_gap(2800, &[a, b, c]);
+        let file = Temporary::new("gap", &bytes);
+        assert!(!change(file.name()));
+        assert!(fs::read(&file.0).unwrap() == bytes);
+    }
 }
 
 /// Changes the file with this name, and says whether it could.

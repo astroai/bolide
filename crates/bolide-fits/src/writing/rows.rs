@@ -148,6 +148,9 @@ fn carry_out(file: &mut File, plan: Plan<'_>, threads: usize, what: &str) -> Res
     let Plan {
         rows, mut ready, heap, ..
     } = plan;
+    if rows.are_new || arrays(&mut ready).next().is_some() {
+        heap::close_gap(file).map_err(|fail| failed("Failed to make room for new values", fail))?;
+    }
     if plan.is_wider {
         widen(file).map_err(|fail| failed("Failed to make room for long arrays", fail))?;
         ready.iter_mut().for_each(|column| column.follow(&file.columns));
@@ -693,8 +696,9 @@ pub fn delete(at: At<'_>, first: usize, count: usize) -> Result<()> {
     let count = count.min(there - first);
     edit.change("deleting rows", |file| {
         file.keep_sums(moves(file, first, count, 0))?;
-        let done = tables::remove_rows(file, first as i64 + 1, count as i64);
-        done.and_then(|()| heap::compact(file, false))
+        let done = heap::close_gap(file);
+        done.and_then(|()| tables::remove_rows(file, first as i64 + 1, count as i64))
+            .and_then(|()| heap::compact(file, false))
             .map_err(|fail| failed("Failed to delete rows from FITS table", fail))
     })
 }
@@ -757,6 +761,7 @@ pub fn drop(at: At<'_>, columns: &[String]) -> Result<()> {
             for &number in numbers.iter().rev() {
                 tables::forget_column(&mut header, number)?;
             }
+            heap::close_gap(file)?;
             numbers
                 .iter()
                 .rev()
@@ -827,7 +832,8 @@ impl Stream {
             self.file.layout.heapsize.max(0) as u64,
             is_last_without_heap(&self.file),
         );
-        make_ready(&mut self.file, rows, heap, false, is_behind_all).map_err(cannot)?;
+        let done = make_ready(&mut self.file, rows, heap, false, is_behind_all);
+        done.and_then(|()| heap::close_gap(&mut self.file)).map_err(cannot)?;
         let done = tables::write_bytes(&mut self.file, rows.first as i64 + 1, 1, bytes);
         self.count(rows, is_behind_all, done.map_err(cannot))
     }
