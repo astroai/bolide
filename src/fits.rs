@@ -18,6 +18,8 @@ const CARDS: usize = BLOCK as usize / CARD;
 const MOST: u64 = 999;
 /// The search for END gives up after so many cards. A damaged file can have none, and any size.
 const MOST_CARDS: usize = 1 << 20;
+/// Stands for a value that nobody can read.
+const UNKNOWN: &str = "?";
 /// A header begins with room for the names of so many blocks.
 const FIRST_BLOCKS: usize = 16;
 /// So many names are compared in one go.
@@ -37,7 +39,7 @@ pub struct Header {
 
 impl Header {
     pub fn read(disk: &Disk, start: u64) -> Result<Header> {
-        let first: &[u8] = if start == 0 { b"SIMPLE  =" } else { b"XTENSION" };
+        let first = if start == 0 { b"SIMPLE  " } else { b"XTENSION" };
         let (mut names, mut size) = (Vec::new(), 0);
         loop {
             let bytes = disk.read(start..start + size + BLOCK)?.with_the_rest();
@@ -83,12 +85,12 @@ impl Header {
     fn check(&self) -> Result<()> {
         let first = |name| self.cards().first().and_then(|card| value(card, name));
         let is_simple = first("SIMPLE").is_some_and(|value| value.starts_with(['T', 'F']));
-        if !is_simple && first("XTENSION").is_none_or(str::is_empty) {
+        if !is_simple && first("XTENSION").is_none_or(|value| value.is_empty() || value == UNKNOWN) {
             return Err(file_error!("the first card of a header has no value"));
         }
         let expect = |place: usize, name: &str, allowed: RangeInclusive<i64>| {
             let value = self.cards().get(place).and_then(|card| value(card, name));
-            let number = value.and_then(|value| if value.is_empty() { Some(0) } else { value.parse().ok() });
+            let number = value.and_then(|value| if value.is_empty() { Some(0) } else { whole(value) });
             let number = number.filter(|number| allowed.contains(number));
             number.ok_or_else(|| file_error!("card {} should be {name} with a number that fits", place + 1))
         };
@@ -150,7 +152,7 @@ impl Header {
 
     /// The first integer with this name. Neither a decimal point nor quotes are allowed.
     pub fn first_integer(&self, name: &str) -> Option<i64> {
-        self.values(name).next()?.parse().ok()
+        whole(self.values(name).next()?)
     }
 
     pub fn integer(&self, name: &str) -> Result<Option<i64>> {
@@ -179,9 +181,7 @@ impl Header {
     pub fn count(&self, name: &str, default: i64) -> Result<i64> {
         let read = |count: &str| match count {
             "" => Ok(0),
-            _ => count
-                .parse()
-                .map_err(|_| file_error!("{name} = {count} is not a count")),
+            _ => whole(count).ok_or_else(|| file_error!("{name} = {count} is not a count")),
         };
         // Those of a table have their places.
         let counts = self.values(name).take(if self.is_table { 1 } else { usize::MAX });
@@ -349,18 +349,31 @@ fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
     }
     let equals = rest.iter().position(|&byte| byte == b'=' || byte == 0);
     let equals = equals.filter(|&equals| rest[equals] != 0);
-    let field = equals
-        .map_or(&rest[..0], |equals| &rest[equals + 1..])
-        .trim_ascii_start();
-    let end = match field.strip_prefix(b"'") {
-        Some(text) => {
+    let field = equals.map_or(&rest[..0], |equals| &rest[equals + 1..]);
+    let field = &field[field.iter().take_while(|&&byte| byte == b' ').count()..];
+    let end = match field.first() {
+        Some(b'\'') => {
+            let text = &field[1..];
             let end = text.iter().position(|&byte| byte == b'\'' || byte == 0);
             end.map(|end| end + if text[end] == 0 { 1 } else { 2 })
         }
-        None => field.iter().position(|byte| b" /\0".contains(byte)),
+        // A complex number, whose end has to be there.
+        Some(b'(') => match field.iter().position(|&byte| byte == b')' || byte == 0) {
+            Some(end) if field[end] == b')' => Some(end + 1),
+            _ => return Some(UNKNOWN),
+        },
+        _ => field.iter().position(|byte| b" /\0".contains(byte)),
     };
     // A value holds nothing but ASCII. Whatever this is instead, it is none that anybody knows.
-    Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or("?"))
+    Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or(UNKNOWN))
+}
+
+/// An integer of a card. As in C, there can be tabs and the like in front of it.
+fn whole(value: &str) -> Option<i64> {
+    value
+        .trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'))
+        .parse()
+        .ok()
 }
 
 /// A number on a card of a compressed image, as CFITSIO reads it: `T` is 1, `F` is 0, and text can hold a number.
@@ -523,6 +536,35 @@ mod tests {
             Ok(BLOCK)
         );
         assert!(data_size("SIMPLE  = T|BITPIX  = \x008|NAXIS   = 0").is_err());
+    }
+
+    #[test]
+    fn a_value_begins_behind_blanks() {
+        let sized = |simple: &str, side: &str| data_size(&format!("{simple}|BITPIX  = 8|NAXIS   = 1|NAXIS1  ={side}"));
+        // The `=` can be anywhere behind the name, and tabs can stand in front of a number, but not in front of a letter.
+        for simple in ["SIMPLE  = T", "SIMPLE  ;=    T", "SIMPLE   =F"] {
+            assert_eq!(sized(simple, " 9"), Ok(BLOCK), "{simple}");
+        }
+        for simple in [
+            "SIMPLE  =\t T",
+            "SIMPLE  = \x0cT",
+            "SIMPLE  = 'T'",
+            "SIMPLE T",
+            "SIMPLE= T",
+            "SIMPLE1 = T",
+            "SIMPLX  = T",
+        ] {
+            assert!(sized(simple, " 9").is_err(), "{simple}");
+        }
+        assert_eq!(sized("SIMPLE  = T", " \t9"), Ok(BLOCK));
+        assert!(sized("SIMPLE  = T", " (9").is_err());
+        // Nobody knows what an extension is whose kind has no end.
+        for (kind, is_known) in [("'IMAGE'", true), ("(IMAGE)", true), ("(IMAGE'", false), ("", false)] {
+            let cards = format!("XTENSION= {kind}|BITPIX  = 8|NAXIS   = 0");
+            let mut all = vec![String::new(); CARDS];
+            all.extend(cards.split('|').map(str::to_owned));
+            assert_eq!(Header::read(&disk(&all), BLOCK).is_ok(), is_known, "{kind}");
+        }
     }
 
     #[test]
