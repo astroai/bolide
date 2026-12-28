@@ -228,3 +228,38 @@ def test_values_of_cards():
         made, goes_on = _native.type_value(found, "KEY")
         assert goes_on == ("&" in text)
         assert (type(made), made) == (type(value), value) or goes_on, text
+
+
+def test_places_that_a_file_does_not_have(path):
+    """The name of a file can say which HDU and which pixels somebody wants. The error for what is not there names it, as
+    does the one for the corners of cutouts that are none."""
+    table = "a section selects pixels of an image, and this HDU is a table"
+    cases = {
+        "[SHIFTED][1:2,1:2,1:1]": None,
+        "[ROWS][1:2,1:2]": table,
+        "[3][1:2,1:2]": table,
+        "[9]": "extension number 9 doesn't exist or couldn't be opened",
+        "[NONE]": "extension with EXTNAME = NONE,;  doesn't exist",
+        "[SHIFTED,3]": "extension with EXTNAME = SHIFTED,; * and with EXTVERS = 3,;  doesn't exist",
+        "[SHIFTED][1:5,1:2,1:1]": "image section exceeds dimensions of input image:; 1:5,1:2,1:1",
+    }
+    for place, why in cases.items():
+        for ask in (lambda name: _native.read_shape(name, 0)[1], lambda name: tuple(_native.FitsFile(name).shape(0))):
+            if why is None:
+                assert ask(path + place) == (1, 2, 2)
+                continue
+            with pytest.raises((RuntimeError, ValueError), match=why):
+                ask(path + place)
+
+    corners = [
+        (np.zeros((2, 3), "i8"), r"corners have the shape \[2, 3\], and not \(n, 2\)"),
+        (np.zeros(4, "i8"), r"corners have the shape \[4\], and not \(n, 2\)"),
+        (np.zeros((2, 2)), "these numbers are float64, and not int64"),
+        ([(0, 1), (1, 2, 3)], "list is no tensor"),
+        ([(1, 1), (0, 3)], "cutout 1 with 1 x 1 pixels at x = 0, y = 3 reaches outside of the image with 4 x 3 pixels"),
+    ]
+    for wrong, why in corners:
+        with pytest.raises((RuntimeError, TypeError, ValueError), match=why):
+            _native.read_cutouts(path, 5, wrong, 1, 1)
+        with pytest.raises((RuntimeError, TypeError, ValueError), match=why):
+            _native.ImageReader(path, 5).read_cutouts(wrong, 1, 1)
