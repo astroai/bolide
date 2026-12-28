@@ -17,7 +17,7 @@ NOTICES = ROOT / "LICENSE-CRATES"
 
 # The licences that the wheel can have, and the files in a package that hold their texts.
 FILES = {
-    "MIT": ("LICENSE-MIT", "LICENSE"),
+    "MIT": ("LICENSE-MIT", "LICENSE", "license-mit"),
     "Zlib": ("LICENSE",),
     "bzip2-1.0.6": ("LICENSE",),
 }

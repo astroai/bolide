@@ -34,7 +34,6 @@
 
 use std::fs::File;
 use std::ops::Range;
-use std::os::unix::fs::MetadataExt;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -61,7 +60,7 @@ mod system;
 #[cfg(not(target_os = "linux"))]
 #[path = "direct/other.rs"]
 mod system;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use pace::{Counts, Disk, Id, LONG, is_huge, will_stay};
@@ -190,7 +189,7 @@ fn is_better_from_afar(kind: Kind, counts: Counts, bytes: u64) -> bool {
 
 /// Whether each read of this file is a round trip through a network, as far as the size of its blocks tells.
 pub fn is_far(file: &File) -> bool {
-    file.metadata().is_ok_and(|about| file::is_far(&about))
+    file::comes_from_afar(file).unwrap_or(false)
 }
 
 impl Direct {
@@ -218,13 +217,12 @@ impl Direct {
         if bytes < LEAST {
             return None;
         }
-        let about = file.metadata().ok()?;
-        let is_far = file::is_far(&about);
-        let is_better = !is_far || is_better_from_afar(mounts::kind(about.dev()), counts, bytes);
+        let (id, is_far) = file::place_of(file).ok()?;
+        let is_better = !is_far || is_better_from_afar(mounts::kind(id[0]), counts, bytes);
         if !is_better && !is_huge(self.whole.end - self.whole.start) {
             return None;
         }
-        self.way_from([about.dev(), about.ino()], is_far, counts, file, ranges)
+        self.way_from(id, is_far, counts, file, ranges)
     }
 
     /// The same for a file with this number, if nothing speaks against it but how quick its disk is, and who else has read

@@ -3,7 +3,9 @@
 //! `BOLIDE_FUZZ=1000000 cargo test --release` tries more cases than usual.
 #![allow(dead_code, reason = "each test uses a part of it")]
 
+#[cfg(unix)]
 pub mod in_c;
+#[cfg(unix)]
 pub mod pages;
 
 use std::env;

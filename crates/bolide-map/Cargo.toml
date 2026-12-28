@@ -6,7 +6,7 @@ rust-version = "1.89"
 description = "Files in memory without a copy, which give an error and no crash when another program cuts them off"
 license = "MIT"
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [lints.rust]

@@ -1,5 +1,6 @@
 //! The first use of the library comes when a fork has begun already. That happens once in a process, so this test has
 //! one of its own.
+#![cfg(unix)]
 
 use std::sync::Barrier;
 

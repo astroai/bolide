@@ -3,12 +3,12 @@
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::pace::Disk;
 use super::system;
 use crate::memory::Buffer;
+use crate::system::FileExt;
 use crate::{file, pool};
 
 /// Fewer bytes go through the page cache, and take a few milliseconds there.
@@ -163,11 +163,11 @@ pub fn write_new_from(file: &File, at: u64, from: &File, range: Range<u64>, thre
 }
 
 fn write_pieces(pieces: Pieces<'_, impl Make>, threads: usize) -> io::Result<()> {
-    let about = pieces.file.metadata()?;
-    if pieces.length < LEAST || file::is_far(&about) {
+    let ([device, _], is_far) = file::place_of(pieces.file)?;
+    if pieces.length < LEAST || is_far {
         return pieces.write(threads);
     }
-    write_to(Disk::on(about.dev()), pieces, threads)
+    write_to(Disk::on(device), pieces, threads)
 }
 
 pub(super) fn write_to(disk: &Disk, pieces: Pieces<'_, impl Make>, threads: usize) -> io::Result<()> {

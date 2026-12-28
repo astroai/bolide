@@ -6,6 +6,7 @@
 //! does not wait at all. So room for all of them is best made early, and otherwise in the background, while few files stay
 //! open.
 
+use std::fs::File;
 use std::thread;
 
 /// Files get smaller numbers than this. A process seldom has more.
@@ -45,6 +46,17 @@ impl Room {
         };
         *self = next;
         Some(step)
+    }
+}
+
+/// The descriptor of a file. Where there is none, nobody has to wait.
+pub(crate) fn descriptor(file: &File) -> i32 {
+    #[cfg(unix)]
+    return std::os::fd::AsRawFd::as_raw_fd(file);
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        0
     }
 }
 

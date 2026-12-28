@@ -42,7 +42,10 @@ pub fn here() -> Option<(usize, &'static Group)> {
 }
 
 /// All groups of a machine, or none if it has only one. `read` has the text of a file in `/sys/devices/system`.
-#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "only Linux says so"))]
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only Linux says so")
+)]
 fn groups(read: impl Fn(&str) -> Option<String>, allowed: &[usize]) -> Vec<Group> {
     let list = |path: &str| read(path).map(|text| numbers(&text)).unwrap_or_default();
     let nodes = list("node/online");

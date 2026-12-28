@@ -17,8 +17,6 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::hash::BuildHasher;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +24,7 @@ use std::time::{Duration, Instant};
 use crate::hash::Quick;
 use crate::lock::{Lock, Locked, process};
 use crate::memory::Buffer;
-use crate::room::Room;
+use crate::room::{Room, descriptor};
 use crate::{File, Result, Version, clock};
 
 const MOST_FILES: usize = 256;
@@ -211,6 +209,13 @@ fn share() -> usize {
 }
 
 /// How many files this process may have open, if the system tells.
+#[cfg(windows)]
+pub(crate) fn limit() -> Option<u64> {
+    None
+}
+
+/// How many files this process may have open, if the system tells.
+#[cfg(unix)]
 pub(crate) fn limit() -> Option<libc::rlim_t> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -261,7 +266,7 @@ pub fn open_with(
     };
     drop(gone);
     if let Some((name, file)) = other
-        && file.file.metadata().is_ok_and(|about| about.nlink() == 0)
+        && has_no_name(&file.file)
     {
         let_go(&name, &file);
     }
@@ -286,7 +291,7 @@ pub fn open_with(
             memory: 0,
         };
         let mut open = list();
-        if !open.room.has_place(file.file.as_raw_fd()) {
+        if !open.room.has_place(descriptor(&file.file)) {
             return Ok((file, start));
         }
         one.used = open.uses;
@@ -300,6 +305,17 @@ pub fn open_with(
         }
     }
     Ok((file, start))
+}
+
+/// Whether somebody has deleted a file that is open.
+fn has_no_name(file: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    let links = file
+        .metadata()
+        .map(|about| std::os::unix::fs::MetadataExt::nlink(&about));
+    #[cfg(windows)]
+    let links = crate::system::about(file).map(|about| about.links);
+    links.is_ok_and(|links| links == 0)
 }
 
 /// Close a file as soon as nobody uses it any more, if it is still the one with this name here.
@@ -424,9 +440,13 @@ impl Known {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, Source};
+    #[cfg(unix)]
+    use crate::Error;
+    use crate::Source;
     use std::fs;
+    #[cfg(unix)]
     use std::sync::Weak;
+    #[cfg(unix)]
     use std::time::Duration;
 
     #[derive(Default)]
@@ -444,6 +464,18 @@ mod tests {
         *first.get_or_insert_with(|| file.read_range(0..1).unwrap()[0])
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn no_file_stays_open() {
+        let path = std::env::temp_dir().join(format!("bolide-files-{}", std::process::id()));
+        fs::write(&path, b"a").unwrap();
+        clock::SKEW.store(10_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(first(&open(&path).unwrap()) == b'a' && count() == 0);
+        fs::remove_file(&path).unwrap();
+        assert!(open(&path).is_err());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn files_stay_open_until_they_change() {
         let folder = std::env::temp_dir().join(format!("bolide-files-{}", std::process::id()));
@@ -542,6 +574,7 @@ mod tests {
     }
 
     /// This is a part of the test above, because there is only one list of open files.
+    #[cfg(unix)]
     fn deleted_files_are_closed(folder: &Path) {
         let is_closed = |file: &Weak<File>| file.upgrade().is_none();
         let make = |name: &str| {

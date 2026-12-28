@@ -210,9 +210,9 @@ pub fn print<T: Hash + ?Sized>(made: &T) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::FileExt;
     use crate::{File, Source, pool, slow};
     use std::fs;
-    use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     #[test]
@@ -255,7 +255,10 @@ mod tests {
         for (numbers, doubt) in [(&[-1][..], 1), (&[-1, -2], 2), (&[-1, -2, -1], 4)] {
             let start = Instant::now();
             let (made, tries) = results(numbers);
-            let is_enough = start.elapsed() >= SPAN * doubt && tries >= numbers.len() - 1 + TIMES * doubt as usize;
+            let took = start.elapsed();
+            let is_often = took >= SPAN * doubt && tries >= numbers.len() - 1 + TIMES * doubt as usize;
+            // Windows makes pauses that are a lot longer than they should be, and then fewer tries are enough as well.
+            let is_enough = is_often || cfg!(windows) && took >= LONG * doubt && tries >= numbers.len() - 1 + FEWEST;
             assert!(is_enough && made.unwrap() == numbers[numbers.len() - 1]);
         }
         assert!(matches!(results(&[-100]), (Err(Error::File(_)), 3..)));
