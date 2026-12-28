@@ -202,7 +202,6 @@ WRONG = [
     ({"format": "S"}, np.array([1, 2, 128]), "128 of row 2"),
     ({"format": "W"}, np.array([1, 2, -1]), "-1 of row 2"),
     ({"format": "J"}, np.array([1, 2, math.nan]), "NaN of row 2 .* and no valid TNULL"),
-    ({"format": "I", "null": 99999}, np.array([1, 2, math.nan]), "NaN of row 2 .* and no valid TNULL"),
     ({"format": "1PJ"}, [np.zeros(9), np.zeros(0), np.array([1, math.nan])], "NaN of row 2"),
     ({"format": "5A"}, ["a", "b", "a\nb"], "'c', row 2: .* byte 10 at index 1"),
     ({"format": "5A"}, ["a", "b", "a\0b"], "'c', row 2: .* byte 0 at index 1"),
@@ -265,9 +264,20 @@ def test_a_missing_value_is_the_number_of_its_column(tmp_path):
         rows += rows + [np.full_like(rows[0], 99) if name in ("B", "3I", "J") else rows[0]]
         assert all(np.array_equal(*pair, equal_nan=True) for pair in zip(table[name], rows, strict=True)), name
 
-    # No number of its type means that a value is missing.
-    _native.write_table(path, {"c": np.array([1])}, schema={"c": {"format": "I", "null": 99999}}, replace=True)
-    before = (tmp_path / "a.fits").read_bytes()
-    with pytest.raises(ValueError, match="column 'c' .* TNULL1 = 99999 is no number of its format 'I'"):
-        _native.append_rows(path, 1, {"c": None})
-    assert (tmp_path / "a.fits").read_bytes() == before
+
+def test_a_number_that_the_column_cannot_have_stands_for_no_missing_value(tmp_path):
+    path, one = tmp_path / "a.fits", {"c": np.array([1])}
+    for form, stored, null in [("B", "B", -1), ("I", "I", 99999), ("J", "J", 2**31), ("S", "B", -1), ("U", "I", 65535)]:
+        with pytest.raises(ValueError, match=f"'c': TNULL1 = {null} is no number of its format '{stored}'"):
+            _native.write_table(str(path), one, schema={"c": {"format": form, "null": null}})
+        assert os.listdir(tmp_path) == []
+
+    # In the file of another program.
+    _native.write_table(str(path), one, schema={"c": {"format": "I"}})
+    _native.write_cards(str(path), 1, [("TNULL1", 99999, "")])
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="'c' .* TNULL1 = 99999 is no number of its format 'I'"):
+        _native.append_rows(str(path), 1, {"c": None})
+    with pytest.raises(RuntimeError, match="NaN of row 0 .* and no valid TNULL"):
+        _native.append_rows(str(path), 1, {"c": np.array([math.nan])})
+    assert path.read_bytes() == before

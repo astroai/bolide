@@ -8,7 +8,7 @@ use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, RECORD};
 use bolide_compat::{formats, heap, tables};
 
 use super::cards::{self, Header, Put, Value, check_text, fits_card};
-use super::columns::{CREATE, Payload, Target};
+use super::columns::{CREATE, Payload, Target, can_have};
 use super::rows::{self, MOST_SHORT, Rows};
 use super::{failed, set_checksums};
 use crate::checksums::Sum;
@@ -294,7 +294,7 @@ pub fn add(
     // The header comes before the rows, which would have to move when it gets longer later.
     let left = cards::put_keys(file, header)?;
     for (number, column) in (1..).zip(&columns) {
-        put_schema(file, number, &column.schema)?;
+        put_schema(file, number, column)?;
     }
     cards::put_all(file, left)?;
     cards::end(file, if has_checksums { 2 } else { 0 }).map_err(cannot)?;
@@ -328,7 +328,16 @@ pub fn add(
 }
 
 /// The cards that say what the numbers of a column mean.
-fn put_schema(file: &mut File, number: usize, schema: &Schema) -> Result<()> {
+fn put_schema(file: &mut File, number: usize, new: &New) -> Result<()> {
+    let (schema, column) = (&new.schema, &file.columns[number - 1]);
+    if let Some(Null::Number(null)) = schema.null
+        && !can_have(column.tdatatype, null)
+    {
+        let format = String::from_utf8_lossy(column.format());
+        return new.wrong(format_args!(
+            "TNULL{number} = {null} is no number of its format '{format}'"
+        ));
+    }
     let null = schema.null.as_ref().map(|null| match null {
         &Null::Number(null) => Value::Integer(null),
         Null::Text(null) => Value::Text(null.into()),

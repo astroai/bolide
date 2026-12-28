@@ -179,6 +179,11 @@ fn stored_type(code: i32) -> Option<DType> {
     })
 }
 
+/// Whether a column with this code, if it has integers, can have this one.
+pub(super) fn can_have(code: i32, number: i64) -> bool {
+    stored_type(code.abs()).is_none_or(|stored| has(stored, number))
+}
+
 /// Whether a column with such integers can have this one.
 fn has(stored: DType, number: i64) -> bool {
     match stored {
