@@ -165,6 +165,12 @@ def test_links():
     assert linked == {page.name for page in DOCS.glob("*.md")} - {"README.md"}
 
 
+def test_the_files_that_agents_look_for():
+    folders = "src|tests|python|crates|compat|include|engines|docs"
+    names = re.findall(rf"`((?:{folders})/[\w./*-]*)`", (ROOT / "AGENTS.md").read_text())
+    assert len(names) > 15 and all(list(ROOT.glob(name)) for name in names)
+
+
 # What the pages say about headers and errors.
 
 
