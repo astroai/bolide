@@ -1036,7 +1036,7 @@ impl<B: Block, E: From<Error>> Reads<'_, B, E> {
             }
             (read, state.is_over(job))
         };
-        let done = if is_over || result >= read.needed as i64 {
+        let done = if is_over || result >= read.needed as i64 && self.is_in_file(&read) {
             Ok(())
         } else {
             // The usual way works, or it knows what is wrong.
@@ -1044,6 +1044,13 @@ impl<B: Block, E: From<Error>> Reads<'_, B, E> {
         };
         self.arrived(i, done);
         true
+    }
+
+    /// Whether the file has all of the bytes that a read has brought. CephFS gives zeros for those behind its end, and
+    /// says nothing about that.
+    fn is_in_file(&self, read: &Read) -> bool {
+        let end = read.at + read.needed as u64;
+        !self.way.is_far || self.way.file.metadata().is_ok_and(|about| about.len() >= end)
     }
 
     /// What each thread does.

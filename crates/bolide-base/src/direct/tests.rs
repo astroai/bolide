@@ -41,7 +41,7 @@ impl Sample {
             file: &self.file,
             direct,
             disk: Disk::known(known.0, known.1),
-            is_far: false,
+            is_far: is_far(&self.file),
             is_sure: false,
             is_usual: false,
             stays: Some(0),
@@ -170,7 +170,7 @@ fn any_ranges_are_those_of_the_file() {
         let end = if case % 4 == 3 { below(size) } else { size };
         sample.file_to_write().set_len(end).unwrap();
         let way = Way {
-            is_far: case % 3 == 0,
+            is_far: case % 3 == 0 || is_far(&sample.file),
             ..sample.way(&direct, ALL[case % ALL.len()])
         };
         let (all, seen) = (jobs.clone(), AtomicUsize::new(0));
@@ -275,6 +275,32 @@ fn errors_and_panics_leave_nothing_behind() {
     }
 }
 
+/// CephFS gives them for a read past the page cache, and says that it has read everything.
+#[test]
+fn zeros_behind_the_end_of_a_file_are_not_from_there() {
+    let (sample, longer) = (Sample::new("short", 3 << 20), Sample::new("longer", 6 << 20));
+    let Some(direct) = system::open(&longer.file) else {
+        return;
+    };
+    for threads in [1, 3] {
+        let way = Way {
+            is_far: true,
+            is_sure: true,
+            ..sample.way(&direct, QUICK)
+        };
+        let mut out = Array::for_bytes_at(0, DType::UInt8, &[6 << 20]).unwrap();
+        let errors = [
+            way.read_into(0, out.bytes_mut(), threads, |_| ()),
+            way.read_each(vec![((), vec![5..6 << 20])], threads, |(), _| Ok(())),
+        ];
+        for error in errors {
+            assert!(error.unwrap_err().text().contains("reading byte 3145728"));
+        }
+        way.read_into(0, &mut out.bytes_mut()[..3 << 20], threads, |_| ())
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_job_can_have_more_reads_than_the_queue() {
     let sample = Sample::new("many", 6 << 20);
@@ -324,7 +350,7 @@ fn only_cold_ranges_have_a_way_and_only_if_the_disk_keeps_up() {
     // It was just written.
     assert_ne!(seems_cached(&sample.file, &all), Some(false));
     assert!(!has_way(&all));
-    if !can_forget(&sample) {
+    if !can_forget(&sample) || is_far(&sample.file) {
         return;
     }
     // Nobody knows the disk yet.
@@ -438,7 +464,10 @@ fn from_afar_only_the_first_one_comes_past_the_page_cache() {
     assert!([0, 1].iter().all(|_| way().is_none()));
     // Another process sees what the first one has left there.
     forget();
-    assert_eq!(seems_cached(&sample.file, &all), Some(false));
+    if !is_far(&sample.file) {
+        // A real server gives much more for a page.
+        assert_eq!(seems_cached(&sample.file, &all), Some(false));
+    }
     assert!(way().is_none());
     // Whoever has read more than the memory can hold does not look for it.
     read_through_everything();
@@ -463,7 +492,8 @@ fn a_long_range_can_come_with_hints_or_without() {
         for reading in [Reading::WithHints, Reading::Alone, Reading::Try] {
             sample.forget();
             let mut way = sample.way(&direct, (Some(1.0), Some(f64::INFINITY)));
-            way.is_usual = true;
+            // This is for the disks of this machine.
+            (way.is_usual, way.is_far) = (true, false);
             let shown = || Some([1.0, 0.5]);
             match reading {
                 Reading::WithHints => way.disk.note_alone(false, shown),
