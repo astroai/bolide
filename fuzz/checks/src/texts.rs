@@ -66,9 +66,7 @@ fn text_as_number(text: &[u8]) {
             assert!(single.is_err() || single == Ok((expected as f32).to_bits()), "{usual}");
         }
     }
-    let digits = text.trim_ascii_start();
-    let digits = digits.strip_prefix(b"+").unwrap_or(digits);
-    if let Some(number) = str::from_utf8(digits).ok().filter(|digits| !digits.starts_with('+')) {
+    if let Ok(number) = str::from_utf8(text.trim_ascii_start()) {
         // Only the reason can differ: too large, or no number at all.
         if let Ok(number) = number.parse::<i64>() {
             assert_eq!(cards::whole_i64(text), Ok(number));

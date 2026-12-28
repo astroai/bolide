@@ -195,6 +195,10 @@ impl Column {
             }
             return;
         }
+        // Text ends at the first zero, and gets blanks instead.
+        if self.schema.format.as_ref().is_some_and(|format| format.contains('A')) {
+            return;
+        }
         if !has_format && !is_ascii {
             for at in 0..rows {
                 let old = &self.bytes[starts[at] * size..starts[at + 1] * size];

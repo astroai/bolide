@@ -586,11 +586,26 @@ pub fn packed_file(bytes: &[u8]) {
     let choices = &mut Choices::new(bytes);
     let start: &[u8] = choices.pick(&[&[0x1f, 0x9d][..], b"BZh9", &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3], &[]]);
     let packed = [start, choices.rest()].concat();
-    // `compress` has a list of what the codes mean, and a byte of a gzip file can stand for a thousand.
-    let unpacked = within((64 << 20) + 5000 * packed.len(), || packed::unpack(&packed));
+    // `compress` has a list of what the codes mean, and a byte of a gzip file can stand for a thousand. A block of
+    // bzip2 holds up to 47 MB, and a list that grows is there twice for a moment.
+    let most = (64 << 20) + 5000 * packed.len() + (150 << 20) * blocks(&packed);
+    let unpacked = within(most, || packed::unpack(&packed));
     if let Ok(unpacked) = unpacked {
         assert!(!unpacked.bytes.is_empty());
     }
+}
+
+/// How many blocks of bzip2 can begin here: each of them does with the same 48 bits, behind any bit.
+fn blocks(packed: &[u8]) -> usize {
+    let mut last = 0_u64;
+    let bits = packed
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |bit| byte >> bit & 1));
+    let begins = |bit: &u8| {
+        last = last << 1 | u64::from(*bit);
+        last << 16 >> 16 == 0x3141_5926_5359
+    };
+    bits.filter(begins).count()
 }
 
 /// Stored integers that become floats, with dithers and without.

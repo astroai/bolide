@@ -256,15 +256,16 @@ pub fn image(bytes: &[u8]) {
         let boxes = (&starts[..], &shape[..]);
         let cost = image.explain(&starts, &shape);
         let first = read_box(&image, to, is_raw, boxes, 1);
-        assert!(
-            cost.is_ok() || first.is_err(),
-            "nobody can say what costs these pixels: {cost:?}"
-        );
         if layout.grid.size() > MOST_PIXELS {
             return;
         }
         let all = (&vec![0; of.len()][..], &of[..]);
         let whole = read_box(&image, to, is_raw, all, 1 + head.below(3));
+        // The boxes can end before what is damaged in their tiles.
+        assert!(
+            cost.is_ok() || first.is_err() || whole.is_err(),
+            "nobody can say what costs these pixels: {cost:?}"
+        );
         let expected = whole
             .as_ref()
             .ok()

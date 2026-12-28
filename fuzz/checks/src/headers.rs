@@ -28,7 +28,8 @@ pub fn cards(bytes: &[u8]) {
     let keys: Vec<&str> = entries
         .iter()
         .map(|entry| entry.key)
-        .filter(|key| !key.is_empty())
+        // Whoever asks for a name with HIERARCH in front means the name behind it.
+        .filter(|key| !key.is_empty() && !key.to_ascii_uppercase().starts_with("HIERARCH"))
         .take(20)
         .collect();
     if let Ok(found) = about::keywords(&text, &keys, true) {
@@ -72,8 +73,9 @@ fn one_card(card: &Card) {
     assert!(comment.len() <= text.len());
     if let Ok(string) = cards::string(&value) {
         let quoted = cards::quote(&string);
-        // Blanks at the end do not count, and a long text is cut.
-        if string.len() < 60 && string.is_ascii() && !string.iter().any(u8::is_ascii_control) {
+        // Blanks at the end do not count, and a long text is cut. Quotes take the room of two letters.
+        let room = string.len() + string.iter().filter(|&&letter| letter == b'\'').count();
+        if room < 60 && string.is_ascii() && !string.iter().any(u8::is_ascii_control) {
             assert_eq!(
                 cards::string(&quoted),
                 Ok(cards::without_blanks_at_end(&string).to_vec())
@@ -122,6 +124,10 @@ fn core(disk: &Disk, start: u64) -> bolide::Result<(u64, u64, bool)> {
     Ok((start + header.size, header.next(disk, start)?, header.is_image()))
 }
 
+fn has_hierarch(cards: &[u8]) -> bool {
+    cards.chunks(80).any(|card| card.starts_with(b"HIERARCH "))
+}
+
 /// The places of the HDUs of a file, by everybody who looks for them.
 pub fn headers(bytes: &[u8]) {
     let file = short::expand(bytes);
@@ -145,11 +151,16 @@ pub fn headers(bytes: &[u8]) {
             let cards = file
                 .get(hdu.start as usize..hdu.data.start as usize)
                 .unwrap_or_default();
+            let refuses = |why: &str| {
+                ["= ? is not a count", "larger than any file"]
+                    .iter()
+                    .any(|part| why.contains(part))
+            };
             let can_differ = !cards.is_ascii()
                 || cards.is_empty()
                 || hdu.data.end == i64::MAX as u64
-                || cards.chunks(80).any(|card| card.starts_with(b"HIERARCH "))
-                || matches!(&core, Err(error) if error.to_string().contains("= ? is not a count"));
+                || has_hierarch(cards)
+                || matches!(&core, Err(error) if refuses(&error.to_string()));
             if !can_differ && (hdu.is_image() || core.is_ok()) {
                 assert_eq!(core, Ok(ours), "HDU {}", hdu.index);
             }
@@ -170,9 +181,10 @@ pub fn headers(bytes: &[u8]) {
                 .map(|_| ())
                 .expect_err("that was the last one")
                 .to_string();
-            // The core never looks at the names of the other cards.
+            // The core never looks at the names of the other cards, nor behind HIERARCH.
+            let cards = Header::read(&disk, end).map(|header| file[end as usize..][..header.size as usize].to_vec());
             assert!(
-                why.contains("illegal character"),
+                why.contains("illegal character") || has_hierarch(&cards.unwrap_or_default()),
                 "only the core can read the image at byte {end}: {why}"
             );
         }
