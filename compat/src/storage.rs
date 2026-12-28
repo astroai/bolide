@@ -263,8 +263,8 @@ impl Storage {
         }
     }
 
-    /// Nothing yet, in memory, until `make` makes a file. Before the end, somebody has to ask whether it
-    /// [is small](Storage::is_small), and make a file of it then.
+    /// Nothing yet, in memory, until `make` makes a file. Whoever wants to make a file of a small one in another way
+    /// has to ask whether it [is small](Storage::is_small) before the end.
     pub fn until(make: Make) -> Storage {
         Storage {
             target: Some(Target::Later(make)),
@@ -347,7 +347,11 @@ impl Storage {
 
     /// Come to an end. What remains is a file that has to be closed, if there is one that nobody else hears about.
     pub fn finish(mut self) -> io::Result<Option<File>> {
-        self.leave_memory(u64::MAX)?;
+        if let Some(Target::Later(_)) = self.target {
+            // Nobody has asked whether it is small, so it becomes a file, like one that is not.
+            self.leave_memory(u64::MAX)?;
+            self.flush()?;
+        }
         if self.target.is_some() {
             self.fill(self.size)?;
         }
@@ -920,8 +924,8 @@ impl Storage {
         self.save_from(0)
     }
 
-    /// The same when a change is complete. If there is no room for it, nothing that the file had has changed by then,
-    /// and it can be tried again.
+    /// The same when a change is complete, so that nothing can [take it back](Storage::undo) anymore. If there is no
+    /// room for new bytes, no old one has changed here, and it can be tried again. What is in memory stays there.
     pub fn flush(&mut self) -> io::Result<()> {
         self.settle()?;
         if let Place::Disk(disk) = &self.place {
@@ -942,6 +946,7 @@ impl Storage {
     }
 
     /// Take back everything since the last [`Storage::flush`], unless old bytes of the file are [lost](Storage::lost).
+    /// What is in memory stays as it is, because there is no file that others read.
     pub fn undo(&mut self) {
         let Place::Disk(disk) = &self.place else { return };
         if self.lost().is_some() {
@@ -1000,6 +1005,44 @@ mod tests {
                 bytes[at] = b' ';
             }
         }
+    }
+
+    /// A new file that is in memory until it gets too long has all of its bytes in the end, also when nobody asked
+    /// whether it is small, and after an error when the file could not be made at first.
+    #[test]
+    fn a_file_that_begins_in_memory() {
+        let path = std::env::temp_dir().join(format!("bolide-storage-until-{}", std::process::id()));
+        for (length, is_asked) in [(0, false), (100, false), (100, true), (5000, false), (5000, true)] {
+            let (at, mut fails) = (path.clone(), length > 1000);
+            let mut storage = Storage::until(Box::new(move |size| {
+                if size <= 1000 {
+                    return Ok(None);
+                } else if std::mem::take(&mut fails) {
+                    return Err(ErrorKind::StorageFull.into());
+                }
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create(true).truncate(true);
+                options.open(&at).map(Some)
+            }));
+            let bytes: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+            if length > 1000 {
+                assert!(storage.write(0, &bytes).is_err());
+                assert_eq!(storage.size(), 0);
+            }
+            storage.write(0, &bytes).unwrap();
+            storage.flush().unwrap();
+            assert_eq!(storage.size(), length);
+            let mut there = vec![0; length as usize];
+            storage.read(0, &mut there).unwrap();
+            assert!(there == bytes);
+            if is_asked {
+                assert_eq!(storage.is_small().unwrap(), length <= 1000);
+                assert_eq!(storage.bytes(), (length <= 1000).then_some(&bytes[..]));
+            }
+            assert!(storage.finish().unwrap().is_some());
+            assert!(std::fs::read(&path).unwrap() == bytes);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Several threads move bytes to the same place as one.

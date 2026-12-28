@@ -1091,18 +1091,18 @@ impl File {
 
     // ---- the end ----
 
-    /// Give everything to the system that is still in memory (`ffflsh`).
+    /// Give everything to the system that is not in the file yet (`ffflsh`).
     pub fn flush(&mut self) -> Done {
         self.storage.flush().map_err(|error| self.unwritable(error))
     }
 
     /// Whether a new file is [still in memory](Storage::is_small), all of it.
-    pub fn is_small(&mut self) -> Result<bool, Fail> {
+    pub fn is_small(&mut self) -> Done<bool> {
         self.storage.is_small().map_err(|error| self.unwritable(error))
     }
 
-    /// The same after the header knows all rows. How long the longest array is has to wait for [`File::finish`], which
-    /// looks at every one.
+    /// [Flush](File::flush) after the header knows all rows. How long the longest array is has to wait for
+    /// [`File::finish`], which looks at every one.
     pub fn save_rows(&mut self) -> Done {
         self.redefine()?;
         self.fill_up()?;
