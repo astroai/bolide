@@ -144,7 +144,11 @@ impl<'py> FromPyObject<'_, 'py> for Library {
 /// one had a lock then, as with [`PyOnceLock::get_or_init`], the child would wait for it for ever. So nobody has one
 /// while they search, and two threads can do so at the same time.
 #[inline]
-fn known<'a, T, E>(py: Python<'_>, place: &'a PyOnceLock<T>, find: impl FnOnce() -> Result<T, E>) -> Result<&'a T, E> {
+pub fn known<'a, T, E>(
+    py: Python<'_>,
+    place: &'a PyOnceLock<T>,
+    find: impl FnOnce() -> Result<T, E>,
+) -> Result<&'a T, E> {
     if place.get(py).is_none() {
         // If another thread was quicker, it has found the same.
         let _ = place.set(py, find()?);

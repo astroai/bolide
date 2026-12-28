@@ -1,7 +1,7 @@
 //! All files of `fuzz/corpus`, and some thousand cases that are made from them, without libFuzzer.
 //!
 //! `BOLIDE_FUZZ=100000 cargo test --release -p bolide-checks` makes so many cases for each target. For a single file:
-//! `BOLIDE_CASE=rice/12ab cargo test -p bolide-checks`, or any path whose folder has the name of a target.
+//! `BOLIDE_CASE=bzip2/12ab cargo test -p bolide-checks`, or any path whose folder has the name of a target.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -159,7 +159,4 @@ macro_rules! replay {
     };
 }
 
-replay!(
-    rice states plio hcompress deflate deflate_together deflate_parts bzip2 packed_file chunks packed_chunks floats cards headers names file compare image
-    parts section stacks index table seen packed_table created numbers formats conditions changes heap unpacked written
-);
+replay!(deflate deflate_together deflate_parts bzip2 chunks packed_chunks);

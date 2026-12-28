@@ -1,19 +1,20 @@
 [package]
 name = "bolide-base"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.89"
 description = "What readers of any format need: arrays that other libraries take over, threads, files and errors"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 # The hand-off of arrays to PyTorch, JAX and NumPy, and `register()`, which adds the array class to a Python module.
 python = ["dep:pyo3"]
 
 [dependencies]
-bolide-map = { path = "../bolide-map" }
-libc = "0.2"
-pyo3 = { version = "0.30.1", features = ["abi3-py311"], optional = true }
+bolide-map.workspace = true
+libc.workspace = true
+pyo3 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
@@ -25,17 +26,11 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Threading",
 ] }
 
-[lints.rust]
-missing_docs = "warn"
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-# A list with one range of bytes is meant as that.
-single_range_in_vec_init = "allow"
-
 # A module of Python that tests/test_base.py builds and imports.
 [[example]]
 name = "handoff"
 crate-type = ["cdylib"]
 required-features = ["python"]
+
+[lints]
+workspace = true

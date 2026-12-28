@@ -4,8 +4,10 @@
 #![allow(dead_code, reason = "each test uses a part of it")]
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 pub mod in_c;
 #[cfg(unix)]
+#[allow(unsafe_code)]
 pub mod pages;
 
 use std::env;

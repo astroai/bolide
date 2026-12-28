@@ -4,8 +4,6 @@ import ctypes
 import gc
 import importlib
 import os
-import platform
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -16,7 +14,6 @@ import pytest
 
 from most_memory import begin_again, most
 
-ROOT = Path(__file__).parents[1]
 DTYPES = (
     "bool uint8 int8 uint16 int16 uint32 int32 uint64 int64 float16 bfloat16 float32 float64 complex64 complex128"
 ).split()
@@ -32,20 +29,8 @@ def skip_if_missing(dtype, library):
 
 
 @pytest.fixture(scope="session")
-def base(tmp_path_factory):
-    # Without `--release`, Rust sees whether each unsafe slice is one that there can be.
-    build = "cargo build -p bolide-base --features python --example handoff".split()
-    env = dict(os.environ)
-    if platform.system() == "Darwin":  # Python itself has the functions that a module needs, but only once it runs
-        env["RUSTFLAGS"] = "-C link-arg=-undefined -C link-arg=dynamic_lookup"
-    subprocess.run(build, cwd=ROOT, env=env, check=True)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug" / "examples"
-    library = "libhandoff.dylib" if platform.system() == "Darwin" else "libhandoff.so"
-    folder = tmp_path_factory.mktemp("handoff")
-    shutil.copy(target / library, folder / "handoff.abi3.so")
-    sys.path.insert(0, str(folder))
-    yield importlib.import_module("handoff")
-    sys.path.remove(str(folder))
+def base(load):
+    return load("bolide-base", "handoff")
 
 
 @pytest.fixture(params=["torch", "jax", "numpy"])

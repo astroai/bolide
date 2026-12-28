@@ -43,7 +43,6 @@
 //! ```
 //!
 //! `docs/a-reader-for-your-format.md` in the repository goes on from here to a module for Python.
-#![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
 mod access;

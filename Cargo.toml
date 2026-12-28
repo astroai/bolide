@@ -1,37 +1,38 @@
-[package]
-name = "bolide"
+[workspace]
+members = ["crates/*", "examples/npy_reader", "fuzz/checks"]
+exclude = ["fuzz"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Reads pixels of FITS images without reading or decoding the rest"
 license = "MIT"
-include = ["src", "include", "engines", "build.rs", "LICENSE", "LICENSE-CFITSIO", "README.md"]
+repository = "https://github.com/astroai/bolide"
 
-[workspace]
-members = ["compat", "crates/*", "examples/npy_reader", "examples/rust/look", "fuzz/checks"]
-exclude = ["fuzz"]
-
-[lib]
-crate-type = ["cdylib", "rlib"]
-
-# The encoders with an interface for C, which only tests/test_encode.py uses.
-[[example]]
-name = "encoders"
-path = "tests/encode/encoders.rs"
-crate-type = ["cdylib"]
-
-[dependencies]
+[workspace.dependencies]
 bolide-base = { path = "crates/bolide-base" }
+bolide-codecs = { path = "crates/bolide-codecs" }
+bolide-far = { path = "crates/bolide-far" }
+bolide-gather = { path = "crates/bolide-gather" }
 bolide-map = { path = "crates/bolide-map" }
 bolide-pack = { path = "crates/bolide-pack" }
-
-# The tests unpack with the code of others.
-[dev-dependencies]
 bzip2 = "0.6.1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+libc = "0.2"
+pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
+smallvec = "1.15"
 
-[build-dependencies]
-cc = "1"
+[workspace.lints.rust]
+missing_docs = "warn"
+# Modules that need it say so, and why.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+# A list with one range of bytes is meant as that.
+single_range_in_vec_init = "allow"
 
 [profile.release]
 lto = true

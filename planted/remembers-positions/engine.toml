@@ -1,7 +1,0 @@
-name = "remembers-positions"
-operation = "image_cutouts"
-about = "Planted: keeps every answer and returns it at once when the same places are asked for again."
-language = "python"
-needs = []
-module = "engine.py"
-packages = ["bolide"]

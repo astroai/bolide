@@ -46,30 +46,4 @@ impl<'a> Choices<'a> {
     pub fn rest(&mut self) -> &'a [u8] {
         std::mem::take(&mut self.0)
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Whole numbers of 32 bits in as many bytes as a choice says, so that small ones take few bytes. `n` are wanted,
-    /// and the last ones repeat the first ones when the bytes are too few.
-    pub fn numbers(&mut self, n: usize, bytepix: usize) -> Vec<i32> {
-        let size = 1 + self.below(bytepix);
-        let bytes = self.rest();
-        let read = |bytes: &[u8]| {
-            let number = bytes.iter().fold(0_i64, |number, &byte| number << 8 | i64::from(byte));
-            // Small numbers have a sign as well, except in bytes.
-            let shift = 64 - 8 * bytes.len();
-            if bytepix == 1 {
-                number as i32
-            } else {
-                (number << shift >> shift) as i32
-            }
-        };
-        let some: Vec<i32> = bytes.chunks_exact(size).take(n).map(read).collect();
-        if some.is_empty() {
-            return vec![0; n];
-        }
-        some.iter().copied().cycle().take(n).collect()
-    }
 }

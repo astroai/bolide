@@ -23,7 +23,6 @@
 //! ```
 //!
 //! `README.md` has more of them: many blocks at once, and a loop for wide registers.
-#![deny(unsafe_code)]
 
 pub mod bzip2;
 #[allow(unsafe_code)]

@@ -1,15 +1,53 @@
-"""What several files of tests need."""
+"""What several files of tests need: the modules in Rust that they try, built and imported."""
+
+import importlib
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+
 
 @pytest.fixture(scope="session")
-def survey_images():
-    """For tests that need the images of `bolide corpus fetch`. Without them, they are left out."""
-    # Not everybody who runs some of the tests has all that this one needs.
-    from bolide import probes
+def build(tmp_path_factory):
+    """Builds a module of Python in Rust: a package, or an example of one. It returns the folder with the module."""
+    if shutil.which("cargo") is None:
+        pytest.skip("there is no cargo")
+    env = dict(os.environ)
+    if platform.system() == "Darwin":  # Python itself has the functions that a module needs, but only once it runs
+        env["RUSTFLAGS"] = "-C link-arg=-undefined -C link-arg=dynamic_lookup"
+    library = "lib{}.dylib" if platform.system() == "Darwin" else "lib{}.so"
 
-    try:
-        probes._survey_images()
-    except FileNotFoundError as missing:
-        pytest.skip(str(missing))
+    def build(package, example=None):
+        # Without `--release`, Rust sees whether each unsafe slice is one that there can be.
+        options = ["--features", "python", "--example", example] if example else []
+        command = ["cargo", "build", "--quiet", "--package", package, *options]
+        subprocess.run(command, cwd=ROOT, env=env, check=True)
+        folder = tmp_path_factory.mktemp(example or package)
+        made = TARGET / "debug" / ("examples" if example else ".") / library.format(example or package)
+        shutil.copy(made, folder / f"{example or package}.abi3.so")
+        return folder
+
+    return build
+
+
+@pytest.fixture(scope="session")
+def load(build):
+    """Builds such a module, and imports it. Processes that come from this one find it as well."""
+    folders = []
+
+    def load(package, example=None):
+        folder = str(build(package, example))
+        folders.append(folder)
+        sys.path.insert(0, folder)
+        return importlib.import_module(example or package)
+
+    yield load
+    for folder in folders:
+        sys.path.remove(folder)

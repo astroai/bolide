@@ -6,7 +6,7 @@ use bolide_codecs::{Blosc, BloscCodec, Buffer, Decoder, Encoder, Result, Sort, S
 use bolide_codecs::{jpegls, lz4, lzf, shuffle, shuffle_bits, unshuffle, unshuffle_bits};
 
 use crate::Choices;
-use crate::codecs::{content, damage};
+use crate::blocks::{content, damage};
 use crate::limits::{USUAL, within};
 
 /// Unpacks twice, into memory with something else in it, and the answer has to be the same.

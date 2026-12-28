@@ -3,6 +3,7 @@
 //!
 //! Windows only gives a file its new times when somebody who writes to it closes it. So nobody notices this there.
 #![cfg(unix)]
+#![allow(unsafe_code)]
 
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;

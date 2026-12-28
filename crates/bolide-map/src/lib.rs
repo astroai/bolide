@@ -38,6 +38,7 @@
 //! # }
 //! # Ok::<_, std::io::Error>(())
 //! ```
+#![allow(unsafe_code)] // Both the map and the handler are about memory that Rust knows nothing about.
 
 #[cfg(not(unix))]
 mod none;

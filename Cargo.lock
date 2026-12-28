@@ -3,18 +3,6 @@
 version = 4
 
 [[package]]
-name = "bolide"
-version = "0.1.0"
-dependencies = [
- "bolide-base",
- "bolide-map",
- "bolide-pack",
- "bzip2",
- "cc",
- "flate2",
-]
-
-[[package]]
 name = "bolide-base"
 version = "0.1.0"
 dependencies = [
@@ -28,13 +16,8 @@ dependencies = [
 name = "bolide-checks"
 version = "0.1.0"
 dependencies = [
- "bolide",
- "bolide-base",
  "bolide-codecs",
- "bolide-compat",
- "bolide-fits",
  "bolide-pack",
- "bolide-text",
  "bzip2",
  "flate2",
 ]
@@ -53,33 +36,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "bolide-compat"
+name = "bolide-far"
 version = "0.1.0"
 dependencies = [
- "bolide",
  "bolide-base",
- "bolide-pack",
-]
-
-[[package]]
-name = "bolide-fits"
-version = "0.1.0"
-dependencies = [
- "bolide",
- "bolide-base",
- "bolide-compat",
- "bolide-pack",
- "libc",
  "pyo3",
 ]
 
 [[package]]
-name = "bolide-image"
+name = "bolide-gather"
 version = "0.1.0"
 dependencies = [
  "bolide-base",
- "bolide-pack",
- "pyo3",
+ "smallvec",
 ]
 
 [[package]]
@@ -97,26 +66,6 @@ dependencies = [
  "crc32fast",
  "flate2",
  "libc",
-]
-
-[[package]]
-name = "bolide-python"
-version = "0.1.0"
-dependencies = [
- "bolide-base",
- "bolide-fits",
- "bolide-image",
- "bolide-text",
- "pyo3",
-]
-
-[[package]]
-name = "bolide-text"
-version = "0.1.0"
-dependencies = [
- "bolide-base",
- "pyo3",
- "zmij",
 ]
 
 [[package]]
@@ -226,14 +175,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5820a4ffd7233da18345b0e2e3566baaf126e05ca6a373036dd21299427ef6c9"
 dependencies = [
  "libdeflate-sys",
-]
-
-[[package]]
-name = "look"
-version = "0.1.0"
-dependencies = [
- "bolide-base",
- "bolide-fits",
 ]
 
 [[package]]
@@ -356,6 +297,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
 name = "snap"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -404,12 +351,6 @@ name = "zlib-rs"
 version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
-
-[[package]]
-name = "zmij"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd-safe"
