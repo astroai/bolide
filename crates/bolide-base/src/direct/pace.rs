@@ -266,6 +266,12 @@ impl Disk {
         }
     }
 
+    /// Whether somebody has found out how it reads without hints, however long ago that was.
+    #[cfg(test)]
+    pub fn has_tried(&self) -> bool {
+        self.alone.lock().is_some()
+    }
+
     /// Whether this is as quick as with hints, if so many bytes took so long without any.
     pub fn is_as_quick(&self, bytes: u64, took: Duration) -> bool {
         let hinted = self.hinted.lock().unwrap_or(f64::INFINITY);

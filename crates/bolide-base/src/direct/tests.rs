@@ -389,7 +389,7 @@ fn a_long_range_can_come_with_hints_or_without() {
             let turn = |part: &mut [u8]| part.iter_mut().for_each(|byte| *byte = !*byte);
             way.read_into(start as u64, out, threads, turn).unwrap();
             assert!(out.iter().zip(&sample.bytes[start..]).all(|(out, byte)| *out == !byte));
-            assert_ne!(way.disk.reading(LONG), Reading::Try);
+            assert!(way.disk.has_tried());
             assert_ne!(seems_cached(&sample.file, &[0..size as u64]), Some(false));
             // The same for pieces that need room.
             let piece = 4 << 20;

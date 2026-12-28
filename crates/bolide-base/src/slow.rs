@@ -704,14 +704,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn nobody_comes_to_those_who_work() {
-        // The same for those who wait for a much shorter time than they work.
+        // The same for those who wait for a much shorter time than they work. The first call does not, because it cannot
+        // tell that from how long it has waited for a processor.
         let caller = thread::current().id();
         for wait in [Duration::ZERO, 2 * QUICK] {
             assert!(at_last(|| {
-                let is_caller = map_each((0..20).collect(), 1, |_: usize| {
+                let is_caller = map_each((0..20).collect(), 1, |i: usize| {
                     let start = busy();
                     while busy() - start < 10 * QUICK {}
-                    if !wait.is_zero() {
+                    if i > 0 && !wait.is_zero() {
                         thread::sleep(wait);
                     }
                     Ok::<_, Error>(thread::current().id() == caller)
