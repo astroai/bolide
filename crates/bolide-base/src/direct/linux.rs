@@ -65,6 +65,10 @@ const SMALL: usize = 256 << 10;
 /// The number of the call `cachestat`, which is the same for all processors.
 const CACHESTAT: libc::c_long = 451;
 
+/// The kind of file system that puts others over each other. In a container, all files are on one, except for those that
+/// come from outside.
+const OVERLAY: u32 = 0x794C_7630;
+
 /// Whether the page cache has the page with this byte, if the system tells. Nobody waits for the answer.
 pub fn is_cached(file: &File, at: u64) -> Option<bool> {
     static CAN_COUNT: AtomicBool = AtomicBool::new(true);
@@ -73,7 +77,13 @@ pub fn is_cached(file: &File, at: u64) -> Option<bool> {
         // SAFETY: the system reads the range and writes the five numbers.
         let done = unsafe { libc::syscall(CACHESTAT, file.as_raw_fd(), range.as_ptr(), counts.as_mut_ptr(), 0) };
         if done == 0 {
-            return Some(counts[0] > 0);
+            // On an overlay, this only counts the pages of the file there, which never has any. The file below has them.
+            let is_below = counts[0] == 0 && kind_of(file) == Some(OVERLAY);
+            return if is_below {
+                is_resident(file, at)
+            } else {
+                Some(counts[0] > 0)
+            };
         }
         // Otherwise it only does not tell about this file, for example because it belongs to somebody else.
         if errno() == libc::ENOSYS {
@@ -123,6 +133,14 @@ pub fn read_if_cached(file: &File, out: &mut [u8], at: u64) -> Option<bool> {
     }
 }
 
+/// The number of the file system of a file, as `statfs` has it.
+fn kind_of(file: &File) -> Option<u32> {
+    let mut about = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the system fills all of it when it returns 0.
+    let about = unsafe { (libc::fstatfs(file.as_raw_fd(), about.as_mut_ptr()) == 0).then(|| about.assume_init()) };
+    about.map(|about| about.f_type as u32)
+}
+
 fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -135,10 +153,7 @@ pub fn open(file: &File) -> Option<File> {
 fn open_to(file: &File, write: bool) -> Option<File> {
     /// A program answers these (FUSE), or a server that takes one read after the other (9P and three versions of SMB).
     const ONE_BY_ONE: [u32; 5] = [0x6573_5546, 0x0102_1997, 0xFF53_4D42, 0xFE53_4D42, 0x517B];
-    let mut about = MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the system fills all of it when it returns 0.
-    let about = unsafe { (libc::fstatfs(file.as_raw_fd(), about.as_mut_ptr()) == 0).then(|| about.assume_init()) }?;
-    if ONE_BY_ONE.contains(&(about.f_type as u32)) {
+    if ONE_BY_ONE.contains(&kind_of(file)?) {
         return None;
     }
     let same = format!("/proc/self/fd/{}", file.as_raw_fd());

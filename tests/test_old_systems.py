@@ -1,6 +1,6 @@
 """File systems that cannot do what others can: exchange two names, give a file a second one, share blocks, or take room
-ahead, and servers that copy only some bytes at once. All changes give the same files there, and all reads the same
-values."""
+ahead, servers that copy only some bytes at once, and overlays, which do not know what is in memory. All changes give the
+same files there, and all reads the same values."""
 
 import hashlib
 import itertools
@@ -28,6 +28,7 @@ SYSTEM = r"""
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -36,8 +37,9 @@ SYSTEM = r"""
 
 #define REAL(name) static __typeof__(name) *real; if (!real) real = dlsym(RTLD_NEXT, #name)
 
-/* The letters in OLD_SYSTEM say what this system lacks. `asked` counts how often somebody has asked for any of it. */
-long asked = 0;
+/* The letters in OLD_SYSTEM say what this system lacks. `asked` counts how often somebody has asked for any of it, and
+   `past_memory` how often somebody has read or written past the page cache. */
+long asked = 0, past_memory = 0;
 static int lacks(char what) {
     static const char *all;
     if (!all) all = getenv("OLD_SYSTEM") ? getenv("OLD_SYSTEM") : "";
@@ -54,6 +56,9 @@ long syscall(long number, ...) {
     va_end(list);
     if (number == SYS_renameat2 && lacks('r')) return errno = EINVAL, -1;
     if (number == SYS_io_setup && lacks('q')) return errno = ENOSYS, -1;
+    /* With o, no file has pages in memory, as on the overlay of a container (cachestat). */
+    if (number == 451 && lacks('o')) return memset((void *)a[2], 0, 40), 0;
+    if (number == SYS_io_submit) past_memory++;
     if (number == SYS_io_submit && lacks('s')) usleep(30000); /* The page cache is quicker then. */
     return real(number, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
@@ -89,11 +94,12 @@ ssize_t copy_file_range(int from, off_t *start, int to, off_t *place, size_t siz
     return real(from, start, to, place, size, flags);
 }
 
-/* With n, all files are on a server (NFS). */
+/* With n, all files are on a server (NFS), and with o, on an overlay. */
 int fstatfs(int fd, struct statfs *about) {
     REAL(fstatfs);
     int failed = real(fd, about);
     if (lacks('n')) about->f_type = 0x6969;
+    if (lacks('o')) about->f_type = 0x794c7630;
     return failed;
 }
 int fstatfs64(int fd, struct statfs64 *about) { return fstatfs(fd, (struct statfs *)about); }
@@ -185,7 +191,7 @@ def test_an_old_system_gives_the_same_files(tmp_path, shim, expected, lacking):
     assert not different, (different, [found.get(name) for name in different][:3])
 
 
-@pytest.mark.parametrize("lacking", ["s", "n", "qpn"])
+@pytest.mark.parametrize("lacking", ["s", "n", "qpn", "op"])
 def test_an_old_system_reads_the_same(tmp_path, shim, lacking):
     """The tests of files that the page cache does not have, without a queue for reads, or with one that is slow."""
     here = Path(__file__).parent
@@ -199,3 +205,17 @@ def test_an_old_system_reads_the_same(tmp_path, shim, lacking):
     ]
     done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=600, cwd=here.parent)
     assert done.returncode == 0 and "skipped" not in done.stdout, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("lacking", ["", "op"])
+def test_what_is_in_memory_comes_from_there(tmp_path, shim, lacking):
+    """An overlay says about every file that it is not in memory, so all of them came from the disk again each time."""
+    header = f"{'SIMPLE  = T':80}{'BITPIX  = 8':80}{'NAXIS   = 1':80}{'NAXIS1  = 50000000':80}{'END':80}"
+    (tmp_path / "large.fits").write_bytes(f"{header:2880}".encode() + bytes(50_002_560))
+    code = "import ctypes, sys\nfrom bolide import _native\n"
+    code += "for _ in range(5): _native.FitsFile(sys.argv[1]).read_image(0)\n"
+    code += "print(ctypes.c_long.in_dll(ctypes.CDLL(sys.argv[2]), 'past_memory').value)"
+    environment = os.environ | {"LD_PRELOAD": str(shim), "OLD_SYSTEM": lacking, "PYTHONPATH": os.pathsep.join(sys.path)}
+    program = [sys.executable, "-W", "ignore", "-P", "-c", code, tmp_path / "large.fits", shim]
+    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=600)
+    assert (done.returncode, done.stdout) == (0, "0\n"), done.stdout + done.stderr
