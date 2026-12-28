@@ -60,7 +60,7 @@ def open(
     keep: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as much,
         so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
         cache is mapped instead. Pixels of compressed images that were wanted often stay unpacked, 256 MB of them for
-        all images together.
+        all images together, unless `bolide.keep_unpacked` has set another limit.
     readers: how many reads there are at the same time. None lets the last reads decide: one for every thread when the
         page cache has the file, up to 8 on a disk, and 64 on shared storage.
     gap: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from shared
@@ -122,6 +122,17 @@ def cutouts(
     threads = 0 if threads is None else number_of(threads)
     first._lib.bl_read_many(*listed, CODES[dtype], False, *boxes, threads, fill, to)
     return first._finished(made, out)
+
+
+def keep_unpacked(bytes: SupportsIndex) -> None:
+    """Let all images of this process together keep no more than this many bytes of unpacked pixels.
+
+    Pixels that were wanted often stay unpacked, so that the next cutouts from the same place need no decoding. What was
+    not used for the longest time goes first, and what is there above the new limit goes now. Before anyone calls this,
+    the limit is 256 MB. More of it helps if the places that are read again and again have more pixels than that, for
+    example in an epoch of a training, and 0 keeps none. Each worker of a DataLoader is a process of its own.
+    """
+    library().bl_keep_unpacked(whole(bytes, "bytes"))
 
 
 def built_in_kernels() -> str:

@@ -38,7 +38,7 @@ stays with the old file. docs/when-something-goes-wrong.md names two ways of wri
 - **`keep`**: whether the image may stay in memory. It is read as a whole when the cutouts so far have cost about as
   much, so one cutout costs one cutout, and many cost less than twice as much as reading it at once. A file in the page
   cache is mapped instead. Pixels of compressed images that were wanted often stay unpacked, 256 MB of them for all
-  images together.
+  images together, unless `bolide.keep_unpacked` has set another limit.
 - **`readers`**: how many reads there are at the same time. None lets the last reads decide: one for every thread when
   the page cache has the file, up to 8 on a disk, and 64 on shared storage.
 - **`gap`**: ranges of the file that are closer than this many bytes are read as one. None takes 2 KB, or 256 KB from
@@ -208,6 +208,19 @@ All HDUs of a file. This reads their headers, and the tables of compressed image
 
 - **`path`**: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file, as in
   `bolide.open`. If gzip or bzip2 has packed the whole file, all of it is unpacked once.
+
+## `bolide.keep_unpacked`
+
+```python
+bolide.keep_unpacked(bytes: SupportsIndex)
+```
+
+Let all images of this process together keep no more than this many bytes of unpacked pixels.
+
+Pixels that were wanted often stay unpacked, so that the next cutouts from the same place need no decoding. What was not
+used for the longest time goes first, and what is there above the new limit goes now. Before anyone calls this, the
+limit is 256 MB. More of it helps if the places that are read again and again have more pixels than that, for example in
+an epoch of a training, and 0 keeps none. Each worker of a DataLoader is a process of its own.
 
 ## `bolide.contents.Hdu`
 

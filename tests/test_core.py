@@ -570,6 +570,33 @@ def test_an_image_in_the_page_cache_is_mapped(compress, tmp_path):
         image.cutouts([[0, 0]], 64, 64)
 
 
+def test_no_more_pixels_stay_unpacked_than_somebody_allows(tmp_path):
+    """Those that do are still there after somebody has destroyed the bytes from which they came."""
+    pixels = np.arange(8, dtype="i4").repeat(1 << 16).reshape(8 << 8, 1 << 8)
+    fitsio.write(tmp_path / "image.fits", pixels, compress="GZIP_1", tile_dims=(1 << 8, 1 << 8))
+    file = (tmp_path / "image.fits").read_bytes()
+    first = file.index(b"\x1f\x8b\x08")  # with which gzip begins
+
+    def is_there(image, tile):
+        try:
+            return image.cutouts([(256 * tile, 5)], 4, 4)[0, 0, 0] == tile
+        except OSError:
+            return False
+
+    for limit, count in ((1 << 30, 8), (600_000, 2), (0, 0)):  # a tile has 262,144 bytes
+        bolide.keep_unpacked(limit)
+        content = bytearray(file)
+        image = open_image(content)
+        assert all(is_there(image, tile) for tile in [*range(8)] * 3)
+        content[first:] = b"\xff" * (len(content) - first)
+        assert [is_there(image, tile) for tile in range(8)] == [tile >= 8 - count for tile in range(8)]
+        bolide.keep_unpacked(0)
+        assert not is_there(image, 7)
+    for wrong in -1, 0.5, "1":
+        with pytest.raises(ValueError, match="^bytes should be a whole number from 0 on, and not "):
+            bolide.keep_unpacked(wrong)
+
+
 def test_no_byte_follows_the_last_pixel(tmp_path):
     """Neither in the file nor in its last page."""
     pixels = np.random.default_rng(4).integers(0, 256, (63, 2880), "u1")

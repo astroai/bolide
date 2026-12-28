@@ -86,6 +86,7 @@ image.header                                                    # as text, for a
 image.read(start=None, shape=None, dtype=None, raw=False, out=None, threads=None, fill=None)  # a box, or n for n starts
 image.cutouts(corners, height, width, out=None, threads=None, dtype=None, fill=None)  # [n, ..., height, width]
 bolide.cutouts(images, which, corners, height, width, out=None, threads=None, dtype=None, fill=None)  # of many images
+bolide.keep_unpacked(bytes)                                     # the limit for unpacked pixels in this process, 256 MB
 image.explain(corners, height, width)                           # dict: bytes, requests, cells, decoded_per_wanted
 image.build_index(threads=None)                                 # complete the index now, not when it is needed
 image.save_index(path)                                          # bolide.open(path, index=...) reads it back

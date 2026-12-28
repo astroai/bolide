@@ -91,6 +91,8 @@ An image takes little memory by itself. What grows is what bolide keeps for late
 - the compressed bytes of an image, if the file is not in the memory of the system, and once its cutouts have cost about
   as much as to read it as a whole
 - unpacked pixels that were wanted often, up to 256 MB in each process for all images together.
+  `bolide.keep_unpacked(1 << 30)` allows 1 GB, and `bolide.keep_unpacked(0)` nothing. Workers that `fork` starts have
+  the limit of their parent, and all others need a call of their own, in the `worker_init_fn` of the DataLoader.
 
 With `bolide.open(path, keep=False)`, an image keeps neither of them. Then it reads the file each time.
 
