@@ -4,6 +4,8 @@ import bz2
 import contextlib
 import functools
 import gzip
+import itertools
+import re
 import resource
 import struct
 import subprocess
@@ -273,6 +275,35 @@ def test_floats_among_quantized_tiles_keep_their_values(column, scaling, tmp_pat
     if scaling:
         expected = (floats.astype("f8") * scaling[0] + scaling[1]).astype("f4")
     check(path, expected, rng)
+
+
+def test_the_scale_of_a_tile_can_be_any_number(tmp_path):
+    """CFITSIO writes ZSCALE and ZZERO as D and ZBLANK as J. Here come all types of them, behind columns that nobody
+    needs."""
+    rng, path = np.random.default_rng(9), tmp_path / "image.fits"
+    stored = rng.integers(0, 50, (12, 31)).astype(">i4")
+    others = {"X": 13, "L": 3, "B": 1, "A": 7, "I": 0, "J": 2, "K": 1, "E": 3, "D": 1, "C": 2, "M": 1, "PE()": 1}
+    for scale_type, zero_type, blank_type in itertools.product("BIJKED", "BIJKED", "BIJK"):
+        scales, zeros = rng.integers(1, 9, 6), rng.integers(0, 99, 6)
+        # Whole numbers for the types of whole ones, and others for the others.
+        scales = scales + 0.25 if scale_type in "ED" else scales
+        zeros = -zeros - 0.5 if zero_type in "ED" else zeros
+        blanks = rng.integers(0, 50, 6)
+        columns = {
+            "COMPRESSED_DATA": ("PB()", [np.frombuffer(gzip.compress(rows), "u1") for rows in np.split(stored, 6)])
+        }
+        for i, (letter, count) in enumerate(rng.permutation(list(others.items()))[:4]):
+            columns[f"OTHER{i}"] = (f"{count}{letter}", None)
+        columns |= {"ZSCALE": (scale_type, scales), "ZZERO": (zero_type, zeros), "ZBLANK": (blank_type, blanks)}
+        columns = dict(columns.items() if rng.random() < 0.5 else reversed(columns.items()))
+        write_table(path, 2, columns, {"ZCMPTYPE": "GZIP_1", "ZBITPIX": -32, "ZNAXIS1": 31, "ZNAXIS2": 12})
+        numbers, a_tile = stored.astype("f8"), (6, 2 * 31)
+        expected = numbers.reshape(a_tile) * scales[:, None] + zeros[:, None]
+        expected[numbers.reshape(a_tile) == blanks[:, None]] = np.nan
+        found = open_image(path).cutouts([[0, 0]], 12, 31, dtype="float32")[0]
+        kinds = f"ZSCALE {scale_type}, ZZERO {zero_type}, ZBLANK {blank_type}"
+        assert same_bits(found, expected.reshape(12, 31).astype("f4")).all(), kinds
+        assert same_bits(found, cfitsio(path, 1)).all(), kinds
 
 
 @pytest.mark.parametrize("codec", ["GZIP_1", "GZIP_2"])
@@ -797,6 +828,43 @@ def test_damage_is_survived(tmp_path):
     )
     assert done.returncode == 0, done.stdout[-500:] + done.stderr[-2000:]
     assert 600 < int(done.stdout.split()[0]) < 5400
+
+
+@pytest.mark.parametrize(
+    "card, value, text",
+    [
+        ("TFORM1", "ZB(1)", r'TFORM1 = "ZB\(1\)" is not a type'),
+        ("TFORM4", "8Z", 'TFORM4 = "8Z" is not a type'),
+        ("TFORM4", "8", 'TFORM4 = "8" is not a type'),
+        ("TFORM4", f"{1 << 62}M", f'TFORM4 = "{1 << 62}M" is too long'),
+        ("TFORM4", f"{1 << 64}A", f'TFORM4 = "{1 << 64}A" is too long'),
+        ("TFORM2", "8A", "tile 0: its row in the table cannot be read"),
+        ("TFORM3", "C", "tile 0: its row in the table cannot be read"),
+        (None, None, "the tiles overlap"),
+    ],
+)
+def test_the_error_says_what_is_wrong_with_the_tiles(card, value, text, tmp_path):
+    """If a column has no type or no end, nobody knows where the next one begins, also if it is one that nobody needs.
+    And a small file whose tiles share their bytes could claim any number of pixels."""
+    rng, path = np.random.default_rng(11), tmp_path / "image.fits"
+    rows = [np.frombuffer(gzip.compress(rng.bytes(4 * 400)), "u1") for _ in range(20)]
+    columns = {"COMPRESSED_DATA": ("PB()", rows), "ZSCALE": ("D", np.ones(20)), "ZZERO": ("D", np.zeros(20))}
+    cards = {"ZCMPTYPE": "GZIP_1", "ZBITPIX": -32, "ZNAXIS1": 400, "ZNAXIS2": 20}
+    write_table(path, 1, columns | {"OTHER": ("8A", None)}, cards)
+    assert open_image(path).read().shape == (20, 400)
+    with open(path, "r+b") as file:
+        content = file.read()
+        if card:
+            file.seek(content.index(f"{card:8}= ".encode(), 2880))
+            file.write(f"{card:8}= '{value}'".ljust(80).encode())
+        else:
+            ends = range(5760, len(content), 2880)
+            table = next(at for at in ends if content[at - 2880 : at].rstrip().endswith(b"END"))
+            for i in range(20):  # All of them have the whole heap.
+                file.seek(table + i * (2 * 4 + 2 * 8 + 8))
+                file.write(struct.pack(">2i", sum(map(len, rows)), 0))
+    with pytest.raises(OSError, match=f"^{re.escape(str(path))}: {text}"):
+        open_image(path).read()
 
 
 @pytest.mark.parametrize("codec", ["PLIO_1", "HCOMPRESS_1", "GZIP_1", "RICE_1", "NONE"])
