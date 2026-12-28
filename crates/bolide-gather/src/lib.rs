@@ -869,6 +869,18 @@ mod tests {
 
     /// What a damaged file says about the places of its values can be any number.
     #[test]
+    fn a_question_goes_on_until_it_is_a_quarter_of_a_megabyte() {
+        let blocks = |step: u64| (0..40).map(move |i| (i * step, i * step + 100, Block::run(i * step, 0, 0, 100)));
+        let asked = |step: u64| questions(&blocks(step).collect::<Vec<_>>());
+        // Six blocks have that, and the next question begins with the seventh one.
+        let right = |i: usize| (i * 6, i as u64 * 360_000..(i * 6 + 5).min(39) as u64 * 60_000 + 100);
+        assert_eq!(asked(60_000).to_vec(), (0..7).map(right).collect::<Vec<_>>());
+        // It takes a short gap along, because the read will.
+        assert_eq!(asked(10_000)[1], (28, 270_100..390_100));
+        assert_eq!(asked(QUESTION + 101).len(), 40);
+    }
+
+    #[test]
     fn places_that_no_file_has_are_an_error() {
         const ODD: [u64; 9] = [0, 1, 7, 1 << 20, 1 << 40, 1 << 61, 1 << 62, 1 << 63, u64::MAX];
         let mut random = Random(7);

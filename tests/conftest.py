@@ -4,8 +4,10 @@ import importlib
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -53,6 +55,14 @@ def load(build):
     yield load
     for folder in folders:
         sys.path.remove(folder)
+
+
+@pytest.fixture
+def key():
+    """Presses Ctrl-C after so many seconds. A shell that starts something in the background makes it deaf for that."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield lambda seconds: threading.Timer(seconds, os.kill, (os.getpid(), signal.SIGINT)).start()
+    signal.signal(signal.SIGINT, before)
 
 
 @pytest.fixture(scope="session")

@@ -187,12 +187,12 @@ def test_an_address_that_ends_with_a_slash(far, server):
     assert far.File(server / "api/files/7/content/").read(0, 7) == b"numbers"
 
 
-def test_what_went_wrong_is_asked_for_again(far, server):
+def test_what_went_wrong_is_asked_for_again(far, server, key):
     file = far.File(server / "numbers")
     server.delay = 1
     # Both come with one question.
     file.begin([(0, 70_000), (80_000, 160_000)])
-    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+    key(0.3)
     with pytest.raises(KeyboardInterrupt):
         file.read(0, 70_000)
     server.delay = 0

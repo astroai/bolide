@@ -9,10 +9,8 @@ import os
 import pathlib
 import random
 import shutil
-import signal
 import subprocess
 import sys
-import threading
 import time
 
 import pytest
@@ -290,11 +288,11 @@ def test_files_with_nothing_in_them(far, server):
     assert [part[:8] for _, part in server.take()] == ["bytes=0-"]
 
 
-def test_a_key_stops_it(far, server):
+def test_a_key_stops_it(far, server, key):
     file = far.File(server / "numbers")
     server.delay = 5
     begin = time.perf_counter()
-    threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+    key(0.5)
     with pytest.raises(KeyboardInterrupt):
         file.read(0, 10)
     assert time.perf_counter() - begin < 4
