@@ -1073,11 +1073,9 @@ impl Header {
             };
             rest = &rest[taken..];
         }
-        let mut code = code_lengths(&counts, MOST_BITS_OF_LENGTHS);
-        // zlib wants a code without gaps here.
-        if counts.iter().filter(|&&n| n > 0).count() == 1 {
-            code[usize::from(counts[0] > 0)] = 1;
-        }
+        // zlib wants a code without gaps here. Only one for a single item has them, and there are always two or more: more
+        // than 256 lengths are never the same without an item that repeats them.
+        let code = code_lengths(&counts, MOST_BITS_OF_LENGTHS);
         let lengths = CODE_ORDER
             .iter()
             .rposition(|&i| code[i] > 0)

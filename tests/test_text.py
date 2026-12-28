@@ -1,6 +1,8 @@
 """Rows as text: CSV as pyarrow writes it, and the rows of a VOTable."""
 
+import errno
 import io
+import os
 
 import pytest
 import torch
@@ -130,6 +132,19 @@ def test_rows_go_to_the_end_of_a_file(tmp_path):
     rows = pa.record_batch({"A": np.arange(100_000)})
     _native.append_votable_rows(path, rows, [None])
     assert path.read_bytes() == b"before\n" + _native.votable_rows(rows, [None])
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="this system has no file that is always full")
+@pytest.mark.parametrize("rows", [1, 100_000])
+@pytest.mark.parametrize("write", ["the names", "csv", "votable"])
+def test_a_full_disk_is_an_error_with_the_name_of_the_file(write, rows):
+    rows = pa.record_batch({"A": np.arange(rows)})
+    with pytest.raises(OSError) as caught:
+        if write == "votable":
+            _native.append_votable_rows("/dev/full", rows, [None])
+        else:
+            _native.append_csv("/dev/full", rows, names=write != "csv")
+    assert (caught.value.errno, str(caught.value.filename)) == (errno.ENOSPC, "/dev/full")
 
 
 def test_rows_of_bytes_as_a_list_of_texts():
