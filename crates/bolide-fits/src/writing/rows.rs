@@ -556,7 +556,14 @@ fn widen(file: &mut File) -> Done {
 fn table(at: At<'_>) -> Result<(Edit, usize)> {
     let At { path, hdu, .. } = at;
     let mut edit = Edit::open(at, "for writing")?;
-    if edit.layout.hdutype == IMAGE_HDU {
+    edit.header.next = 1;
+    let is_packed = edit.header.value(b"ZTABLE").is_ok_and(|value| value.starts_with(b"T"));
+    errors::clear();
+    if is_packed || edit.layout.compressimg != 0 {
+        let what = if is_packed { "table" } else { "image" };
+        let why = format!("is a compressed {what}. Its rows are tiles, which cannot be changed one by one");
+        return Err(Error::Internal(format!("HDU {hdu} of {path} {why}")));
+    } else if edit.layout.hdutype == IMAGE_HDU {
         return Err(Error::Internal(format!("HDU {hdu} of {path} is not a table")));
     }
     let rows = tables::rows(&mut edit).map_err(|fail| failed("Failed to get table row count", fail))?;
@@ -600,8 +607,7 @@ pub fn append_plain(at: At<'_>, batch: Batch<'_>, threads: usize) -> Result<bool
         return Ok(false);
     };
     edit.change_if("appending rows", |file| {
-        let is_packed = file.find("ZTABLE", 0).is_some();
-        if is_packed || file.layout.hdutype != BINARY_TBL || batch.rows == 0 || !fits(file, &batch) {
+        if file.layout.hdutype != BINARY_TBL || batch.rows == 0 || !fits(file, &batch) {
             return Ok(false);
         }
         let way = Way {

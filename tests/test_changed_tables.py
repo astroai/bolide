@@ -332,3 +332,24 @@ def test_a_column_without_room_for_descriptors(tmp_path, where):
         with pytest.raises(RuntimeError, match="no room for arrays in the format '0PJ' for V"):
             change(path, 1, *at, wrong)
     assert rows() == wanted
+
+
+@pytest.mark.parametrize("what", ["image", "table"])
+def test_the_tiles_of_a_compressed_hdu_are_no_rows(tmp_path, what):
+    """Whoever adds or removes some of them ruins the image or the table that they are parts of."""
+    path = str(tmp_path / "a.fits")
+    if what == "image":
+        _native.write_file(path, [{"data": np.arange(64, dtype="i2").reshape(8, 8)}], algorithm="RICE_1")
+        [name] = _native.read_colnames(path, 1)
+    else:
+        fits.BinTableHDU.from_columns([fits.Column("A", "1QB", array=[np.arange(9)] * 3)]).writeto(path)
+        fits.setval(path, "ZTABLE", value=True, ext=1)
+        name = "A"
+    before, new = (tmp_path / "a.fits").read_bytes(), {name: [np.zeros(3, "u1")]}
+    assert _native.append_plain(path, 1, new) is False
+    changes = [("append_rows", new), ("insert_rows", 0, new), ("update_rows", 0, new), ("delete_rows", 0, 1)]
+    changes += [("drop_columns", [name]), ("rename_columns", {name: "B"}), ("TableStream",)]
+    for change, *arguments in changes:
+        with pytest.raises(RuntimeError, match=f"HDU 1 of .*a.fits is a compressed {what}. Its rows are tiles"):
+            getattr(_native, change)(path, 1, *arguments)
+    assert (tmp_path / "a.fits").read_bytes() == before
