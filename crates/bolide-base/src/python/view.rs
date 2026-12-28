@@ -355,16 +355,17 @@ impl View {
     pub fn numbers<T: Element>(&self) -> Result<&[T]> {
         let bytes = self.bytes()?;
         self.check_type::<T>()?;
-        // SAFETY: the type fits and the start is aligned.
-        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) })
+        // SAFETY: any bytes are a valid value of such a type.
+        let (_, numbers, _) = unsafe { bytes.align_to() };
+        Ok(numbers)
     }
 
     /// The same to write to. It is also an error if the tensor is read-only.
     pub fn numbers_mut<T: Element>(&mut self) -> Result<&mut [T]> {
         self.check_type::<T>()?;
-        let bytes = self.bytes_mut()?;
-        // SAFETY: as above.
-        Ok(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / size_of::<T>()) })
+        // SAFETY: as above, and any such value is some bytes.
+        let (_, numbers, _) = unsafe { self.bytes_mut()?.align_to_mut() };
+        Ok(numbers)
     }
 
     /// Copy the numbers in C order, in the order of bytes that they have.
@@ -399,6 +400,7 @@ impl View {
         (!self.is_swapped).then_some(()).ok_or_else(|| self.wrong(text))
     }
 
+    /// If this is no error, all bytes are whole numbers of this type, which begin where the processor wants them to.
     fn check_type<T: Element>(&self) -> Result<()> {
         if self.dtype != T::DTYPE || self.is_swapped {
             let order = if self.is_swapped { " in another byte order" } else { "" };

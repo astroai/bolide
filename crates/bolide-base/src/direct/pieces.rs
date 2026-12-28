@@ -75,7 +75,7 @@ impl<'a, F: Make> Pieces<'a, F> {
             file,
             at,
             length,
-            size: size.max(1),
+            size: size.clamp(1, length.max(1)),
             make,
             next,
         }
@@ -94,11 +94,7 @@ impl<'a, F: Make> Pieces<'a, F> {
 
     /// Memory where [`bytes`](Pieces::bytes) can make a piece.
     pub fn room(&self) -> io::Result<Buffer> {
-        let size = if self.are_ready() {
-            0
-        } else {
-            self.size.min(self.length)
-        };
+        let size = if self.are_ready() { 0 } else { self.size };
         // To clear new memory would take as long as to write it.
         Buffer::new(size).map_err(io::Error::other)
     }

@@ -201,19 +201,16 @@ impl Room {
             .max(1)
             .checked_next_multiple_of(PAGE.max(size.checked_ilog2().map_or(0, |log| 1 << log) / 8));
         let size = size.ok_or_else(no_room)?;
-        // SAFETY: this asks for new memory, and touches nothing else.
-        let start = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        let (rights, flags) = (
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        );
+        let ask = || {
+            // SAFETY: this asks for new memory, and touches nothing else.
+            let start = unsafe { libc::mmap(std::ptr::null_mut(), size, rights, flags, -1, 0) };
+            NonNull::new(start.cast()).filter(|_| start != libc::MAP_FAILED)
         };
-        let start = Some(start).filter(|&start| start != libc::MAP_FAILED);
-        let start = start.and_then(|start| NonNull::new(start.cast())).ok_or_else(no_room)?;
+        let start = memory::from_system(ask).ok_or_else(no_room)?;
         let room = Room {
             start,
             size,
@@ -249,7 +246,8 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         let (us, most) = (Room { ..*self }, memory::most_in_buffers());
-        if self.size > most {
+        // A child process can drop a room of its parent, which must not wait there for the next read.
+        if self.size > most || self.process != process() {
             return free([us]);
         }
         let old = ROOMS.lock().put(us, |room| room.size, most);
@@ -280,7 +278,8 @@ pub fn has_no_rooms() -> bool {
     ROOMS.lock().ours().is_empty()
 }
 
-/// Bytes of a range of a file. At least a page of others follows them.
+/// Bytes of a range of a file. At least a page of others follows them. A child process does not get their memory, so it
+/// may drop what its parent has read, but not look at the bytes.
 pub struct Loaded {
     /// Ranges that are close to each other come with one read, and share its memory.
     room: Arc<Room>,
@@ -525,7 +524,7 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
         part
     });
     let parts: Vec<Part> = parts.filter(|part| part.size > 0).collect();
-    let (threads, none) = (threads.min(parts.len()), VecDeque::new());
+    let (threads, none) = (threads.min(parts.len()).max(1), VecDeque::new());
     let finish = |mut part: Part| {
         work(part.finish());
         Ok(())
@@ -598,7 +597,7 @@ pub fn read_each<T: Send, E: From<Error> + Send>(
     threads: usize,
     work: impl Fn(T, Vec<Loaded>) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
-    let (mut users, mut ready, threads) = (Vec::new(), VecDeque::new(), threads.min(jobs.len()));
+    let (mut users, mut ready, threads) = (Vec::new(), VecDeque::new(), threads.min(jobs.len()).max(1));
     let pending = jobs.into_iter().enumerate().map(|(number, (what, ranges))| {
         let missing = ranges.len();
         users.extend(

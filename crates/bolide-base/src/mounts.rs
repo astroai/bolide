@@ -4,6 +4,7 @@
 //! The system gives a file system a number, and once it is gone, the next one can get the same. So what somebody has found
 //! out about a number is only right as long as the mounts are the same.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use crate::clock;
@@ -132,8 +133,14 @@ pub(crate) fn kind(device: u64) -> Kind {
 /// Whether the files of this device are on a disk or in the memory of this machine. False if nobody can tell.
 pub(crate) fn is_near(device: u64) -> bool {
     static KNOWN: OfDevices<bool> = OfDevices::new();
-    let is_in_list = || names_in(&list(), &number(device)).any(|name| NEAR.contains(&name));
-    cfg!(target_os = "linux") && (!has_no_disk(device) || KNOWN.get(device, is_in_list))
+    KNOWN.get(device, || {
+        let number = number(device);
+        // The system has a folder for each of its disks. The number alone does not say that there is one, because
+        // Lustre makes its number from the name of a server, and it looks like that of a disk.
+        cfg!(target_os = "linux")
+            && (Path::new("/sys/dev/block").join(&number).exists()
+                || names_in(&list(), &number).any(|name| NEAR.contains(&name)))
+    })
 }
 
 /// The list of all mounts now.
@@ -183,8 +190,8 @@ fn times_in(mounts: &str, number: &str, release: &str) -> Times {
     }
 }
 
-/// Whether this is the number of no disk. File systems on a disk have its number, and those of programs, servers and memory
-/// have one of their own, whose first part is 0. Other systems do not tell.
+/// Whether this is the number of no disk. File systems on a disk have its number, and those of programs and memory, and
+/// of most servers, have one of their own, whose first part is 0. Other systems do not tell.
 fn has_no_disk(device: u64) -> bool {
     #[cfg(target_os = "linux")]
     return libc::major(device as libc::dev_t) == 0;

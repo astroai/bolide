@@ -124,7 +124,7 @@ pub fn seems_cached(file: &File, ranges: &[Range<u64>]) -> Option<bool> {
     let (mut range, mut here) = (rest.next()?, 0);
     for i in 0..SAMPLES {
         // Each time another place in each part, because a look at a page can bring it there.
-        let place = (i * all + somewhere(all)) / SAMPLES;
+        let place = i * (all / SAMPLES) + somewhere(all / SAMPLES);
         while place - before >= length(range) {
             before += length(range);
             range = rest.next()?;

@@ -13,6 +13,7 @@ use super::pace::{
 };
 use super::pieces::{Pieces, Ready};
 use super::*;
+use crate::lock::{Lock, tests::holds_in_a_child};
 use crate::memory::tests::ALONE;
 use crate::{Array, DType, Error, memory};
 
@@ -47,6 +48,10 @@ impl Sample {
         }
     }
 
+    fn file_to_write(&self) -> File {
+        File::options().write(true).open(&self.path).unwrap()
+    }
+
     fn forget(&self) {
         // SAFETY: this only gives advice about a file that is open.
         unsafe { libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
@@ -75,7 +80,7 @@ fn bytes_are_those_of_the_file() {
         return;
     };
     let all = sample.bytes.len() as u64;
-    for (threads, known) in [1, 3].into_iter().flat_map(|n| ALL.map(|known| (n, known))) {
+    for (threads, known) in [0, 1, 3].into_iter().flat_map(|n| ALL.map(|known| (n, known))) {
         for (start, end) in [
             (0, all),
             (2880, all),
@@ -133,6 +138,65 @@ fn bytes_are_those_of_the_file() {
     }
 }
 
+/// `BOLIDE_FUZZ=1000 cargo test --release` tries more files than usual.
+#[test]
+fn any_ranges_are_those_of_the_file() {
+    let _alone = ALONE.lock();
+    let files = std::env::var("BOLIDE_FUZZ").map_or(3, |count| count.parse().unwrap());
+    let mut state = 1_u64;
+    let mut below = move |end: u64| {
+        state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        (state >> 33) % end.max(1)
+    };
+    for case in 0..files * 10 {
+        let sample = Sample::new("any", 100_000 + below(4_000_000) as usize);
+        let Some(direct) = system::open(&sample.file) else {
+            return;
+        };
+        let size = sample.bytes.len() as u64;
+        let (gap, long) = (1 << below(20), 1 << below(21));
+        let (mut jobs, mut at) = (Vec::new(), below(size));
+        while at < size && jobs.len() < 40 {
+            let count = below(6);
+            let mut range = || {
+                let start = size.min(at + below(gap));
+                at = size.min(start + below(long));
+                start..at
+            };
+            let ranges: Vec<_> = (0..count).map(|_| range()).collect();
+            jobs.push((jobs.len(), ranges));
+        }
+        // Some of the files are shorter than they were.
+        let end = if case % 4 == 3 { below(size) } else { size };
+        sample.file_to_write().set_len(end).unwrap();
+        let way = Way {
+            is_far: case % 3 == 0,
+            ..sample.way(&direct, ALL[case % ALL.len()])
+        };
+        let (all, seen) = (jobs.clone(), AtomicUsize::new(0));
+        let done = way.read_each(jobs, below(5) as usize, |i, loaded| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(loaded.len(), all[i].1.len());
+            for (loaded, range) in loaded.iter().zip(&all[i].1) {
+                assert_eq!(loaded.range(), range);
+                assert!(loaded.bytes() == &sample.bytes[range.start as usize..range.end as usize]);
+            }
+            Ok::<_, Error>(())
+        });
+        let mut cut = all
+            .iter()
+            .flat_map(|(_, ranges)| ranges)
+            .filter(|range| range.end > end);
+        match done {
+            Ok(()) => assert!(
+                cut.all(Range::is_empty) && seen.into_inner() == all.len(),
+                "case {case}"
+            ),
+            Err(error) => assert!(cut.next().is_some(), "case {case}: {error}"),
+        }
+    }
+}
+
 #[test]
 fn memory_for_reads_waits_as_long_as_all_other() {
     let _alone = ALONE.lock();
@@ -154,6 +218,30 @@ fn memory_for_reads_waits_as_long_as_all_other() {
     read();
     assert!(has_no_rooms());
     memory::keep(256 << 20);
+}
+
+#[test]
+fn a_child_does_not_read_into_memory_of_its_parent() {
+    let _alone = ALONE.lock();
+    let sample = Sample::new("inherited", 3 << 20);
+    let Some(direct) = system::open(&sample.file) else {
+        return;
+    };
+    let way = sample.way(&direct, QUICK);
+    let read = || {
+        let loaded = Lock::new(Vec::new());
+        let work = |(), new| {
+            *loaded.lock() = new;
+            Ok::<_, Error>(())
+        };
+        way.read_each(vec![((), vec![5..(1 << 20) + 5])], 1, work).unwrap();
+        std::mem::take(&mut *loaded.lock())
+    };
+    let loaded = read();
+    assert!(holds_in_a_child(|| {
+        drop(loaded);
+        read()[0].bytes() == &sample.bytes[5..(1 << 20) + 5]
+    }));
 }
 
 #[test]
@@ -565,6 +653,7 @@ fn new_bytes_are_written_once_and_nothing_else() {
             (3, 2880, (9 << 20) + 77, 1237 * 420),
             (2, 5760, 12 << 20, 100),
             (4, 4096, 8 << 20, 9 << 20),
+            (3, 0, 9 << 20, 1 << 63),
             (2, 2880, 30_000, 4097),
         ] {
             if piece == 100 && i > 0 {

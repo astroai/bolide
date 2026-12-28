@@ -19,25 +19,32 @@ const LARGEST: &[u8] = b"9223372036854775807";
 /// What stands for a character that XML cannot hold.
 const UNKNOWN: &str = "\u{fffd}";
 
-/// Whether a cell can hold a value of this column: one number or text, or numbers in lists. Nobody could tell where one
-/// of several texts ends.
+/// Whether a cell can hold a value of this column: one number or text, or numbers in lists. Only the outermost of these
+/// lists may have any length. Otherwise, nobody could tell where one of them ends, or one of several texts.
 pub fn is_known(column: &Lent<'_>) -> bool {
-    fn has_numbers(column: &Lent<'_>) -> bool {
+    fn has_fixed_size(column: &Lent<'_>) -> bool {
         match &column.values {
             Values::Numbers(dtype, _) => numbers::is_known(*dtype),
-            Values::Fixed { items, .. } => has_numbers(items),
-            Values::Lists { items, .. } => has_numbers(items) && !matches!(items.values, Values::Lists { .. }),
-            Values::Texts { .. } | Values::Others => false,
+            Values::Fixed { items, .. } => has_fixed_size(items),
+            _ => false,
         }
     }
-    matches!(column.values, Values::Texts { .. }) || has_numbers(column)
+    match &column.values {
+        Values::Texts { .. } => true,
+        Values::Lists { items, .. } => has_fixed_size(items),
+        _ => has_fixed_size(column),
+    }
 }
 
 /// About so many values a cell of this column has.
 pub fn width(column: &Lent<'_>) -> usize {
     match &column.values {
-        Values::Fixed { size, items } => size * width(items),
-        Values::Lists { items, .. } => items.length / column.length.max(1) * width(items) + 1,
+        // A column without rows can have lists of any size.
+        Values::Fixed { size, items } => size.saturating_mul(width(items)),
+        Values::Lists { items, .. } => {
+            let mean = items.length / column.length.max(1);
+            mean.saturating_mul(width(items)).saturating_add(1)
+        }
         _ => 1,
     }
 }

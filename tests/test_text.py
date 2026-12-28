@@ -154,13 +154,27 @@ def test_lists_in_a_votable():
     assert cells(single) == ["<TD>1</TD>", "<TD/>"]
 
 
-def test_what_a_votable_cannot_have(tmp_path):
+def test_lists_can_be_as_long_as_they_like_if_there_are_none():
+    longest = 2**31 - 1
+    kind = pa.list_(pa.list_(pa.list_(pa.float32(), 8), 2**30), 2**30)
+    assert cells(pa.array([], kind)) == []
+    assert cells(pa.array([], pa.list_(pa.list_(pa.list_(pa.int8(), longest), longest), longest))) == []
+
+
+def test_what_a_votable_cannot_have():
     with pytest.raises(ValueError, match="18446744073709551615 does not fit"):
         cells(pa.array([1, 2**64 - 1], pa.uint64()))
     assert cells(pa.array([2**63 - 1], pa.uint64())) == ["<TD>9223372036854775807</TD>"]
-    # Of several texts in a cell, nobody could tell where one ends.
+    # Of several texts or lists of any length in a cell, nobody could tell where one ends.
     texts = [pa.list_(pa.string()), pa.list_(pa.string(), 2)]
-    for unknown in (pa.array([1], pa.timestamp("s")), *(pa.array([["a b", "c"]], kind) for kind in texts)):
+    lists = [pa.list_(pa.list_(pa.int8())), pa.list_(pa.list_(pa.int8()), 2)]
+    lists.append(pa.list_(lists[1]))
+    for unknown in (
+        pa.array([1], pa.timestamp("s")),
+        *(pa.array([["a b", "c"]], kind) for kind in texts),
+        *(pa.array([[[1], [2, 3]]], kind) for kind in lists[:2]),
+        pa.array([[[[1], [2, 3]]]], lists[2]),
+    ):
         with pytest.raises(NotImplementedError, match='"A"'):
             cells(unknown)
     with pytest.raises(ValueError, match="missing"):
