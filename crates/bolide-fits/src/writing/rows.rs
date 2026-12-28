@@ -90,9 +90,9 @@ fn find(file: &File, names: &[String], name: &str) -> Option<usize> {
     }
 }
 
-/// Whether a column has descriptors of 8 bytes.
+/// Whether a column has descriptors of 8 bytes. One of the format 0PJ has none.
 fn is_short(column: &Column) -> bool {
-    column.tdatatype < 0 && !column.format().contains(&b'Q')
+    column.tdatatype < 0 && column.trepeat > 0 && !column.format().contains(&b'Q')
 }
 
 /// Everything about a change of rows that is known before the first byte of the file changes.

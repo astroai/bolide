@@ -1054,6 +1054,14 @@ impl Target<'_> {
                 return Err(self.wrong("VLA column expects list/tuple"));
             };
             count(arrays.rows())?;
+            if column.trepeat < 1 {
+                // The format 0PJ makes a column without descriptors.
+                if arrays.whole().iter().any(|part| !part.bytes.is_empty()) {
+                    let format = String::from_utf8_lossy(column.format()).into_owned();
+                    return Err(self.wrong(format_args!("found no room for arrays in the format '{format}'")));
+                }
+                return Ok(Ready::Cells(put(0, How::Same(Vec::new()), Default::default())));
+            }
             let change = |row| self.change_array(row, &column);
             let mut changes: Vec<_> = arrays.whole().iter().map(change).collect::<Result<_>>()?;
             if code == -TSTRING && !arrays.whole().iter().all(|row| texts::are_printable(&row.bytes)) {

@@ -299,3 +299,36 @@ def test_arrays_that_share_bytes_or_are_nowhere(tmp_path):
             for read in (read_by_bolide, read_by_astropy, read_by_cfitsio):
                 found = [plain(column) for column in read(path, dict.fromkeys("IVU")).values()]
                 assert [list(row) for row in zip(*found)] == rows, (seed, read.__name__)
+
+
+@pytest.mark.parametrize("where", ["between", "last"])
+def test_a_column_without_room_for_descriptors(tmp_path, where):
+    """The format 0PJ has cells of no bytes. Whatever is written into them must not end up in the column behind."""
+    path, names = str(tmp_path / "a.fits"), ["A", "V", "B"] if where == "between" else ["A", "B", "V"]
+    cards = [("XTENSION", "BINTABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 8), ("NAXIS2", 2), ("PCOUNT", 0)]
+    cards += [("GCOUNT", 1), ("TFIELDS", 3)]
+    for i, name in enumerate(names, 1):
+        cards += [(f"TTYPE{i}", name), (f"TFORM{i}", "0PJ" if name == "V" else "J")]
+    header = fits.PrimaryHDU().header.tostring() + fits.Header(cards).tostring()
+    (tmp_path / "a.fits").write_bytes(header.encode() + np.arange(4, dtype=">i4").tobytes().ljust(2880, b"\0"))
+
+    def rows():
+        found = _native.Table(path, 1).read()
+        assert len(found["V"][0]) == 0
+        return list(zip(found["A"].tolist(), found["B"].tolist()))
+
+    new = {"A": np.array([5, 6]), "V": [np.zeros(0, "i4")] * 2, "B": np.array([7, 8])}
+    _native.append_rows(path, 1, new)
+    _native.append_rows(path, 1, new, most_heap=0)
+    _native.insert_rows(path, 1, 1, new)
+    _native.update_rows(path, 1, 0, {"V": new["V"]})
+    stream = _native.TableStream(path, 1)
+    stream.write(new)
+    stream.close()
+    wanted = [(0, 1), (5, 7), (6, 8), (2, 3), *[(5, 7), (6, 8)] * 3]
+    assert rows() == wanted
+    wrong = new | {"V": [np.zeros(0, "i4"), np.arange(3, dtype="i4")]}
+    for change, at in ((_native.append_rows, ()), (_native.insert_rows, (0,)), (_native.update_rows, (0,))):
+        with pytest.raises(RuntimeError, match="no room for arrays in the format '0PJ' for V"):
+            change(path, 1, *at, wrong)
+    assert rows() == wanted
