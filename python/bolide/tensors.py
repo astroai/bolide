@@ -63,7 +63,8 @@ def new(framework: ModuleType | None, dtype: str, shape: tuple[int, ...]) -> tup
     """
     name = framework.__name__ if framework is not None else None
     if name == "torch":
-        tensor = framework.empty(shape, dtype=getattr(framework, dtype))
+        # The program can have chosen another device for new tensors, where no address is one of the CPU.
+        tensor = framework.empty(shape, dtype=getattr(framework, dtype), device="cpu")
         address, size = tensor.data_ptr(), tensor.nbytes
     elif name == "numpy":
         tensor = framework.empty(shape, getattr(framework, dtype))
