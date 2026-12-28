@@ -3,6 +3,7 @@
 //! Messages are bytes, because they quote cards, and some cards hold bytes that are not ASCII.
 
 use std::cell::RefCell;
+use std::{io, iter};
 
 /// Why a function could not do its work. Its messages are on the stack already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ struct Line {
     text: Vec<u8>,
     /// Whether the message goes on in the next line.
     goes_on: bool,
+    /// Whether CFITSIO does not say this.
+    is_more: bool,
 }
 
 thread_local! {
@@ -54,13 +57,21 @@ fn messages<T: Default>(work: impl FnOnce(&mut Vec<Option<Line>>) -> T) -> T {
 
 /// Add a message to the stack.
 pub fn push(text: impl AsRef<[u8]>) {
+    push_lines(text.as_ref(), false);
+}
+
+/// Add what the system says about an error. CFITSIO does not tell that, so only [`pop_message`] does.
+pub fn push_reason(error: &io::Error) {
+    push_lines(error.to_string().as_bytes(), true);
+}
+
+fn push_lines(mut rest: &[u8], is_more: bool) {
     messages(|messages| {
-        let mut rest = text.as_ref();
         while !rest.is_empty() {
             let (line, more) = rest.split_at(rest.len().min(LONGEST));
             rest = more;
             let (text, goes_on) = (line.to_vec(), !rest.is_empty());
-            add(messages, Some(Line { text, goes_on }));
+            add(messages, Some(Line { text, goes_on, is_more }));
         }
     });
 }
@@ -85,14 +96,17 @@ pub fn clear() {
     messages(Vec::clear);
 }
 
-/// Take the oldest line off the stack.
+/// Take the oldest line off the stack, as CFITSIO does.
 pub fn pop() -> Option<Vec<u8>> {
-    pop_line().map(|line| line.text)
+    let line = iter::from_fn(pop_line).find(|line| !line.is_more);
+    line.map(|line| line.text)
 }
 
-/// The same with all lines of its message.
+/// Take the oldest message off the stack, with all of its lines. It can be one that CFITSIO does not have.
 pub fn pop_message() -> Option<Vec<u8>> {
-    let Line { mut text, mut goes_on } = pop_line()?;
+    let Line {
+        mut text, mut goes_on, ..
+    } = pop_line()?;
     while goes_on && let Some(line) = pop_line() {
         text.extend(line.text);
         goes_on = line.goes_on;
@@ -130,6 +144,19 @@ mod tests {
         push("end");
         assert_eq!(pop_message().unwrap(), long);
         assert_eq!((pop_message().unwrap(), pop_message()), (b"end".to_vec(), None));
+    }
+
+    #[test]
+    fn what_the_system_says_is_nothing_that_cfitsio_says() {
+        let error = || {
+            push_reason(&io::Error::from_raw_os_error(5));
+            push("cannot read");
+        };
+        error();
+        assert_eq!((pop().unwrap(), pop()), (b"cannot read".to_vec(), None));
+        error();
+        assert!(pop_message().unwrap().starts_with(b"Input/output error"));
+        assert_eq!(pop_message().unwrap(), b"cannot read");
     }
 
     /// torchfits keeps handles for each thread, and closes them when the thread ends.

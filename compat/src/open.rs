@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::cards;
-use crate::errors::{Done, Fail, fail, push, push_line};
+use crate::errors::{self, Done, Fail, fail, push, push_line};
 use crate::file::{ANY_HDU, File};
 use crate::names::{Existing, Extension, New};
 use crate::packed;
@@ -63,8 +63,7 @@ pub fn find(name: &Existing, is_writable: bool) -> Done<Storage> {
 fn unpack(storage: &Storage) -> Done<Storage> {
     let read = |mut file: &fs::File| {
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .inspect_err(|error| push(error.to_string()))?;
+        file.read_to_end(&mut bytes).inspect_err(errors::push_reason)?;
         packed::unpack(&bytes)
     };
     match storage.file().map(read) {

@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use crate::cards::{self, Card};
 use crate::compressed::{Encoding, Request};
-use crate::errors::{Done, Fail, fail, push};
+use crate::errors::{self, Done, Fail, fail, push};
 use crate::header::{Header, matches};
 use crate::status;
 use crate::storage::{Pieces, Storage, are_all};
@@ -777,8 +777,7 @@ impl File {
         missing.fill(self.fill());
         self.storage.read(at, out).map_err(|error| {
             self.has_failed = true;
-            // CFITSIO does not say why.
-            push(error.to_string());
+            errors::push_reason(&error);
             self.unreadable()
         })
     }
