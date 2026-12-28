@@ -237,17 +237,28 @@ for way, path, size, expected in files(WAYS + ALL):
 
 
 def test_short_reads_and_signals_change_nothing(ask):
+    """Not even if each read brings a single byte, which takes a while, so those files are small."""
     ask("""
-for most, signals in ((1001, 0), (0, 3), (301, 2)):
-    for way, path, size, expected in files(WAYS + ALL):
+def check(ways, most, signals):
+    for way, path, size, expected in files(ways):
         set(most=most, signals=signals, reads=0)
         work = way(path)
         for half in (0, 1):
             _native.forget_all_files()
             got = answer(lambda: work(half))
             assert is_same(got, expected[half]), (path, half, got)
-        assert get("reads") > 1, path
+        assert get("reads") > (size if most == 1 else 1), path
         set(most=0, signals=0)
+
+for most, signals in ((1001, 0), (0, 3), (301, 2)):
+    check(WAYS + ALL, most, signals)
+
+small = [f"{path}-small" for path in (plain, packed, columns)]
+numbers = torch.arange(1200, dtype=torch.int16).reshape(30, 40)
+_native.write_file(small[0], [{"data": numbers, "header": {}}])
+_native.write_file(small[1], [{"data": numbers, "header": {}}], algorithm="RICE_1")
+_native.write_table(small[2], {"C": numbers})
+check([(whole, path) for path in small], 1, 0)
 """)
 
 
@@ -255,9 +266,10 @@ def test_files_of_a_server_stay_open_when_they_have_been_left_alone_for_a_minute
     """The times of a file come from the clock of the server, which can be some seconds behind ours."""
     ask("""
 NFS = 0x6969
-set(file=os.stat(plain).st_ino, kind=NFS)
-for ahead, stays in ((20, 0), (50, 0), (70, 1)):
+new = shutil.copy(plain, plain + "-new")
+set(file=os.stat(new).st_ino, kind=NFS)
+for ahead, stays in ((0, 0), (20, 0), (40, 0), (70, 1)):
     set(ahead=ahead)
-    _native.read_num_hdus(plain)
+    _native.read_num_hdus(new)
     assert _native.open_files() == stays, ahead
 """)
