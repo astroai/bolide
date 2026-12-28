@@ -31,8 +31,9 @@ const SLOW_NS: i64 = 10_000_000_000;
 const SLOW_NS_EACH: i64 = 100;
 /// How often to look at a file to which another program writes all the time.
 const LOOKS: usize = 5;
-/// Whoever makes a file begins to write within this time.
-const BEGIN: Duration = Duration::from_millis(1);
+/// How long to wait for somebody who has made a file and is about to write [all of it](crate::publish::write). The
+/// first pause is the shortest one, and each is twice as long as the one before.
+const PAUSES: [Duration; 2] = [Duration::from_millis(1), Duration::from_millis(32)];
 /// To make a file takes no longer than this, and so much more for each byte.
 const NEW_NS: i128 = 50_000_000;
 const NEW_NS_EACH: i128 = 10;
@@ -147,6 +148,11 @@ pub(crate) fn tick() -> i64 {
     }
 }
 
+/// Whether somebody may have made the file just now and be about to write [all of it](PAUSES).
+pub(crate) fn may_begin(version: &Version, waited: Duration) -> bool {
+    version.size == 0 && waited < 2 * PAUSES[1] && is_recent(version, now())
+}
+
 /// Whether every change after `now` will give the file another version than this one.
 pub(crate) fn is_settled(version: &Version, now: Option<i64>, file: &File) -> bool {
     static AFTER: OfDevices<Option<i64>> = OfDevices::new();
@@ -197,9 +203,11 @@ pub(crate) fn after_change(file: &File, version: Version, is_far: bool) -> Optio
 }
 
 fn at_rest(file: &File, mut version: Version, is_far: bool) -> Option<(Version, bool)> {
-    if version.size == 0 {
-        // Somebody may have made it just now, and is about to begin.
-        sleep(BEGIN);
+    let mut pause = PAUSES[0];
+    while version.size == 0 && pause <= PAUSES[1] && !changing::is_under_way(file) {
+        sleep(pause);
+        pause *= 2;
+        version = Version::now(file).unwrap_or(version);
     }
     for _ in 0..LOOKS {
         if !is_far {

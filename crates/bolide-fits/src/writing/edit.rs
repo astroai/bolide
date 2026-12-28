@@ -14,17 +14,19 @@ use std::fs;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bolide::packed;
 use bolide_base::changing::{self, Changing};
+use bolide_base::file::is_folder_far;
 use bolide_base::lock::{self, Lock};
-use bolide_base::publish::Draft;
+use bolide_base::publish::{self, Draft};
 use bolide_base::{Error, Result, Version, copying, pool};
 use bolide_compat::errors::{Done, Fail};
 use bolide_compat::file::File;
-use bolide_compat::storage::Storage;
+use bolide_compat::storage::{Make, Storage};
 use bolide_compat::structure::{DATA_UNDEFINED, IMAGE_HDU, RECORD, whole_records};
 use bolide_compat::{errors, status};
 
@@ -35,6 +37,11 @@ use crate::{Fits, names};
 /// The end of the name that a new file has until it is complete. When a program dies meanwhile, whoever finds such a
 /// file can tell what it is.
 pub const ENDING: &str = ".tmp.fits";
+
+/// A new file of no more bytes is written with one call: on a disk of this machine, where a call takes about as long as
+/// to copy so many, and where each of them goes to a server.
+const MOST_AT_ONCE: u64 = 1 << 16;
+const MOST_AT_ONCE_FROM_AFAR: u64 = 1 << 20;
 
 /// So long does a change wait for another one of the same file.
 pub const PATIENCE: Duration = Duration::from_secs(10);
@@ -68,7 +75,9 @@ pub struct Edit {
     file: File,
     path: String,
     /// What gets its name or its place in the end: a new file, or a changed copy.
-    draft: Option<Draft>,
+    draft: Place,
+    /// Whether a new file that is [still in memory](Edit::create) may take the place of another one.
+    replaces: bool,
     /// The file that the draft is a copy of, and what was known about it then.
     original: Option<(Changing, Version)>,
     /// What becomes of the checksums of the HDU, if it has some.
@@ -80,6 +89,9 @@ pub struct Edit {
     /// The process that has begun it.
     process: u32,
 }
+
+/// Where a draft is once there is one, or why there is none although there should be.
+type Place = Arc<Lock<Option<io::Result<Draft>>>>;
 
 impl Deref for Edit {
     type Target = File;
@@ -162,8 +174,22 @@ impl Edit {
         moved.map_err(|fail| failed(format_args!("Could not move to HDU {hdu} of {path}"), fail))
     }
 
-    /// Create a file where none is.
-    pub fn create(path: &str) -> Result<Edit> {
+    /// Write a new file. `replaces` says whether it may take the place of another one, which stays as it is until this
+    /// one is complete. Without it, nothing may have the name, and the new file gets it as soon as there is one.
+    ///
+    /// As long as it is small, it is only in memory, and [`Edit::publish`] makes it with [`publish::write`]. So it can
+    /// turn out late that there cannot be such a file, and [`Edit::no_file`] knows why.
+    pub fn create(path: &str, replaces: Option<bool>) -> Result<Edit> {
+        names::refuse_programs(path)?;
+        let draft = Place::default();
+        let storage = Storage::until(once_long(path.into(), replaces, draft.clone()));
+        let mut edit = Edit::with(Ok(storage), path)?;
+        (edit.draft, edit.replaces) = (draft, replaces.unwrap_or(false));
+        Ok(edit)
+    }
+
+    /// Create a file where none is, now. Others can find it, and wait until it is complete.
+    pub fn create_now(path: &str) -> Result<Edit> {
         names::refuse_programs(path)?;
         let begin = Instant::now();
         let made = Draft::with_its_name(path.as_ref());
@@ -174,14 +200,19 @@ impl Edit {
 
     /// Write to a draft. Its name should be one that [`names::refuse_programs`] accepts.
     pub fn begin(draft: Draft, file: fs::File, path: &str, begin: Instant) -> Result<Edit> {
-        let storage = ready(Storage::disk(file, begin), path)?;
-        Ok(Edit::new(File::new(path.as_bytes(), storage, true), Some(draft), path))
+        let edit = Edit::with(Storage::disk(file, begin), path)?;
+        *edit.draft.lock() = Some(Ok(draft));
+        Ok(edit)
     }
 
     /// Write to a file that was opened just now, in its place.
     pub fn in_place(change: Changing, path: &str, begin: Instant) -> Result<Edit> {
-        let storage = ready(Storage::shared(change, begin), path)?;
-        Ok(Edit::new(File::new(path.as_bytes(), storage, true), None, path))
+        Edit::with(Storage::shared(change, begin), path)
+    }
+
+    fn with(storage: io::Result<Storage>, path: &str) -> Result<Edit> {
+        let storage = ready(storage, path)?;
+        Ok(Edit::new(File::new(path.as_bytes(), storage, true), path))
     }
 
     /// Add HDUs to a file that exists. What it has already does not change. It has to end where its last HDU does: what
@@ -191,16 +222,17 @@ impl Edit {
         let change = changing::open(path.as_ref(), PATIENCE).map_err(|error| Error::io(path.as_ref(), &error))?;
         check_end(&change, path)?;
         let storage = ready(Storage::shared(change, begin), path)?;
-        let mut edit = Edit::new(File::behind(path.as_bytes(), storage), None, path);
+        let mut edit = Edit::new(File::behind(path.as_bytes(), storage), path);
         edit.is_behind = true;
         Ok(edit)
     }
 
-    fn new(file: File, draft: Option<Draft>, path: &str) -> Edit {
+    fn new(file: File, path: &str) -> Edit {
         Edit {
             file,
             path: path.to_owned(),
-            draft,
+            draft: Place::default(),
+            replaces: false,
             original: None,
             sums: None,
             lacks_sum: false,
@@ -299,7 +331,7 @@ impl Edit {
     /// Put everything in order, and hand it to the system. A draft gets its name.
     pub fn finish(mut self, what: &str) -> Result<()> {
         self.complete(what)?;
-        let path = std::mem::take(&mut self.path);
+        let path = self.path.clone();
         self.publish(false).map_err(|error| Error::io(path.as_ref(), &error))
     }
 
@@ -326,26 +358,36 @@ impl Edit {
             sums.after(&mut self.file, pool::available())?;
             self.file.redefine().map_err(wrong)?;
         }
-        self.file.flush().map_err(wrong)
+        if !self.file.is_small().map_err(wrong)? {
+            self.file.flush().map_err(wrong)?;
+        }
+        Ok(())
+    }
+
+    /// Why there is no file for something new that got long, if that is what went wrong.
+    pub fn no_file(&self) -> Option<io::Error> {
+        self.draft.lock().take_if(|draft| draft.is_err())?.err()
     }
 
     /// Give a draft its name, or the place of the file that it is a copy of. If it `lasts`, it survives a power
     /// failure, and so does what has become of any other file.
-    pub fn publish(mut self, lasts: bool) -> io::Result<()> {
+    pub fn publish(self, lasts: bool) -> io::Result<()> {
         if let Some((original, version)) = &self.original
             && Version::now(original)? != *version
         {
             return Err(io::Error::other("another program has changed it meanwhile"));
         }
-        match self.draft.take() {
-            Some(draft) => draft.publish(lasts),
-            None if lasts => {
+        let draft = self.draft.lock().take();
+        match (draft, self.storage().bytes()) {
+            (Some(draft), _) => draft?.publish(lasts),
+            (None, Some(bytes)) => publish::write(self.path.as_ref(), self.replaces, ENDING, bytes, lasts),
+            (None, None) if lasts => {
                 let disk = self.disk().try_clone()?;
                 // The disk can take long, and the file is whole for whoever waits for it.
                 drop(self);
                 disk.sync_all()
             }
-            None => Ok(()),
+            (None, None) => Ok(()),
         }
     }
 
@@ -357,7 +399,7 @@ impl Edit {
 
     /// The same for somebody who knows better which part of the file is damaged then.
     pub fn give_up_at(&mut self, place: &str, error: Error) -> Error {
-        let Some(lost) = self.file.undo().filter(|_| self.draft.is_none()) else {
+        let Some(lost) = self.file.undo().filter(|_| self.draft.lock().is_none()) else {
             return error;
         };
         let (path, first, last) = (&self.path, lost.start, lost.end - 1);
@@ -373,6 +415,40 @@ impl Drop for Edit {
             self.file.undo();
         }
     }
+}
+
+/// Makes a [new file](Edit::create) once it is so long that one call would not be the quickest way to write it.
+fn once_long(path: PathBuf, replaces: Option<bool>, place: Place) -> Make {
+    let mut most = None;
+    let mut most_here = move |path: &Path| {
+        *most.get_or_insert_with(|| {
+            let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty());
+            if is_folder_far(folder.unwrap_or(".".as_ref())) {
+                MOST_AT_ONCE_FROM_AFAR
+            } else {
+                MOST_AT_ONCE
+            }
+        })
+    };
+    Box::new(move |size| {
+        if size <= MOST_AT_ONCE || size <= most_here(&path) {
+            return Ok(None);
+        }
+        let made = match replaces {
+            Some(replaces) => Draft::new(&path, replaces, ENDING),
+            None => Draft::with_its_name(&path),
+        };
+        let (draft, file) = match made {
+            Ok((draft, file)) => (Ok(draft), Ok(Some(file))),
+            // Its text comes along on the way through the layer below, and its kind does not.
+            Err(error) => {
+                let text = error.to_string();
+                (Err(error), Err(io::Error::other(text)))
+            }
+        };
+        *place.lock() = Some(draft);
+        file
+    })
 }
 
 /// A file that exists, to which somebody only adds bytes, past everything else here.

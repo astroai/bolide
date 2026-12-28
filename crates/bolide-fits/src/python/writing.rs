@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::Instant;
 
 use bolide::encode::Codec;
 use bolide_base::publish::Draft;
@@ -25,7 +24,6 @@ use crate::checksums::{self, Answer};
 use crate::writing::boxes;
 use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Lists, Payload, Row};
-use crate::writing::edit::ENDING;
 use crate::writing::images::Stream;
 use crate::writing::images::{self, Compression};
 use crate::writing::packed;
@@ -590,21 +588,19 @@ fn compression(codec: Codec, options: Option<&Bound<'_, PyDict>>) -> PyResult<Co
     })
 }
 
-/// A file that begins now: at once under its name if nothing has it, or beside it. In the second case it gets the name
-/// when it is complete, and with `replaces` in place of the file that has it.
-fn begin(py: Python<'_>, path: &str, replaces: Option<bool>) -> PyResult<Edit> {
-    let Some(replaces) = replaces else {
-        return away(py, || Edit::create(path));
-    };
-    names::refuse_programs(path).map_err(raised)?;
-    let start = Instant::now();
-    let draft = py.detach(|| Draft::new(path.as_ref(), replaces, ENDING));
-    let (draft, file) = draft.map_err(|error| os_error(path.as_ref(), error))?;
-    away(py, || Edit::begin(draft, file, path, start))
+/// Do something with a [new file](Edit::create), of which there may be none.
+fn into_new<T: Send>(
+    py: Python<'_>,
+    file: &mut Edit,
+    path: &str,
+    work: impl FnOnce(&mut Edit) -> bolide_base::Result<T> + Send,
+) -> PyResult<T> {
+    let done = away(py, || work(&mut *file));
+    done.map_err(|error| file.no_file().map_or(error, |why| os_error(path.as_ref(), why)))
 }
 
 fn finish(py: Python<'_>, mut file: Edit, path: &str, lasts: bool, what: &str) -> PyResult<()> {
-    away(py, || file.complete(what))?;
+    into_new(py, &mut file, path, |file| file.complete(what))?;
     py.detach(|| file.publish(lasts))
         .map_err(|error| os_error(path.as_ref(), error))
 }
@@ -642,7 +638,7 @@ fn write_file(
     let mut file = if at_end {
         away(py, || Edit::behind(path))?
     } else {
-        begin(py, path, replace)?
+        Edit::create(path, replace).map_err(raised)?
     };
     if codec.is_some() && !at_end {
         away(py, || images::add(&mut file, None, Header::default(), checksum, 1))?;
@@ -663,7 +659,7 @@ fn write_file(
                 was_compressed: false,
                 ..header
             };
-            away(py, || table.write(&mut file, header, false, checksum))?;
+            into_new(py, &mut file, path, |file| table.write(file, header, false, checksum))?;
             continue;
         }
         let pixels = hdu.pixels()?;
@@ -673,20 +669,20 @@ fn write_file(
             .map(|codec| compression(codec, options.as_ref()))
             .transpose()?;
         let progress = Progress::of_thread();
-        away(py, || match (&pixels, &how) {
+        into_new(py, &mut file, path, |file| match (&pixels, &how) {
             (Some(pixels), Some(how)) => {
-                images::add_compressed(&mut file, pixels, how, header, threads, &mut |more, done| {
+                images::add_compressed(file, pixels, how, header, threads, &mut |more, done| {
                     progress.add(more as u64, done as u64)
                 })?;
                 if checksum {
-                    writing::sum_up(&mut file, threads)
+                    writing::sum_up(file, threads)
                 } else {
                     Ok(())
                 }
             }
             _ => {
                 let pixels = pixels.as_ref().map(|pixels| pixels as &dyn Numbers);
-                images::add(&mut file, pixels, header, checksum, threads)
+                images::add(file, pixels, header, checksum, threads)
             }
         })?;
     }
@@ -754,15 +750,15 @@ fn write_table(
 ) -> PyResult<()> {
     let (keys, cards) = (keys(header)?, self::cards(cards)?);
     let table = Table::new(columns, logical_nulls, schema, ascii)?;
-    let mut file = begin(py, path, replace)?;
-    away(py, || {
-        images::add(&mut file, None, Header::default(), checksum, 1)?;
+    let mut file = Edit::create(path, replace).map_err(raised)?;
+    into_new(py, &mut file, path, |file| {
+        images::add(file, None, Header::default(), checksum, 1)?;
         let header = Header {
             keys: &keys,
             cards: &cards,
             was_compressed: false,
         };
-        table.write(&mut file, header, ascii, checksum)
+        table.write(file, header, ascii, checksum)
     })?;
     finish(py, file, path, lasts, "a new FITS table")
 }

@@ -475,12 +475,23 @@ BEHIND = {
 NEW = {
     "a file": lambda path: _native.write_file(path, [{"data": np.ones((300, 200)), "header": {}}]),
     "a compressed image": lambda path: _native.write_file(
-        path, [{"data": np.ones((30, 20), "i2"), "header": {}}], algorithm="RICE_1"
+        path, [{"data": np.random.default_rng(1).integers(0, 9999, (300, 200), "i2"), "header": {}}], algorithm="RICE_1"
     ),
     "a table": lambda path: _native.write_table(
         path, columns(0, 3000, True), schema={name: {"format": form} for name, form in FORMATS.items()}
     ),
     "pieces": lambda path: _native.assemble_file(path, [b"END".ljust(2880), bytes(1 << 20)]),
+}
+# And those that are so small that they get all of their bytes at once.
+SMALL = {
+    "a file": lambda path, **how: _native.write_file(path, [{"data": np.ones((60, 50)), "header": {}}] * 2, **how),
+    "a compressed image": lambda path, **how: _native.write_file(
+        path, [{"data": np.arange(6000, dtype="i2").reshape(60, 100), "header": {}}], algorithm="GZIP_1", **how
+    ),
+    "a table": lambda path, **how: _native.write_table(
+        path, {"a": np.arange(3000), "b": np.ones((3000, 2), "f4")}, **how
+    ),
+    "a header": lambda path, **how: _native.write_file(path, [{"data": None, "header": {"A": 1}}], **how),
 }
 
 
@@ -506,6 +517,26 @@ def tell_of_everything(folder, hook):
                 make_file(str(path))
             # Whoever has found a part of it already waits until nothing is left of that.
             assert (os.listdir(folder), hook.count_secrets()) == ([], 0), (name, number)
+    for name, make_file in SMALL.items():
+        for replace in (None, False, True):
+            hook.arm(0, 0)
+            make_file(str(path), replace=replace)
+            assert (hook.count(), hook.count_secrets()) == (1, 1), (name, replace)
+            wanted = path.read_bytes()
+            assert len(wanted) % 2880 == 0
+            if replace:
+                make_file(str(path), replace=True)
+                assert (path.read_bytes(), os.listdir(folder)) == (wanted, [path.name]), name
+            else:
+                with pytest.raises(FileExistsError):
+                    make_file(str(path), replace=replace)
+            path.unlink()
+            # The disk is full after a half of it, and at once.
+            for how in (ONE_FAILS, ALL_FAIL):
+                hook.arm(1, how)
+                with pytest.raises(OSError):
+                    make_file(str(path), replace=replace)
+                assert (os.listdir(folder), hook.count_secrets()) == ([], 1), (name, replace)
     hook.arm(0, 0)
 
 

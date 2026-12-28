@@ -299,7 +299,7 @@ impl Stream {
             let text = "Unsupported storage dtype for a compressed image stream";
             return wrong(&format!("{text}: {}", dtype.name()));
         }
-        let mut file = Edit::create(path)?;
+        let mut file = Edit::create_now(path)?;
         add(&mut file, None, Header::default(), false, 1)?;
         begin_compressed(&mut file, dtype, shape, compression, header)?;
         // HCOMPRESS_1 can have larger tiles than those that the caller wants.

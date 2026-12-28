@@ -60,14 +60,18 @@ impl Pieces {
     }
 }
 
+/// Hears how long something in memory gets, before it is so long, and makes the file in which it goes on once that is
+/// too long.
+pub type Make = Box<dyn FnMut(u64) -> io::Result<Option<File>> + Send + Sync>;
+
 pub struct Storage {
     /// Whether these bytes are the only ones: a copy of a section, and not a file that is packed.
     pub is_scratch: bool,
     /// Whether they were packed and the end is missing, so that nobody could check them.
     pub is_cut: bool,
     place: Place,
-    /// A file into which the bytes in memory are packed in the end.
-    target: Option<File>,
+    /// Where the bytes in memory go in the end.
+    target: Option<Target>,
     /// Bytes that are in the file itself.
     stored: u64,
     /// Bytes with those that are only in windows. What nobody wrote is zero.
@@ -87,6 +91,13 @@ enum Place {
     Disk(Disk),
     /// The file can be longer than these bytes. The rest is zero, and takes no memory.
     Memory(Vec<u8>),
+}
+
+enum Target {
+    /// They are packed into this file.
+    Packed(File),
+    /// They go on in a file once they are too many, see [`Storage::until`].
+    Later(Make),
 }
 
 /// A file on the disk. Whoever writes to it gets it from [`Disk::change`].
@@ -247,7 +258,16 @@ impl Storage {
     /// Nothing yet, in memory. In the end, it is packed into this file.
     pub fn packed(target: File) -> Storage {
         Storage {
-            target: Some(target),
+            target: Some(Target::Packed(target)),
+            ..Storage::memory(Vec::new())
+        }
+    }
+
+    /// Nothing yet, in memory, until `make` makes a file. Before the end, somebody has to ask whether it
+    /// [is small](Storage::is_small), and make a file of it then.
+    pub fn until(make: Make) -> Storage {
+        Storage {
+            target: Some(Target::Later(make)),
             ..Storage::memory(Vec::new())
         }
     }
@@ -295,16 +315,47 @@ impl Storage {
         }
     }
 
+    /// Whether it never got [too long for the memory](Storage::until). Then [`Storage::bytes`] has all of it now.
+    pub fn is_small(&mut self) -> io::Result<bool> {
+        self.leave_memory(self.size)?;
+        let is_small = matches!(self.target, Some(Target::Later(_)));
+        if is_small {
+            self.fill(self.size)?;
+        }
+        Ok(is_small)
+    }
+
+    /// Go on in a file if so many bytes are too many for the memory.
+    fn leave_memory(&mut self, size: u64) -> io::Result<()> {
+        let Some(Target::Later(make)) = &mut self.target else {
+            return Ok(());
+        };
+        if let Some(file) = make(size)?
+            && let Place::Memory(bytes) = std::mem::replace(&mut self.place, Place::Disk(Disk::Alone(file)))
+        {
+            (self.target, self.stored, self.length) = (None, 0, 0);
+            if !bytes.is_empty() {
+                self.windows.push(Window {
+                    start: 0,
+                    changed: 0..bytes.len(),
+                    bytes,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Come to an end. What remains is a file that has to be closed, if there is one that nobody else hears about.
     pub fn finish(mut self) -> io::Result<Option<File>> {
+        self.leave_memory(u64::MAX)?;
         if self.target.is_some() {
             self.fill(self.size)?;
         }
         match (self.place, self.target) {
             (Place::Disk(Disk::Alone(file)), _) => Ok(Some(file)),
             (Place::Disk(Disk::Shared(_)), _) => Ok(None),
-            (Place::Memory(bytes), Some(target)) => packed::pack(&bytes, &target).map(|()| Some(target)),
-            (Place::Memory(_), None) => Ok(None),
+            (Place::Memory(bytes), Some(Target::Packed(file))) => packed::pack(&bytes, &file).map(|()| Some(file)),
+            (Place::Memory(_), _) => Ok(None),
         }
     }
 
@@ -514,6 +565,7 @@ impl Storage {
         let Some(end) = at.checked_add(bytes.len() as u64) else {
             return Err(ErrorKind::FileTooLarge.into());
         };
+        self.leave_memory(end)?;
         self.fill(end)?;
         if at < self.old.size && bytes.len() >= DIRECT {
             self.save_all_new()?;
@@ -567,6 +619,7 @@ impl Storage {
         if pieces.keeps && end > self.size {
             return Err(ErrorKind::UnexpectedEof.into());
         }
+        self.leave_memory(end)?;
         let old = self.old.size;
         if self.file().is_none() || pieces.keeps || length < DIRECT || !(at + 1..end).contains(&old) {
             return self.write_part(at, length, pieces, &make);
@@ -838,6 +891,7 @@ impl Storage {
     /// Make sure that there is room for so many bytes, before anything changes that needs them. Nobody sees anything of
     /// that room, and the file loses what it does not need of it in the end.
     pub fn reserve(&mut self, size: u64) -> io::Result<()> {
+        self.leave_memory(size)?;
         if let Place::Disk(disk) = &self.place
             && size > self.length
         {
@@ -924,6 +978,7 @@ pub fn are_all(bytes: &[u8], byte: u8) -> bool {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
+    use std::sync::Arc;
 
     /// Numbers that look random, below `most`.
     fn next(state: &mut u64, most: u64) -> u64 {
@@ -1035,10 +1090,13 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// Whatever is read, written, grown and cut, it looks like plain bytes, on disk and in memory.
+    /// Whatever is read, written, grown and cut, it looks like plain bytes, on disk and in memory, and where these begin
+    /// in memory and go on in a file.
     #[test]
     fn windows_hide_nothing() {
         let path = std::env::temp_dir().join(format!("bolide-storage-{}", std::process::id()));
+        let long = path.with_extension("long");
+        let mut lasts_in_memory = 0;
         for seed in 0..20 {
             let mut state = seed;
             let mut all: Vec<u8> = (0..next(&mut state, 200_000)).map(|i| i as u8).collect();
@@ -1046,12 +1104,26 @@ mod tests {
             let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
             let mut disk = Storage::disk(file, Instant::now()).unwrap();
             let mut memory = Storage::memory(all.clone());
+            // Some of these files get long at once, some after a while, and some never.
+            let (most, made) = (30_000 << (seed % 8), Arc::new(AtomicUsize::new(0)));
+            let make = {
+                let (long, made) = (long.clone(), made.clone());
+                move |size: u64| {
+                    let mut options = OpenOptions::new();
+                    options.read(true).write(true).create(true).truncate(true);
+                    (size > most)
+                        .then(|| options.open(&long).inspect(|_| _ = made.fetch_add(1, Relaxed)))
+                        .transpose()
+                }
+            };
+            let mut later = Storage::until(Box::new(make));
+            later.write(0, &all).unwrap();
             for step in 0..1000 {
                 let at = next(&mut state, all.len() as u64 + 10_000) as usize;
                 let length = [1, 80, 2880, 5000, 40_000][next(&mut state, 5) as usize];
                 let bytes: Vec<u8> = (0..length).map(|i| (i * 7 + step) as u8).collect();
                 let what = next(&mut state, 40);
-                for storage in [&mut disk, &mut memory] {
+                for storage in [&mut disk, &mut memory, &mut later] {
                     match what {
                         0 => storage.flush().unwrap(),
                         1 => storage.truncate(at as u64).unwrap(),
@@ -1082,9 +1154,59 @@ mod tests {
                     }
                     _ => {}
                 }
-                assert_eq!([disk.size(), memory.size()], [all.len() as u64; 2]);
+                assert_eq!([disk.size(), memory.size(), later.size()], [all.len() as u64; 3]);
             }
+            let is_small = later.is_small().unwrap();
+            assert_eq!(made.load(Relaxed), usize::from(!is_small));
+            if is_small {
+                assert_eq!(later.bytes(), Some(&all[..]));
+            } else {
+                later.flush().unwrap();
+                assert_eq!(std::fs::read(&long).unwrap(), all, "seed {seed}");
+                std::fs::remove_file(&long).unwrap();
+            }
+            lasts_in_memory += usize::from(is_small);
         }
         std::fs::remove_file(&path).unwrap();
+        assert!((1..20).contains(&lasts_in_memory));
+    }
+
+    /// If no file can be made, nothing is lost, and another try can work.
+    #[test]
+    fn what_is_in_memory_stays_there_until_there_is_a_file() {
+        let path = std::env::temp_dir().join(format!("bolide-storage-late-{}", std::process::id()));
+        let make = {
+            let (path, mut tries) = (path.clone(), 0);
+            move |size: u64| {
+                tries += u32::from(size > 100);
+                match tries {
+                    0 => Ok(None),
+                    1 | 2 => Err(ErrorKind::PermissionDenied.into()),
+                    _ => File::options()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map(Some),
+                }
+            }
+        };
+        let mut storage = Storage::until(Box::new(make));
+        storage.write(0, &[1; 100]).unwrap();
+        assert!(storage.is_small().unwrap());
+        storage.grow(200);
+        assert_eq!(storage.is_small().unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            storage.write(100, &[2; 50]).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        storage.write(100, &[2; 50]).unwrap();
+        assert!(!storage.is_small().unwrap() && storage.file().is_some());
+        storage.flush().unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [[1; 50], [1; 50], [2; 50], [0; 50]].concat()
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }

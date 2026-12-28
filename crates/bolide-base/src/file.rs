@@ -761,6 +761,39 @@ fn is_far_away(block: u64, device: u64) -> bool {
     mounts::kind(device) == Kind::Program || block >= LARGE_BLOCKS && !mounts::is_near(device)
 }
 
+/// The same for the files of a folder, without a question to a server.
+pub fn is_folder_far(folder: &Path) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let device = {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut about = std::mem::MaybeUninit::<libc::statx>::uninit();
+        let flags = libc::AT_STATX_DONT_SYNC;
+        // SAFETY: the path is a string with an end, and the system fills this struct.
+        if unsafe { libc::statx(libc::AT_FDCWD, folder.as_ptr(), flags, 0, about.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: it did.
+        let about = unsafe { about.assume_init() };
+        libc::makedev(about.stx_dev_major, about.stx_dev_minor)
+    };
+    #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+    let Ok(device) = std::fs::metadata(folder).map(|about| about.dev()) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    return mounts::kind(device) == Kind::Program || !mounts::is_near(device);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    return std::fs::metadata(folder).is_ok_and(|about| is_far(&about));
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        false
+    }
+}
+
 /// Tell the system to read only what somebody asks for. From storage that [is far away](is_far), it would bring a whole
 /// block of some megabytes for every small read, which takes several times as long as the read alone.
 pub fn read_nothing_else(file: &std::fs::File) {

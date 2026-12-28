@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::changing::Changing;
+use crate::system::FileExt;
 use crate::{file, files, lock};
 
 /// How many symbolic links may lead from one to another, as in Linux.
@@ -127,6 +128,38 @@ impl Drop for Draft {
         }
         self.seen.iter().for_each(Changing::rest);
     }
+}
+
+/// Write all of a file that is not large. It takes the place of another one if it may [replace](Draft::new) that.
+///
+/// If nothing has the name yet, the file has it from the beginning, and gets all of its bytes with one call to the
+/// system. So whoever opens it finds nothing or all of it, and waits for a moment as long as there is nothing. Where a
+/// server has the files, that takes a third of the time that [`Draft::new`] and [`Draft::publish`] take, and half of
+/// what [`Draft::with_its_name`] does.
+pub fn write(target: &Path, replaces: bool, ending: &str, bytes: &[u8], lasts: bool) -> io::Result<()> {
+    let is_new = OpenOptions::new().read(true).write(true).create_new(true).open(target);
+    let Ok(file) = is_new else {
+        // Something has the name, or no file can be here. This finds out what it is.
+        let (draft, file) = Draft::new(target, replaces, ending)?;
+        file.write_all_at(bytes, 0)?;
+        return draft.publish(lasts);
+    };
+    let done = loop {
+        match file.write_at(bytes, 0) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            done => break done,
+        }
+    };
+    if !matches!(done, Ok(done) if done == bytes.len()) {
+        // Others may see a part of it from here on.
+        let seen = file.try_clone().ok().map(Changing::of_new);
+        let draft = Draft::begin(target.to_owned(), target.to_owned(), false, seen);
+        let done = done?;
+        file.write_all_at(&bytes[done..], done as u64)?;
+        return draft.publish(lasts);
+    }
+    drop(file);
+    publish(target, target, false, lasts)
 }
 
 /// Give the file `path` the name `target` in one step, in place of the file that has it, or only if there is none.
@@ -345,6 +378,16 @@ mod tests {
         }
     }
 
+    type Way = fn(&Path, bool, &str) -> io::Result<()>;
+
+    /// A file under a hidden name, which gets its own one later, and all of it at once.
+    const WAYS: [(&str, Way); 2] = [
+        ("draft", write),
+        ("once", |target, replaces, text| {
+            super::write(target, replaces, ".tmp", text.as_bytes(), text == "lasts")
+        }),
+    ];
+
     fn write(target: &Path, replaces: bool, text: &str) -> io::Result<()> {
         let (draft, mut file) = Draft::new(target, replaces, ".tmp")?;
         file.write_all(text.as_bytes())?;
@@ -353,60 +396,66 @@ mod tests {
 
     #[test]
     fn a_new_file_never_replaces_another() {
-        let folder = Folder::new("new");
-        let path = folder.0.join("a");
-        write(&path, false, "one").unwrap();
-        assert_eq!(
-            write(&path, false, "two").unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        // Somebody was faster.
-        let (draft, _) = Draft::new(&folder.0.join("b"), false, ".tmp").unwrap();
-        fs::write(folder.0.join("b"), "theirs").unwrap();
-        assert_eq!(draft.publish(false).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read_to_string(folder.0.join("b")).unwrap(), "theirs");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "one");
-        assert_eq!(folder.names(), ["a", "b"]);
+        for (way, write) in WAYS {
+            let folder = Folder::new(&format!("new-{way}"));
+            let path = folder.0.join("a");
+            write(&path, false, "one").unwrap();
+            assert_eq!(
+                write(&path, false, "two").unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            // Somebody was faster.
+            let (draft, _) = Draft::new(&folder.0.join("b"), false, ".tmp").unwrap();
+            fs::write(folder.0.join("b"), "theirs").unwrap();
+            assert_eq!(draft.publish(false).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(folder.0.join("b")).unwrap(), "theirs");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "one");
+            assert_eq!(folder.names(), ["a", "b"]);
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn a_replaced_file_keeps_its_permissions_and_its_links() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let folder = Folder::new("replace");
-        let (path, link) = (folder.0.join("a"), folder.0.join("link"));
-        fs::write(&path, "one").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        symlink("a", &link).unwrap();
-        write(&link, true, "lasts").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "lasts");
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
-        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
-        // A link may lead to where nothing is yet, but not to itself.
-        symlink("c", folder.0.join("dangling")).unwrap();
-        write(&folder.0.join("dangling"), true, "three").unwrap();
-        assert_eq!(fs::read_to_string(folder.0.join("c")).unwrap(), "three");
-        symlink("loop", folder.0.join("loop")).unwrap();
-        assert!(write(&folder.0.join("loop"), true, "four").is_err());
-        assert_eq!(folder.names(), ["a", "c", "dangling", "link", "loop"]);
+        for (way, write) in WAYS {
+            let folder = Folder::new(&format!("replace-{way}"));
+            let (path, link) = (folder.0.join("a"), folder.0.join("link"));
+            fs::write(&path, "one").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            symlink("a", &link).unwrap();
+            write(&link, true, "lasts").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "lasts");
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            // A link may lead to where nothing is yet, but not to itself.
+            symlink("c", folder.0.join("dangling")).unwrap();
+            write(&folder.0.join("dangling"), true, "three").unwrap();
+            assert_eq!(fs::read_to_string(folder.0.join("c")).unwrap(), "three");
+            symlink("loop", folder.0.join("loop")).unwrap();
+            assert!(write(&folder.0.join("loop"), true, "four").is_err());
+            assert_eq!(folder.names(), ["a", "c", "dangling", "link", "loop"]);
+        }
     }
 
     #[test]
     fn nothing_but_a_file_is_replaced() {
-        let folder = Folder::new("other");
-        let path = folder.0.join("a");
-        fs::write(&path, "one").unwrap();
-        let (draft, _) = Draft::new(&path, true, ".tmp").unwrap();
-        // Somebody puts a folder there before the new file is ready.
-        fs::remove_file(&path).unwrap();
-        fs::create_dir(&path).unwrap();
-        assert_eq!(draft.publish(false).unwrap_err().kind(), io::ErrorKind::IsADirectory);
-        assert_eq!(
-            write(&path, true, "two").unwrap_err().kind(),
-            io::ErrorKind::IsADirectory
-        );
-        assert!(path.is_dir());
-        assert_eq!(folder.names(), ["a"]);
+        for (way, write) in WAYS {
+            let folder = Folder::new(&format!("other-{way}"));
+            let path = folder.0.join("a");
+            fs::write(&path, "one").unwrap();
+            let (draft, _) = Draft::new(&path, true, ".tmp").unwrap();
+            // Somebody puts a folder there before the new file is ready.
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert_eq!(draft.publish(false).unwrap_err().kind(), io::ErrorKind::IsADirectory);
+            assert_eq!(
+                write(&path, true, "two").unwrap_err().kind(),
+                io::ErrorKind::IsADirectory
+            );
+            assert!(path.is_dir());
+            assert_eq!(folder.names(), ["a"]);
+        }
     }
 
     #[test]
@@ -470,6 +519,70 @@ mod tests {
             assert_eq!(path.exists(), is_good);
             assert!(!is_good || fs::remove_file(&path).is_ok());
         }
+    }
+
+    /// All of it comes at once, so nobody hears about it, and whoever is too early looks again.
+    #[cfg(unix)]
+    #[test]
+    fn whoever_finds_a_new_file_empty_waits_for_a_moment() {
+        use crate::{File, Source, Version, changing, clock};
+        let folder = Folder::new("empty");
+        let path = folder.0.join("a");
+        let read = || File::open(&path).and_then(|file| file.read_range(0..file.size()));
+        let change = || {
+            let change = changing::open(&path, Duration::from_secs(60)).unwrap();
+            change.metadata().unwrap().len()
+        };
+        let file = fs::File::create_new(&path).unwrap();
+        std::thread::scope(|scope| {
+            let (reader, writer) = (scope.spawn(read), scope.spawn(change));
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(!reader.is_finished() && !writer.is_finished());
+            file.write_all_at(b"all", 0).unwrap();
+            assert_eq!(reader.join().unwrap().unwrap(), b"all");
+            assert_eq!(writer.join().unwrap(), 3);
+        });
+
+        // One that stays empty is an empty file, and with an old one, nobody waits.
+        file.set_len(0).unwrap();
+        let start = Instant::now();
+        assert!(read().unwrap().is_empty());
+        assert_eq!(change(), 0);
+        assert!(start.elapsed() > Duration::from_millis(120));
+        let version = Version::now(&file).unwrap();
+        let old = Version {
+            changed_ns: version.changed_ns - 60_000_000_000,
+            ..version
+        };
+        assert!(clock::may_begin(&version, Duration::ZERO));
+        assert!(!clock::may_begin(&version, Duration::from_millis(100)));
+        assert!(!clock::may_begin(&old, Duration::ZERO));
+    }
+
+    /// Thousands of small files appear, and somebody opens each as soon as it has a name.
+    #[cfg(unix)]
+    #[test]
+    fn whoever_opens_a_small_file_finds_all_of_it() {
+        use crate::{Error, File, Source};
+        let folder = Folder::new("small");
+        let path = |i: usize| folder.0.join(i.to_string());
+        let bytes = |i: usize| vec![b'a' + (i % 26) as u8; 1 + i * 37 % 50_000];
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..3000 {
+                    super::write(&path(i), i % 2 == 0, ".tmp", &bytes(i), false).unwrap();
+                }
+            });
+            for i in 0..3000 {
+                let file = loop {
+                    match File::open(path(i)) {
+                        Err(Error::Missing(_)) => std::hint::spin_loop(),
+                        file => break file.unwrap(),
+                    }
+                };
+                assert_eq!(file.read_range(0..file.size()).unwrap(), bytes(i));
+            }
+        });
     }
 
     /// Its parent goes on with it.

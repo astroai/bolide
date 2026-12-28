@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::lock::Lock;
 use crate::system::{FileExt, try_lock, unlock};
-use crate::{file, lock, mounts};
+use crate::{Version, clock, file, lock, mounts};
 
 /// The first pause of somebody who waits for a file, and the longest one. Each is twice as long as the one before.
 const PAUSES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(10));
@@ -163,11 +163,13 @@ pub fn open(path: &Path, patience: Duration) -> io::Result<Changing> {
     loop {
         let file = File::options().read(true).write(true).open(path)?;
         let (place, is_far) = file::place_of(&file)?;
-        // The one before may have put another file in the place of this one, whose changes nobody would ever see.
-        if let Some(change) = begin(file, place, is_far)
-            && file::place_at(path)? == place
-        {
-            return Ok(change);
+        if let Some(change) = begin(file, place, is_far) {
+            // The one before may have put another file in the place of this one, whose changes nobody would ever see.
+            let there = Version::at_path(path)?;
+            let waited = start.elapsed();
+            if [there.device, there.inode] == place && (waited >= patience || !clock::may_begin(&there, waited)) {
+                return Ok(change);
+            }
         }
         // This thread cannot end what it began while it waits.
         if is_ours(place) || start.elapsed() > patience {

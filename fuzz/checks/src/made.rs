@@ -302,7 +302,7 @@ pub fn created(bytes: &[u8]) {
         // Nobody writes a new file over one that is there.
         fs::remove_file(disk.name()).expect("it is ours");
         let write = || {
-            let mut file = Edit::create(disk.name())?;
+            let mut file = Edit::create(disk.name(), None)?;
             images::add(&mut file, None, Header::default(), false, 1)?;
             let plains: Vec<_> = columns
                 .iter()

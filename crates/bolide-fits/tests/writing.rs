@@ -328,7 +328,7 @@ fn a_format_that_nobody_reads() {
             ..Default::default()
         },
     };
-    let mut new = Edit::create(file.name()).unwrap();
+    let mut new = Edit::create(file.name(), None).unwrap();
     let error = tables::add(&mut new, vec![column], Header::default(), false, false, 1).unwrap_err();
     assert!(error.to_string().contains("Failed to create table"), "{error}");
 }
