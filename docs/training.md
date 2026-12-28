@@ -22,9 +22,9 @@ class Stamps(Dataset):
     def __init__(self, path):
         with open(path, newline="") as file:
             rows = list(csv.DictReader(file))  # a line `image,y,x,label` for each object
-        paths = sorted({row["image"] for row in rows})
-        self.images = [bolide.open(path, hdu="SCI") for path in paths]
-        self.image = torch.tensor([paths.index(row["image"]) for row in rows])
+        number = {path: number for number, path in enumerate(sorted({row["image"] for row in rows}))}
+        self.images = [bolide.open(path, hdu="SCI") for path in number]
+        self.image = torch.tensor([number[row["image"]] for row in rows])
         self.corners = torch.tensor([(int(row["y"]) - SIZE // 2, int(row["x"]) - SIZE // 2) for row in rows])
         self.labels = torch.tensor([int(row["label"]) for row in rows])
 
