@@ -488,20 +488,32 @@ fn an_open_file_shows_what_others_write_to_it() {
 #[test]
 fn what_somebody_closes_stays_closed() {
     use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let temporary = Temporary::new("closed", &file());
     let writer = std::fs::File::options().write(true).open(&temporary.0).unwrap();
+    let spin = |times| (0..times).for_each(|_| std::hint::spin_loop());
     let mut found = [0; 2];
     for i in 0..2000 {
         let held = Held::new(Fits::open(temporary.name()).unwrap(), temporary.name());
         // The file has changed, so whoever asks for it opens it again, and that takes a while.
         writer.write_all_at(b" ", 79).unwrap();
+        let here = AtomicUsize::new(0);
+        // Both begin at the same time, and then one of them waits for a while.
+        let meet = || {
+            here.fetch_add(1, Ordering::SeqCst);
+            while here.load(Ordering::SeqCst) < 2 {
+                std::thread::yield_now();
+            }
+        };
+        let (closing, asking) = if i % 2 == 0 { (i % 64 * 50, 0) } else { (0, i % 64 * 50) };
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                for _ in 0..i % 64 * 50 {
-                    std::hint::spin_loop();
-                }
+                meet();
+                spin(closing);
                 held.close();
             });
+            meet();
+            spin(asking);
             found[usize::from(held.now().unwrap().is_some())] += 1;
         });
         assert!(held.is_closed() && held.now().unwrap().is_none());

@@ -488,6 +488,8 @@ mod tests {
         assert!(first(&young) == b'a' && !young.is_settled());
         assert_eq!(count(), 0);
 
+        // While another thread makes room for more of them, a file with a high number does not stay.
+        list().room = Room::Large;
         // Nobody can set the time of the last change, so the clock of this process goes on instead.
         clock::SKEW.set(10_000_000_000);
         let one = open(path(0)).unwrap();
