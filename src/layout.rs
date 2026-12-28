@@ -633,9 +633,29 @@ impl Layout {
 
     /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.
     pub fn check_boxes(&self, starts: &[i64], shape: &[usize]) -> Result<()> {
+        let each = starts.chunks(shape.len().max(1)).enumerate();
+        self.check_each(each, shape)
+    }
+
+    /// The same for some of the boxes of a request, with their numbers.
+    pub(crate) fn check_each<'s>(
+        &self,
+        mut boxes: impl Iterator<Item = (usize, &'s [i64])>,
+        shape: &[usize],
+    ) -> Result<()> {
         self.check_sides(shape)?;
-        let mut each = starts.chunks(shape.len()).enumerate();
-        each.try_for_each(|(i, start)| self.check_box(i, start, shape))
+        let is_outside = |(_, start): &(usize, &[i64])| start.len() != shape.len() || !self.is_inside(start, shape);
+        let Some((i, start)) = boxes.find(is_outside) else {
+            return Ok(());
+        };
+        let at: Vec<String> = start.iter().map(i64::to_string).collect();
+        Err(Error::Argument(format!(
+            "box {i} at ({}) with {} pixels {} the image of {}",
+            at.join(", "),
+            by(shape),
+            OUTSIDE[0],
+            by(&self.grid.shape)
+        )))
     }
 
     /// Whether boxes of this shape have as many axes as the image.
@@ -662,22 +682,6 @@ impl Layout {
             true => format!("boxes of {what} pixels have none"),
             false => format!("boxes of {what} pixels {} an image of {image}", OUTSIDE[1]),
         }))
-    }
-
-    /// The same for box `i` of a request.
-    pub(crate) fn check_box(&self, i: usize, start: &[i64], shape: &[usize]) -> Result<()> {
-        if self.has(start, shape) {
-            return Ok(());
-        }
-        self.check_sides(shape)?;
-        let at: Vec<String> = start.iter().map(i64::to_string).collect();
-        Err(Error::Argument(format!(
-            "box {i} at ({}) with {} pixels {} the image of {}",
-            at.join(", "),
-            by(shape),
-            OUTSIDE[0],
-            by(&self.grid.shape)
-        )))
     }
 
     /// Where the file has what these boxes need, in its order. Compressed tiles count as a whole. Ranges that are closer than

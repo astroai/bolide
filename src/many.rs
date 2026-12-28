@@ -8,9 +8,10 @@ use std::fmt::Display;
 use bolide_base::{slow, steady, stores};
 
 use crate::held::Held;
-use crate::image::{Image, as_many_as_there_are, output_of_each};
+use crate::image::{Image, as_many_as_there_are};
 use crate::layout::Layout;
 use crate::numbers::Type;
+use crate::outputs::{Outputs, output_of_each};
 use crate::{Error, Result};
 
 /// An image that somebody has open.
@@ -146,9 +147,8 @@ impl Boxes<'_> {
     fn check(&self, layout: &Layout, boxes: &[One]) -> Result<()> {
         layout.check_type(self.to, self.is_raw)?;
         if self.fill.is_none() {
-            return boxes
-                .iter()
-                .try_for_each(|one| layout.check_box(one.number, one.start, self.shape));
+            let each = boxes.iter().map(|one| (one.number, one.start));
+            return layout.check_each(each, self.shape);
         }
         layout.check_axes(self.shape)
     }
@@ -164,7 +164,10 @@ impl Boxes<'_> {
         let done = image.read(|image| {
             match self.fill {
                 Some(fill) => image.read_apart_filled(to, is_raw, &starts, shape, threads, fill, is_long, &mut outs),
-                None => image.read_apart(to, is_raw, &starts, shape, threads, is_long, &mut outs),
+                None => {
+                    let outs = Outputs::apart(&mut outs);
+                    image.read_to(to, is_raw, &starts, shape, threads, is_long, outs)
+                }
             }?;
             Ok(outs.iter().map(|out| steady::filled(out)).collect())
         });

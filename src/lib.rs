@@ -53,6 +53,7 @@ pub mod kernels;
 pub mod layout;
 mod many;
 pub mod numbers;
+mod outputs;
 pub mod packed;
 pub mod plain;
 pub mod plan;

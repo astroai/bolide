@@ -8,6 +8,7 @@ use bolide_base::slow;
 
 use crate::image::Image;
 use crate::numbers::Type;
+use crate::outputs::Outputs;
 use crate::{Error, Result};
 
 impl Image {
@@ -60,7 +61,7 @@ impl Image {
 }
 
 impl Image {
-    /// Like [`read_apart`](Image::read_apart), for boxes anywhere.
+    /// The same for boxes whose pixels go to different places. Each of them has an output of its size.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_apart_filled(
         &self,
@@ -83,7 +84,8 @@ impl Image {
                 others.push((start, &mut **out));
             }
         }
-        self.read_apart(to, is_raw, &inside, shape, threads, is_long, &mut to_inside)?;
+        let outs = Outputs::apart(&mut to_inside);
+        self.read_to(to, is_raw, &inside, shape, threads, is_long, outs)?;
         // They are few, so each of them is a request of its own.
         slow::run_each(others, 1, |(start, out)| {
             self.read_filled(to, is_raw, start, shape, threads, fill, out)

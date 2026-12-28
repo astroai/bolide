@@ -19,6 +19,7 @@ use crate::index::{Index, LONG_TILE, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout, Rules};
 use crate::numbers::{Request, Rows, Type};
+use crate::outputs::Outputs;
 use crate::plain::{Boxes, Piece};
 use crate::plan::{Chunk, Job, Place, Segment, TileCell, places, split, walk};
 use crate::rice::State;
@@ -464,14 +465,14 @@ impl Image {
         let size = to.size();
         self.layout.check_type(to, is_raw)?;
         self.layout.check_boxes(starts, shape)?;
-        let mut outs = output_of_each(starts.len() / shape.len(), shape, size, out)?;
-        self.read_apart(to, is_raw, starts, shape, threads, is_long, &mut outs)
+        let outs = Outputs::together(starts.len() / shape.len(), shape, size, out)?;
+        self.read_to(to, is_raw, starts, shape, threads, is_long, outs)
     }
 
-    /// The same for boxes whose pixels go to different places. The image has all of them, and numbers of this type, and
+    /// The same for boxes whose pixels can go to different places. The image has all of them, and numbers of this type, and
     /// each box has an output of its size.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn read_apart(
+    pub(crate) fn read_to(
         &self,
         to: Type,
         is_raw: bool,
@@ -479,13 +480,13 @@ impl Image {
         shape: &[usize],
         threads: usize,
         is_long: bool,
-        outs: &mut [&mut [u8]],
+        outs: Outputs,
     ) -> Result<()> {
-        if outs.first().is_none_or(|out| out.is_empty()) {
+        if outs.bytes() == 0 {
             return self.look_at_file();
         }
         let (layout, threads) = (&self.layout, as_many_as_there_are(threads));
-        if outs.iter().any(|out| out.as_ptr().align_offset(to.size()) != 0) {
+        if !outs.are_aligned(to.size()) {
             return Err(Error::Argument("the output is not aligned".to_string()));
         }
         let request = Request {
@@ -548,25 +549,20 @@ impl Image {
         self.store.disk().has_changed()
     }
 
-    /// The same as [`Image::read_apart`] for the tiles of a compressed image.
+    /// The same as [`Image::read_to`] for the tiles of a compressed image.
     fn read_tiles(
         &self,
         request: Request,
         starts: &[i64],
         shape: &[usize],
         threads: usize,
-        outs: &mut [&mut [u8]],
+        mut outs: Outputs,
     ) -> Result<()> {
         let grid = &self.layout.grid;
         let (places, width) = (places(grid, starts, shape), shape[shape.len() - 1]);
         let of_place = places[0].rows * width * request.to.size();
-        let mut jobs: Vec<Job> = if places.len() == outs.len() {
-            places.into_iter().zip(outs.iter_mut().map(|out| &mut **out)).collect()
-        } else {
-            // A box with several planes has a place for each of them.
-            let outs = outs.iter_mut().flat_map(|out| out.chunks_exact_mut(of_place));
-            places.into_iter().zip(outs).collect()
-        };
+        // A box with several planes has a place for each of them.
+        let mut jobs: Vec<Job> = outs.for_each(places, of_place);
         jobs.sort_unstable_by_key(|(place, _)| (place.y, place.x));
         let bands = match self.kept.is_some() && !request.is_raw && !self.has_guests.load(Relaxed) {
             true if Bands::are_for(width, grid.width) => Some(self.bands.get_or_init(|| Bands::new(grid))),
@@ -815,21 +811,20 @@ impl Image {
         starts: &[i64],
         shape: &[usize],
         threads: usize,
-        outs: &mut [&mut [u8]],
+        mut outs: Outputs,
     ) -> Result<()> {
         let (layout, store, writer) = (&self.layout, &self.store, request.writer(0));
-        let size = request.to.size();
-        let bytes: usize = outs.iter().map(|out| out.len()).sum();
+        let (bytes, size) = (outs.bytes(), request.to.size());
         let threads = threads.min(bytes / COPIED_PER_THREAD + 1);
         let boxes = Boxes::new(layout, starts, shape);
         let span = boxes.span();
         if let Some(bytes) = store.in_memory() {
             boxes.fetch(bytes);
         }
-        let copy = |held: &Bytes, shows_all: bool, outs: &mut [&mut [u8]]| {
+        let copy = |held: &Bytes, shows_all: bool, mut outs: Outputs| {
             let parts = if threads > 1 { threads * PARTS_PER_THREAD } else { 1 };
             let rows = (bytes / size / boxes.row).div_ceil(parts);
-            let mut pieces = boxes.pieces(rows, size, outs);
+            let mut pieces = boxes.pieces(rows, size, &mut outs);
             let each = pieces.len().div_ceil(parts);
             let pieces = pool::far_apart(pieces.chunks_mut(each).collect(), threads);
             in_parallel(threads, pieces, |pieces| {
@@ -843,8 +838,8 @@ impl Image {
         if let Some(held) = store.all(&span, |sample, samples| boxes.place(sample, samples))? {
             return copy(held, false, outs);
         }
-        let is_one = outs.len() == 1 && boxes.is_whole;
-        if let ([out], true) = (&mut *outs, is_one) {
+        let is_one = starts.len() == shape.len() && boxes.is_whole;
+        if is_one {
             let (_work, is_alone) = AtWork::begin();
             let length = span.end - span.start;
             let [least, least_if_slow] = if is_alone { MAPPED_ALONE } else { MAPPED_WITH_OTHERS };
@@ -879,11 +874,11 @@ impl Image {
                 write: &write,
                 is_long: request.is_long,
             };
-            if store.disk().read_whole(span.clone(), out, threads, &numbers)? {
+            if store.disk().read_whole(span.clone(), outs.one(), threads, &numbers)? {
                 return Ok(());
             }
         }
-        let mut rows = boxes.pieces(1, size, outs);
+        let mut rows = boxes.pieces(1, size, &mut outs);
         let ranges = |rows: &[Piece]| {
             merge(
                 rows.iter().map(|(range, _)| range.clone()).collect(),
@@ -1123,24 +1118,6 @@ impl Image {
 /// is never larger than what the pool can give.
 pub(crate) fn as_many_as_there_are(threads: usize) -> usize {
     if threads > 1 { threads.min(pool::available()) } else { 1 }
-}
-
-/// The part of an output that each of `n` boxes gets, when numbers have `size` bytes.
-pub(crate) fn output_of_each<'o>(
-    n: usize,
-    shape: &[usize],
-    size: usize,
-    out: &'o mut [u8],
-) -> Result<Vec<&'o mut [u8]>> {
-    let bytes = shape.iter().try_fold(n * size, |bytes, &side| bytes.checked_mul(side));
-    match out.len() {
-        len if bytes != Some(len) => {
-            let text = "the output does not have the size of the boxes";
-            Err(Error::Argument(text.to_string()))
-        }
-        0 => Ok((0..n).map(|_| <&mut [u8]>::default()).collect()),
-        len => Ok(out.chunks_exact_mut(len / n).collect()),
-    }
 }
 
 /// There is nothing to prepare.
