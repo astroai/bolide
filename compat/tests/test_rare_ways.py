@@ -9,7 +9,7 @@ from ctypes import byref, c_int, c_long, c_longlong, c_short, c_ubyte, c_void_p
 
 import pytest
 from both import READWRITE, Both, Differs, Out, Text, libraries
-from test_broken_tables import binary
+from test_broken_tables import binary, long
 from test_files import FILE, ascii_table, card, header, image, look, padded, table
 from test_trouble import Ours
 
@@ -71,6 +71,8 @@ def test_lengths_of_the_longest_arrays(tmp_path):
     nine = Out(c_long, start=c_long(9))
     contents = {"right": image(3) + table(300, heap=3000), "none": image(3) + table(0, heap=0), "no number": binary()}
     contents["zeros"] = image(3) + table(5, heap=0)
+    # CFITSIO writes it as a double.
+    contents["damaged"] = long((2**62 + 12345, 3), (1, 0))
     changes = {
         "nothing": [],
         "another column has arrays": [("ffmkys", "TFORM1", "PJ(3)", None)],

@@ -539,7 +539,7 @@ impl File {
         }
         for (at, name, format, .., longest) in found {
             let kept = &format[..format.iter().position(|&c| c == b'(').unwrap_or(format.len())];
-            let length = format!("({longest})");
+            let length = format!("({:.0})", longest as f64); // as CFITSIO, also beyond 2^53
             if kept.len() + length.len() + 2 > cards::LONGEST_VALUE {
                 return fail(status::BAD_TFORM, "Error assembling TFORMn string (ffuptf).");
             }
