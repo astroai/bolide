@@ -406,12 +406,13 @@ fn adjust<N: Number>(number: N, slope: N, (low, high): (N, N), unit: usize, limi
         return number;
     }
     let step = slope.min(high).max(low) - (number << unit);
-    // divide, and round towards zero
-    let step = if step >= N::default() {
-        step >> unit
+    // divide, and round towards zero, also for the lowest number, which has no positive one
+    let below = if step < N::default() {
+        (N::new(1) << unit) - N::new(1)
     } else {
-        -(-step >> unit)
+        N::default()
     };
+    let step = (step + below) >> unit;
     number + step.min(limit).max(-limit)
 }
 
@@ -749,4 +750,18 @@ fn children(places: &[u64], nodes: &[u8], below: &mut Vec<u64>) {
         start = row.end;
     }
     below.truncate(count);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_is_rounded_towards_zero() {
+        let (all, limit) = ((Wrapping(i32::MIN), Wrapping(i32::MAX)), Wrapping(1 << 30));
+        for step in [i32::MIN, i32::MIN + 1, -9, -8, -7, -1, 0, 1, 7, 8, 9, i32::MAX] {
+            let difference = adjust(Wrapping(0), Wrapping(step), all, 3, limit);
+            assert_eq!(difference, Wrapping(step / 8), "{step}");
+        }
+    }
 }
