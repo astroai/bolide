@@ -415,3 +415,16 @@ def test_damaged_answers(far, server):
             assert "the server has sent" in str(error)
             results["error"] += 1
     assert results["error"] > 5 and results["read"] > 5
+
+
+def test_the_beginning_comes_with_the_size(far, server):
+    server.delay = 0.2
+
+    def read():
+        return far.File(server / "numbers", 1000).read(0, 1000)
+
+    assert in_time(server, 2, read) == BYTES[:1000]
+    # A shorter file is as usual.
+    (server.folder / "short").write_bytes(BYTES[:10])
+    server.delay, file = 0, far.File(server / "short", 1000)
+    assert (file.size, file.read(0, 10)) == (10, BYTES[:10])

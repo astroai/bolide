@@ -54,6 +54,16 @@ impl Coming {
         }
     }
 
+    /// A range of a file whose bytes are here.
+    pub fn here(range: Range<u64>, bytes: Shared) -> Coming {
+        Coming {
+            part: Part::Between(range.start, range.end),
+            answer: OnceLock::new(),
+            bytes: OnceLock::from(Ok(Some(bytes))),
+            process: process(),
+        }
+    }
+
     /// Where in the file these bytes are, if somebody has said that.
     pub fn range(&self) -> Range<u64> {
         match self.part {

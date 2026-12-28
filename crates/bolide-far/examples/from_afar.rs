@@ -29,8 +29,10 @@ fn as_ranges(ranges: Vec<(u64, u64)>) -> Vec<Range<u64>> {
 
 #[pymethods]
 impl File {
+    /// So many bytes of the beginning come together with the size.
     #[new]
-    fn new(source: &Bound<'_, PyAny>) -> PyResult<File> {
+    #[pyo3(signature = (source, first = 0))]
+    fn new(source: &Bound<'_, PyAny>, first: u64) -> PyResult<File> {
         let given = Given::of(source)?;
         away(source.py(), || {
             Ok(match given {
@@ -47,7 +49,7 @@ impl File {
                     kind: "bytes",
                 },
                 Given::Store(store, name) => {
-                    let far = Arc::new(FarFile::open(store).map_err(|error| error.at(&name))?);
+                    let far = Arc::new(FarFile::open_with(store, first).map_err(|error| error.at(&name))?);
                     File {
                         source: far.clone(),
                         far: Some(far),

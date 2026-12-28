@@ -155,8 +155,32 @@ impl Here {
 impl FarFile {
     /// The only file of a store. This asks how long it is.
     pub fn open(store: Arc<dyn Store>) -> Result<FarFile> {
+        FarFile::open_with(store, 0)
+    }
+
+    /// The same, for a reader that needs so many bytes of the beginning first. They come together with the size, so it
+    /// saves a round trip. If they do not come, a read asks for them as for all others.
+    ///
+    /// The end of a file cannot come like that: some servers do not know what the last bytes are, and send all of them.
+    pub fn open_with(store: Arc<dyn Store>, first: u64) -> Result<FarFile> {
+        let wanted = Wanted {
+            path: String::new(),
+            part: Part::Between(0, first),
+        };
+        let asked = if first > 0 { store.ask(&[wanted]) } else { Ok(vec![]) };
         let size = store.size()?;
-        Ok(FarFile::new(Far::new(store), "", size))
+        let file = FarFile::new(Far::new(store), "", size);
+        let first = first.min(size);
+        // A server that does not know parts has sent the whole file.
+        if let Some(answer) = asked.unwrap_or_default().pop()
+            && let Ok(Some(bytes)) = answer.wait()
+            && first > 0
+            && (*bytes).as_ref().len() as u64 == first
+        {
+            let coming = Arc::new(Coming::here(0..first, bytes));
+            file.here.lock().keep(coming, first, &mut Vec::new());
+        }
+        Ok(file)
     }
 
     /// A file of so many bytes, with its path in the store.
@@ -170,16 +194,31 @@ impl FarFile {
     }
 
     /// Ask for ranges of the file, and do not wait for any. This is for whoever knows what to do with each of them. The
-    /// file keeps none.
+    /// file keeps none, but nobody has to ask for what it has.
     pub fn ask(&self, ranges: &[Range<u64>]) -> Result<Vec<Asked>> {
-        let wanted = ranges.iter().map(|range| {
+        let mut here = self.here.lock();
+        let known = ranges.iter().map(|range| {
+            let (piece, coming) = here.first(range, |left, _| left);
+            let coming = coming.filter(|_| piece == *range)?;
+            let start = coming.range().start;
+            let range = Some(range.start - start..range.end - start);
+            Some(Asked { coming, range })
+        });
+        let known: Vec<_> = known.collect();
+        drop(here);
+        let missing = ranges.iter().zip(&known).filter(|(_, known)| known.is_none());
+        let wanted = missing.map(|(range, _)| {
             check(range, self.size)?;
             Ok(Wanted {
                 path: self.path.clone(),
                 part: Part::Between(range.start, range.end),
             })
         });
-        self.far.ask(&wanted.collect::<Result<Vec<_>>>()?)
+        let mut asked = self.far.ask(&wanted.collect::<Result<Vec<_>>>()?)?.into_iter();
+        Ok(known
+            .into_iter()
+            .filter_map(|known| known.or_else(|| asked.next()))
+            .collect())
     }
 
     /// Ask for those of the ranges that are not here, and keep what comes.
@@ -386,6 +425,31 @@ mod tests {
         for range in [299_999..300_001, 400_000..400_001] {
             assert!(read(&file, range).unwrap_err().to_string().contains("is it complete?"));
         }
+    }
+
+    #[test]
+    fn the_beginning_comes_with_the_size() {
+        let server = Server::new(300_000);
+        for first in [0, 1000, 299_999, 300_000, 1 << 20] {
+            let file = FarFile::open_with(server.clone(), first).unwrap();
+            assert_eq!((server.questions(), file.size()), (usize::from(first > 0), 300_000));
+            let first = first.min(300_000);
+            let asked = file.ask(&[0..first, first / 3..first / 2, 5..5]).unwrap();
+            let found: Vec<_> = asked.iter().map(|asked| asked.wait().unwrap().unwrap()).collect();
+            assert_eq!(found[0].get(), &server.bytes[..first as usize]);
+            assert_eq!(found[1].get(), &server.bytes[first as usize / 3..first as usize / 2]);
+            assert!(found[2].get().is_empty());
+            assert_eq!(server.questions(), 0);
+            in_memory(&file);
+            assert_eq!(read(&file, 0..300_000).unwrap(), server.bytes);
+            assert_eq!(server.questions(), usize::from(first < 300_000));
+        }
+        // What goes wrong with it is no error yet, and the next question has an answer.
+        server.fail(1);
+        let file = FarFile::open_with(server.clone(), 1000).unwrap();
+        assert_eq!(read(&file, 0..1000).unwrap(), server.bytes[..1000]);
+        assert_eq!(server.questions(), 2);
+        assert_eq!(FarFile::open_with(Server::new(0), 1000).unwrap().size(), 0);
     }
 
     #[test]

@@ -22,7 +22,8 @@ late. This crate does the rest:
 `FarFile` is one file. It has the trait `Source` of [`bolide-base`](../bolide-base/README.md), as a file on a disk has,
 so a reader for these works without a change. `prepare` and `begin` ask for ranges and do not wait, and `read_at` waits
 for them. What helps a slow disk, such as `slow::Soon`, helps here too. Up to 256 MB can be on their way or wait for
-somebody to read them, and of what has been read, the last 64 MB stay.
+somebody to read them, and of what has been read, the last 64 MB stay. Most readers need the beginning of a file first:
+`open_with` asks for it together with the size, and saves a round trip.
 
 `Far` is for a folder with many files, or for a reader that wants to know when each part comes. `ask` takes a list of
 what is `Wanted`, and `wait` gives the bytes of each, or None if there is no such file.

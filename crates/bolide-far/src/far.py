@@ -218,7 +218,9 @@ class Store:
 
     def size(self):
         self.begin()
-        return self.system.size(self.path)
+        if self.worker is None:
+            return self.system.size(self.path)
+        return self.worker.submit(self.system.size, self.path).result()
 
     def folders(self, path):
         """The names of the folders in a folder."""

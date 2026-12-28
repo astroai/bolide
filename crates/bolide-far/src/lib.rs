@@ -26,8 +26,8 @@
 //!     fn ask(&self, wanted: &[Wanted]) -> bolide_base::Result<Vec<Box<dyn Answer>>> {
 //!         println!("{} questions", wanted.len());
 //!         let part = |wanted: &Wanted| match wanted.part {
-//!             Part::Between(start, end) => &self.0[start as usize..end as usize],
-//!             Part::Last(count) => &self.0[self.0.len() - count as usize..],
+//!             Part::Between(start, end) => &self.0[start as usize..self.0.len().min(end as usize)],
+//!             Part::Last(count) => &self.0[self.0.len().saturating_sub(count as usize)..],
 //!             Part::Whole(_) => &self.0,
 //!         };
 //!         Ok(wanted.iter().map(|wanted| Box::new(Known(part(wanted).to_vec())) as Box<dyn Answer>).collect())
@@ -111,7 +111,8 @@ pub enum Part {
     Whole(u64),
     /// So many at the end.
     Last(u64),
-    /// From the first number up to the second one, without that.
+    /// From the first number up to the second one, without that. Somebody who does not know the size yet may ask for more
+    /// than there is, and gets what there is or an error.
     Between(u64, u64),
 }
 
