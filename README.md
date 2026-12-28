@@ -17,7 +17,7 @@ bolide is not on PyPI yet. In a copy of this repository, with Rust 1.89 or later
 
     pip install .
 
-If somebody has given you a wheel, `pip install FILE.whl` needs neither of them.
+This takes some minutes. If somebody has given you a wheel, `pip install FILE.whl` needs neither Rust nor a compiler.
 
 It is tested on Linux with x86-64 processors, and on macOS with an Apple M2. On Linux with 64-bit ARM it has only run in
 an emulator.
@@ -79,11 +79,6 @@ Whole images take torchfits 2 to 8 times as long, and fitsio 4 to 29 times. With
 for single cutouts when the page cache has the file, and takes six times as long from a cold disk.
 [Slow storage](docs/storage-and-index.md#how-long-it-takes) has times for a first cutout, cold disks and networks.
 
-The gate described below times whole visits, with `open`, to copies of 15 compressed images, among them small masks, and
-to two without compression, for 10 and for 1,000 cutouts. There bolide was 21 times as fast as CFITSIO (95% range 19.7
-to 21.2), and 6.0 times as fast as torchfits 1.4.1 (5.2 to 6.4). torchfits 2.0 was 15 times as fast as CFITSIO (14.6 to
-16.0).
-
 ## When to use something else
 
 - **To write files, or to read tables:** torchfits 2.0, which has them as tensors, also on a GPU, or
@@ -102,8 +97,8 @@ The inner loops are *engines*, small programs in any language. An engine only ge
 it: a program that compares every bit of its answers on thousands of real, synthetic and damaged images, and then races
 it against the best one so far. To add a faster engine, start with [AGENTS.md](AGENTS.md).
 
-[The engines](engines/README.md) lists them with the verdict of the gate on each, and
-[the contract](docs/contract.md) says where CFITSIO and bolide differ.
+[The engines](engines/README.md) lists them with the verdict of the gate on each, and races whole visits to files with
+other readers. [The contract](docs/contract.md) says where CFITSIO and bolide differ.
 
 While another program writes to a file, a call gives one of its versions as a whole, or an error. Only
 [two ways of writing](docs/when-something-goes-wrong.md#files-that-another-program-changes) can escape it.

@@ -3,7 +3,8 @@
 This page is for programs in Rust that read FITS files: headers, images and tables. The crate for that is `bolide-fits`.
 For files of another kind, see [a reader for your format](a-reader-for-your-format.md).
 
-None of the crates is on crates.io yet, so name a commit of the repository, and the same one for each of them:
+None of the crates is on crates.io yet, so name a commit of the repository, and the same one for each of them. If you
+have a copy of it, `path = "../bolide/crates/bolide-base"` can stand in the place of `git` and `rev`.
 
 ```toml
 [dependencies]

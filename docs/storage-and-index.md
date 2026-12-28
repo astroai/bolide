@@ -83,6 +83,6 @@ It needs to know the tiles that these cutouts touch. With an index that is quick
   cutouts](training.md#from-the-images-or-from-a-file-of-cutouts).
 - **Leave `readers` and `gap` alone**, unless you have measured that other numbers are better. bolide sees how long its
   reads take, and chooses them.
-- **Files that gzip has packed as a whole** (`.fits.gz`) are read from the first byte to the last one when they are
-  opened, for a single cutout as well, and URLs have to be downloaded. For images that you compress yourself, take tiles,
-  as `fpack` of CFITSIO makes them. It rounds floats, unless you tell it not to.
+- **Unpack files that gzip has packed as a whole** (`.fits.gz`), because all of such a file is
+  [read for a single cutout](training.md#memory). For images that you compress yourself, take tiles, as `fpack` of
+  CFITSIO makes them. It rounds floats, unless you tell it not to.

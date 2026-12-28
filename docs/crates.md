@@ -219,8 +219,7 @@ already.
 
 ## Tests
 
-    cargo test -p bolide-base            # or any other crate: some seconds to a minute
-    pytest tests/test_images.py          # what Python sees, after pip install -e .
+[AGENTS.md](../AGENTS.md) says how to run them.
 
 - Tests of a crate run at the same time in one process, and some look at things that all of it shares. In `bolide-base`,
   a test that makes large arrays takes `memory::tests::ALONE` first. `direct::forget()` puts a process into a known
@@ -229,7 +228,6 @@ already.
   wrong versions of a quicker search in headers have passed all other tests and failed there.
 - `tests/test_stories.py` changes a file in random steps, next to a model in memory. Let it run for longer when a writer
   has changed: `BOLIDE_STORIES=2000 pytest tests/test_stories.py`. An error ends with the few calls that lead to it.
-- A new function in `bolide._native` needs its line in `_native.pyi`. `tests/test_native_types.py` compares the two.
 - Ask for the same thing again and again, in any order and from several threads. What a library remembers from one call
   for the next is where the rare wrong answers were.
 - The harness, [io-harness](https://github.com/astroai/io-harness), compares what users call with other libraries, on
