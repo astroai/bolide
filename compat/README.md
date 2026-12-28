@@ -64,6 +64,7 @@ crash, or read memory that is not its own.
 | tiles with GZIP or BZIP2 | are packed by zlib and libbzip2 | are packed by other encoders. They have other bytes, and unpack to the same numbers |
 | **Tables** | | |
 | rows written behind the end, then `ffirow`, then more rows behind the end | leaves the last ones out of NAXIS2 | counts all of them |
+| blocks behind the last HDU that are no HDU, such as one from `ffiblk`, when rows need more room | moves them if that is one block, and writes over them if it is more | always moves them |
 | a gap between the rows and the heap, which the standard counts in PCOUNT | counts it twice, so that it does not find the HDUs behind, and writes over them | counts it once. Where ZTABLE is T, PCOUNT is that of CFITSIO, which writes the heap alone there |
 | a column goes away whose unit is a text of several cards | leaves the cards CONTINUE, which then belong to the text of the card before | removes them, too |
 | a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
