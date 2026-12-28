@@ -339,7 +339,8 @@ impl Read {
 
 /// Cut a range of whole pages into reads.
 fn cut(at: u64, to: NonNull<u8>, needed: usize, most: usize) -> impl Iterator<Item = Read> {
-    (0..needed).step_by(most).map(move |start| {
+    // Even nothing needs a read, or nobody would ever hear that it is there.
+    (0..needed.max(1)).step_by(most).map(move |start| {
         let needed = most.min(needed - start);
         Read {
             at: at + start as u64,

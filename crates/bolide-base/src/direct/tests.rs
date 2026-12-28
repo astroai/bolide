@@ -14,7 +14,7 @@ use super::pace::{
 use super::pieces::{Pieces, Ready};
 use super::*;
 use crate::lock::{Lock, tests::holds_in_a_child};
-use crate::memory::tests::ALONE;
+use crate::memory::tests::{ALONE, leave_only};
 use crate::{Array, DType, Error, memory};
 
 /// A file with other bytes in each page.
@@ -242,6 +242,36 @@ fn a_child_does_not_read_into_memory_of_its_parent() {
         drop(loaded);
         read()[0].bytes() == &sample.bytes[5..(1 << 20) + 5]
     }));
+}
+
+/// Such a range at the beginning of a page needs no byte of the file, and once nobody ever said that it is there.
+#[test]
+fn a_range_without_bytes_is_there_at_once() {
+    let sample = Sample::new("nothing", 8 << 20);
+    let Some(direct) = system::open(&sample.file) else {
+        return;
+    };
+    for (threads, known) in [1, 3].into_iter().flat_map(|n| ALL.map(|known| (n, known))) {
+        let ranges = [
+            0..0,
+            0..2 << 20,
+            4 << 20..4 << 20,
+            (6 << 20) + 5..(6 << 20) + 5,
+            8 << 20..8 << 20,
+        ];
+        let jobs = ranges.into_iter().map(|range| (range.clone(), vec![range])).collect();
+        let done = AtomicUsize::new(0);
+        let work = |range: Range<u64>, loaded: Vec<Loaded>| {
+            assert_eq!(
+                loaded[0].bytes(),
+                &sample.bytes[range.start as usize..range.end as usize]
+            );
+            done.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, Error>(())
+        };
+        sample.way(&direct, known).read_each(jobs, threads, work).unwrap();
+        assert_eq!(done.into_inner(), 5);
+    }
 }
 
 #[test]
@@ -726,6 +756,34 @@ fn new_bytes_are_written_once_and_nothing_else() {
             pieces::write_to(disk, Pieces::new(&file, at, length, piece, Ready(&ready)), threads).unwrap();
             check();
         }
+    }
+}
+
+/// The way past the page cache needs memory of its own, and the ordinary one does not.
+#[test]
+fn a_write_without_memory_goes_the_ordinary_way() {
+    let _alone = ALONE.lock();
+    memory::clear();
+    let sample = Sample::new("no-room", 0);
+    let file = sample.file_to_write();
+    let bytes: Vec<u8> = (0..9 << 20).map(|i: u32| (i >> 7) as u8).collect();
+    for writes in [
+        None,
+        Some(Writes {
+            is_quick: true,
+            cost: 0.5,
+        }),
+    ] {
+        assert!(holds_in_a_child(|| {
+            let disk = Disk::known(None, None);
+            if let Some(writes) = writes {
+                disk.note_writes(writes);
+            }
+            let pieces = Pieces::new(&file, 0, bytes.len(), 1 << 20, Ready(&bytes));
+            leave_only(1 << 20) && pieces::write_to(disk, pieces, 1).is_ok()
+        }));
+        assert!(std::fs::read(&sample.path).unwrap() == bytes);
+        file.set_len(0).unwrap();
     }
 }
 

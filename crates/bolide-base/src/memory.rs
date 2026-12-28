@@ -645,20 +645,23 @@ pub(crate) mod tests {
         clear();
     }
 
+    /// The process gets no more memory than what it has now and so many bytes.
+    #[cfg(target_os = "linux")]
+    pub fn leave_only(more: u64) -> bool {
+        let sizes = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let pages: u64 = sizes.split(' ').next().unwrap().parse().unwrap();
+        let limit = libc::rlimit {
+            rlim_cur: pages * SMALL_PAGE as u64 + more,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: this only sets a number.
+        unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn what_waits_goes_back_when_the_system_has_no_more() {
         use crate::lock::tests::holds_in_a_child;
-        let limit = |more: u64| {
-            let sizes = std::fs::read_to_string("/proc/self/statm").unwrap();
-            let pages: u64 = sizes.split(' ').next().unwrap().parse().unwrap();
-            let limit = libc::rlimit {
-                rlim_cur: pages * SMALL_PAGE as u64 + more,
-                rlim_max: libc::RLIM_INFINITY,
-            };
-            // SAFETY: this only sets a number.
-            unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) == 0 }
-        };
         let asks: [fn() -> bool; 3] = [
             || Block::new(20 << 20).is_ok(),
             || zeros(20 << 20).is_ok(),
@@ -668,7 +671,7 @@ pub(crate) mod tests {
         for ask in asks {
             assert!(holds_in_a_child(|| {
                 drop(Block::new(100 << 20).unwrap());
-                limit(5 << 20) && ask() && !Block::new(200 << 20).is_ok()
+                leave_only(5 << 20) && ask() && !Block::new(200 << 20).is_ok()
             }));
         }
     }

@@ -147,8 +147,11 @@ impl Draft {
     }
 
     /// Close the file, after everything is written, and give it its name. If the system had no room for all of that, it
-    /// [says so](file::close) now at the latest, and there is no file. If it `lasts`, it is there after a power failure
-    /// as well, which takes a lot longer.
+    /// [says so](file::close) now at the latest, and there is no file.
+    ///
+    /// If it `lasts`, it is there after a power failure as well, which takes a lot longer. Otherwise, the system can
+    /// take half a minute to write the bytes to the disk, but only some seconds to note the name. If the machine stops
+    /// in between, there can be an empty file, and the one that it has replaced is gone.
     pub fn publish(mut self, file: fs::File, lasts: bool) -> io::Result<()> {
         if self.replaces {
             // A stream can take hours, and somebody can have said meanwhile who may read the old file.
@@ -212,6 +215,14 @@ pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::R
 
 /// The same for a file that has everything else.
 fn give_name(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Result<()> {
+    // Windows cannot do this with a folder. Not everybody who may make files in one can open it, and after the change,
+    // an error would say that nothing has happened.
+    let folder = if lasts && cfg!(unix) {
+        let folder = target.parent().filter(|folder| !folder.as_os_str().is_empty());
+        Some(fs::File::open(folder.unwrap_or(Path::new(".")))?)
+    } else {
+        None
+    };
     if path != target {
         let done = if replaces {
             replace(path, target)
@@ -220,12 +231,7 @@ fn give_name(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Res
         };
         done?;
     }
-    // Windows cannot do this with a folder.
-    if lasts && cfg!(unix) {
-        let folder = target.parent().filter(|folder| !folder.as_os_str().is_empty());
-        fs::File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;
-    }
-    Ok(())
+    folder.map_or(Ok(()), |folder| folder.sync_all())
 }
 
 /// Some file systems (ext4, btrfs) write a file to the disk at once when it is renamed to the name of another one,
@@ -508,6 +514,36 @@ mod tests {
         draft.publish(file, true).unwrap();
         assert!(Draft::with_its_name(&path).is_err());
         assert_eq!(folder.names(), ["b"]);
+    }
+
+    /// Some folders let people put files there, but do not show them what is in it. Nobody can make sure there that a
+    /// name lasts, and that has to be known before the old file is gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_error_says_that_the_old_file_is_still_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("hidden");
+        fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o333)).unwrap();
+        assert!(lock::tests::holds_in_a_child(|| {
+            // SAFETY: this only changes who the child is. Root sees every folder.
+            if unsafe { libc::geteuid() == 0 && libc::setuid(65534) != 0 } {
+                return false;
+            }
+            let (old, new) = (folder.0.join("old"), folder.0.join("new"));
+            fs::write(&old, "one").unwrap();
+            for (_, write) in WAYS {
+                for lasting in [&old, &new] {
+                    let failed = write(lasting, true, "lasts").unwrap_err();
+                    assert_eq!(failed.kind(), io::ErrorKind::PermissionDenied);
+                }
+                assert_eq!(fs::read_to_string(&old).unwrap(), "one");
+                assert!(!new.exists());
+                write(&old, true, "one").unwrap();
+            }
+            true
+        }));
+        fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(folder.names(), ["old"]);
     }
 
     #[test]

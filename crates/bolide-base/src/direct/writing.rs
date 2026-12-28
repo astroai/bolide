@@ -62,7 +62,7 @@ pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) 
     let threads = threads.clamp(1, MOST_THREADS);
     let (waited, bytes, is_slow) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
     pool::run_each(vec![(); threads], threads, |()| {
-        let Some(mut way) = Way::new(pieces, &direct, block)? else {
+        let Some(mut way) = Way::new(pieces, &direct, block) else {
             return Ok(());
         };
         while !is_slow.load(Relaxed) && way.send_next()? {
@@ -88,7 +88,7 @@ pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) 
 /// Write some pieces through the page cache, and as many past it. The disk is quick if it has its pieces in the same
 /// time.
 fn try_both<F: Make>(pieces: &Pieces<'_, F>, direct: &File, block: usize) -> io::Result<Option<Writes>> {
-    let Some(mut way) = Way::new(pieces, direct, block)? else {
+    let Some(mut way) = Way::new(pieces, direct, block) else {
         return Ok(None);
     };
     let (mut room, mut took, mut bytes) = (pieces.room()?, Duration::ZERO, 0);
@@ -162,25 +162,21 @@ struct Way<'a, 'b, F> {
 }
 
 impl<'a, 'b, F: Make> Way<'a, 'b, F> {
-    fn new(pieces: &'a Pieces<'b, F>, direct: &'a File, block: usize) -> io::Result<Option<Way<'a, 'b, F>>> {
+    /// None if there is no memory or no queue for it. The ordinary way can still work then.
+    fn new(pieces: &'a Pieces<'b, F>, direct: &'a File, block: usize) -> Option<Way<'a, 'b, F>> {
         // A piece can begin and end within a block.
         let size = pieces.size.min(pieces.length) + 2 * block;
-        let mut rooms = Vec::with_capacity(FLYING);
-        for _ in 0..FLYING {
-            rooms.push(Room::new(size).map_err(io::Error::other)?);
-        }
-        let Ok(rooms) = rooms.try_into() else {
-            unreachable!("there are so many")
-        };
-        Ok(Queue::take().map(|queue| Way {
+        let rooms: Vec<_> = (0..FLYING).map_while(|_| Room::new(size).ok()).collect();
+        let rooms = rooms.try_into().ok()?;
+        Some(Way {
             pieces,
             direct,
             block,
-            queue: ManuallyDrop::new(queue),
+            queue: ManuallyDrop::new(Queue::take()?),
             rooms,
             slots: array::from_fn(|_| Slot::Free),
             flying: 0,
-        }))
+        })
     }
 
     fn free(&self) -> Option<usize> {

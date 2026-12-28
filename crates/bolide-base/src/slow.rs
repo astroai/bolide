@@ -7,7 +7,9 @@
 //! can ask ahead of time, for example what a small file says, or where the next one is. [`map_each`] and [`run_each`]
 //! are the same for work that also needs the threads of the pool.
 
+use std::any::Any;
 use std::ops::Range;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, Scope};
 use std::time::{Duration, Instant};
@@ -277,6 +279,7 @@ impl Run for WithGuests {
             most_guests: MOST_WAITING.saturating_sub(threads),
             guests: AtomicUsize::new(0),
             noted: AtomicBool::new(false),
+            panic: Lock::new(None),
         };
         thread::scope(|scope| {
             crew.call_guests(scope, expected_guests().min(n - threads.min(n)));
@@ -291,6 +294,9 @@ impl Run for WithGuests {
         }
         if crew.noted.into_inner() {
             steady::note();
+        }
+        if let Some(panic) = crew.panic.lock().take() {
+            panic::resume_unwind(panic);
         }
     }
 }
@@ -312,6 +318,8 @@ struct Crew<F> {
     guests: AtomicUsize,
     /// Whether a thread has said that a file has changed. That counts for the one that waits for all answers.
     noted: AtomicBool,
+    /// The first one. Without this, a scope of threads says that there was one, and not which.
+    panic: Lock<Option<Box<dyn Any + Send>>>,
 }
 
 impl<F: Fn(usize) + Sync> Crew<F> {
@@ -329,7 +337,9 @@ impl<F: Fn(usize) + Sync> Crew<F> {
             if i >= self.n {
                 break;
             }
-            (self.work)(i);
+            if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| (self.work)(i))) {
+                self.panic.lock().get_or_insert(panic);
+            }
             // This look at the time costs much less than the one at everything.
             let now = Instant::now();
             let mut useful = 0;
@@ -721,6 +731,23 @@ mod tests {
         })
         .unwrap();
         assert!(places.into_iter().eq(0..100));
+    }
+
+    #[test]
+    fn the_panic_of_a_guest_says_what_was_wrong() {
+        expect_very_slow();
+        let first = thread::current().id();
+        let guests = AtomicUsize::new(0);
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_each(vec![(); 200], 1, |()| {
+                thread::sleep(Duration::from_millis(1));
+                if thread::current().id() != first && guests.fetch_add(1, Ordering::Relaxed) == 3 {
+                    panic!("on purpose");
+                }
+                Ok::<_, Error>(())
+            })
+        }));
+        assert_eq!(caught.unwrap_err().downcast_ref(), Some(&"on purpose"));
     }
 
     /// Without the count of the system for what a thread waits for, a busy machine looks like a slow disk.
