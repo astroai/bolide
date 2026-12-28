@@ -1,7 +1,7 @@
 //! Statistics of tensors whose numbers do not all count the same.
 //!
-//! The rows are the last axis, and the weights are a tensor of the same shape. One that is not finite or not greater than
-//! 0 does not count, and nothing that is not finite or not to `keep`. Without weights, all others count the same.
+//! The rows are the last axis, and the weights are a tensor of the same shape. One that is not finite or not greater
+//! than 0 does not count, and nothing that is not finite or not to `keep`. Without weights, all others count the same.
 
 use bolide_base::python::View;
 use bolide_base::{Array, DType, Numbers, Result};
@@ -62,9 +62,9 @@ impl Given {
     }
 }
 
-/// For each of these parts of the sum of all weights in a row: the first number, in rising order, at which the sum of the
-/// weights reaches it (see [`Weighted::quantiles`]). The answer has one more axis in front for the parts, and one number
-/// in each row.
+/// For each of these parts of the sum of all weights in a row: the first number, in rising order, at which the sum of
+/// the weights reaches it (see [`Weighted::quantiles`]). The answer has one more axis in front for the parts, and one
+/// number in each row.
 #[pyfunction]
 #[pyo3(signature = (tensor, weights, parts, keep=None))]
 fn weighted_quantiles<'py>(

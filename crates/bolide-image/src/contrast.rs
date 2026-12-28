@@ -14,9 +14,9 @@ const LANES: usize = 8;
 
 /// The limits for the numbers that are there. They are NaN if there is none.
 ///
-/// The sky and faint things make most of an image, so if one sorts some of its numbers, those in the middle are close to
-/// a line. The limits are where this line, made steeper by one over `contrast`, comes to the first and the last place.
-/// There are up to `samples` numbers, which have the same distance from each other in the image.
+/// The sky and faint things make most of an image, so if one sorts some of its numbers, those in the middle are close
+/// to a line. The limits are where this line, made steeper by one over `contrast`, comes to the first and the last
+/// place. There are up to `samples` numbers, which have the same distance from each other in the image.
 pub fn zscale<T: Real>(numbers: Partial<'_, T>, contrast: f64, samples: usize) -> [T; 2] {
     let mut sample = sample(numbers, samples);
     sort(&mut sample);
@@ -111,8 +111,8 @@ impl Work for Slope<'_> {
                 |_, distance| [(distance - mean) * (distance - mean) / sum],
             );
             let most = LIMIT * square.sqrt();
-            // The neighbours of what is far away do not count either: `width` places with that one in the middle, or one
-            // more before it than after it if there is none.
+            // The neighbours of what is far away do not count either: `width` places with that one in the middle, or
+            // one more before it than after it if there is none.
             let mut is_far = vec![0; count + 1];
             for i in 0..count {
                 let far = weights[i] == 0.0 || distances[i] < -most || distances[i] > most;

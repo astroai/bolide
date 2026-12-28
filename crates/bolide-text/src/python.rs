@@ -53,7 +53,8 @@ fn open(path: &Path) -> PyResult<File> {
 }
 
 /// Write rows to the end of a file as the text that pyarrow would write, and before them the `names` of the columns, if
-/// somebody wants them. If a column has a type that nobody knows here, the answer is False, and the file stays as it is.
+/// somebody wants them. If a column has a type that nobody knows here, the answer is False, and the file stays as it
+/// is.
 #[pyfunction]
 #[pyo3(signature = (path, rows, *, delimiter=",", names=false))]
 fn append_csv(py: Python<'_>, path: PathBuf, rows: &Bound<'_, PyAny>, delimiter: &str, names: bool) -> PyResult<bool> {

@@ -32,8 +32,8 @@ pub enum Payload<'a> {
 }
 
 impl Payload<'_> {
-    /// Whether these are the very numbers that a column of a binary table stores in so many rows, so that nothing is left
-    /// to decide about them.
+    /// Whether these are the very numbers that a column of a binary table stores in so many rows, so that nothing is
+    /// left to decide about them.
     pub fn is_as_stored(&self, column: &Column, rows: usize) -> bool {
         let Payload::Numbers(from) = self else { return false };
         let repeat = column.trepeat.max(0) as usize;

@@ -49,24 +49,24 @@ const SHORTEST_READ: u64 = 1 << 15;
 const SOON: u64 = 1 << 17;
 /// What a disk can [begin](file::begin) with when somebody opens a file for one of its images.
 pub const FIRST_READS: [Range<u64>; 2] = [0..SHORTEST_READ, SHORTEST_READ..SOON];
-/// It takes this many times less to use the page cache's own copy of some bytes than to make another one. For files from
-/// far away it is the other way around, because the system cannot show many of their pages at once.
+/// It takes this many times less to use the page cache's own copy of some bytes than to make another one. For files
+/// from far away it is the other way around, because the system cannot show many of their pages at once.
 const MAPPING: u64 = 8;
 const MAPPING_FROM_AFAR: u64 = 3;
 /// A read through a network counts as much as so many from memory, and all of them count no more than this together.
 const FAR: u32 = 2;
 const MOST_FAR: u32 = 4 * FAR;
-/// The system knows about so many of the bytes that come next, if they come from a disk. Every read counts as at least so
-/// many, because a disk does not work on more than some hundred at once.
+/// The system knows about so many of the bytes that come next, if they come from a disk. Every read counts as at least
+/// so many, because a disk does not work on more than some hundred at once.
 const KNOWN: u64 = 4 << 20;
 const LEAST_KNOWN: u64 = KNOWN / 128;
-/// A network takes far more of them, as [`file::known_from_afar`] says. Each request is a round trip, so the system gets to
-/// know no less than this at once.
+/// A network takes far more of them, as [`file::known_from_afar`] says. Each request is a round trip, so the system
+/// gets to know no less than this at once.
 const MORE_FROM_AFAR: u64 = 8 << 20;
 /// So many short reads are one piece of work, unless each of them is a round trip.
 const READS_AT_ONCE: usize = 64;
-/// If a disk brings this many ranges soon, it takes less time to map the file and to wait for its pages than to read each
-/// of them.
+/// If a disk brings this many ranges soon, it takes less time to map the file and to wait for its pages than to read
+/// each of them.
 const MAPPED_SOON: usize = 32;
 /// The system reads so many bytes in one go, and needs no hint for that.
 const AT_ONCE: u64 = 1 << 19;
@@ -77,11 +77,11 @@ const NO_DISK_EACH: Duration = Duration::from_nanos(500);
 const SHORT: usize = 1 << 16;
 /// When fewer than one of so many reads had to wait, the page cache has nearly everything.
 const FEW_WAIT: u32 = 8;
-/// A compressed image is mapped when requests with many small pieces have cost so many times as much as to read everything
-/// between these pieces.
+/// A compressed image is mapped when requests with many small pieces have cost so many times as much as to read
+/// everything between these pieces.
 const PIECES_BEFORE_MAPPING: u64 = 3;
-/// From the other end of a network, a whole file with so many bytes comes in one read, because it takes hardly longer than
-/// a part of it, and the next round trip twice as long.
+/// From the other end of a network, a whole file with so many bytes comes in one read, because it takes hardly longer
+/// than a part of it, and the next round trip twice as long.
 pub const WHOLE_FROM_AFAR: u64 = 2 << 20;
 /// Between all ranges of a request, so many bytes may come that nobody needs, if there are fewer reads then.
 const BETWEEN_FROM_AFAR: u64 = 4 << 20;
@@ -93,8 +93,8 @@ const MOST_SAMPLES: u64 = 8;
 
 /// Where bytes come from, and how they are read best from there.
 struct Source {
-    /// Reads that take longer than this many microseconds each, and so many nanoseconds for every byte, came from farther
-    /// away. For the page cache, that only counts where the system does not say whether a thread had to wait.
+    /// Reads that take longer than this many microseconds each, and so many nanoseconds for every byte, came from
+    /// farther away. For the page cache, that only counts where the system does not say whether a thread had to wait.
     wait_us: u64,
     byte_ns: u64,
     /// Reads at the same time.
@@ -149,8 +149,8 @@ fn is_gone() -> Error {
     file_error!("a part of the file is gone since it was opened, or cannot be read")
 }
 
-/// Where to look for one of so many samples of a range: in the middle of its part. The system has often read the beginning
-/// already, because it follows what was read last.
+/// Where to look for one of so many samples of a range: in the middle of its part. The system has often read the
+/// beginning already, because it follows what was read last.
 pub fn middle_of(range: &Range<u64>) -> impl Fn(u64, u64) -> u64 {
     let (start, length) = (range.start, range.end - range.start);
     move |i, samples| start + (2 * i + 1) * length / (2 * samples)
@@ -175,8 +175,8 @@ struct Effort {
 impl Effort {
     /// Measure so many reads of `bytes` bytes together, or anything else that takes some from the file.
     fn of<T>(reads: usize, bytes: usize, read: impl FnOnce() -> T) -> (T, Effort) {
-        // To ask the system takes as long as a short read from memory. If a disk brings such a read, what this thread has
-        // waited for since the last question counts as well.
+        // To ask the system takes as long as a short read from memory. If a disk brings such a read, what this thread
+        // has waited for since the last question counts as well.
         let before = if bytes > SHORT {
             pool::waits()
         } else {
@@ -202,8 +202,8 @@ impl Effort {
         (result, effort)
     }
 
-    /// The same for reads that the system knew about before. Most of them do not wait then, and those that do tell how far
-    /// away the bytes are.
+    /// The same for reads that the system knew about before. Most of them do not wait then, and those that do tell how
+    /// far away the bytes are.
     fn of_waits(self) -> Effort {
         let reads = self.waited.unwrap_or(1).max(1);
         Effort { reads, ..self }
@@ -252,8 +252,8 @@ pub struct Reading {
 pub enum Keep {
     /// None. Every request reads from the file.
     Nothing,
-    /// The one that the page cache has. Decoding takes so much longer than a copy that a compressed image only uses it for
-    /// those who would read many small pieces.
+    /// The one that the page cache has. Decoding takes so much longer than a copy that a compressed image only uses it
+    /// for those who would read many small pieces.
     Mapped,
     /// The one that the page cache has, or else one in memory.
     Copied,
@@ -275,8 +275,8 @@ pub struct Disk {
     pub size: u64,
     /// So many bytes from the start on were in memory or on their way when somebody opened the file.
     begun: u64,
-    /// Whether the storage is at the other end of a network, as far as it tells. The bytes can be in the page cache even
-    /// so.
+    /// Whether the storage is at the other end of a network, as far as it tells. The bytes can be in the page cache
+    /// even so.
     is_remote: bool,
     reading: Reading,
     /// What [`Disk::read`] read last, as long as somebody may still need it.
@@ -294,7 +294,8 @@ pub struct Disk {
     has_changed: AtomicBool,
     /// Whether the file has been shorter than it was when it was opened.
     was_cut: AtomicBool,
-    /// What came out of a packed file is in memory of its own: how many bytes, and whether the end of the file is missing.
+    /// What came out of a packed file is in memory of its own: how many bytes, and whether the end of the file is
+    /// missing.
     unpacked: usize,
     is_cut: bool,
 }
@@ -415,9 +416,9 @@ impl Disk {
         Disk::new(Origin::Memory(bytes), size, false, Reading::default())
     }
 
-    /// What is in a file that something like gzip has packed as a whole, or None if nothing has. All of it is in memory then,
-    /// and whatever happens to the file does not matter any more. It looks for that when a file turns out to be no FITS
-    /// file as it is, so nobody else has to wait for the answer. `open` gives the file as it is.
+    /// What is in a file that something like gzip has packed as a whole, or None if nothing has. All of it is in memory
+    /// then, and whatever happens to the file does not matter any more. It looks for that when a file turns out to be
+    /// no FITS file as it is, so nobody else has to wait for the answer. `open` gives the file as it is.
     pub fn unpacked(open: impl Fn() -> Result<Disk>) -> Result<Option<Disk>> {
         let open = || {
             let disk = open()?;
@@ -456,8 +457,8 @@ impl Disk {
         }
     }
 
-    /// Whether this is what was there of a packed file whose end is missing. Its checksum stood there, so nobody could check
-    /// these bytes.
+    /// Whether this is what was there of a packed file whose end is missing. Its checksum stood there, so nobody could
+    /// check these bytes.
     pub fn is_cut(&self) -> bool {
         self.is_cut
     }
@@ -519,8 +520,8 @@ impl Disk {
         }
     }
 
-    /// Ask the system about the file, which other programs can write to at any time. The result is false from the moment on
-    /// when a part of it was gone. Every other change is only remembered, and [`steady`] gets to know of it.
+    /// Ask the system about the file, which other programs can write to at any time. The result is false from the
+    /// moment on when a part of it was gone. Every other change is only remembered, and [`steady`] gets to know of it.
     pub fn look_at_file(&self) -> bool {
         let Origin::File(file, opened) = &self.origin else {
             return true;
@@ -542,8 +543,8 @@ impl Disk {
         !self.was_cut.load(Relaxed)
     }
 
-    /// Whether the file has to be opened again: somebody has written to it, as far as the last request has found out, or
-    /// [nobody can know](file::File::is_young), or a disk could [not show](lost) a part of it.
+    /// Whether the file has to be opened again: somebody has written to it, as far as the last request has found out,
+    /// or [nobody can know](file::File::is_young), or a disk could [not show](lost) a part of it.
     pub fn has_changed(&self) -> bool {
         self.is_young || self.has_changed.load(Relaxed)
     }
@@ -573,8 +574,8 @@ impl Disk {
         self.far.store(far, Relaxed);
     }
 
-    /// Whether the page cache seems to have these ranges, which are in the order of the file. A few bytes tell, if it had
-    /// all of the last ones.
+    /// Whether the page cache seems to have these ranges, which are in the order of the file. A few bytes tell, if it
+    /// had all of the last ones.
     pub fn is_near(&self, ranges: &[Range<u64>]) -> Result<bool> {
         let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
             return Ok(self.seems_near());
@@ -598,8 +599,9 @@ impl Disk {
         self.is_near_in(&span, middle_of(&span), |at| self.read_one(at, &mut [0]))
     }
 
-    /// If the last reads have taken as long as from a disk, ask the system whether the page cache has these ranges after
-    /// all. On a busy machine, a thread may have waited for something else, and somebody may have read them since.
+    /// If the last reads have taken as long as from a disk, ask the system whether the page cache has these ranges
+    /// after all. On a busy machine, a thread may have waited for something else, and somebody may have read them
+    /// since.
     pub fn look_again(&self, ranges: impl Iterator<Item = Range<u64>>) {
         let is_cached = |file| direct::seems_cached(file, &merge(ranges.collect(), 0)) == Some(true);
         if !self.seems_near() && self.file().is_some_and(is_cached) {
@@ -623,8 +625,8 @@ impl Disk {
             .filter(|_| end <= self.size && self.reading.readers.is_none())
     }
 
-    /// The same, when `place` says where to look for one of so many samples, and `look` takes that byte of the file from
-    /// somewhere and remembers how long it took.
+    /// The same, when `place` says where to look for one of so many samples, and `look` takes that byte of the file
+    /// from somewhere and remembers how long it took.
     fn is_near_in(
         &self,
         range: &Range<u64>,
@@ -663,9 +665,9 @@ impl Disk {
         }
     }
 
-    /// How much the system may know about what comes next, if this source takes hints. All storage that is known to be at the
-    /// other end of a network does. Where only slow answers tell that, most hints may get lost, and threads have to wait
-    /// instead.
+    /// How much the system may know about what comes next, if this source takes hints. All storage that is known to be
+    /// at the other end of a network does. Where only slow answers tell that, most hints may get lost, and threads have
+    /// to wait instead.
     fn known(&self, source: usize) -> Option<u64> {
         match source {
             NEAR => None,
@@ -675,7 +677,8 @@ impl Disk {
     }
 
     /// Read a range of a header, a table or an index. What follows it is read as well, so that the next call may not
-    /// have to: on shared storage, every read is a round trip. To read several ranges in one go, read all of them first.
+    /// have to: on shared storage, every read is a round trip. To read several ranges in one go, read all of them
+    /// first.
     pub fn read(&self, range: Range<u64>) -> Result<Piece> {
         self.read_with(range, self.shortest(), SOON)
     }
@@ -743,9 +746,9 @@ impl Disk {
         Ok(all.part(&range).expect("it was just read"))
     }
 
-    /// Let go of what was read last. That is for a file that stays open for long, maybe with thousands of others. All of a
-    /// small file stays, because that saves the next read, and so does what came from far away. Of a longer file this was
-    /// the beginning, and the page cache has it for whoever comes back.
+    /// Let go of what was read last. That is for a file that stays open for long, maybe with thousands of others. All
+    /// of a small file stays, because that saves the next read, and so does what came from far away. Of a longer file
+    /// this was the beginning, and the page cache has it for whoever comes back.
     pub fn rest(&self) {
         let is_near = !self.is_remote && !self.is_far();
         let is_part = |piece: &Piece| (piece.data.len() as u64) < self.size;
@@ -863,8 +866,8 @@ impl Disk {
             }
             return Ok(true);
         }
-        // The numbers of a large result go past the caches. So they come through a small room, and do not wait where they
-        // belong.
+        // The numbers of a large result go past the caches. So they come through a small room, and do not wait where
+        // they belong.
         let turn = numbers.turn.filter(|_| !numbers.is_long);
         let piece = if turn.is_some() { LONGEST_TURN } else { THROUGH };
         let most = (range.end - range.start) / (threads * PIECES_PER_THREAD) as u64;
@@ -914,9 +917,9 @@ impl Disk {
         done.map(|()| effort)
     }
 
-    /// Do these reads, and something with the bytes of each, in groups of about so many bytes. `place` says where the bytes
-    /// of a read are, and `read` does a group of them. When they come from farther away than the last ones, some are left
-    /// over, because another plan can be better for them.
+    /// Do these reads, and something with the bytes of each, in groups of about so many bytes. `place` says where the
+    /// bytes of a read are, and `read` does a group of them. When they come from farther away than the last ones, some
+    /// are left over, because another plan can be better for them.
     fn do_reads<J: Send>(
         &self,
         threads: usize,
@@ -979,8 +982,8 @@ impl Disk {
     }
 
     /// Whether the copy of this range can be used that the page cache or the caller has. That needs some bytes behind
-    /// the range, and storage that would not take long to read a page again which the cache had to drop, and that has not
-    /// just [failed](lost) to show one.
+    /// the range, and storage that would not take long to read a page again which the cache had to drop, and that has
+    /// not just [failed](lost) to show one.
     fn can_map(&self, range: &Range<u64>) -> bool {
         let end = match &self.origin {
             Origin::File(_, opened) if lost::is_recent(opened) => return false,
@@ -996,8 +999,8 @@ impl Disk {
         let (memory, at) = match &self.origin {
             Origin::File(file, _) => {
                 let size = (range.end - range.start) as usize + PADDING;
-                // SAFETY: the numbers of an image become other numbers, and decoders check every place that they find in
-                // their streams.
+                // SAFETY: the numbers of an image become other numbers, and decoders check every place that they find
+                // in their streams.
                 let map = unsafe { Map::new(file.clone(), range.start..range.start + size as u64) }?;
                 (Memory::Map(map), 0)
             }
@@ -1113,8 +1116,8 @@ fn group(sizes: impl Iterator<Item = u64>, most: u64) -> usize {
     fitting.count().max(1)
 }
 
-/// What the system is told about reads that come later. While a thread waits for its first bytes, and works with them, the
-/// disk is busy with the next ones.
+/// What the system is told about reads that come later. While a thread waits for its first bytes, and works with them,
+/// the disk is busy with the next ones.
 struct Hints<'a> {
     disk: &'a Disk,
     places: &'a [Range<u64>],
@@ -1350,9 +1353,10 @@ impl Store {
         }
     }
 
-    /// All tiles, if they are in memory. `span` is about what the caller needs, and `place` says where to look for one of
-    /// so many samples. When the tiles are mapped, and the page cache does not have it any more, reading it is faster than
-    /// waiting for one page after the other. After the work, [`Store::check`] tells whether the bytes were right.
+    /// All tiles, if they are in memory. `span` is about what the caller needs, and `place` says where to look for one
+    /// of so many samples. When the tiles are mapped, and the page cache does not have it any more, reading it is
+    /// faster than waiting for one page after the other. After the work, [`Store::check`] tells whether the bytes were
+    /// right.
     pub fn all(&self, span: &Range<u64>, place: impl Fn(u64, u64) -> u64) -> Result<Option<&Bytes>> {
         let all = self.all.get();
         let (Origin::File(..), Some(Memory::Map(map))) = (&self.disk.origin, all.map(|all| &all.memory)) else {
@@ -1380,10 +1384,10 @@ impl Store {
         self.all.get()
     }
 
-    /// Do this at the end of each request, because other programs can write to the file while it is at work. If somebody
-    /// cuts the file off meanwhile, the rest of its last page is zeros, and reads can bring them without an error. A disk can
-    /// also fail to show a page of a map, which has zeros then. Tiles in memory can come from such bytes too, because
-    /// another request has just unpacked them. So nothing is right any more after that.
+    /// Do this at the end of each request, because other programs can write to the file while it is at work. If
+    /// somebody cuts the file off meanwhile, the rest of its last page is zeros, and reads can bring them without an
+    /// error. A disk can also fail to show a page of a map, which has zeros then. Tiles in memory can come from such
+    /// bytes too, because another request has just unpacked them. So nothing is right any more after that.
     pub fn check(&self) -> Result<()> {
         let shown = self.all.get().map_or(Ok(()), Bytes::check);
         if shown.is_err() {

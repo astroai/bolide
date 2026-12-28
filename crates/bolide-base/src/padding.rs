@@ -1,7 +1,7 @@
 //! Things of different sizes that all get as much room as the largest one needs.
 
-/// Put something with these sides into the first corner of its `room`. `put` writes each run that has no gap in it, one after
-/// the other in C order, and `fill` everything behind it. Both sizes have the same number of axes.
+/// Put something with these sides into the first corner of its `room`. `put` writes each run that has no gap in it, one
+/// after the other in C order, and `fill` everything behind it. Both sizes have the same number of axes.
 pub fn place(
     out: &mut [u8],
     room: &[usize],

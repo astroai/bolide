@@ -283,7 +283,8 @@ impl Array {
         })
     }
 
-    /// Numbers in the memory of a block that goes from one process to another, from byte `at` on (see [`crate::between`]).
+    /// Numbers in the memory of a block that goes from one process to another, from byte `at` on (see
+    /// [`crate::between`]).
     ///
     /// # Safety
     /// The owner keeps the bytes, and nobody else in any process writes to those of this array meanwhile.
@@ -356,8 +357,8 @@ impl Array {
         Ok(self)
     }
 
-    /// The first of its rows, for somebody who could not know before how many there are. The room for the others stays in
-    /// memory for as long as these.
+    /// The first of its rows, for somebody who could not know before how many there are. The room for the others stays
+    /// in memory for as long as these.
     ///
     /// # Panics
     /// If the array has fewer rows, or none because it has no axis, or if it belongs to somebody else already.
@@ -376,7 +377,8 @@ impl Array {
     /// # Panics
     /// If the array has no axis.
     pub fn into_rows(self) -> Vec<Array> {
-        // Somebody else can have the numbers already, for example a tensor of Python. Then nobody may write to the rows.
+        // Somebody else can have the numbers already, for example a tensor of Python. Then nobody may write to the
+        // rows.
         let is_read_only = self.is_read_only || !self.is_unshared();
         let (&count, shape) = self.shape.split_first().expect("an array with an axis has rows");
         let size = self.memory.size / count.max(1);

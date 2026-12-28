@@ -1,10 +1,10 @@
 //! Files of which a [map](bolide_map::Map) has lost a page.
 //!
-//! A disk or a server can fail to give a page to somebody who looks at it in a map. They see zeros then, and nothing says
-//! what was wrong. Often that was over a moment later. So whoever finds out says it [here](Since::note), and everybody opens
-//! this file once more, because what they know about it can come from the zeros. For some time, nobody maps it again. Reads
-//! bring the bytes instead, and if the disk still fails, they tell where in the file, and what the system says about it. The
-//! rest of the file works as before.
+//! A disk or a server can fail to give a page to somebody who looks at it in a map. They see zeros then, and nothing
+//! says what was wrong. Often that was over a moment later. So whoever finds out says it [here](Since::note), and
+//! everybody opens this file once more, because what they know about it can come from the zeros. For some time, nobody
+//! maps it again. Reads bring the bytes instead, and if the disk still fails, they tell where in the file, and what the
+//! system says about it. The rest of the file works as before.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -40,8 +40,8 @@ static ALL: Lock<All> = Lock::new(All {
     forgotten: 0,
 });
 
-/// A moment, in the order of the losses. Whoever opens a file keeps it, to know later whether a map of it has lost a page
-/// since then.
+/// A moment, in the order of the losses. Whoever opens a file keeps it, to know later whether a map of it has lost a
+/// page since then.
 #[derive(Clone, Copy, Debug)]
 pub struct Since(u64);
 
@@ -56,8 +56,8 @@ impl Since {
         TIMES.load(Relaxed) != self.0 && ALL.lock().has(file, self)
     }
 
-    /// Say that a map has lost a page which somebody has made after this moment. If others have said so since then, this is
-    /// no news, and they do not have to begin once more.
+    /// Say that a map has lost a page which somebody has made after this moment. If others have said so since then,
+    /// this is no news, and they do not have to begin once more.
     #[cold]
     pub fn note(self, file: &Version) {
         let mut all = ALL.lock();

@@ -29,8 +29,8 @@ const TOGETHER: usize = 32;
 pub struct Header {
     /// The header as it is in the file, and maybe what follows it there.
     bytes: Piece,
-    /// The names of the cards before END, see [`name_of`]. Few of the cards are ever looked at, and that is quicker when
-    /// their names lie side by side.
+    /// The names of the cards before END, see [`name_of`]. Few of the cards are ever looked at, and that is quicker
+    /// when their names lie side by side.
     names: Vec<u64>,
     /// Bytes in the file.
     pub size: u64,
@@ -134,13 +134,14 @@ impl Header {
         self.values(name).next().is_some_and(|value| value.starts_with('T'))
     }
 
-    /// Whether this is an image, maybe without any pixels. A compressed one is a table that says so. As for CFITSIO, one of
-    /// the cards with this name is enough.
+    /// Whether this is an image, maybe without any pixels. A compressed one is a table that says so. As for CFITSIO,
+    /// one of the cards with this name is enough.
     pub fn is_image(&self) -> bool {
         !self.is_table || self.values("ZIMAGE").any(|value| value.starts_with('T'))
     }
 
-    /// The value of a keyword as text, or None when it is absent or empty. When it is there twice, the first one counts.
+    /// The value of a keyword as text, or None when it is absent or empty. When it is there twice, the first one
+    /// counts.
     pub fn text(&self, name: &str) -> Option<&str> {
         let value = self.values(name).next()?;
         Some(unquoted(value).trim()).filter(|text| !text.is_empty())
@@ -204,8 +205,8 @@ impl Header {
 
     /// Bytes from the end of this header to the start of the next one.
     ///
-    /// THEAP can leave a gap between the rows of a table and its heap. The FITS standard counts it in PCOUNT, but CFITSIO
-    /// does not, also when it packs a table that has a THEAP. The second number is for such a table.
+    /// THEAP can leave a gap between the rows of a table and its heap. The FITS standard counts it in PCOUNT, but
+    /// CFITSIO does not, also when it packs a table that has a THEAP. The second number is for such a table.
     fn data_sizes(&self) -> Result<[u64; 2]> {
         let axes = self.size("NAXIS", Some(0))?.min(MOST);
         let mut size = Some(i64::from(axes > 0));
@@ -272,8 +273,8 @@ impl Header {
     }
 }
 
-/// Whether the first card of a header says that this is one of a table. The name can be without quotes, but a quote only
-/// at its end belongs to the name.
+/// Whether the first card of a header says that this is one of a table. The name can be without quotes, but a quote
+/// only at its end belongs to the name.
 fn is_table(card: &Card) -> bool {
     let name = unquoted(value(card, "XTENSION").unwrap_or_default());
     ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name.trim_matches(' '))
@@ -404,8 +405,8 @@ pub(crate) fn value<'a>(card: &'a Card, name: &str) -> Option<&'a str> {
     Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or(UNKNOWN))
 }
 
-/// Where a text ends that this field begins with: behind the next quote, unless that is one of two, which stand for one in
-/// the text.
+/// Where a text ends that this field begins with: behind the next quote, unless that is one of two, which stand for one
+/// in the text.
 fn end_of_text(field: &[u8]) -> Option<usize> {
     let mut end = 1;
     loop {
@@ -599,7 +600,8 @@ mod tests {
     #[test]
     fn a_value_begins_behind_blanks() {
         let sized = |simple: &str, side: &str| data_size(&format!("{simple}|BITPIX  = 8|NAXIS   = 1|NAXIS1  ={side}"));
-        // The `=` can be anywhere behind the name, and tabs can stand in front of a number, but not in front of a letter.
+        // The `=` can be anywhere behind the name, and tabs can stand in front of a number, but not in front of a
+        // letter.
         for simple in ["SIMPLE  = T", "SIMPLE  ;=    T", "SIMPLE   =F"] {
             assert_eq!(sized(simple, " 9"), Ok(BLOCK), "{simple}");
         }

@@ -26,8 +26,8 @@ impl Packed {
 }
 
 impl Reader<'_> {
-    /// Give `write` the rows and the arrays that the table had, with their places in the data. The bytes that it never gets
-    /// were not in use, and are 0.
+    /// Give `write` the rows and the arrays that the table had, with their places in the data. The bytes that it never
+    /// gets were not in use, and are 0.
     pub fn restore(&self, packed: &Packed, write: impl Fn(&[u8], u64) -> Result<()> + Sync) -> Result<()> {
         let table = self.table;
         let heap = packed.old_heap()?;

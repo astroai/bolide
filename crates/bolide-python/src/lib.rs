@@ -1,7 +1,8 @@
 //! `bolide._native`: arrays, threads, FITS files and work on images for Python.
 //!
 //! torchfits 2.0 calls this module, and it changes when torchfits needs something else. `python/bolide/_native.pyi` has
-//! all of its functions, most of which are in the modules `python` of the other crates. For cutouts from images, there is
+//! all of its functions, most of which are in the modules `python` of the other crates. For cutouts from images, there
+//! is
 //! `bolide.open`, which does not change like that.
 //!
 //! ```python
@@ -20,8 +21,8 @@ use bolide_base::{direct, files, memory, pool, publish, recent};
 use bolide_fits::guess;
 use pyo3::prelude::*;
 
-/// How many files are open because somebody has used them not long ago. The system keeps the space of a deleted file, and
-/// does not unmount a file system, as long as such a file is open. `forget_file` and `forget_all_files` close them.
+/// How many files are open because somebody has used them not long ago. The system keeps the space of a deleted file,
+/// and does not unmount a file system, as long as such a file is open. `forget_file` and `forget_all_files` close them.
 #[pyfunction]
 fn open_files() -> usize {
     files::count()
@@ -41,8 +42,8 @@ fn forget_all_files() {
     direct::forget();
 }
 
-/// Give back what was unpacked last, the memory that has waited too long for the next array, and that on the way to a GPU
-/// or to another process.
+/// Give back what was unpacked last, the memory that has waited too long for the next array, and that on the way to a
+/// GPU or to another process.
 #[pyfunction]
 fn give_memory_back() {
     gpu::give_back();

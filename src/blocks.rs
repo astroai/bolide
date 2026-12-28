@@ -46,8 +46,8 @@ pub fn gunzip(packed: &[u8], out: &mut [u8]) -> Result<()> {
     }
 }
 
-/// [`gunzip`] for many blocks, some of them at the same time on one core, which takes about half as long. An error comes
-/// with the number of its block, and is that of the first one that has any.
+/// [`gunzip`] for many blocks, some of them at the same time on one core, which takes about half as long. An error
+/// comes with the number of its block, and is that of the first one that has any.
 pub fn gunzip_each<'a>(blocks: impl IntoIterator<Item = (&'a [u8], &'a mut [u8])>) -> Result<(), (usize, Error)> {
     let mut blocks = Blocks {
         blocks: blocks.into_iter().enumerate(),

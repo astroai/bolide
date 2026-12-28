@@ -33,15 +33,15 @@ const NEAREST: usize = 1 << 6;
 /// A system that shows many pages at once needs half of this for a byte or less, and one that shows each alone twice as
 /// much, which is as long as a copy takes on a good machine.
 const SHOWN: f64 = 0.04;
-/// To show larger pages takes less than this part of what it takes for the usual ones. Even the first larger ones need only
-/// three quarters.
+/// To show larger pages takes less than this part of what it takes for the usual ones. Even the first larger ones need
+/// only three quarters.
 const SHOWN_LARGE: f64 = 0.85;
 /// Files with fewer bytes than this always stay in memory.
 const LARGE: u64 = 512 << 20;
 /// Whoever reads fewer bytes than this gives hints for them.
 pub const LONG: u64 = 8 << 20;
-/// Reads without hints may take so many times as long as reads with them, and as long as so many bytes more, because the
-/// system has to find out what comes next.
+/// Reads without hints may take so many times as long as reads with them, and as long as so many bytes more, because
+/// the system has to find out what comes next.
 const AS_QUICK: f64 = 1.25;
 const TO_BEGIN: u64 = 8 << 20;
 
@@ -118,8 +118,8 @@ impl<T: Copy> Seen<T> {
     }
 }
 
-/// Nanoseconds for a byte. They are known once enough bytes have shown them, of one request or of several. Every disk is a
-/// little slower at times, so what was known before counts as much as what is new.
+/// Nanoseconds for a byte. They are known once enough bytes have shown them, of one request or of several. Every disk
+/// is a little slower at times, so what was known before counts as much as what is new.
 #[derive(Default)]
 struct Pace {
     known: Option<Seen<f64>>,
@@ -188,14 +188,14 @@ impl Disk {
         self.past.iter().for_each(|past| *past.lock() = Pace::default());
     }
 
-    /// For how many nanoseconds a byte that comes through the page cache keeps a processor busy, if this process has seen
-    /// that lately.
+    /// For how many nanoseconds a byte that comes through the page cache keeps a processor busy, if this process has
+    /// seen that lately.
     pub fn usual(&self) -> Option<f64> {
         Seen::last(&self.usual.lock().known)
     }
 
-    /// It took a thread so long to get so many bytes through the page cache. For a part of this time it was busy, and for
-    /// another one it waited until the disk began to answer. That says nothing about how quickly bytes come.
+    /// It took a thread so long to get so many bytes through the page cache. For a part of this time it was busy, and
+    /// for another one it waited until the disk began to answer. That says nothing about how quickly bytes come.
     pub fn note_usual(&self, bytes: u64, took: Duration, busy: Duration, to_answer: Duration) {
         let is_busy = busy >= took.saturating_sub(to_answer).mul_f64(BUSY);
         *self.hinted.lock() = Some(took.as_nanos() as f64 / bytes.max(1) as f64);
@@ -208,12 +208,14 @@ impl Disk {
         }
     }
 
-    /// How many nanoseconds a byte costs a request that comes past the page cache, if this process has seen that lately.
+    /// How many nanoseconds a byte costs a request that comes past the page cache, if this process has seen that
+    /// lately.
     pub fn past(&self, counts: Counts) -> Option<f64> {
         Seen::last(&self.past[counts as usize].lock().known)
     }
 
-    /// So many bytes came past the page cache, and all of them together cost a request so many nanoseconds. For each one,
+    /// So many bytes came past the page cache, and all of them together cost a request so many nanoseconds. For each
+    /// one,
     /// `limit` is as much as they may.
     pub fn note_past(&self, counts: Counts, bytes: u64, cost: f64, limit: f64) {
         let is_good = |past| past <= limit;
@@ -241,9 +243,9 @@ impl Disk {
     /// Whether bytes that have come past the page cache so many times should go through it now, for a request with some
     /// threads.
     ///
-    /// Nobody knows whether somebody comes once more. But when all of them together have lost as much time as it takes to
-    /// bring the bytes to the page cache, it is time to do that. That is never the case if threads have so much to do with
-    /// the bytes that they do not wait for the disk.
+    /// Nobody knows whether somebody comes once more. But when all of them together have lost as much time as it takes
+    /// to bring the bytes to the page cache, it is time to do that. That is never the case if threads have so much to
+    /// do with the bytes that they do not wait for the disk.
     pub fn is_often(&self, times: u32, counts: Counts, threads: usize) -> bool {
         let (Some(usual), Some(past)) = (self.usual(), self.past(counts)) else {
             return false;
@@ -278,8 +280,8 @@ impl Disk {
         took.as_nanos() as f64 <= hinted * AS_QUICK * (bytes + TO_BEGIN) as f64
     }
 
-    /// A file came without hints. `shown` says how many nanoseconds the system needs afterwards to show each byte that has
-    /// come after a hint, and each one that has come without.
+    /// A file came without hints. `shown` says how many nanoseconds the system needs afterwards to show each byte that
+    /// has come after a hint, and each one that has come without.
     pub fn note_alone(&self, is_as_quick: bool, shown: impl FnOnce() -> Option<[f64; 2]>) {
         let is_better = is_as_quick && shown().is_some_and(|[hinted, alone]| alone < hinted * SHOWN_LARGE);
         Seen::note(&mut self.alone.lock(), is_better, is_better);
@@ -443,8 +445,8 @@ mod tests {
         // It took the disk a while to answer, but then the bytes came quickly.
         disk.note_usual(FIRST, ms(1000), ms(600), ms(100));
         assert!(disk.past(All).is_some_and(f64::is_finite));
-        // This thread has waited for the disk. Whoever goes past the page cache would do so, too, unless there is something
-        // else to do meanwhile.
+        // This thread has waited for the disk. Whoever goes past the page cache would do so, too, unless there is
+        // something else to do meanwhile.
         disk.note_usual(FIRST, ms(1000), ms(600), ms(50));
         assert_eq!((disk.past(All), disk.past(Waits)), (Some(f64::INFINITY), None));
         // Only a request that measures says how long it takes now.

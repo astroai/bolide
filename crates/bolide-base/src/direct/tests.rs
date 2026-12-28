@@ -571,8 +571,8 @@ fn only_what_comes_from_a_disk_shows_how_quick_it_is() {
     let Some(direct) = system::open(&sample.file).filter(|_| can_forget(&sample)) else {
         return;
     };
-    // Another process has left this in the page cache. Some systems bring many megabytes more than somebody reads, unless
-    // they know that nobody wants them.
+    // Another process has left this in the page cache. Some systems bring many megabytes more than somebody reads,
+    // unless they know that nobody wants them.
     let other = File::open(&sample.path).unwrap();
     for file in [&other, &sample.file] {
         // SAFETY: this only gives advice about a file that is open.

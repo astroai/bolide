@@ -27,16 +27,16 @@ unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 
 impl Map {
-    /// Map a range of a file. A page is read when somebody looks at it. It can also show the bytes behind the end of the
-    /// file up to the end of its last page, which are 0.
+    /// Map a range of a file. A page is read when somebody looks at it. It can also show the bytes behind the end of
+    /// the file up to the end of its last page, which are 0.
     ///
     /// It is an error if there are a thousand maps already, or if the system has no addresses left. Then read the file.
     ///
     /// # Safety
     ///
-    /// Another program can write to the file at any time, and the bytes change while somebody looks at them. So they may
-    /// be copied, and be made into numbers. But nothing that needs to be right to be safe, such as an index that is checked
-    /// first and used later, may come from them.
+    /// Another program can write to the file at any time, and the bytes change while somebody looks at them. So they
+    /// may be copied, and be made into numbers. But nothing that needs to be right to be safe, such as an index that is
+    /// checked first and used later, may come from them.
     pub unsafe fn new(file: Arc<File>, range: Range<u64>) -> io::Result<Map> {
         let no_place = || io::Error::from(io::ErrorKind::InvalidInput);
         let page = signal::page_size() as u64;
@@ -91,8 +91,8 @@ impl Map {
         &pages[self.part.clone()]
     }
 
-    /// Have the system show all pages with these bytes now. That takes less time than to look at one after the other. The
-    /// result is false if it cannot do that, and then it shows them when somebody looks.
+    /// Have the system show all pages with these bytes now. That takes less time than to look at one after the other.
+    /// The result is false if it cannot do that, and then it shows them when somebody looks.
     pub fn show(&self, bytes: Range<usize>) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -112,8 +112,8 @@ impl Map {
         }
     }
 
-    /// Whether everything that anybody saw was in the file. If not, some of it was 0 instead, and the map is of no use any
-    /// more. This takes less than a microsecond.
+    /// Whether everything that anybody saw was in the file. If not, some of it was 0 instead, and the map is of no use
+    /// any more. This takes less than a microsecond.
     pub fn is_whole(&self) -> bool {
         !self.is_lost() && self.file.metadata().is_ok_and(|about| about.len() >= self.least)
     }

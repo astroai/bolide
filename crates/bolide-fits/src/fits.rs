@@ -46,8 +46,8 @@ const MOST_BLOCKS: u64 = 64;
 /// Most headers are not longer than this.
 const MOST_HEADERS: u64 = 1 << 14;
 const NO_HDU: &str = "Could not move to HDU";
-/// What comes first for somebody who opens a file. The first image is never compressed, so no table follows its header, and
-/// a part of it can be anywhere.
+/// What comes first for somebody who opens a file. The first image is never compressed, so no table follows its header,
+/// and a part of it can be anywhere.
 fn first_reads(hdu: i64, needs: Needs) -> &'static [Range<u64>] {
     match (hdu, needs) {
         (0, Needs::Some | Needs::Boxes { .. }) => slice::from_ref(&(0..MOST_HEADERS)),
@@ -162,8 +162,8 @@ struct Facts {
     /// How many there are, once somebody has looked for the last one.
     count: Option<usize>,
     numbers: HashMap<Vec<u8>, usize>,
-    /// How often somebody has added something that was in the file, and how much of that is from before somebody has seen
-    /// that nobody had written to the file.
+    /// How often somebody has added something that was in the file, and how much of that is from before somebody has
+    /// seen that nobody had written to the file.
     added: usize,
     sure: usize,
 }
@@ -391,8 +391,8 @@ impl Fits {
         }
     }
 
-    /// The same as [`Fits::make`] for what follows from headers alone. If somebody has read these before, and the file was
-    /// still the same afterwards, nobody has to look at it again.
+    /// The same as [`Fits::make`] for what follows from headers alone. If somebody has read these before, and the file
+    /// was still the same afterwards, nobody has to look at it again.
     pub fn make_from_headers<T>(&self, work: impl FnOnce(&Fits) -> Result<T>) -> Result<T> {
         let made = work(self);
         let is_sure = {
@@ -406,8 +406,8 @@ impl Fits {
         }
     }
 
-    /// Whether another program has written to the file since it was opened, or whether [nobody can know](File::is_young).
-    /// This is for those who cannot do all of their work within [`steady`].
+    /// Whether another program has written to the file since it was opened, or whether [nobody can
+    /// know](File::is_young). This is for those who cannot do all of their work within [`steady`].
     pub fn has_changed(&self) -> bool {
         self.file.as_ref().is_some_and(|file| !file.is_unchanged())
     }
@@ -439,8 +439,8 @@ impl Fits {
         Some(self.keep_image(index, image))
     }
 
-    /// A file that is open already, and of which the first bytes may be here. CFITSIO reads the first header at once, so a
-    /// file that is none does not open.
+    /// A file that is open already, and of which the first bytes may be here. CFITSIO reads the first header at once,
+    /// so a file that is none does not open.
     fn new(file: Arc<File>, start: Option<Buffer>, name: &str) -> Result<Fits> {
         let made = Fits::new_from(&file, start, name);
         // An error can come from bytes of another version of the file.
@@ -509,8 +509,8 @@ impl Fits {
         }
     }
 
-    /// A file of which somebody has all bytes, maybe packed as a whole. The second result says whether it was, and its end is
-    /// missing.
+    /// A file of which somebody has all bytes, maybe packed as a whole. The second result says whether it was, and its
+    /// end is missing.
     pub fn from_bytes(bytes: Shared) -> Result<(Fits, bool)> {
         let start = (*bytes).as_ref().first_chunk().copied();
         let (source, is_cut) = if start.is_some_and(packed::is_packed) {
@@ -689,8 +689,8 @@ impl Fits {
         }
     }
 
-    /// The image in an HDU, counted from [`Fits::first`], ready to give its pixels. Each request to it looks at the file
-    /// when it is done, so nobody needs [`Fits::make`] for that.
+    /// The image in an HDU, counted from [`Fits::first`], ready to give its pixels. Each request to it looks at the
+    /// file when it is done, so nobody needs [`Fits::make`] for that.
     pub fn image(&self, number: i64) -> Result<Arc<Image>> {
         if let Some(image) = self.known_image(number) {
             return Ok(image);
@@ -714,8 +714,8 @@ impl Fits {
         }
     }
 
-    /// The type that holds all values of an image, and the codec of its tiles, as `bolide.open` has them. That follows the
-    /// [standard](Rules::Standard), and [`Fits::image`] follows CFITSIO. None for what cannot be read.
+    /// The type that holds all values of an image, and the codec of its tiles, as `bolide.open` has them. That follows
+    /// the [standard](Rules::Standard), and [`Fits::image`] follows CFITSIO. None for what cannot be read.
     pub fn type_of_values(&self, number: i64) -> Result<Option<(Type, Option<&'static CStr>)>> {
         let hdu = self.hdu(number, "")?;
         let options = Options {
@@ -1156,8 +1156,8 @@ impl Held {
         Ok(Some(now))
     }
 
-    /// The file as the last call found it. Nobody asks the system here whether it is still the same, so this is only for
-    /// work that finds out afterwards. The result is None if it is not known, and then [`Held::now`] tells more.
+    /// The file as the last call found it. Nobody asks the system here whether it is still the same, so this is only
+    /// for work that finds out afterwards. The result is None if it is not known, and then [`Held::now`] tells more.
     pub fn last(&self) -> Option<Fits> {
         match &*self.state.lock() {
             State::Open(fits, owner) if *owner == process() => Some(fits.clone()),
@@ -1165,8 +1165,8 @@ impl Held {
         }
     }
 
-    /// Make something of the file as it is now, and make it again if another program writes to it meanwhile. `closed` is
-    /// what to say if somebody has closed it.
+    /// Make something of the file as it is now, and make it again if another program writes to it meanwhile. `closed`
+    /// is what to say if somebody has closed it.
     pub fn make<T: Hash>(&self, closed: &str, mut work: impl FnMut(&Fits) -> Result<T>) -> Result<T> {
         self.watch(closed, |fits| fits.make(&mut work))
     }

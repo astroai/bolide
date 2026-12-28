@@ -24,8 +24,8 @@ pub fn is_packed(start: [u8; 2]) -> bool {
     [GZIP, BZIP2, COMPRESS].contains(&&start[..]) || OTHERS.contains(&&start[..])
 }
 
-/// What has packed a file that begins with these bytes. This is stricter than [`is_packed`], and knows some packers of today
-/// as well, for whoever tells a user what the file is.
+/// What has packed a file that begins with these bytes. This is stricter than [`is_packed`], and knows some packers of
+/// today as well, for whoever tells a user what the file is.
 pub fn packer(start: &[u8]) -> Option<&'static str> {
     const PACKERS: [(&[u8], &str); 8] = [
         (GZIP, "gzip"),

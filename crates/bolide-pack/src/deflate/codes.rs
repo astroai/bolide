@@ -186,8 +186,8 @@ impl BlockCodes {
             i = next;
         }
         *stream = bits;
-        // The end of a block needs a code. zlib takes a code that leaves bits without a meaning only when it is the only
-        // one and has one bit, and a block without matches needs no code for distances.
+        // The end of a block needs a code. zlib takes a code that leaves bits without a meaning only when it is the
+        // only one and has one bit, and a block without matches needs no code for distances.
         let (symbols, distances) = (&self.symbols, &self.distances);
         let (symbols_are_complete, distances_are_complete) = (symbols.is_complete()?, distances.is_complete()?);
         let are_right = self.length_of[256] > 0

@@ -2,10 +2,10 @@
 //! piece after the other waits for each of them, maybe 50 milliseconds. Asked for all at once, they arrive together.
 //! A disk nearby needs none of this. So all reads are timed, and it begins when one was slow.
 //!
-//! [`Timed`] and [`timed`] watch the reads. [`Soon`] asks for the next pieces while threads work on those before them, and
-//! [`Together`] makes one question of those that are close together. [`wait_for_all`] is for questions that nobody can ask
-//! ahead of time, for example what a small file says, or where the next one is. [`map_each`] and [`run_each`] are the same
-//! for work that also needs the threads of the pool.
+//! [`Timed`] and [`timed`] watch the reads. [`Soon`] asks for the next pieces while threads work on those before them,
+//! and [`Together`] makes one question of those that are close together. [`wait_for_all`] is for questions that nobody
+//! can ask ahead of time, for example what a small file says, or where the next one is. [`map_each`] and [`run_each`]
+//! are the same for work that also needs the threads of the pool.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -37,14 +37,14 @@ const WHILE: u64 = 2000;
 /// A read that takes longer than this is slow, apart from half a nanosecond for each byte. A disk nearby has such reads
 /// as well. Questions about bytes that are there cost up to a third of the time to list a file, so they end soon.
 const SLOW: Duration = Duration::from_micros(50);
-/// Where reads take longer than this on average, many threads should wait at the same time. One read of a disk nearby can
-/// take a few milliseconds as well, so the last ones count together. Here, each byte may take 2 nanoseconds: a disk that
-/// reads no more than 500 MB in a second makes nobody wait for its answer.
+/// Where reads take longer than this on average, many threads should wait at the same time. One read of a disk nearby
+/// can take a few milliseconds as well, so the last ones count together. Here, each byte may take 2 nanoseconds: a disk
+/// that reads no more than 500 MB in a second makes nobody wait for its answer.
 const VERY_SLOW: Duration = Duration::from_millis(1);
 /// The average is about that of so many reads. One that takes longer than all of them may is enough.
 const LAST: u64 = 8;
-/// Many disks nearby have a limit for the bytes in a second, and hold back a long read until they are below it again. So
-/// there only reads that are not longer than this say how long an answer takes, and one alone can count for no more
+/// Many disks nearby have a limit for the bytes in a second, and hold back a long read until they are below it again.
+/// So there only reads that are not longer than this say how long an answer takes, and one alone can count for no more
 /// than the wait. A disk with moving parts is found out by the third one.
 const SHORT: u64 = 64 << 10;
 const MOST_WAIT_NEARBY: Duration = Duration::from_millis(4);
@@ -147,14 +147,14 @@ impl Pace {
     }
 }
 
-/// Whether somebody had to wait for a file lately. Then it is worth to ask for what comes next, with [`Source::prepare`]
-/// or [`Soon`].
+/// Whether somebody had to wait for a file lately. Then it is worth to ask for what comes next, with
+/// [`Source::prepare`] or [`Soon`].
 pub fn is_slow() -> bool {
     PACE.is_slow()
 }
 
-/// Whether that took so long that many threads should wait at the same time, and that a megabyte would hardly have taken
-/// longer than a few bytes.
+/// Whether that took so long that many threads should wait at the same time, and that a megabyte would hardly have
+/// taken longer than a few bytes.
 pub fn is_very_slow() -> bool {
     PACE.is_very_slow()
 }
@@ -224,14 +224,14 @@ impl<S: Source> Source for Timed<S> {
     }
 }
 
-/// Calls `work` with every number below `n`, on more threads for as long as calls take a while, because all that they do
-/// is to wait for the source. The answers are in order, and an error is the one of the first call that failed.
+/// Calls `work` with every number below `n`, on more threads for as long as calls take a while, because all that they
+/// do is to wait for the source. The answers are in order, and an error is the one of the first call that failed.
 pub fn wait_for_all<T: Send>(n: usize, work: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
     map_each((0..n).collect(), 1, work)
 }
 
-/// [`pool::map_each`] for calls that work, but may have to wait for a source as well, for example to read a file each. For
-/// as long as they wait, other threads join those of the pool.
+/// [`pool::map_each`] for calls that work, but may have to wait for a source as well, for example to read a file each.
+/// For as long as they wait, other threads join those of the pool.
 pub fn map_each<T: Send, R: Send, E: Send>(
     parts: Vec<T>,
     threads: usize,
@@ -297,10 +297,10 @@ impl Run for WithGuests {
 
 /// Threads that share the calls of [`map_each`] and [`run_each`].
 ///
-/// A container often has a small share of a machine with many processors. There, threads that ask for what is known already
-/// get in each other's way, and use up this share within milliseconds. Then the system stops all of them for a while. So
-/// everybody who waited calls guests, but only as many as can work while others wait. Whoever is not needed for a few
-/// times leaves.
+/// A container often has a small share of a machine with many processors. There, threads that ask for what is known
+/// already get in each other's way, and use up this share within milliseconds. Then the system stops all of them for a
+/// while. So everybody who waited calls guests, but only as many as can work while others wait. Whoever is not needed
+/// for a few times leaves.
 struct Crew<F> {
     n: usize,
     work: F,
@@ -352,9 +352,9 @@ impl<F: Fn(usize) + Sync> Crew<F> {
         }
     }
 
-    /// How many guests can work while threads wait, if they all wait like this one between two moments. Threads that work
-    /// for longer than they wait do without. A quick disk is like that. There, guests mostly get in the way of the others,
-    /// and with them, files took up to 1.4 times as long.
+    /// How many guests can work while threads wait, if they all wait like this one between two moments. Threads that
+    /// work for longer than they wait do without. A quick disk is like that. There, guests mostly get in the way of the
+    /// others, and with them, files took up to 1.4 times as long.
     fn useful_guests(&self, before: &Moment, after: &mut Moment) -> usize {
         let waited = after.waited_since(before);
         let busy = after.busy.saturating_sub(before.busy);
@@ -401,8 +401,8 @@ impl Moment {
     }
 
     /// How long this thread has waited since then for something other than a processor. More threads would only make it
-    /// wait longer for that. The first time, this does not know how long that was, but it does whether there was anything
-    /// else to wait for.
+    /// wait longer for that. The first time, this does not know how long that was, but it does whether there was
+    /// anything else to wait for.
     fn waited_since(&mut self, before: &Moment) -> Duration {
         let time = self.time.duration_since(before.time);
         let waited = time.saturating_sub(self.busy.saturating_sub(before.busy));
@@ -488,8 +488,8 @@ impl<'a> Soon<'a> {
     /// with a limit does not become quicker by questions.
     pub fn of_copies(source: &'a dyn Source, count: usize, bytes: u64, ranges: &'a Ranges<'a>) -> Self {
         let is_long = bytes / count.max(1) as u64 >= LONG;
-        // If there is a doubt about a network, the questions come before the first piece. Later, Linux forgets those about
-        // folders that are programs (FUSE).
+        // If there is a doubt about a network, the questions come before the first piece. Later, Linux forgets those
+        // about folders that are programs (FUSE).
         let needed: (bool, fn() -> bool) = if is_long {
             (source.is_far() && PACE.may_be_very_slow(), is_very_slow)
         } else {
@@ -516,8 +516,8 @@ impl<'a> Soon<'a> {
         }
     }
 
-    /// Who is about to read this piece asks for it, because even one read of a long piece can become many short ones, and
-    /// for others that come after it.
+    /// Who is about to read this piece asks for it, because even one read of a long piece can become many short ones,
+    /// and for others that come after it.
     pub fn ask(&self, piece: usize) {
         while self.needed.0 || (self.needed.1)() {
             let mine = {
@@ -697,8 +697,8 @@ mod tests {
 
     #[test]
     fn guests_join_the_threads_of_the_pool() {
-        // Each of the first calls is long enough to call them all, and then nobody goes on before they are there. With one
-        // processor, the second thread of the pool does not come.
+        // Each of the first calls is long enough to call them all, and then nobody goes on before they are there. With
+        // one processor, the second thread of the pool does not come.
         const ALL: usize = MOST_WAITING - 1;
         let many = Meeting::default();
         let doubles = map_each((0..5 * ALL).collect(), 2, |i| {
@@ -727,8 +727,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn nobody_comes_to_those_who_work() {
-        // The same for those who wait for a much shorter time than they work. The first call does not, because it cannot
-        // tell that from how long it has waited for a processor.
+        // The same for those who wait for a much shorter time than they work. The first call does not, because it
+        // cannot tell that from how long it has waited for a processor.
         let caller = thread::current().id();
         for wait in [Duration::ZERO, 2 * QUICK] {
             assert!(at_last(|| {

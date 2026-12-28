@@ -44,8 +44,8 @@ mod avx2 {
     }
 }
 
-/// The names of the kernels, and the kernels. The first ones are the scalar ones, and the last ones those that the library
-/// chooses.
+/// The names of the kernels, and the kernels. The first ones are the scalar ones, and the last ones those that the
+/// library chooses.
 pub fn all() -> Vec<(&'static str, Kernels)> {
     #[allow(unused_mut)]
     let mut all = vec![("scalar", with(scalar()))];

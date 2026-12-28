@@ -182,8 +182,8 @@ pub struct Unpack<'r, 'a, T, U = u8> {
 
 impl<'r, 'a, T: Tables, U: Unit> Unpack<'r, 'a, T, U> {
     /// # Safety
-    /// `out` points to room for `room` bytes or numbers, which nobody else uses as long as this lives. The first ones are
-    /// those that came out of this stream. `block` is the one that this stream was with before.
+    /// `out` points to room for `room` bytes or numbers, which nobody else uses as long as this lives. The first ones
+    /// are those that came out of this stream. `block` is the one that this stream was with before.
     pub unsafe fn new(stream: &'r mut Stream<'a>, block: &'r mut Block<T>, out: *mut U, room: usize) -> Self {
         assert!(stream.written <= room);
         Unpack {

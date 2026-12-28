@@ -241,7 +241,8 @@ mod tests {
                     "{curve:?}: {found}, not {expected}"
                 );
             }
-            // One is not a number, and one is not to keep. There is no room for the last answer, or for the slope there.
+            // One is not a number, and one is not to keep. There is no room for the last answer, or for the slope
+            // there.
             assert_eq!(out[7..9], [0.0, 0.0], "{curve:?}");
             let is_steep = matches!(curve, Curve::Log { .. } | Curve::Root);
             assert_eq!(out[9], if is_steep { f32::INFINITY } else { 0.0 }, "{curve:?}");

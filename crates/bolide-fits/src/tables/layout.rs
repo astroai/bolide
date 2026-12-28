@@ -312,7 +312,8 @@ impl Table {
         // Where nothing can be, no array has any values, and all others are damaged.
         let last = hdu.data.end.min(size).max(end);
         let heap = heap.filter(|heap| (start + table..=last).contains(heap)).unwrap_or(end);
-        // CFITSIO does not count a gap before the heap when it writes there. All of the HDU can belong to the heap then.
+        // CFITSIO does not count a gap before the heap when it writes there. All of the HDU can belong to the heap
+        // then.
         let end = if heap > start + table {
             heap.saturating_add(more).min(last).max(end)
         } else {

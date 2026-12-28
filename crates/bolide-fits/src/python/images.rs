@@ -62,8 +62,8 @@ fn give_all(py: Python<'_>, arrays: Vec<Array>) -> PyResult<Objects<'_>> {
     arrays.into_iter().map(|array| give(py, array)).collect()
 }
 
-/// All pixels of an image. With `raw`, these are the numbers in the file, without BSCALE and BZERO. With `device`, they are
-/// a tensor of PyTorch there.
+/// All pixels of an image. With `raw`, these are the numbers in the file, without BSCALE and BZERO. With `device`, they
+/// are a tensor of PyTorch there.
 #[pyfunction]
 #[pyo3(signature = (filename, hdu, *, raw=false, device=None))]
 fn read_image<'py>(
@@ -107,8 +107,9 @@ fn read_on<'py>(
     })
 }
 
-/// What is read on its way to a GPU cannot be made again so easily, so a file that changes meanwhile takes the longer way
-/// through the memory of the processor, and so does what is too small for a GPU. `first` is what `open` has given before.
+/// What is read on its way to a GPU cannot be made again so easily, so a file that changes meanwhile takes the longer
+/// way through the memory of the processor, and so does what is too small for a GPU. `first` is what `open` has given
+/// before.
 fn read_through_memory<'py, T: Send>(
     device: &Bound<'py, PyAny>,
     open: impl Fn() -> bolide_base::Result<T> + Sync,
@@ -130,8 +131,8 @@ fn nothing() -> Error {
     Error::Argument(String::new())
 }
 
-/// Open something. If another program writes to the file meanwhile, that only matters if this fails, because whoever reads
-/// what was opened finds that out.
+/// Open something. If another program writes to the file meanwhile, that only matters if this fails, because whoever
+/// reads what was opened finds that out.
 fn open_first<T: Send>(
     py: Python<'_>,
     open: impl Fn() -> bolide_base::Result<T> + Send,
@@ -139,7 +140,8 @@ fn open_first<T: Send>(
     detached(py, || steady_by(open, |_| 0))
 }
 
-/// The same for a GPU, which gets the first pixels while the next ones are read. They are complete when it has finished.
+/// The same for a GPU, which gets the first pixels while the next ones are read. They are complete when it has
+/// finished.
 fn bring<'py>(gpu: &mut Gpu<'py>, image: &Image, raw: bool) -> PyResult<bolide_base::Result<Bound<'py, PyAny>>> {
     let py = gpu.py();
     let (dtype, shape) = images::kind_of(image, raw);
@@ -164,8 +166,8 @@ fn bring<'py>(gpu: &mut Gpu<'py>, image: &Image, raw: bool) -> PyResult<bolide_b
     })
 }
 
-/// The same as `read_images`, on a GPU. It is None if the first one is so small that it takes less time to put many of them
-/// into one tensor first, or if the device is no GPU.
+/// The same as `read_images`, on a GPU. It is None if the first one is so small that it takes less time to put many of
+/// them into one tensor first, or if the device is no GPU.
 #[pyfunction]
 fn bring_images<'py>(
     paths: Vec<String>,
@@ -268,8 +270,8 @@ fn read_if_image<'py>(
     array.map(|array| give(py, array)).transpose()
 }
 
-/// The same with the header that `make` gives for its text, as [`header_by`] says. There is nothing for a compressed image
-/// either, because it can be quicker to keep its pixels.
+/// The same with the header that `make` gives for its text, as [`header_by`] says. There is nothing for a compressed
+/// image either, because it can be quicker to keep its pixels.
 #[pyfunction]
 fn read_image_and_header<'py>(
     filename: &Bound<'py, PyAny>,
@@ -298,8 +300,8 @@ fn read_image_and_header<'py>(
     Ok(Some((give(py, array)?, header_by(make, &fits, &hdu)?)))
 }
 
-/// The HDU that an object names. The inner value is None if that is the first one with data, for None or "auto", and the
-/// outer one if this is no name.
+/// The HDU that an object names. The inner value is None if that is the first one with data, for None or "auto", and
+/// the outer one if this is no name.
 fn which_or_first(hdu: &Bound<'_, PyAny>) -> Option<Option<Which>> {
     if hdu.is_none() {
         return Some(None);
@@ -347,8 +349,8 @@ fn read_window<'py>(
     give(py, array)
 }
 
-/// The same for windows of many images, which are read at the same time. Each is a name, an HDU and four numbers. It is None
-/// if one of them cannot be read, whatever the reason.
+/// The same for windows of many images, which are read at the same time. Each is a name, an HDU and four numbers. It is
+/// None if one of them cannot be read, whatever the reason.
 #[pyfunction]
 fn read_windows(
     py: Python<'_>,
@@ -375,8 +377,8 @@ impl Corners {
         }
     }
 
-    /// A list with nothing but tuples of two integers. To make a tensor of a short one takes longer than to read a small
-    /// cutout.
+    /// A list with nothing but tuples of two integers. To make a tensor of a short one takes longer than to read a
+    /// small cutout.
     fn of_list(object: &Bound<'_, PyAny>) -> Option<Vec<[i64; 2]>> {
         let list = object.cast_exact::<PyList>().ok()?;
         list.iter().map(|corner| pair(&corner)).collect()
@@ -472,8 +474,8 @@ impl<'py> Request<'_, 'py> {
     }
 }
 
-/// Cutouts on a device, which gets the first ones while the next ones are read. `cut` finds out where they are. The errors
-/// are as those of [`read_on`].
+/// Cutouts on a device, which gets the first ones while the next ones are read. `cut` finds out where they are. The
+/// errors are as those of [`read_on`].
 fn bring_cutouts<'py>(
     device: &Bound<'py, PyAny>,
     threads: usize,
@@ -589,13 +591,13 @@ fn read_images(py: Python<'_>, paths: Vec<String>, hdu: Option<i64>) -> PyResult
     give_all(py, arrays)
 }
 
-/// The images in the same HDU of many files as one tensor, whose first axis goes through the files. With a list for `hdu`,
-/// the second one goes through the HDUs. It is None if the images do not all have the same type and shape, or if one of
-/// them has no pixels or cannot be read, whatever the reason.
+/// The images in the same HDU of many files as one tensor, whose first axis goes through the files. With a list for
+/// `hdu`, the second one goes through the HDUs. It is None if the images do not all have the same type and shape, or if
+/// one of them has no pixels or cannot be read, whatever the reason.
 ///
-/// `room` can make the tensor for them, for example in shared memory, out of the shape and the name of the type. With None
-/// it leaves that to us. With `apart`, there is no such tensor, but a list with one for each file, and these can have
-/// different types and shapes. To PyTorch, each of them has memory of its own.
+/// `room` can make the tensor for them, for example in shared memory, out of the shape and the name of the type. With
+/// None it leaves that to us. With `apart`, there is no such tensor, but a list with one for each file, and these can
+/// have different types and shapes. To PyTorch, each of them has memory of its own.
 ///
 /// With `rows`, a pair (start, stop), only these come of the first axis of each image, or as many of them as there are.
 #[pyfunction]
@@ -631,9 +633,9 @@ fn read_stack<'py>(
 /// A tensor, one that marks what is there in it, and the shape of that for each file.
 type PaddedObjects<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyAny>>, Vec<Bound<'py, PyTuple>>);
 
-/// The same for images of different sizes. Each file has as much room in the tensor as the largest one needs, and there are
-/// zeros behind the pixels of the others. With `marks`, a second tensor has True where there is a pixel. The last thing is
-/// the shape of what was read from each file.
+/// The same for images of different sizes. Each file has as much room in the tensor as the largest one needs, and there
+/// are zeros behind the pixels of the others. With `marks`, a second tensor has True where there is a pixel. The last
+/// thing is the shape of what was read from each file.
 #[pyfunction]
 #[pyo3(signature = (paths, hdu, room=None, *, marks=false))]
 fn read_padded<'py>(

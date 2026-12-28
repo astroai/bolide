@@ -13,8 +13,8 @@ use crate::{Fits, Hdu, Kind, about};
 /// So many bytes, or one row if it has more, are read and compared at a time.
 const PIECE: usize = 256 << 10;
 
-/// The numbers of the columns whose bytes differ, for tables with the same columns and as many rows. For an image, and for
-/// what is compressed, there are none if all bytes are the same.
+/// The numbers of the columns whose bytes differ, for tables with the same columns and as many rows. For an image, and
+/// for what is compressed, there are none if all bytes are the same.
 ///
 /// None says that only the values can tell. They can still be the same then: a value can have more than one form.
 pub fn changed_columns(one: (&Fits, &Hdu), other: (&Fits, &Hdu), threads: usize) -> Result<Option<Vec<usize>>> {

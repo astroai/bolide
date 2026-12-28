@@ -1,8 +1,8 @@
-//! What brings the bytes of a file. With FUSE, a program is the file system, and most of those on clusters and in clouds
-//! bring the bytes through a network, although nothing about their files says so.
+//! What brings the bytes of a file. With FUSE, a program is the file system, and most of those on clusters and in
+//! clouds bring the bytes through a network, although nothing about their files says so.
 //!
-//! The system gives a file system a number, and once it is gone, the next one can get the same. So what somebody has found
-//! out about a number is only right as long as the mounts are the same.
+//! The system gives a file system a number, and once it is gone, the next one can get the same. So what somebody has
+//! found out about a number is only right as long as the mounts are the same.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
@@ -75,8 +75,9 @@ impl<T: Copy> OfDevices<T> {
     }
 }
 
-/// How often the mounts have changed, or may have, as far as this process has seen. It looks once in a few milliseconds,
-/// because it takes longer than that to replace a file system and to put files there. So this costs some nanoseconds.
+/// How often the mounts have changed, or may have, as far as this process has seen. It looks once in a few
+/// milliseconds, because it takes longer than that to replace a file system and to put files there. So this costs some
+/// nanoseconds.
 fn changes() -> u64 {
     static LOOKED: AtomicI64 = AtomicI64::new(i64::MIN);
     static CHANGES: AtomicU64 = AtomicU64::new(0);
@@ -94,8 +95,8 @@ fn changes() -> u64 {
 #[cfg(target_os = "linux")]
 fn have_changed() -> bool {
     use std::os::fd::AsRawFd;
-    /// The list of all mounts, and the process that has opened it. The system says there once after each change that there
-    /// was one.
+    /// The list of all mounts, and the process that has opened it. The system says there once after each change that
+    /// there was one.
     static WATCHED: Lock<Option<(std::fs::File, u32)>> = Lock::new(None);
     let mut watched = WATCHED.lock();
     if let Some((list, owner)) = &*watched
@@ -183,8 +184,8 @@ fn times_in(mounts: &str, number: &str, release: &str) -> Times {
     match names_in(mounts, number).next() {
         Some("ext4" | "xfs" | "btrfs" | "tmpfs") if version >= FINER => Times::Fine,
         Some("ext4" | "xfs" | "btrfs" | "tmpfs" | "ext3" | "ext2") => Times::Steps,
-        // The files of a container lie on the disk of this machine, and take their times from there. They can be finer, but
-        // nobody inside of the container sees on what kind of file system.
+        // The files of a container lie on the disk of this machine, and take their times from there. They can be finer,
+        // but nobody inside of the container sees on what kind of file system.
         Some("overlay") => Times::Steps,
         _ => Times::Unknown,
     }

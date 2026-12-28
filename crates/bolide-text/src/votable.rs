@@ -73,8 +73,8 @@ pub fn put_row(out: &mut Vec<u8>, columns: &[Lent<'_>], row: usize, missing: &[O
     Ok(())
 }
 
-/// Whether nothing is left of a cell if it is missing. A cell with a fixed number of values has the text for a missing one
-/// so many times.
+/// Whether nothing is left of a cell if it is missing. A cell with a fixed number of values has the text for a missing
+/// one so many times.
 fn has_one_value(column: &Lent<'_>) -> bool {
     match &column.values {
         Values::Fixed { size, items } => *size == 1 && has_one_value(items),

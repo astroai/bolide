@@ -19,8 +19,8 @@ pub struct Field {
     scale: Option<(f64, f64)>,
 }
 
-/// What the text of a number consists of, if it is like the numbers that programs write: a sign, up to 19 digits that can
-/// have a decimal point among them, and an exponent, with nothing but blanks around all of it.
+/// What the text of a number consists of, if it is like the numbers that programs write: a sign, up to 19 digits that
+/// can have a decimal point among them, and an exponent, with nothing but blanks around all of it.
 struct Usual<'a> {
     text: &'a [u8],
     is_negative: bool,
@@ -120,8 +120,8 @@ impl Real for f64 {
 
 impl Real for f32 {
     fn round(number: f64) -> Option<f32> {
-        // The number before it was rounded lies on the same side of the middle between two neighbours, unless this is the
-        // middle. Numbers that are too large or too small for that are rare.
+        // The number before it was rounded lies on the same side of the middle between two neighbours, unless this is
+        // the middle. Numbers that are too large or too small for that are rare.
         const BITS: u32 = f64::MANTISSA_DIGITS - f32::MANTISSA_DIGITS;
         let is_middle = number.to_bits() & ((1 << BITS) - 1) == 1 << (BITS - 1);
         let is_usual = (f64::from(f32::MIN_POSITIVE)..f64::from(f32::MAX)).contains(&number.abs()) || number == 0.0;

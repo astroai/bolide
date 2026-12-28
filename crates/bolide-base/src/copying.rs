@@ -26,8 +26,8 @@ pub fn copy(from: &File, range: Range<u64>, to: &File, at: u64, threads: usize) 
     Ok(())
 }
 
-/// Let both files have the same blocks on the disk, and return the part of this range for which they do. That is None if
-/// the file system cannot do that, or if the blocks of the other file would have to begin at other bytes.
+/// Let both files have the same blocks on the disk, and return the part of this range for which they do. That is None
+/// if the file system cannot do that, or if the blocks of the other file would have to begin at other bytes.
 #[cfg(target_os = "linux")]
 fn share(from: &File, range: &Range<u64>, to: &File, at: u64) -> Option<Range<u64>> {
     use std::os::fd::AsRawFd;
@@ -119,7 +119,8 @@ mod tests {
         std::fs::remove_file(other).unwrap();
     }
 
-    /// Where the file system can do it, both files have the same blocks. Here it says that it cannot, or the bytes are right.
+    /// Where the file system can do it, both files have the same blocks. Here it says that it cannot, or the bytes are
+    /// right.
     #[cfg(target_os = "linux")]
     #[test]
     fn whole_blocks_are_shared_only_where_they_fit() {

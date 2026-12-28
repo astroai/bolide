@@ -102,8 +102,8 @@ pub(crate) fn sort<T: Number>(numbers: &mut [T]) {
 pub(crate) const PIECE: usize = 1 << 17;
 /// So many are compared at a time, for the vector units of the processor.
 const LANES: usize = 32;
-/// So many of the numbers at least, and so many at most, say where to look for a place. Of fewer numbers than four times
-/// that, all are sorted.
+/// So many of the numbers at least, and so many at most, say where to look for a place. Of fewer numbers than four
+/// times that, all are sorted.
 pub(crate) const SAMPLE: [usize; 2] = [1 << 10, 1 << 14];
 
 /// Numbers of which some are missing: those that are not finite, and those where `keep` is there and says 0.
@@ -153,8 +153,9 @@ impl<'a, T: Number> Partial<'a, T> {
         (x.is_finite() && self.keep.is_none_or(|keep| keep[i] != 0)).then_some(x)
     }
 
-    /// Shows all numbers to `f`, so many at a time, and which of them are to keep. What follows after the last one is not.
-    /// The numbers stay where they are, and `f` is copied into both loops, or the compiler finds no vectors for it.
+    /// Shows all numbers to `f`, so many at a time, and which of them are to keep. What follows after the last one is
+    /// not. The numbers stay where they are, and `f` is copied into both loops, or the compiler finds no vectors for
+    /// it.
     #[inline(always)]
     pub(crate) fn visit(self, mut f: impl FnMut(&[T; LANES], &[u8; LANES])) {
         let (blocks, rest) = self.numbers.as_chunks::<LANES>();
@@ -277,8 +278,8 @@ pub fn pick<T: Number, R: Real>(numbers: Partial<'_, T>, places: &[i64], out: &m
 /// The numbers that are at these places when all that are there are sorted. `places` gets their count, and gives places
 /// in any order. It is None if there is no number.
 ///
-/// It takes one look at the numbers for places next to each other: a sample says between which two numbers they are, and
-/// only what is there has to be sorted.
+/// It takes one look at the numbers for places next to each other: a sample says between which two numbers they are,
+/// and only what is there has to be sorted.
 pub fn at_places<T: Number>(numbers: Partial<'_, T>, places: impl FnOnce(usize) -> Vec<usize>) -> Option<Vec<T>> {
     let (count, _) = numbers.extremes();
     if count == 0 {
@@ -458,8 +459,8 @@ pub trait Real: Number + Add<Output = Self> + Sub<Output = Self> + Mul<Output = 
     fn abs(self) -> Self;
     fn sqrt(self) -> Self;
 
-    /// The places next to a quantile among so many sorted numbers, and how far it is from the first one. The quantile is
-    /// rounded to this type first, as `torch.nanquantile` does.
+    /// The places next to a quantile among so many sorted numbers, and how far it is from the first one. The quantile
+    /// is rounded to this type first, as `torch.nanquantile` does.
     fn place(q: f64, count: usize) -> (usize, usize, Self);
 }
 
@@ -584,8 +585,8 @@ impl<T: Real> Partial<'_, T> {
 }
 
 /// The median of what is left after some passes that each take out all numbers which are more than `limit` deviations
-/// away from the median. The deviation is 1.4826 times the median of the distances. Nothing is taken out if that is 0 or
-/// not finite. The numbers are sorted then. The median of no numbers is NaN.
+/// away from the median. The deviation is 1.4826 times the median of the distances. Nothing is taken out if that is 0
+/// or not finite. The numbers are sorted then. The median of no numbers is NaN.
 pub fn clipped_median<T: Real>(numbers: &mut [T], limit: f64, passes: usize) -> T {
     sort(numbers);
     // What is left is always a part of the sorted numbers without gaps.
@@ -794,8 +795,9 @@ fn sum<T: Number>(numbers: &[T], f: impl Fn(T) -> f64 + Copy + Sync) -> f64 {
     sums.into_iter().sum()
 }
 
-/// The sum of the sums of both halves, and so on. That keeps rounding errors small, and is how NumPy does it, down to the
-/// last bit. For more than [`SUMMED`] numbers the last digits can differ, because there is one such sum for each piece.
+/// The sum of the sums of both halves, and so on. That keeps rounding errors small, and is how NumPy does it, down to
+/// the last bit. For more than [`SUMMED`] numbers the last digits can differ, because there is one such sum for each
+/// piece.
 fn sum_in_pairs<T: Number>(numbers: &[T], f: impl Fn(T) -> f64 + Copy) -> f64 {
     const AT_ONCE: usize = 128;
     let n = numbers.len();

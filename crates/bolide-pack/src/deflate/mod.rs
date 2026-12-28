@@ -1,9 +1,9 @@
 //! DEFLATE, bare or inside of zlib or gzip, for blocks of which all bytes are in memory. So nothing has to be set up
 //! and kept, as a library for streams has to do it, and that costs as much as the work for a small tile.
 //!
-//! [`unpack`] takes and refuses the same streams as zlib does. [`Unpacker::unpack_each`] does the same for many streams,
-//! some of them at the same time on one core, which takes about half as long. [`Packer`] has one level: about as small
-//! as the fastest one of zlib. Its bytes are the same on every processor.
+//! [`unpack`] takes and refuses the same streams as zlib does. [`Unpacker::unpack_each`] does the same for many
+//! streams, some of them at the same time on one core, which takes about half as long. [`Packer`] has one level: about
+//! as small as the fastest one of zlib. Its bytes are the same on every processor.
 
 mod codes;
 mod copy;
@@ -100,8 +100,8 @@ pub fn unpack(packed: &[u8], wrapper: Wrapper, out: &mut [u8]) -> Result<(usize,
     unpack_with(&mut block, packed, wrapper, out)
 }
 
-/// The same as [`unpack`] with tables of this width, and with or without the loop for blocks of mostly literals. They are
-/// chosen by how long they take, so few streams would show what is wrong with one of them.
+/// The same as [`unpack`] with tables of this width, and with or without the loop for blocks of mostly literals. They
+/// are chosen by how long they take, so few streams would show what is wrong with one of them.
 #[doc(hidden)]
 pub fn unpack_with_tables(
     packed: &[u8],

@@ -274,8 +274,8 @@ pub struct Header<'a> {
     pub was_compressed: bool,
 }
 
-/// Write the keywords with values of a new HDU. A card that repeats one gives it its comment, and is done with that. The
-/// others are left for [`put_all`].
+/// Write the keywords with values of a new HDU. A card that repeats one gives it its comment, and is done with that.
+/// The others are left for [`put_all`].
 pub(super) fn put_keys<'a>(file: &mut File, header: Header<'a>) -> Result<Vec<&'a Entry>> {
     let is_table = file.kind().is_ok_and(|kind| kind != IMAGE_HDU);
     let columns = file.columns.len();

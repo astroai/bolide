@@ -69,8 +69,8 @@ fn join_tensors<'py>(
     )))
 }
 
-/// Rows of a tensor of PyTorch, from `first` on, as tensors with memory of their own. It is None if there is any reason to
-/// ask PyTorch: see `bolide_base::python::split`.
+/// Rows of a tensor of PyTorch, from `first` on, as tensors with memory of their own. It is None if there is any reason
+/// to ask PyTorch: see `bolide_base::python::split`.
 #[pyfunction]
 fn split_tensor<'py>(
     tensor: &Bound<'py, PyAny>,
@@ -80,8 +80,9 @@ fn split_tensor<'py>(
     python::split(tensor, first, count)
 }
 
-/// Tensors of PyTorch with the same type and shape as the rows of a new one, in memory that is used again. `room` can make
-/// the new one, out of the shape and the name of the type. It is None if there is any reason to ask `torch.stack`: see
+/// Tensors of PyTorch with the same type and shape as the rows of a new one, in memory that is used again. `room` can
+/// make the new one, out of the shape and the name of the type. It is None if there is any reason to ask `torch.stack`:
+/// see
 /// `bolide_base::python::stack`.
 #[pyfunction]
 #[pyo3(signature = (tensors, room=None))]
@@ -92,7 +93,8 @@ fn stack_tensors<'py>(
     python::stack(tensors, room)
 }
 
-/// The same for tensors of different sizes. Each has as much room as the largest one needs, and behind it comes the number in
+/// The same for tensors of different sizes. Each has as much room as the largest one needs, and behind it comes the
+/// number in
 /// `gap`, a tensor of the same type and the shape (1,), or 0.
 #[pyfunction]
 #[pyo3(signature = (tensors, gap=None, room=None))]
@@ -104,8 +106,8 @@ fn pad_tensors<'py>(
     python::pad(tensors, gap, room)
 }
 
-/// A tensor of PyTorch with rooms of this shape, one for each of the sizes. It has True for the first so many numbers along
-/// each axis of a room, and False behind them.
+/// A tensor of PyTorch with rooms of this shape, one for each of the sizes. It has True for the first so many numbers
+/// along each axis of a room, and False behind them.
 #[pyfunction]
 #[pyo3(signature = (sizes, shape, room=None))]
 fn mark_sizes<'py>(

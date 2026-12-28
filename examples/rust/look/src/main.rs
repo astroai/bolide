@@ -19,8 +19,8 @@ type Columns = Vec<(String, Values)>;
 /// Everything that this program wants from a file: a line for each HDU, the pixels and the columns.
 type Found = (Vec<String>, Option<Array>, Option<Columns>);
 
-/// `steady` does the work again if another program writes to the file meanwhile. So the file is opened in there, and what
-/// comes out is from one version of it. Nothing is printed in there, because it could be printed twice.
+/// `steady` does the work again if another program writes to the file meanwhile. So the file is opened in there, and
+/// what comes out is from one version of it. Nothing is printed in there, because it could be printed twice.
 fn look(path: &str) -> Result<Found> {
     steady(|| {
         let fits = Fits::open_path(path)?;

@@ -63,8 +63,8 @@ const fn first_six(card: &[u8]) -> u64 {
     }
 }
 
-/// The size of the HDU that begins with these bytes, if they have the whole header of an image extension, and nothing in
-/// it is unusual.
+/// The size of the HDU that begins with these bytes, if they have the whole header of an image extension, and nothing
+/// in it is unusual.
 fn image(bytes: &[u8]) -> Option<u64> {
     const PCOUNT: u64 = first_six(b"PCOUNT  ");
     const GCOUNT: u64 = first_six(b"GCOUNT  ");

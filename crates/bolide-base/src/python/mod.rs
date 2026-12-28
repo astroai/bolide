@@ -66,8 +66,8 @@ pub fn os_error(path: &Path, error: io::Error) -> PyErr {
     PyOSError::new_err((number, text, path.to_path_buf()))
 }
 
-/// Adds the classes `Array` and `Batch` to a module, `room` for any tensor, `tensors_to_arrow`, and what the workers of a
-/// training loader need to hand over their batches: `shared_room`, `leaving` and `arrive`.
+/// Adds the classes `Array` and `Batch` to a module, `room` for any tensor, `tensors_to_arrow`, and what the workers of
+/// a training loader need to hand over their batches: `shared_room`, `leaving` and `arrive`.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     find_types_of_python(module.py())?;
     between::register(module)?;

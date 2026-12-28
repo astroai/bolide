@@ -30,11 +30,12 @@ const SMALLEST: usize = 256 << 10;
 const SMALL_PAGE: usize = 4 << 10;
 /// Blocks from 1 MB on begin where a page does, so that a disk can write to them.
 const LONG: usize = direct::LEAST as usize;
-/// Large pages have 2 MB, and the system finds one in less than half of the time that it needs for as many bytes of small
-/// ones. So blocks that need at least three quarters of one are made of them, if the system has them.
+/// Large pages have 2 MB, and the system finds one in less than half of the time that it needs for as many bytes of
+/// small ones. So blocks that need at least three quarters of one are made of them, if the system has them.
 const PAGE: usize = 2 << 20;
 const LARGE: usize = PAGE / 4 * 3;
-/// The last page of such a block is a large one as well, if no more than one of so many parts of the block is left over.
+/// The last page of such a block is a large one as well, if no more than one of so many parts of the block is left
+/// over.
 const LEFT_OVER: usize = 4;
 /// So many bytes are lent at a time, because nobody can take the block meanwhile.
 const LENT_AT_ONCE: usize = 8 << 20;
@@ -53,10 +54,11 @@ const LARGEST_BUFFER: usize = 8 << 20;
 const MOST_IN_BUFFERS: usize = 64 << 20;
 const TOO_LARGE: usize = 4;
 const SMALL_BUFFER: usize = 256 << 10;
-/// Buffers have a whole number of these, and those below the first one a whole number of small pages, because somebody can
-/// keep thousands of them.
+/// Buffers have a whole number of these, and those below the first one a whole number of small pages, because somebody
+/// can keep thousands of them.
 const STEP: usize = 64 << 10;
-/// If so many buffers wait, no more of these small ones do. To look through them would take longer than to allocate one.
+/// If so many buffers wait, no more of these small ones do. To look through them would take longer than to allocate
+/// one.
 const MANY_BUFFERS: usize = 64;
 
 /// Room for some bytes, which can be anything at first.
@@ -365,8 +367,8 @@ pub(crate) fn available() -> Option<u64> {
     Some(number(left)?.saturating_mul(1 << 10).min(least))
 }
 
-/// About the same, without a question to the system each time. How much others use changes all the time, but not by orders
-/// of magnitude.
+/// About the same, without a question to the system each time. How much others use changes all the time, but not by
+/// orders of magnitude.
 pub(crate) fn roughly_available() -> u64 {
     static MEMORY: AtomicU64 = AtomicU64::new(0);
     match MEMORY.load(Relaxed) {
@@ -451,7 +453,8 @@ pub fn zeros(size: usize) -> Result<Vec<u8>> {
     Ok(unsafe { Vec::from_raw_parts(start.as_ptr(), layout.size(), layout.size()) })
 }
 
-/// Have the system use large pages for new memory, if it has any and if it is worth it. It finds them in much less time.
+/// Have the system use large pages for new memory, if it has any and if it is worth it. It finds them in much less
+/// time.
 pub fn prefer_large_pages(room: &mut [MaybeUninit<u8>]) {
     #[cfg(target_os = "linux")]
     {

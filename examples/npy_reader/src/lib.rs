@@ -1,8 +1,8 @@
 //! A module for Python that reads `.npy` files, as an example of a reader on `bolide-base`.
 //!
-//! The format is a line of text that says what the numbers are, and then the numbers. Everything else is what any reader
-//! needs, and comes from `bolide-base`: files that stay open, threads, an answer from a single version of the file, and
-//! arrays for PyTorch, JAX and NumPy.
+//! The format is a line of text that says what the numbers are, and then the numbers. Everything else is what any
+//! reader needs, and comes from `bolide-base`: files that stay open, threads, an answer from a single version of the
+//! file, and arrays for PyTorch, JAX and NumPy.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};

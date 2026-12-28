@@ -1,8 +1,8 @@
-//! What must hold for bolide whatever bytes it gets. Every function in [`TARGETS`] takes any bytes, makes something odd or
-//! damaged of them, and panics if bolide does not behave. `fuzz/README.md` says what to do with them.
+//! What must hold for bolide whatever bytes it gets. Every function in [`TARGETS`] takes any bytes, makes something odd
+//! or damaged of them, and panics if bolide does not behave. `fuzz/README.md` says what to do with them.
 //!
-//! Two programs call them. `tests/replay.rs` goes through the files in `fuzz/corpus` and some thousand cases that it makes
-//! from them, on any Rust. The targets of `cargo fuzz` in the folder above look for bytes that reach new lines.
+//! Two programs call them. `tests/replay.rs` goes through the files in `fuzz/corpus` and some thousand cases that it
+//! makes from them, on any Rust. The targets of `cargo fuzz` in the folder above look for bytes that reach new lines.
 #![deny(unsafe_code)]
 
 mod changes;

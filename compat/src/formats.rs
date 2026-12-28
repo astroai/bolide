@@ -80,8 +80,8 @@ pub fn binary(tform: &[u8]) -> Done<Binary> {
     })
 }
 
-/// The `w` in `rAw`, a column that holds strings of `w` characters side by side. For columns of variable length it is in
-/// parentheses, and says how long the longest string is.
+/// The `w` in `rAw`, a column that holds strings of `w` characters side by side. For columns of variable length it is
+/// in parentheses, and says how long the longest string is.
 fn width_of_strings(rest: &[u8], repeat: i64, is_variable: bool) -> i64 {
     match leading_integer(rest.strip_prefix(b"(").unwrap_or(rest)) {
         Some(width) if is_variable || width <= repeat => width,

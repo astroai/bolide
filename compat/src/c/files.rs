@@ -46,8 +46,8 @@ thread_local! {
     static HELD: Cell<Option<MutexGuard<'static, Vec<Written>>>> = const { Cell::new(None) };
 }
 
-/// [`WRITTEN`], locked. The child of a fork has only the thread that forked, and a lock that another thread held at that
-/// moment would stay locked in it for ever. So a fork waits for this one.
+/// [`WRITTEN`], locked. The child of a fork has only the thread that forked, and a lock that another thread held at
+/// that moment would stay locked in it for ever. So a fork waits for this one.
 fn written() -> MutexGuard<'static, Vec<Written>> {
     see_forks();
     lock(&WRITTEN)

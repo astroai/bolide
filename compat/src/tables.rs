@@ -466,12 +466,12 @@ pub fn remove_rows(file: &mut File, first: i64, count: i64) -> Done {
     Ok(())
 }
 
-/// Get a table ready for a change that moves its rows. Nothing moves if a part of it is missing in the file, or if its heap
-/// does not come behind the rows. If THEAP leaves a gap between both, the heap moves up to the rows.
+/// Get a table ready for a change that moves its rows. Nothing moves if a part of it is missing in the file, or if its
+/// heap does not come behind the rows. If THEAP leaves a gap between both, the heap moves up to the rows.
 ///
-/// The FITS standard counts the gap in PCOUNT. CFITSIO takes all that PCOUNT counts for the heap behind the gap. So with a
-/// gap, they do not agree where the heap ends and where the next HDU begins, and CFITSIO writes over it. Without one, both
-/// mean the same.
+/// The FITS standard counts the gap in PCOUNT. CFITSIO takes all that PCOUNT counts for the heap behind the gap. So
+/// with a gap, they do not agree where the heap ends and where the next HDU begins, and CFITSIO writes over it. Without
+/// one, both mean the same.
 fn get_ready(file: &mut File) -> Done {
     if file.is_cut_off {
         return fail(status::END_OF_FILE, "the file ends before the end of this table");
@@ -517,8 +517,8 @@ pub fn close_gap(file: &mut File) -> Done {
     if file.layout.gap() > 0 { get_ready(file) } else { Ok(()) }
 }
 
-/// Make sure that the heap comes behind the rows, and that both can be counted in bytes. A heap without a byte begins there,
-/// whatever THEAP says, because programs that change the rows of such a table can forget that card.
+/// Make sure that the heap comes behind the rows, and that both can be counted in bytes. A heap without a byte begins
+/// there, whatever THEAP says, because programs that change the rows of such a table can forget that card.
 pub fn check_heap(file: &mut File) -> Done {
     let rows = file.layout.rowlength.checked_mul(file.layout.numrows);
     let inside = rows.map_or(0, |rows| rows.saturating_sub(file.layout.heapstart));

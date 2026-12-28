@@ -1,5 +1,5 @@
-//! A short way to write a FITS file. Real ones consist of blocks of 2,880 bytes, most of them blanks, and whoever changes
-//! such bytes at random hardly ever hits something that counts.
+//! A short way to write a FITS file. Real ones consist of blocks of 2,880 bytes, most of them blanks, and whoever
+//! changes such bytes at random hardly ever hits something that counts.
 //!
 //! A line for each card, and an empty line behind the last one:
 //!
@@ -10,11 +10,10 @@
 //! NAXIS1=3
 //! ```
 //!
-//! The value of `NAME=value` goes where the standard wants it, and any other line, also one with a blank behind the `=`, is a
-//! card as it is. Behind the empty line
-//! come two bytes, the lowest one first, that say how many bytes of data follow, and these bytes. Then the next HDU
-//! begins. A file ends with what it has: without the empty line, there is no END, and with fewer bytes than those that were
-//! promised, the last block is cut.
+//! The value of `NAME=value` goes where the standard wants it, and any other line, also one with a blank behind the
+//! `=`, is a card as it is. Behind the empty line come two bytes, the lowest one first, that say how many bytes of data
+//! follow, and these bytes. Then the next HDU begins. A file ends with what it has: without the empty line, there is no
+//! END, and with fewer bytes than those that were promised, the last block is cut.
 
 const CARD: usize = 80;
 const BLOCK: usize = 2880;

@@ -49,8 +49,8 @@ pub struct Parts<'a> {
     begun: Vec<AtomicBool>,
     /// The bit at which the first block of each part begins, if there is one.
     starts: Vec<OnceLock<Option<usize>>>,
-    /// How many bytes come before each part, and before the end of the last one. Then the last ones of them are written,
-    /// as far as a match can go back. None if the stream has ended, or something went wrong.
+    /// How many bytes come before each part, and before the end of the last one. Then the last ones of them are
+    /// written, as far as a match can go back. None if the stream has ended, or something went wrong.
     before: Vec<OnceLock<Option<usize>>>,
     /// The checksum of each part, and how many bytes it has.
     sums: Vec<OnceLock<(u32, usize)>>,
@@ -268,8 +268,8 @@ impl<'a> Parts<'a> {
             // Go on where the bytes belong.
             let back = middle.min(WINDOW);
             (stream.stop, stream.written) = (stop, back);
-            // SAFETY: the bytes before are written, nobody writes there again, and what comes behind them belongs to this
-            // part until the next one knows where it begins.
+            // SAFETY: the bytes before are written, nobody writes there again, and what comes behind them belongs to
+            // this part until the next one knows where it begins.
             let unpack = unsafe {
                 let start = self.room.start.add(middle - back);
                 Unpack::new(&mut stream, block, start, self.room.size - (middle - back))
@@ -460,7 +460,8 @@ mod tests {
 
     #[test]
     fn threads_leave_each_other_alone() {
-        // This is most of all for Miri, which sees when two threads use the same bytes, or bytes that nobody has written.
+        // This is most of all for Miri, which sees when two threads use the same bytes, or bytes that nobody has
+        // written.
         let (mut row, mut size) = (Row::default(), 0);
         for block in 0..16 {
             size += row.push_block(100 * block, block == 15, size);

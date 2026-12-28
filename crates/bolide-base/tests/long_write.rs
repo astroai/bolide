@@ -1,4 +1,5 @@
-//! Files that another program writes with one long call. This is a process of its own, because another test sets the clock.
+//! Files that another program writes with one long call. This is a process of its own, because another test sets the
+//! clock.
 //!
 //! Windows only gives a file its new times when somebody who writes to it closes it. So nobody notices this there.
 #![cfg(unix)]
@@ -36,8 +37,8 @@ fn ends(file: &File) -> Result<[u8; 2]> {
     file.check().map(|()| ends)
 }
 
-/// Whoever looks at the first and the last bytes of a file twice while a long write is between them, gets the same wrong
-/// result twice.
+/// Whoever looks at the first and the last bytes of a file twice while a long write is between them, gets the same
+/// wrong result twice.
 #[test]
 fn a_long_write_between_two_reads_is_noticed() {
     let (path, other) = file_of("many-long-writes", &vec![0; SIZE]);
@@ -70,8 +71,8 @@ fn a_long_write_between_two_reads_is_noticed() {
     assert!(answers > 5 && wrong == 0, "{wrong} of {answers}");
 }
 
-/// If one write follows the other, they and the reads of somebody else wait for each other. Then many tries in a row can see
-/// the same half of a write, and nothing but a moment of rest tells what is right.
+/// If one write follows the other, they and the reads of somebody else wait for each other. Then many tries in a row
+/// can see the same half of a write, and nothing but a moment of rest tells what is right.
 #[test]
 fn writes_without_a_pause_give_nothing_mixed() {
     const SMALL: usize = 400_000;
@@ -119,8 +120,8 @@ fn writes_without_a_pause_give_nothing_mixed() {
     assert!(answers > 5 && mixed == 0, "{mixed} of {answers}");
 }
 
-/// Memory whose last page comes when somebody says so. Until then, the system waits for it in a call that writes from there,
-/// as it would for a slow disk.
+/// Memory whose last page comes when somebody says so. Until then, the system waits for it in a call that writes from
+/// there, as it would for a slow disk.
 #[cfg(target_os = "linux")]
 mod slow {
     use std::ffi::c_void;
@@ -256,8 +257,8 @@ mod slow {
     }
 }
 
-/// The disk is so slow that the last change of the file is long ago when somebody opens it. The write is not complete even
-/// so, and whoever opens the file waits for it.
+/// The disk is so slow that the last change of the file is long ago when somebody opens it. The write is not complete
+/// even so, and whoever opens the file waits for it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_write_that_is_held_up_is_complete_before_somebody_reads() {

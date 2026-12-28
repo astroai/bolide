@@ -26,8 +26,8 @@ pub const ELSEWHERE: usize = 64;
 #[derive(Clone, Copy)]
 #[repr(C, align(8))]
 pub struct Symbol {
-    /// How many bits the literals take, and how many there are. A step for literals goes on by as many, so it stays where
-    /// it is when something else comes.
+    /// How many bits the literals take, and how many there are. A step for literals goes on by as many, so it stays
+    /// where it is when something else comes.
     pub on: u8,
     pub count: u8,
     /// Two literals. For something rare the base of a length, and from bit `ABOVE` on the number of its extra bits, or
@@ -169,8 +169,8 @@ impl Symbol {
     /// What comes next when it is no literal. `start` bits before those of the entry led to it.
     #[inline(always)]
     pub fn found(self, ahead: u64, start: usize) -> Found {
-        // The entry of a short length does not say how many of its bits are the code. That is only of interest when some
-        // of them are missing, and then it makes no difference which.
+        // The entry of a short length does not say how many of its bits are the code. That is only of interest when
+        // some of them are missing, and then it makes no difference which.
         let code = start as u32 + u32::from(self.bits);
         let mut found = Found {
             what: What::Number,
@@ -334,7 +334,8 @@ impl Distance {
     }
 }
 
-/// The most bits of a length that is not rare. If it `fits_twice`, two symbols of any kind fit into what one read gives.
+/// The most bits of a length that is not rare. If it `fits_twice`, two symbols of any kind fit into what one read
+/// gives.
 #[inline(always)]
 fn most_bits(distances: &Codes<{ codes::DISTANCES }>, fits_twice: bool) -> usize {
     if !fits_twice {
@@ -349,8 +350,9 @@ fn most_bits(distances: &Codes<{ codes::DISTANCES }>, fits_twice: bool) -> usize
     ROOT.min((READ - 1) / 2 - longest)
 }
 
-/// Fill the table for symbols. An entry stands for a literal and what is `behind` it when all bits of both fit into `ROOT`
-/// ones. A length is there with each value of its extra bits, unless it is rare. It is if it takes more bits than `most`.
+/// Fill the table for symbols. An entry stands for a literal and what is `behind` it when all bits of both fit into
+/// `ROOT` ones. A length is there with each value of its extra bits, unless it is rare. It is if it takes more bits
+/// than `most`.
 #[inline(always)]
 fn fill_symbols(codes: &Codes<SYMBOLS>, table: &mut [Symbol], behind: Behind, most: usize) {
     /// All lengths from this symbol on are longer than `SHORT`.

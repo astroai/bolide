@@ -1,8 +1,8 @@
 //! What was unpacked last.
 //!
-//! Whoever wants a part of a compressed tile or chunk has to unpack all of it. A reader that keeps it for a while answers
-//! the next question about the same one at once. All [`Recent`]s of a process share one limit. When they have reached
-//! it, what nobody has used for the longest time makes room, whichever of them has it.
+//! Whoever wants a part of a compressed tile or chunk has to unpack all of it. A reader that keeps it for a while
+//! answers the next question about the same one at once. All [`Recent`]s of a process share one limit. When they have
+//! reached it, what nobody has used for the longest time makes room, whichever of them has it.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -103,8 +103,9 @@ where
         keys.into_iter().map(|key| values.get(key, used)).collect()
     }
 
-    /// Whether somebody has asked this about the same key before. Then it may pay off to keep its value: whoever keeps it
-    /// at its second use never unpacks more than twice as much as necessary, and nothing is kept for those who come once.
+    /// Whether somebody has asked this about the same key before. Then it may pay off to keep its value: whoever keeps
+    /// it at its second use never unpacks more than twice as much as necessary, and nothing is kept for those who come
+    /// once.
     pub fn was_seen(&self, key: K) -> bool {
         self.times(key) > 0
     }
@@ -198,8 +199,8 @@ impl<K: Eq + Hash, V: Clone> Values<K, V> {
     }
 }
 
-/// Whether [`Recent::keep`] has room for so many bytes more, and nobody has to go for them. Whoever does not want to drive
-/// out others asks this before anything is copied or unpacked for later.
+/// Whether [`Recent::keep`] has room for so many bytes more, and nobody has to go for them. Whoever does not want to
+/// drive out others asks this before anything is copied or unpacked for later.
 pub fn has_room(bytes: usize) -> bool {
     TAKEN.load(Relaxed).saturating_add(bytes) <= LIMIT.load(Relaxed)
 }

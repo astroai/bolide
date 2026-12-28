@@ -362,8 +362,9 @@ impl Table {
         away(py, || self.held.make("the table is closed", work))
     }
 
-    /// The columns on a GPU, which gets some of the rows while threads read the next ones. The result is None if this is no
-    /// GPU, if the table is too small, or if anything goes wrong. Then the usual way does it, or finds out what is wrong.
+    /// The columns on a GPU, which gets some of the rows while threads read the next ones. The result is None if this
+    /// is no GPU, if the table is too small, or if anything goes wrong. Then the usual way does it, or finds out what
+    /// is wrong.
     fn bring<'py>(&self, request: &Request<'_>, device: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let Some(fits) = self.held.last().filter(|_| request.test.is_none()) else {
             return Ok(None);
@@ -457,8 +458,8 @@ impl Table {
     }
 
     /// The columns with these names, or all, as a dict. An entry is a tensor, or for a column with arrays of different
-    /// lengths a pair of tensors: all values, and where those of each row begin and the last ones end. The values are on
-    /// the `device`, and these places never are.
+    /// lengths a pair of tensors: all values, and where those of each row begin and the last ones end. The values are
+    /// on the `device`, and these places never are.
     #[pyo3(signature = (
         columns=None, start=0, stop=None, *, rows=None, r#where=None, nulls=true, strip=true, device=None
     ))]
@@ -510,9 +511,8 @@ impl Table {
     }
 
     /// The same for Arrow: an object that `pyarrow.record_batch` takes. With an `encoding` of "ascii", "utf-8" or
-    /// "latin-1", text becomes strings, or stays bytes if one of them is wrong in this encoding. A `where` that compares
-    /// such text raises `UnicodeError`. With `nulls`, numbers
-    /// that stand for missing values become nulls.
+    /// "latin-1", text becomes strings, or stays bytes if one of them is wrong in this encoding. A `where` that
+    /// compares such text raises `UnicodeError`. With `nulls`, numbers that stand for missing values become nulls.
     #[pyo3(signature = (
         columns=None, start=0, stop=None, *, rows=None, r#where=None, nulls=true, strip=true, encoding=None
     ))]

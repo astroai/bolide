@@ -1,5 +1,6 @@
-//! The way past the page cache on Linux: `O_DIRECT`, and one queue for all reads of a request (`io_submit`). So a single
-//! thread can have many reads on their way, and whoever has nothing else to do waits for the next one that arrives.
+//! The way past the page cache on Linux: `O_DIRECT`, and one queue for all reads of a request (`io_submit`). So a
+//! single thread can have many reads on their way, and whoever has nothing else to do waits for the next one that
+//! arrives.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -43,8 +44,8 @@ const FAR: Depth = Depth {
     reads: 32,
     bytes: 128 << 20,
 };
-/// The same without hints: one read after the other. Linux reads as much ahead as it gets asked for at once, if that is no
-/// more than a disk takes.
+/// The same without hints: one read after the other. Linux reads as much ahead as it gets asked for at once, if that is
+/// no more than a disk takes.
 const ALONE: Depth = Depth {
     read: 4 << 20,
     reads: 1,
@@ -65,8 +66,8 @@ const SMALL: usize = 256 << 10;
 /// The number of the call `cachestat`, which is the same for all processors.
 const CACHESTAT: libc::c_long = 451;
 
-/// The kind of file system that puts others over each other. In a container, all files are on one, except for those that
-/// come from outside.
+/// The kind of file system that puts others over each other. In a container, all files are on one, except for those
+/// that come from outside.
 const OVERLAY: u32 = 0x794C_7630;
 
 /// Whether the page cache has the page with this byte, if the system tells. Nobody waits for the answer.
@@ -77,7 +78,8 @@ pub fn is_cached(file: &File, at: u64) -> Option<bool> {
         // SAFETY: the system reads the range and writes the five numbers.
         let done = unsafe { libc::syscall(CACHESTAT, file.as_raw_fd(), range.as_ptr(), counts.as_mut_ptr(), 0) };
         if done == 0 {
-            // On an overlay, this only counts the pages of the file there, which never has any. The file below has them.
+            // On an overlay, this only counts the pages of the file there, which never has any. The file below has
+            // them.
             let is_below = counts[0] == 0 && kind_of(file) == Some(OVERLAY);
             return if is_below {
                 is_resident(file, at)
@@ -93,12 +95,12 @@ pub fn is_cached(file: &File, at: u64) -> Option<bool> {
     read_if_cached(file, &mut [0], at).or_else(|| is_resident(file, at))
 }
 
-/// The same for file systems that only say so about files in the address space. If the file belongs to somebody else, the
-/// answer is always yes.
+/// The same for file systems that only say so about files in the address space. If the file belongs to somebody else,
+/// the answer is always yes.
 pub(super) fn is_resident(file: &File, at: u64) -> Option<bool> {
     let (page, mut is_here) = (at / PAGE as u64 * PAGE as u64, 0);
-    // SAFETY: the system chooses a free place, nobody reads from it, and it is free again afterwards. The answer for one
-    // page has one byte.
+    // SAFETY: the system chooses a free place, nobody reads from it, and it is free again afterwards. The answer for
+    // one page has one byte.
     let is_told = unsafe {
         let (anywhere, number) = (std::ptr::null_mut(), file.as_raw_fd());
         let start = libc::mmap(
@@ -118,8 +120,8 @@ pub(super) fn is_resident(file: &File, at: u64) -> Option<bool> {
     is_told.then_some(is_here & 1 == 1)
 }
 
-/// Read these bytes unless this thread would have to wait for some of them. The result says if it has, and it is None if the
-/// system cannot tell.
+/// Read these bytes unless this thread would have to wait for some of them. The result says if it has, and it is None
+/// if the system cannot tell.
 pub fn read_if_cached(file: &File, out: &mut [u8], at: u64) -> Option<bool> {
     let part = libc::iovec {
         iov_base: out.as_mut_ptr().cast(),
@@ -167,7 +169,8 @@ fn depth(way: &Way) -> Depth {
 }
 
 /// Whole pages of memory. A child process does not get them: while a disk writes to them, some versions of Linux would
-/// give this process a copy of a page when it writes to another one near it, and what comes from the disk would be lost.
+/// give this process a copy of a page when it writes to another one near it, and what comes from the disk would be
+/// lost.
 struct Room {
     start: NonNull<u8>,
     size: usize,
@@ -351,8 +354,8 @@ fn cut(at: u64, to: NonNull<u8>, needed: usize, most: usize) -> impl Iterator<It
 /// Some bytes of the file that come together.
 ///
 /// # Safety
-/// The memory of the reads has to stay where it is until the block is dropped, even if the block itself moves, and nobody
-/// else may look at it or write to it before.
+/// The memory of the reads has to stay where it is until the block is dropped, even if the block itself moves, and
+/// nobody else may look at it or write to it before.
 unsafe trait Block: Send {
     /// What somebody can do once some blocks are there. Jobs have numbers in the order of the file.
     type Job: Send;
@@ -504,8 +507,8 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
     }
     let (size, all) = (out.len(), NonNull::from(&mut *out).cast::<u8>());
     // Each part ends where one would end if somebody read all of the file. Servers keep long files in pieces of such a
-    // size, and need two of them for a part that ends elsewhere. But no part may end within a number, wherever the first
-    // one begins in the file.
+    // size, and need two of them for a part that ends elsewhere. But no part may end within a number, wherever the
+    // first one begins in the file.
     let first = (deep.read - (at % deep.read as u64) as usize) / ALIGNED * ALIGNED;
     let ends = (0..).map(|i| size.min(first + i * deep.read));
     let count = 1 + size.saturating_sub(first).div_ceil(deep.read);
@@ -713,8 +716,8 @@ impl Queue {
         unsafe { self.send_all(READ, file, parts, first) }
     }
 
-    /// Ask for the same operation for each of these: some memory, its bytes, and their place in the file. They get numbers
-    /// from `first` on. The result says how many of them are on their way, or why the first one is not.
+    /// Ask for the same operation for each of these: some memory, its bytes, and their place in the file. They get
+    /// numbers from `first` on. The result says how many of them are on their way, or why the first one is not.
     ///
     /// # Safety
     /// The memory has to stay until `wait` has returned the number. Nobody else may use it before, or write to it, if
@@ -827,8 +830,8 @@ struct State<B: Block, E> {
     left: Vec<B>,
     /// Jobs that have everything, with their numbers.
     ready: VecDeque<(usize, B::Job)>,
-    /// What went wrong, in the first job where something did. Those before it are still done, so that this is always the
-    /// same error, in whatever order the disk answers.
+    /// What went wrong, in the first job where something did. Those before it are still done, so that this is always
+    /// the same error, in whatever order the disk answers.
     error: Option<(usize, E)>,
     /// A thread has panicked, so some things are never done.
     is_broken: bool,
@@ -1091,7 +1094,8 @@ impl<B: Block, E: From<Error>> Drop for Watch<'_, '_, B, E> {
 
 impl<B: Block, E> Drop for Reads<'_, B, E> {
     fn drop(&mut self) {
-        // Usually there are none left. After an error or a panic, the memory has to stay until the disk is done with it.
+        // Usually there are none left. After an error or a panic, the memory has to stay until the disk is done with
+        // it.
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         for _ in 0..std::mem::take(&mut state.flying) {
             self.queue.wait();
@@ -1170,7 +1174,8 @@ fn run<B: Block, E: From<Error> + Send>(
         return Err(error);
     }
     if way.stays() && arrived <= 2 * ENOUGH_TO_TELL && way.disk.past(counts).is_none_or(|past| past > limit) {
-        // It was only a try, and the next ones take the usual way, or can. If they want the same, all of it should be there.
+        // It was only a try, and the next ones take the usual way, or can. If they want the same, all of it should be
+        // there.
         let begun = &places[..places.len() - left.len()];
         begun.iter().for_each(|range| hint(way, range.clone()));
     }
@@ -1180,8 +1185,8 @@ fn run<B: Block, E: From<Error> + Send>(
     run_as_usual(way, left, VecDeque::new(), hinted, threads, deep, finish)
 }
 
-/// Write to each page of the memory for these reads, and say how long that took. The system gives new memory when somebody
-/// writes to it, and that says nothing about a disk.
+/// Write to each page of the memory for these reads, and say how long that took. The system gives new memory when
+/// somebody writes to it, and that says nothing about a disk.
 fn touch(reads: &[Read]) -> Duration {
     let start = Instant::now();
     for read in reads {
@@ -1261,8 +1266,8 @@ struct Alone<B> {
     took: Duration,
 }
 
-/// Read one block after the other through the page cache, and finish each job on any thread. If somebody has to find out
-/// whether this is a good way, it ends as soon as it takes longer than with hints.
+/// Read one block after the other through the page cache, and finish each job on any thread. If somebody has to find
+/// out whether this is a good way, it ends as soon as it takes longer than with hints.
 fn run_alone<B: Block, E: From<Error> + Send>(
     way: &Way,
     blocks: Vec<B>,

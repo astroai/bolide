@@ -146,7 +146,8 @@ pub fn conditions(bytes: &[u8]) {
         };
         let all = ask(steps.clone());
         let expected = follow(&steps, rows, &ask);
-        // What no step alone can compare is an error as a whole. A test that does not end with one answer is one as well.
+        // What no step alone can compare is an error as a whole. A test that does not end with one answer is one as
+        // well.
         assert_eq!(all, expected, "{steps:?} {terms:?}");
         if let Some(all) = all {
             in_memory(&reader, rows, &Test(steps), terms, &all);

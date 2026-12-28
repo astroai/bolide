@@ -1,12 +1,13 @@
 //! Tables that are compressed in tiles of rows (section 10.3 of the FITS standard), as `fpack` writes them.
 //!
-//! Each row of the table in the file holds one tile: for every column the place of a block in the heap. The block has the
-//! bytes that the column has in all rows of the tile, one row after the other, compressed with the codec in ZCTYPn. Where
-//! a column has arrays of variable length, each of them is compressed on its own. Then the block has what the rows say
-//! about the arrays before they were compressed, and after that a length and a place for each compressed array.
+//! Each row of the table in the file holds one tile: for every column the place of a block in the heap. The block has
+//! the bytes that the column has in all rows of the tile, one row after the other, compressed with the codec in ZCTYPn.
+//! Where a column has arrays of variable length, each of them is compressed on its own. Then the block has what the
+//! rows say about the arrays before they were compressed, and after that a length and a place for each compressed
+//! array.
 //!
-//! CFITSIO writes more than it reads: it says GZIP_2 for columns whose bytes it does not shuffle, such as complex numbers.
-//! Here they are read as what they are.
+//! CFITSIO writes more than it reads: it says GZIP_2 for columns whose bytes it does not shuffle, such as complex
+//! numbers. Here they are read as what they are.
 
 mod pack;
 mod restore;
@@ -35,8 +36,8 @@ const PIECE: usize = 256 << 10;
 const GAP: usize = 4 << 10;
 /// Whole tiles that are in memory at once take no more bytes than this, if there are several.
 const MOST_TILES: usize = 256 << 20;
-/// One thread unpacks so many blocks at once, because a core is faster when it goes on with several streams in turns. All
-/// of them take no more bytes than this, if there are several.
+/// One thread unpacks so many blocks at once, because a core is faster when it goes on with several streams in turns.
+/// All of them take no more bytes than this, if there are several.
 const MOST_TOGETHER: usize = 6;
 const MOST_TOGETHER_BYTES: usize = 16 << 20;
 
@@ -279,8 +280,8 @@ impl Packed {
 
 /// The bytes of a heap that begins `gap` bytes behind the rows, where `there` are left in the file.
 ///
-/// The standard counts the gap in PCOUNT. CFITSIO keeps the THEAP of the uncompressed table and writes the heap there, with
-/// the heap alone in PCOUNT. So its heap goes on behind the end of the HDU, and `funpack` reads it.
+/// The standard counts the gap in PCOUNT. CFITSIO keeps the THEAP of the uncompressed table and writes the heap there,
+/// with the heap alone in PCOUNT. So its heap goes on behind the end of the HDU, and `funpack` reads it.
 fn heap_size(there: Option<u64>, gap: u64, more: u64) -> Result<u64> {
     if gap == 0 {
         // A tile behind the end of the file is an error only for whoever wants it.
@@ -337,8 +338,8 @@ fn stored_columns(hdu: &Hdu, row: usize) -> Result<Vec<Stored>> {
     Ok(columns)
 }
 
-/// A length and a place. Those of `P` have 32 bits without a sign, as CFITSIO writes them, and those of `Q` have a sign.
-/// Some programs leave anything in the place of an array without values.
+/// A length and a place. Those of `P` have 32 bits without a sign, as CFITSIO writes them, and those of `Q` have a
+/// sign. Some programs leave anything in the place of an array without values.
 fn place(bytes: &[u8]) -> Option<(usize, usize)> {
     let number = |bytes: &[u8]| match bytes.try_into() {
         Ok(half) => Some(u32::from_be_bytes(half) as usize),
@@ -648,8 +649,8 @@ impl<'a> Unpacker<'a> {
         rows_of(self.reader.table, self.packed, part.tile) * (column.cell.len() + pair)
     }
 
-    /// What tiles have of columns: the bytes of their rows as they were, and for arrays of variable length also where the
-    /// compressed ones are.
+    /// What tiles have of columns: the bytes of their rows as they were, and for arrays of variable length also where
+    /// the compressed ones are.
     fn blocks<'p>(&self, wanted: impl Iterator<Item = (usize, &'p Part)>) -> Result<Vec<Arc<Array>>> {
         let recent = &self.packed.recent;
         let (mut blocks, mut new, mut end) = (Vec::new(), Vec::new(), Ok(()));

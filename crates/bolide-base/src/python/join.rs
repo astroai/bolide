@@ -8,9 +8,9 @@ use crate::{Array, DType};
 
 /// The numbers of all tensors in a list, one after the other, and where each tensor begins and the last one ends.
 ///
-/// It is None if there is any reason to look at the tensors one by one: they have more than one axis, are not all of one
-/// class or type of real numbers, are not in the memory of the CPU, or their library has no functions in C to look at
-/// them.
+/// It is None if there is any reason to look at the tensors one by one: they have more than one axis, are not all of
+/// one class or type of real numbers, are not in the memory of the CPU, or their library has no functions in C to look
+/// at them.
 pub fn join(tensors: &Bound<'_, PyList>) -> PyResult<Option<(Array, Array)>> {
     let Some(first) = tensors.iter().next() else {
         return Ok(None);
@@ -31,7 +31,8 @@ pub fn join(tensors: &Bound<'_, PyList>) -> PyResult<Option<(Array, Array)>> {
         let (count, step) = unsafe { (*tensor.shape, tensor.strides.as_ref().map_or(1, |&step| step)) };
         let (count, size, from) = (count as usize, dtype.size(), tensor.start());
         let mut add = |from: *const u8, size: usize| {
-            // SAFETY: the library says that these numbers are there, and nobody else does anything before they are copied.
+            // SAFETY: the library says that these numbers are there, and nobody else does anything before they are
+            // copied.
             bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(from, size) });
         };
         match count {

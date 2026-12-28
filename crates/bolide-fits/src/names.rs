@@ -17,8 +17,8 @@ pub struct Name<'a> {
     pub has_section: bool,
 }
 
-/// Whether a name is nothing but the path of a file: no URL, no prefix, no extension and no section. It says no for some
-/// that are, and then somebody has to look closer.
+/// Whether a name is nothing but the path of a file: no URL, no prefix, no extension and no section. It says no for
+/// some that are, and then somebody has to look closer.
 pub fn is_plain(name: &str) -> bool {
     // Only the first part of a path can be a scheme.
     let first = name.split('/').next().unwrap_or_default();

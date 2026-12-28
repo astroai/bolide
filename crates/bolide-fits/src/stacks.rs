@@ -41,15 +41,15 @@ impl Hdus {
     }
 }
 
-/// So many images stay open from a look at their sizes until somebody reads them. A process often has no more than 256 or
-/// 1024 files.
+/// So many images stay open from a look at their sizes until somebody reads them. A process often has no more than 256
+/// or 1024 files.
 pub(crate) const OPEN: usize = 64;
 
 /// Some rows along the first axis of an image: the first one, and the one before which they end.
 pub type Rows = [usize; 2];
 
-/// The images in the same HDUs of many files as one array, or only some of their rows. All of them have the type and the
-/// shape of the first one.
+/// The images in the same HDUs of many files as one array, or only some of their rows. All of them have the type and
+/// the shape of the first one.
 pub struct Stack<'a> {
     names: &'a [String],
     hdus: &'a Hdus,
@@ -63,8 +63,8 @@ pub struct Stack<'a> {
 }
 
 impl<'a> Stack<'a> {
-    /// It is None if the first file has no image there, or one without pixels, or if it cannot be read. Rows that the images
-    /// do not have are left out, and it is None as well if they have none of them.
+    /// It is None if the first file has no image there, or one without pixels, or if it cannot be read. Rows that the
+    /// images do not have are left out, and it is None as well if they have none of them.
     pub fn of(names: &'a [String], hdus: &'a Hdus, rows: Option<Rows>) -> Option<Stack<'a>> {
         if !names.iter().all(|name| names::is_plain(name)) {
             return None;
@@ -127,9 +127,9 @@ impl<'a> Stack<'a> {
     }
 }
 
-/// The images in the same HDUs of many files as one array, in which each file has as much room as the largest one needs.
-/// Behind the pixels of the others, there are zeros. All images have the type of the first one, and those of one file have
-/// one shape.
+/// The images in the same HDUs of many files as one array, in which each file has as much room as the largest one
+/// needs. Behind the pixels of the others, there are zeros. All images have the type of the first one, and those of one
+/// file have one shape.
 pub struct Padded<'a> {
     names: &'a [String],
     hdus: &'a Hdus,
@@ -239,8 +239,8 @@ impl<'a> Padded<'a> {
     }
 }
 
-/// The same images as one array for each file, which can have different types and shapes. It is None if one of them has no
-/// pixels or cannot be read, or if those of one file cannot be one array.
+/// The same images as one array for each file, which can have different types and shapes. It is None if one of them has
+/// no pixels or cannot be read, or if those of one file cannot be one array.
 pub fn read_apart(names: &[String], hdus: &Hdus, rows: Option<Rows>) -> Option<Vec<Array>> {
     if names.is_empty() {
         return None;
@@ -283,8 +283,8 @@ pub fn read_opened(names: &[String], hdu: Option<&Which>, images: &[Arc<Image>],
     })
 }
 
-/// Make something of an image that has this type and these sides. `opened` is this image if it is open already. If another
-/// program writes to its file meanwhile, it is opened again, and has to be like that even so.
+/// Make something of an image that has this type and these sides. `opened` is this image if it is open already. If
+/// another program writes to its file meanwhile, it is opened again, and has to be like that even so.
 fn make_of(
     (name, hdu): (&String, Option<&Which>),
     kind: (Type, &[usize]),
@@ -312,8 +312,8 @@ fn read_all(image: &Image, threads: usize, is_long: bool, out: &mut [u8]) -> Res
     done.map_err(|error| failed(image, &error))
 }
 
-/// The images in the same HDU of many files, or what is wrong with the first one that cannot be read. Without `hdu`, it is
-/// the first one with data in each file.
+/// The images in the same HDU of many files, or what is wrong with the first one that cannot be read. Without `hdu`, it
+/// is the first one with data in each file.
 pub fn read_files(names: &[String], hdu: Option<&Which>) -> Result<Vec<Array>> {
     let (files, of_each) = threads_for(names.len());
     slow::map_each(names.iter().collect(), files, |name| {
@@ -333,8 +333,9 @@ pub fn from_headers<T: Hash + Send>(names: &[String], work: impl Fn(&Fits) -> Re
     })
 }
 
-/// Find out where the HDUs of these files are, side by side, for somebody who opens one file after the other next. From a
-/// slow disk, that one would have to wait for each of them otherwise. What is wrong with a file has to be found out then.
+/// Find out where the HDUs of these files are, side by side, for somebody who opens one file after the other next. From
+/// a slow disk, that one would have to wait for each of them otherwise. What is wrong with a file has to be found out
+/// then.
 pub fn look_ahead(names: &[String]) {
     let looked = slow::map_each(names.iter().collect(), pool::available(), |name| {
         let count = Fits::open(name).and_then(|fits| fits.count());
@@ -346,8 +347,8 @@ pub fn look_ahead(names: &[String]) {
 /// An image in a file, and the pixels of it from the corner `(x, y)` to the one before `(right, bottom)`.
 pub type Window = (String, Which, [i64; 4]);
 
-/// One window from each of many images, as [`images::read_window`] gives it, or what is wrong with the first one that cannot
-/// be read.
+/// One window from each of many images, as [`images::read_window`] gives it, or what is wrong with the first one that
+/// cannot be read.
 pub fn read_windows(windows: &[Window]) -> Result<Vec<Array>> {
     let (files, _) = threads_for(windows.len());
     slow::map_each(windows.iter().collect(), files, |(name, hdu, window)| {
@@ -361,8 +362,8 @@ pub fn read_windows(windows: &[Window]) -> Result<Vec<Array>> {
     })
 }
 
-/// How many of so many images to read at the same time, and with how many threads each. With fewer images than threads, all
-/// threads read one after the other. Files that keep the threads waiting are read side by side in any case.
+/// How many of so many images to read at the same time, and with how many threads each. With fewer images than threads,
+/// all threads read one after the other. Files that keep the threads waiting are read side by side in any case.
 fn threads_for(images: usize) -> (usize, usize) {
     let threads = pool::available();
     if images < threads { (1, threads) } else { (threads, 1) }

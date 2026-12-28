@@ -132,8 +132,8 @@ impl<'a, F: Make> Pieces<'a, F> {
 /// and memory that it has to fill, because there can be anything in it. It runs on up to `threads` threads. A piece has
 /// `piece` bytes, except for the last one.
 ///
-/// Many bytes go past the page cache, if the disk seems to take them quicker than that. After an error, the file can have
-/// its new length already.
+/// Many bytes go past the page cache, if the disk seems to take them quicker than that. After an error, the file can
+/// have its new length already.
 pub fn write_new(
     file: &File,
     at: u64,

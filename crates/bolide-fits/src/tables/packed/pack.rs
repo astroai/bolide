@@ -1,8 +1,8 @@
 //! Compress a table in tiles of rows, as `fpack` does.
 //!
-//! Three things differ from what CFITSIO writes. All of its places have 64 bits. GZIP_1 is the name for columns whose bytes
-//! are not shuffled, because `funpack` refuses them as GZIP_2. And the compressed arrays of a tile come before the blocks
-//! that say where they are.
+//! Three things differ from what CFITSIO writes. All of its places have 64 bits. GZIP_1 is the name for columns whose
+//! bytes are not shuffled, because `funpack` refuses them as GZIP_2. And the compressed arrays of a tile come before
+//! the blocks that say where they are.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -63,8 +63,8 @@ struct Packer {
 }
 
 impl Reader<'_> {
-    /// Compress the table in tiles of so many rows, with a codec for each column, and give `write` the data of the new one
-    /// with their places.
+    /// Compress the table in tiles of so many rows, with a codec for each column, and give `write` the data of the new
+    /// one with their places.
     pub fn pack(
         &self,
         codecs: &[String],
@@ -175,7 +175,8 @@ impl Reader<'_> {
     }
 
     /// Compress a column in the rows of a tile, of which this is the number of the first one, and their bytes. If the
-    /// column has arrays of variable length, the block has only what the rows say about them. All arrays together may have
+    /// column has arrays of variable length, the block has only what the rows say about them. All arrays together may
+    /// have
     /// `left` bytes, because rows can have theirs at the same place.
     fn pack_block(
         &self,

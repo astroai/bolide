@@ -1,7 +1,7 @@
 //! Functions of real numbers that the compiler can compute for several numbers at a time.
 //!
-//! Those of the standard library call the C library for one number after the other. These have no calls, no branches and
-//! no tables. They calculate in 64 bits and are wrong by no more than a few in the last place, so an answer that is
+//! Those of the standard library call the C library for one number after the other. These have no calls, no branches
+//! and no tables. They calculate in 64 bits and are wrong by no more than a few in the last place, so an answer that is
 //! rounded to 32 bits is hardly ever another one than that of the exact number.
 
 /// The larger one of both, without the care that `f64::max` takes of NaN.

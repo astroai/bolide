@@ -64,8 +64,8 @@ fn away<T: Send>(py: Python<'_>, work: impl FnOnce() -> bolide_base::Result<T> +
     detached(py, work)?.map_err(raised)
 }
 
-/// The same for something that is made of files, which `work` opens. It is made again if another program writes to one of
-/// them meanwhile.
+/// The same for something that is made of files, which `work` opens. It is made again if another program writes to one
+/// of them meanwhile.
 fn from_files<T: Hash + Send>(py: Python<'_>, work: impl FnMut() -> bolide_base::Result<T> + Send) -> PyResult<T> {
     away(py, || steady(work))
 }

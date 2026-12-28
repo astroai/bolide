@@ -14,8 +14,8 @@ use crate::{Array, DType, Element, Error, Numbers, Result, intern};
 /// The memory of a tensor of PyTorch, JAX or NumPy, or of any other object that has the buffer protocol or DLPack. It
 /// stays there as long as this exists.
 ///
-/// Python code can change these numbers while Rust reads them, because another thread may run when this one lets it. Then
-/// some of the numbers are the old ones and some the new ones, as in every library that works this way.
+/// Python code can change these numbers while Rust reads them, because another thread may run when this one lets it.
+/// Then some of the numbers are the old ones and some the new ones, as in every library that works this way.
 pub struct View {
     start: *mut u8,
     dtype: DType,
@@ -341,8 +341,8 @@ impl View {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.start, self.size()) })
     }
 
-    /// The same numbers for whoever takes an [`Array`], not copied. That is an error if there are gaps between them, or if
-    /// they have the bytes in the wrong order.
+    /// The same numbers for whoever takes an [`Array`], not copied. That is an error if there are gaps between them, or
+    /// if they have the bytes in the wrong order.
     pub fn into_array(self) -> Result<Array> {
         let (dtype, shape) = (self.dtype, self.shape.clone());
         if self.native_bytes()?.is_empty() {

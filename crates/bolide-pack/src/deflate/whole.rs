@@ -3,10 +3,10 @@
 //! whole match with its length and its distance, or for a literal and the match behind it.
 //!
 //! In [`steps`] no branch depends on which of these comes next, because a wrong guess takes longer than two look-ups. A
-//! literal is a match without any bytes. Where the codes of a match do not fit into one entry, or a single code does not,
-//! a step goes on to another table, and is a step like all others. Only what is rare has a branch: long matches, those
-//! that need their own bytes, and the end of the block. Where nearly everything is a literal, that is a good guess, and
-//! [`literal_steps`] makes it.
+//! literal is a match without any bytes. Where the codes of a match do not fit into one entry, or a single code does
+//! not, a step goes on to another table, and is a step like all others. Only what is rare has a branch: long matches,
+//! those that need their own bytes, and the end of the block. Where nearly everything is a literal, that is a good
+//! guess, and [`literal_steps`] makes it.
 
 use std::hint::assert_unchecked;
 use std::mem::{MaybeUninit, offset_of};
@@ -70,9 +70,9 @@ struct Step {
     literals: [u8; 2],
 }
 
-/// What comes after it: how many bits are the index into the next table, in the lowest byte. The length of a match whose
-/// distance comes next, or 0. And in the two highest bytes where the table begins, counted in bytes from the start of the
-/// first one.
+/// What comes after it: how many bits are the index into the next table, in the lowest byte. The length of a match
+/// whose distance comes next, or 0. And in the two highest bytes where the table begins, counted in bytes from the
+/// start of the first one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 struct Then(u32);
@@ -92,8 +92,8 @@ const fn step(bits: usize, code: u8, count: u8, length: u8, base: u16, literals:
     u64::from_ne_bytes([bits as u8, code, count, length, a, b, literals[0], literals[1]])
 }
 
-/// Something special that has this number and so many extra bits. `value` is the base of a length, the place of a table for
-/// longer distances, `END` or `NOTHING`.
+/// Something special that has this number and so many extra bits. `value` is the base of a length, the place of a table
+/// for longer distances, `END` or `NOTHING`.
 const fn special(bits: usize, extra: u8, value: u16) -> u64 {
     step(bits, OPEN, extra, SPECIAL, 0, value.to_ne_bytes())
 }
@@ -229,7 +229,8 @@ impl Shares {
         (self.all + more) * ONE_STEP / (self.all + two).max(1)
     }
 
-    /// The width of the index with which a block of so many bits takes the least time. No code is longer than `longest`.
+    /// The width of the index with which a block of so many bits takes the least time. No code is longer than
+    /// `longest`.
     fn best_width(&self, bits: usize, longest: usize) -> usize {
         /// How many cycles it takes to fill the tables for each entry of the first one.
         const FILL: usize = 5;
@@ -429,8 +430,8 @@ impl<U: Unit> Unpack<'_, '_, Whole, U> {
         Ok(())
     }
 
-    /// Decode symbols as long as the ends of the input and of the room are far, up to one that a step cannot do. That can
-    /// be the end of the block, or an error.
+    /// Decode symbols as long as the ends of the input and of the room are far, up to one that a step cannot do. That
+    /// can be the end of the block, or an error.
     #[inline(always)]
     fn many_steps(&mut self) {
         let (tables, stream) = (&self.block.tables, &mut *self.stream);
@@ -544,7 +545,8 @@ unsafe fn steps<U: Unit>(tables: &Whole, ends: &Ends<U>, state: &mut At<U>) {
     let all = (&raw const *tables).cast::<u8>();
     // The compiler can keep a copy in registers.
     let mut at = *state;
-    // One step. If it `$refills`, it does so while it waits for its entry, whose place needs no more bits than are left.
+    // One step. If it `$refills`, it does so while it waits for its entry, whose place needs no more bits than are
+    // left.
     macro_rules! step {
         ($next:lifetime, $refills:expr) => {
             // SAFETY: a table has entries for so many bits, and those for what comes next are as far behind them as the
@@ -616,8 +618,8 @@ unsafe fn literal_steps<U: Unit>(tables: &Whole, ends: &Ends<U>, state: &mut At<
     let width = tables.width as u32;
     let mut at = *state;
     'next: while at.next <= ends.last && at.out <= ends.last_out {
-        // SAFETY: a table has entries for so many bits. There is room for the literals of some steps, and for a match if
-        // it is looked at. The steps for literals take at most as many bits as there are.
+        // SAFETY: a table has entries for so many bits. There is room for the literals of some steps, and for a match
+        // if it is looked at. The steps for literals take at most as many bits as there are.
         unsafe {
             at.refill();
             let entry = 'other: {
@@ -647,8 +649,8 @@ unsafe fn literal_steps<U: Unit>(tables: &Whole, ends: &Ends<U>, state: &mut At<
                 }
                 break 'next;
             };
-            // The entry is there already, but there may be too few bits for a match, which a literal can come before. Then
-            // nobody has read any since the look at the end of the input.
+            // The entry is there already, but there may be too few bits for a match, which a literal can come before.
+            // Then nobody has read any since the look at the end of the input.
             if at.n & 63 < MATCH_BITS {
                 at.refill();
             }

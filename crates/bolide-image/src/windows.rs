@@ -6,8 +6,8 @@ use bolide_pack::wide::{Work, with_wide_vectors};
 use crate::each;
 use crate::statistics::{PIECE, Partial, Real};
 
-/// Where a window finds its pixels: that at row `i` and column `j` is number `first + i * by_row + j * by_column` of the
-/// image.
+/// Where a window finds its pixels: that at row `i` and column `j` is number `first + i * by_row + j * by_column` of
+/// the image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Window {
     pub first: isize,
@@ -127,9 +127,9 @@ impl<T: Copy> Work for Part<'_, T> {
     }
 }
 
-/// Sums up blocks of so many rows and columns. The images follow each other, each row has `width` numbers, and all of it
-/// is a whole number of blocks. The sums are computed in 64 bits, and `counts` gets how many numbers of the block are
-/// there.
+/// Sums up blocks of so many rows and columns. The images follow each other, each row has `width` numbers, and all of
+/// it is a whole number of blocks. The sums are computed in 64 bits, and `counts` gets how many numbers of the block
+/// are there.
 ///
 /// # Panics
 /// If the lengths do not fit together.

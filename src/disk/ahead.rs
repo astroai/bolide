@@ -1,6 +1,6 @@
 //! Reads for requests that need more than the caches have. Some threads only read, always the parts that come next,
-//! while others work on those whose bytes are there. So the storage has something to do while tiles are decoded, and the
-//! processors have something to do while bytes are on their way.
+//! while others work on those whose bytes are there. So the storage has something to do while tiles are decoded, and
+//! the processors have something to do while bytes are on their way.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -30,7 +30,8 @@ struct Job<T> {
     /// The places of its ranges among all of them, and how many of them nobody has read.
     ranges: Range<usize>,
     missing: usize,
-    /// What is there already, in any order: the place of the first range, and what was read for it and some that follow.
+    /// What is there already, in any order: the place of the first range, and what was read for it and some that
+    /// follow.
     pieces: Vec<(usize, Vec<Range<u64>>, Buffer)>,
     what: Option<T>,
 }
@@ -58,8 +59,8 @@ struct State<T> {
     ready: BinaryHeap<Reverse<usize>>,
     /// So many jobs wait for somebody who works on them, with their bytes or without.
     left: usize,
-    /// Bytes that are on their way or in memory, and the number of jobs that have all of theirs or will have them without
-    /// another reader.
+    /// Bytes that are on their way or in memory, and the number of jobs that have all of theirs or will have them
+    /// without another reader.
     taken: u64,
     complete: usize,
     readers: usize,
@@ -232,8 +233,8 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
             .reading
             .readers
             .unwrap_or_else(|| match self.source().max(NEAR + 1) {
-                // The system reads what it knows about. Another thread that copies it would take the processor from those who
-                // work, if there is no other one.
+                // The system reads what it knows about. Another thread that copies it would take the processor from
+                // those who work, if there is no other one.
                 source if source != FAR_AWAY && pool::cores() <= self.threads => 0,
                 FAR_AWAY if self.disk.known(FAR_AWAY).is_some() => 0,
                 source => SOURCES[source].readers,
@@ -282,8 +283,8 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
         })
     }
 
-    /// Whether the bytes of the next load may be on their way as well. A job that needs more than there is room for gets
-    /// them all, once the others are done, because nobody can work on a part of it.
+    /// Whether the bytes of the next load may be on their way as well. A job that needs more than there is room for
+    /// gets them all, once the others are done, because nobody can work on a part of it.
     fn has_room(state: &State<T>, next: &Load) -> bool {
         let most = (state.readers as u64 * FOR_EACH_READER).max(FOR_ALL_READERS);
         state.complete == 0 || state.taken + next.size <= most
@@ -350,8 +351,8 @@ impl<T: Send, P: Fn(&mut T) + Sync, W: Fn(T, &Bytes) -> Result<()> + Sync> Ahead
         state
     }
 
-    /// While this thread waits for the bytes of the ranges from `now` to the next one, and works on them, the system reads
-    /// those that follow. These are the ones that it does not know about yet.
+    /// While this thread waits for the bytes of the ranges from `now` to the next one, and works on them, the system
+    /// reads those that follow. These are the ones that it does not know about yet.
     fn learn(&self, state: &mut State<T>, now: usize) -> Range<usize> {
         let first = if state.hinted < state.next {
             state.known = 0;

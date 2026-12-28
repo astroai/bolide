@@ -1,5 +1,5 @@
-//! Everything that packs and unpacks numbers: what was packed comes back, and any bytes give the same numbers or the same
-//! error in every way that there is to unpack them.
+//! Everything that packs and unpacks numbers: what was packed comes back, and any bytes give the same numbers or the
+//! same error in every way that there is to unpack them.
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

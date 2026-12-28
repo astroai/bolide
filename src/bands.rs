@@ -1,13 +1,14 @@
 //! Whole rows of a compressed image that were wanted often, as the numbers that somebody wants.
 //!
-//! Whoever reads many small parts of such an image, one after the other, loses time with each of them: its tiles have to
-//! be found, and some of each tile has to be decoded. So an image keeps bands of whole rows in memory, but only those of
-//! which somebody has wanted as many pixels as they have. All these requests together have lost about as much time as it
-//! takes to decode the band. So whatever comes later, nobody needs much more than twice the time of the best choice.
+//! Whoever reads many small parts of such an image, one after the other, loses time with each of them: its tiles have
+//! to be found, and some of each tile has to be decoded. So an image keeps bands of whole rows in memory, but only
+//! those of which somebody has wanted as many pixels as they have. All these requests together have lost about as much
+//! time as it takes to decode the band. So whatever comes later, nobody needs much more than twice the time of the best
+//! choice.
 //!
-//! The limit for everything that was [unpacked](recent) holds for them too. When there is no room, a new band only takes
-//! the place of what nobody has used since somebody wanted its first pixels. Otherwise an image that is larger than the
-//! limit would lose each band before it has paid off.
+//! The limit for everything that was [unpacked](recent) holds for them too. When there is no room, a new band only
+//! takes the place of what nobody has used since somebody wanted its first pixels. Otherwise an image that is larger
+//! than the limit would lose each band before it has paid off.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -50,8 +51,8 @@ struct Band {
 }
 
 impl Band {
-    /// Somebody wants so many pixels, but the band is not there. If it is time to make it, this says since when somebody
-    /// has wanted it, and counts from the start again.
+    /// Somebody wants so many pixels, but the band is not there. If it is time to make it, this says since when
+    /// somebody has wanted it, and counts from the start again.
     fn is_due(&self, wanted: usize, pixels: usize) -> Option<u64> {
         let before = self.wanted.fetch_add(wanted, Relaxed);
         if before == 0 {
@@ -248,8 +249,8 @@ mod tests {
             read(&[(490, 0), (495, 990), (1500, 3)], 10, 10, 1),
             [(500, 5), (1500, 10)]
         );
-        // What is left of many places is in the order of the image, although one goes on in the next band before another
-        // one begins.
+        // What is left of many places is in the order of the image, although one goes on in the next band before
+        // another one begins.
         assert_eq!(
             read(&[(480, 1), (900, 2), (910, 3), (990, 4), (995, 5)], 100, 1, 1),
             [

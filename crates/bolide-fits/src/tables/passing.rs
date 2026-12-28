@@ -12,8 +12,8 @@ use super::read::{Choice, Job, LEAST_ROWS, MOST_PICKED, Near, Reader, Values};
 
 /// Rows with so many bytes stay in the cache of a core while it tests them and takes what is wanted.
 const IN_CACHE: usize = 1 << 20;
-/// If at least one of so many rows passed in the last piece, all rows of the next one get their values together with the
-/// test, and the others go away again. That is faster than to come back for those that passed.
+/// If at least one of so many rows passed in the last piece, all rows of the next one get their values together with
+/// the test, and the others go away again. That is faster than to come back for those that passed.
 const MANY: usize = 4;
 /// If the values of a row have more bytes, only the rows that passed get them.
 const SMALL: usize = 16;

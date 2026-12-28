@@ -8,8 +8,8 @@ use crate::statistics::{Number, PIECE, Partial, Real, SAMPLE, any_places};
 /// Sums are kept for so many numbers next to each other, for the vector units of the processor.
 const LANES: usize = 16;
 
-/// Numbers with a weight for each. One whose weight is not finite or not greater than 0 does not count. Without weights,
-/// all numbers have the same one.
+/// Numbers with a weight for each. One whose weight is not finite or not greater than 0 does not count. Without
+/// weights, all numbers have the same one.
 #[derive(Clone, Copy)]
 pub struct Weighted<'a, T, W> {
     numbers: Partial<'a, T>,
@@ -296,7 +296,8 @@ impl<T: Real, W: Real> Work for Distances<'_, T, W> {
 }
 
 impl<T: Real, W: Real> Weighted<'_, T, W> {
-    /// Shows all numbers to `f`, so many at a time, with the weights that they have. It is 0 for those that do not count.
+    /// Shows all numbers to `f`, so many at a time, with the weights that they have. It is 0 for those that do not
+    /// count.
     #[inline(always)]
     fn visit(self, mut f: impl FnMut(&[T; LANES], &[f64; LANES])) {
         let (blocks, rest) = self.numbers.numbers.as_chunks::<LANES>();

@@ -38,14 +38,14 @@ const MOST_PIXELS: usize = 1 << 20;
 const PART: usize = 1 << 20;
 /// They are larger when every read is a round trip through a network.
 const FAR_PART: usize = 1 << 22;
-/// A request for so many bytes of a plain image takes less time from the mapped page cache than with reads, if it is the
-/// only one, and if there are others. The second numbers are for a system that shows pages slowly.
+/// A request for so many bytes of a plain image takes less time from the mapped page cache than with reads, if it is
+/// the only one, and if there are others. The second numbers are for a system that shows pages slowly.
 const MAPPED_ALONE: [u64; 2] = [1 << 18, 1 << 20];
 const MAPPED_WITH_OTHERS: [u64; 2] = [1 << 22, u64::MAX];
 /// Otherwise a map only pays after so many requests, or after one if there are no others.
 const READS_BEFORE_MAPPING: u64 = 3;
-/// Of a file at the other end of a network, the system shows each page alone, even if it has them all. That takes as long
-/// as several copies.
+/// Of a file at the other end of a network, the system shows each page alone, even if it has them all. That takes as
+/// long as several copies.
 const READS_BEFORE_MAPPING_FROM_AFAR: u64 = 8;
 /// Every thread gets several parts of a request, so that nobody waits long for the slowest one.
 const PARTS_PER_THREAD: usize = 8;
@@ -59,8 +59,8 @@ const LARGEST_GROUP: u64 = 1 << 20;
 const MANY_TILES: usize = 16;
 /// Of more long tiles than this, a kernel decodes one cell each at a time, which is as quick as to scan them.
 const MOST_SCANS: usize = 7;
-/// The memory of a request is kept for the next ones of any image, but not if it is more than this, and only for so many
-/// threads.
+/// The memory of a request is kept for the next ones of any image, but not if it is more than this, and only for so
+/// many threads.
 const LARGEST_SPARE: usize = 1 << 20;
 const MOST_SPARE: usize = 64;
 /// Another thread is only worth its start when there are so many more bytes to copy, or pixels to decode.
@@ -74,8 +74,8 @@ const fn pixels_per_thread(coding: Coding, size: usize) -> usize {
     }
 }
 
-/// So many tiles make the best use of a decoder, which takes several of them side by side. With one of HCOMPRESS_1, it finds
-/// enough to do.
+/// So many tiles make the best use of a decoder, which takes several of them side by side. With one of HCOMPRESS_1, it
+/// finds enough to do.
 const fn tiles_side_by_side(coding: Coding) -> usize {
     match coding {
         Coding::Rice => 32,
@@ -84,8 +84,8 @@ const fn tiles_side_by_side(coding: Coding) -> usize {
     }
 }
 
-/// How to open an image. The default is what `bolide.open` does: the first image, a copy in memory once that pays, and reads
-/// as the storage likes them.
+/// How to open an image. The default is what `bolide.open` does: the first image, a copy in memory once that pays, and
+/// reads as the storage likes them.
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
     /// The HDU, counted from 0, or None for the one that the index is about, or for the first one that holds pixels of
@@ -286,8 +286,8 @@ impl Image {
         self.store.disk()
     }
 
-    /// Where the numbers are in the file, if [`Image::read`] has nothing to do but to turn their bytes. A disk can write
-    /// them straight to memory that [`fits`](bolide_base::direct::Direct::fits) to that place.
+    /// Where the numbers are in the file, if [`Image::read`] has nothing to do but to turn their bytes. A disk can
+    /// write them straight to memory that [`fits`](bolide_base::direct::Direct::fits) to that place.
     pub fn place(&self, to: Type, is_raw: bool) -> Option<u64> {
         let layout = &self.layout;
         let first = layout.tiles.first()?;
@@ -434,9 +434,9 @@ impl Image {
     /// a number for each axis, and `shape` is the size of all boxes. The type is a float, or the one that can hold all
     /// values of this image. When BSCALE and BZERO are left out (`is_raw`), it is the type of the stored numbers.
     ///
-    /// Another program can write to the file meanwhile. If the image comes from a [file](bolide_base::File) that others know
-    /// as well, whoever does all of this within [`steady`](bolide_base::steady::steady) gets the right numbers. Everybody
-    /// else can ask [`Image::has_changed`] afterwards.
+    /// Another program can write to the file meanwhile. If the image comes from a [file](bolide_base::File) that others
+    /// know as well, whoever does all of this within [`steady`](bolide_base::steady::steady) gets the right numbers.
+    /// Everybody else can ask [`Image::has_changed`] afterwards.
     pub fn read(
         &self,
         to: Type,
@@ -469,8 +469,8 @@ impl Image {
         self.read_to(to, is_raw, starts, shape, threads, is_long, outs)
     }
 
-    /// The same for boxes whose pixels can go to different places. The image has all of them, and numbers of this type, and
-    /// each box has an output of its size.
+    /// The same for boxes whose pixels can go to different places. The image has all of them, and numbers of this type,
+    /// and each box has an output of its size.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_to(
         &self,
@@ -541,10 +541,10 @@ impl Image {
         self.store.check()
     }
 
-    /// Whether somebody has written to the file since the image was opened, as far as the last request has found out, or
-    /// whether [nobody can know](bolide_base::File::is_young). What it has read can be from before that or from later. It is
-    /// also true if a disk could not [show](bolide_base::lost) a part of the file, because zeros can have come from there. So
-    /// open the image again then. For a file that somebody has in memory, it is always false.
+    /// Whether somebody has written to the file since the image was opened, as far as the last request has found out,
+    /// or whether [nobody can know](bolide_base::File::is_young). What it has read can be from before that or from
+    /// later. It is also true if a disk could not [show](bolide_base::lost) a part of the file, because zeros can have
+    /// come from there. So open the image again then. For a file that somebody has in memory, it is always false.
     pub fn has_changed(&self) -> bool {
         self.store.disk().has_changed()
     }
@@ -579,8 +579,8 @@ impl Image {
         self.do_jobs(request, jobs, width, threads)
     }
 
-    /// Whole rows for [`Bands`], if there is room for them, or can be. An error does not matter here: a request finds it if
-    /// it is about one of its tiles.
+    /// Whole rows for [`Bands`], if there is room for them, or can be. An error does not matter here: a request finds
+    /// it if it is about one of its tiles.
     fn decode_rows(&self, request: Request, rows: &Range<usize>, since: u64, threads: usize) -> Option<Array> {
         let (grid, kept) = (&self.layout.grid, self.kept.as_ref()?);
         let tiles = grid.tile_at(rows.start, 0)..grid.tile_at(rows.end - 1, grid.width - 1) + 1;
@@ -763,8 +763,8 @@ impl Image {
         self.store.check().and(done)
     }
 
-    /// The number of parts for several threads. If there are enough tiles, each part has as many as a decoder makes the best
-    /// use of.
+    /// The number of parts for several threads. If there are enough tiles, each part has as many as a decoder makes the
+    /// best use of.
     fn parts_for(&self, threads: usize, coding: Coding, jobs: &[Job], width: usize) -> usize {
         let (grid, most) = (&self.layout.grid, threads * PARTS_PER_THREAD);
         if jobs.len() >= most {
@@ -777,7 +777,8 @@ impl Image {
             tiles += grid.touched(rows, place.x..place.x + width);
         }
         let full = tiles / tiles_side_by_side(coding);
-        // A part ends where a row of tiles does. If one has enough of them, or if there are only a few rows, each is a part.
+        // A part ends where a row of tiles does. If one has enough of them, or if there are only a few rows, each is a
+        // part.
         if tiles < MANY_TILES || rows_of_tiles <= full || rows_of_tiles < 2 * threads {
             return most;
         }
@@ -963,8 +964,8 @@ impl Image {
         if let Some(first) = places.first() {
             let rows: usize = places.iter().map(|place| place.rows).sum();
             way.has_many_tiles = rows * width / MANY_TILES >= grid.pixels(0);
-            // So many pixels are next to each other in a tile. A cell takes about as long to begin as to decode 64 pixels
-            // that nobody wants. So the best cells are as long as the root of what is wanted, in cells.
+            // So many pixels are next to each other in a tile. A cell takes about as long to begin as to decode 64
+            // pixels that nobody wants. So the best cells are as long as the root of what is wanted, in cells.
             let rows_together = if width == grid.tile_width {
                 first.rows.min(grid.tile_height)
             } else {

@@ -163,8 +163,8 @@ impl<T: Default> Lock<T> {
     /// Wait until another thread of this process may have opened it. `look` is how often somebody else was quicker.
     #[cold]
     fn wait(&self, us: u32, look: u32) {
-        // Only a look that writes nothing can be done by many at once. If all of them tried to lock it all the time, each
-        // would take its cache line away from the one who wants to open it.
+        // Only a look that writes nothing can be done by many at once. If all of them tried to lock it all the time,
+        // each would take its cache line away from the one who wants to open it.
         for look in look.. {
             match look {
                 _ if look % 128 == 0 => std::thread::sleep(Duration::from_micros(50)),

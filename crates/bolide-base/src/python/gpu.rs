@@ -1,9 +1,9 @@
 //! Numbers for a GPU, piece by piece.
 //!
-//! A GPU can fetch numbers by itself from memory that is promised to stay in its place, which PyTorch calls pinned. That is
-//! many times as quick as from any other memory, and the processor can do something else meanwhile. But such memory takes
-//! long to get, and is lost for everybody else. So there are a few pieces of it, which are used again and again: while the
-//! GPU fetches what is in one of them, the next one is filled.
+//! A GPU can fetch numbers by itself from memory that is promised to stay in its place, which PyTorch calls pinned.
+//! That is many times as quick as from any other memory, and the processor can do something else meanwhile. But such
+//! memory takes long to get, and is lost for everybody else. So there are a few pieces of it, which are used again and
+//! again: while the GPU fetches what is in one of them, the next one is filled.
 
 use std::ops::Range;
 
@@ -19,8 +19,8 @@ use crate::{Array, DType, Error, intern, pool};
 pub const PIECE: usize = 4 << 20;
 /// One is fetched while another one is filled. The third lets either of them be late.
 const PIECES: usize = 3;
-/// There are others for somebody who brings so many bytes and more. Each has room for several images, which threads read side
-/// by side.
+/// There are others for somebody who brings so many bytes and more. Each has room for several images, which threads
+/// read side by side.
 const MANY: usize = 16 << 20;
 const LARGE_PIECE: usize = 16 << 20;
 const LARGE_PIECES: usize = 2;
@@ -53,8 +53,9 @@ struct Pieces {
 /// Those that nobody uses now. The GPU can still be fetching from them.
 static IDLE: Lock<Vec<Pieces>> = Lock::new(Vec::new());
 
-/// A stream for each GPU, on which it fetches from us, so that it does not have to finish first what the caller has asked
-/// for. All readers share it, because memory of a GPU that was used on one stream is not used again on another one.
+/// A stream for each GPU, on which it fetches from us, so that it does not have to finish first what the caller has
+/// asked for. All readers share it, because memory of a GPU that was used on one stream is not used again on another
+/// one.
 static STREAMS: Lock<Vec<(usize, Py<PyAny>)>> = Lock::new(Vec::new());
 
 fn our_stream<'py>(cuda: &Bound<'py, PyAny>, gpu: usize) -> PyResult<Bound<'py, PyAny>> {
@@ -177,8 +178,8 @@ impl Drop for Gpu<'_> {
 }
 
 impl<'py> Gpu<'py> {
-    /// The GPU that PyTorch knows as `device`, which is "cuda" or "cuda:1", also if AMD made it. It is None for any other
-    /// device, and if there is no memory to be had that stays in its place. Then PyTorch has to find a way.
+    /// The GPU that PyTorch knows as `device`, which is "cuda" or "cuda:1", also if AMD made it. It is None for any
+    /// other device, and if there is no memory to be had that stays in its place. Then PyTorch has to find a way.
     pub fn of(device: &Bound<'py, PyAny>) -> PyResult<Option<Gpu<'py>>> {
         Gpu::for_bytes(device, 0)
     }
@@ -240,9 +241,9 @@ impl<'py> Gpu<'py> {
         Ok([made, bytes])
     }
 
-    /// A tensor whose numbers follow each other in pieces. `lengths` has the number of bytes in each of them, which is up
-    /// to [`Gpu::piece`], and `fill` gets the number of the piece and the memory for it, one after the other. The inner error
-    /// is one of `fill`, and the outer one says that PyTorch or the GPU has failed.
+    /// A tensor whose numbers follow each other in pieces. `lengths` has the number of bytes in each of them, which is
+    /// up to [`Gpu::piece`], and `fill` gets the number of the piece and the memory for it, one after the other. The
+    /// inner error is one of `fill`, and the outer one says that PyTorch or the GPU has failed.
     pub fn bring<E: Send>(
         &mut self,
         dtype: DType,
@@ -268,9 +269,9 @@ impl<'py> Gpu<'py> {
         Ok(Ok(made))
     }
 
-    /// Many tensors, each of which has no more bytes than a [piece](Gpu::piece). As many as there is room for go into each of
-    /// them, and `fill` gets the number of the first one of these and the memory for each. So threads can fill it for several
-    /// tensors at the same time, and the GPU gets all of them while they fill the next piece.
+    /// Many tensors, each of which has no more bytes than a [piece](Gpu::piece). As many as there is room for go into
+    /// each of them, and `fill` gets the number of the first one of these and the memory for each. So threads can fill
+    /// it for several tensors at the same time, and the GPU gets all of them while they fill the next piece.
     pub fn bring_many<E: Send>(
         &mut self,
         kinds: &[(DType, &[usize])],
@@ -300,17 +301,17 @@ impl<'py> Gpu<'py> {
         Ok(Ok(made))
     }
 
-    /// So many rows go into a piece if somebody brings `rows` of them, which have so many bytes in each tensor. It is 0 if
-    /// there is no room for a single one.
+    /// So many rows go into a piece if somebody brings `rows` of them, which have so many bytes in each tensor. It is 0
+    /// if there is no room for a single one.
     pub fn rows_at_once(&self, rows: usize, bytes_of_row: &[usize]) -> usize {
         let bytes: usize = bytes_of_row.iter().sum();
         let room = (rows * bytes / 4).clamp(PIECE, self.piece());
         room.saturating_sub(APART * bytes_of_row.len()) / bytes.max(1)
     }
 
-    /// Several tensors with the same number of rows, which is the first axis of each. There are some rows of all of them in
-    /// each piece, and `fill` gets which ones and the memory for each tensor. A piece has room for `at_once` of them, as
-    /// [`Gpu::rows_at_once`] says.
+    /// Several tensors with the same number of rows, which is the first axis of each. There are some rows of all of
+    /// them in each piece, and `fill` gets which ones and the memory for each tensor. A piece has room for `at_once` of
+    /// them, as [`Gpu::rows_at_once`] says.
     pub fn bring_rows<E: Send>(
         &mut self,
         rows: usize,
@@ -342,8 +343,8 @@ impl<'py> Gpu<'py> {
         Ok(Ok(made))
     }
 
-    /// Fill the next piece as soon as the GPU has got what was in it, and let it get this then. Each range of the piece is for
-    /// one tensor, and they are in its order.
+    /// Fill the next piece as soon as the GPU has got what was in it, and let it get this then. Each range of the piece
+    /// is for one tensor, and they are in its order.
     fn fill_next<E: Send>(
         &mut self,
         ranges: &[(Range<usize>, Bound<'py, PyAny>)],

@@ -29,8 +29,8 @@ const HEADER: usize = 2 + 4 + 4 + 4 + 8 + 3;
 /// Even a tile of equal pixels has the zero that ends the bit planes.
 pub const LEAST_BYTES: u64 = HEADER as u64 + 1;
 
-/// Decode a box, which is a range of rows and one of columns, of a tile with `shape` = (rows, columns). `out` has a slice
-/// for each row. None means that the stream is damaged.
+/// Decode a box, which is a range of rows and one of columns, of a tile with `shape` = (rows, columns). `out` has a
+/// slice for each row. None means that the stream is damaged.
 pub fn decode<'a>(
     stream: &[u8],
     shape: (usize, usize),

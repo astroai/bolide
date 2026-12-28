@@ -1,8 +1,8 @@
 //! Columns of Arrow as text, with one line for each row: [`csv`] with any character between the values, and [`votable`]
 //! for astronomers.
 //!
-//! Several threads make the lines while one writes those that are ready, because a file takes the bytes of one thread at
-//! a time.
+//! Several threads make the lines while one writes those that are ready, because a file takes the bytes of one thread
+//! at a time.
 //!
 //! ```
 //! use std::error::Error;
@@ -44,8 +44,8 @@ const GUESS: usize = 10;
 /// So many pieces are made at a time, while the ones before them are written.
 const PIECES: usize = 32;
 
-/// Write a line for each row, on up to `threads` threads. `put` makes the one with this number behind what is there, and
-/// a row has about so many `values`. After an error, some lines can be written already.
+/// Write a line for each row, on up to `threads` threads. `put` makes the one with this number behind what is there,
+/// and a row has about so many `values`. After an error, some lines can be written already.
 pub fn write_rows<W: Write + Send, E: Send + From<bolide_base::Error> + From<io::Error>>(
     to: &mut W,
     rows: usize,

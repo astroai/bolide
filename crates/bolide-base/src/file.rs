@@ -24,11 +24,12 @@ use crate::{Error, Result, changing, clock, direct, pool, steady};
 
 /// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
 const AT_ONCE: usize = 512 << 10;
-/// The same for storage at the other end of a network, where each of them is a request, and for a system with larger ones.
+/// The same for storage at the other end of a network, where each of them is a request, and for a system with larger
+/// ones.
 const AT_ONCE_FAR: usize = 1 << 20;
 const AT_ONCE_FROM_CEPH: usize = 4 << 20;
-/// If a program is the file system (FUSE), Linux asks it for no more than so many bytes at once, and forgets the rest of a
-/// longer hint.
+/// If a program is the file system (FUSE), Linux asks it for no more than so many bytes at once, and forgets the rest
+/// of a longer hint.
 const AT_ONCE_FROM_PROGRAM: usize = 128 << 10;
 /// So many bytes may be on their way from the other end of a network.
 const KNOWN_FROM_AFAR: u64 = 128 << 20;
@@ -37,8 +38,8 @@ const KNOWN_FROM_CEPH: u64 = 512 << 20;
 const TRIES: usize = 10;
 
 /// One version of one file. Every write to a file and every change of its name or of its rights sets the last of these
-/// times, and no program can set it back. So two versions that are equal have the same bytes, as exactly as the file system
-/// tells the time, and unless somebody has changed the file in one of the two ways that [`steady`] cannot see.
+/// times, and no program can set it back. So two versions that are equal have the same bytes, as exactly as the file
+/// system tells the time, and unless somebody has changed the file in one of the two ways that [`steady`] cannot see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version {
     /// The file system that has the file.
@@ -118,9 +119,9 @@ struct About {
 }
 
 impl About {
-    /// The version of the file, and whether it is [young](File::is_young), once no change is under way that somebody could
-    /// know of. None if that takes too long. Only a file that has just changed needs a closer look. `now` is from the moment
-    /// before it was opened.
+    /// The version of the file, and whether it is [young](File::is_young), once no change is under way that somebody
+    /// could know of. None if that takes too long. Only a file that has just changed needs a closer look. `now` is from
+    /// the moment before it was opened.
     fn at_rest(&self, file: &std::fs::File, now: Option<i64>) -> Option<(Version, bool)> {
         let version = self.version;
         let is_far = is_far_away(self.block, version.device);
@@ -137,7 +138,8 @@ impl About {
         {
             use std::os::fd::AsRawFd;
             let mut about = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: the file is open, and the system fills this struct, which has the same layout there on these machines.
+            // SAFETY: the file is open, and the system fills this struct, which has the same layout there on these
+            // machines.
             let failed = unsafe { libc::syscall(libc::SYS_fstat, file.as_raw_fd(), about.as_mut_ptr()) } != 0;
             if failed {
                 return Err(io::Error::last_os_error());
@@ -194,8 +196,8 @@ pub fn look_up(path: &Path) -> io::Result<Metadata> {
     Ok(about)
 }
 
-/// Open a file and ask nothing before that, because where it comes from a server, each question is a round trip. The result
-/// is None if there is no ordinary file, or if anything else goes wrong.
+/// Open a file and ask nothing before that, because where it comes from a server, each question is a round trip. The
+/// result is None if there is no ordinary file, or if anything else goes wrong.
 #[cfg(unix)]
 fn open_at_once(path: &Path) -> Option<(About, std::fs::File)> {
     use std::os::fd::AsRawFd;
@@ -270,8 +272,8 @@ pub trait Source: Send + Sync {
     /// Say that these bytes are needed soon, so that they can come while something else happens.
     fn prepare(&self, _range: Range<u64>) {}
 
-    /// Say the same about some ranges that somebody reads now, one after the other. It takes hardly any time if the first of
-    /// them is in memory, because then they all count as if they were.
+    /// Say the same about some ranges that somebody reads now, one after the other. It takes hardly any time if the
+    /// first of them is in memory, because then they all count as if they were.
     fn begin(&self, _ranges: &[Range<u64>]) {}
 
     /// Which version of a file this is, if it is one.
@@ -475,40 +477,42 @@ impl File {
         self.known.get()
     }
 
-    /// Whether its path still leads to the version that was opened. It is always false for a [young](File::is_young) one, and
-    /// for one that was [lost](File::is_lost).
+    /// Whether its path still leads to the version that was opened. It is always false for a [young](File::is_young)
+    /// one, and for one that was [lost](File::is_lost).
     pub fn is_current(&self) -> bool {
         !self.is_young && !self.is_lost() && Version::at(&self.path).is_ok_and(|version| version == self.version)
     }
 
-    /// Whether another program could change the file and leave it with the same version, because its last change came just
-    /// before it was opened, and the clock has not gone on since then. Nobody can know then whether something from this
-    /// version is right. Whoever opens the file some milliseconds later knows more. It is always false on recent versions of
-    /// Linux with their usual file systems, for what this process has written, and for files on other machines.
+    /// Whether another program could change the file and leave it with the same version, because its last change came
+    /// just before it was opened, and the clock has not gone on since then. Nobody can know then whether something from
+    /// this version is right. Whoever opens the file some milliseconds later knows more. It is always false on recent
+    /// versions of Linux with their usual file systems, for what this process has written, and for files on other
+    /// machines.
     ///
     /// If the last change was still under way, [`File::open`] has waited for it.
     pub fn is_young(&self) -> bool {
         self.is_young
     }
 
-    /// Whether nobody has written to the file since it was opened, whatever its path leads to now. It is always false for a
-    /// [young](File::is_young) one, and for one that was [lost](File::is_lost).
+    /// Whether nobody has written to the file since it was opened, whatever its path leads to now. It is always false
+    /// for a [young](File::is_young) one, and for one that was [lost](File::is_lost).
     pub fn is_unchanged(&self) -> bool {
         !self.is_young && !self.is_lost() && Version::now(&self.file).is_ok_and(|now| now == self.version)
     }
 
-    /// Whether a [map of this file has lost a page](lost) since it was opened, because a disk or a server did not give it.
-    /// What is known about the file can come from the zeros that somebody saw there, so open it [again](File::again).
+    /// Whether a [map of this file has lost a page](lost) since it was opened, because a disk or a server did not give
+    /// it. What is known about the file can come from the zeros that somebody saw there, so open it
+    /// [again](File::again).
     pub fn is_lost(&self) -> bool {
         self.since.is_lost(&self.version)
     }
 
     /// Ask this at the end of each request, when all bytes have been read, and before the numbers go anywhere. Another
-    /// program can write to the file at any moment. If it cuts the file off, the system can give zeros for its last bytes,
-    /// without an error. This takes a tenth of a microsecond.
+    /// program can write to the file at any moment. If it cuts the file off, the system can give zeros for its last
+    /// bytes, without an error. This takes a tenth of a microsecond.
     ///
-    /// It is an error if the file is shorter now than it was. [`steady`](steady::steady) gets to know of every change, so
-    /// that whoever does all of this within it gets the right numbers.
+    /// It is an error if the file is shorter now than it was. [`steady`](steady::steady) gets to know of every change,
+    /// so that whoever does all of this within it gets the right numbers.
     pub fn check(&self) -> Result<()> {
         let now = Version::now(&self.file).ok();
         if self.is_young || now != Some(self.version) {
@@ -546,12 +550,12 @@ impl File {
         ))
     }
 
-    /// Show the whole file without a copy, for one request. That pays for many small parts, or for a few bytes of each row.
-    /// The first look at a page takes about a quarter of a microsecond, and the next ones take nothing, because the file
-    /// stays in this place as long as it is open. That needs addresses and no memory, but some systems have none left. Then
-    /// the result is None. It is also None at first for a file from far away, because there the system shows only one page
-    /// at a time, and that takes three times as long as to copy it. And it is None for some time after a disk or a server
-    /// has [failed to show a page](lost), because only a read tells what is wrong with it.
+    /// Show the whole file without a copy, for one request. That pays for many small parts, or for a few bytes of each
+    /// row. The first look at a page takes about a quarter of a microsecond, and the next ones take nothing, because
+    /// the file stays in this place as long as it is open. That needs addresses and no memory, but some systems have
+    /// none left. Then the result is None. It is also None at first for a file from far away, because there the system
+    /// shows only one page at a time, and that takes three times as long as to copy it. And it is None for some time
+    /// after a disk or a server has [failed to show a page](lost), because only a read tells what is wrong with it.
     pub fn look(&self) -> Option<Look<'_>> {
         if self.is_far() && self.looks.fetch_add(1, Relaxed) < FIRST_COPIES {
             return None;
@@ -574,14 +578,15 @@ impl File {
 }
 
 impl<'a> Look<'a> {
-    /// The bytes of the file. Another program can change them at any time, so make numbers of them, and take nothing from
-    /// them that has to stay as it is, such as a place that was checked.
+    /// The bytes of the file. Another program can change them at any time, so make numbers of them, and take nothing
+    /// from them that has to stay as it is, such as a place that was checked.
     pub fn bytes(&self) -> &'a [u8] {
         self.map.bytes()
     }
 
     /// Ask this before the numbers go anywhere, as [`File::check`]. What is not in the file any more, or could not be
-    /// read, is 0. [`steady`](steady::steady) gets to know of it, so that the next try opens the file again, and reads it.
+    /// read, is 0. [`steady`](steady::steady) gets to know of it, so that the next try opens the file again, and reads
+    /// it.
     pub fn check(&self) -> Result<()> {
         if self.map.is_lost() {
             self.file.since.note(&self.file.version);
@@ -716,8 +721,8 @@ impl<T: Source + ?Sized> Source for Arc<T> {
 
 /// So many times, a file from far away is copied, before anybody looks at it in place.
 const FIRST_COPIES: u32 = 3;
-/// Storage that keeps files in blocks of this size is at the other end of a network, unless it [is near](mounts::is_near). ZFS
-/// on a disk and memory with large pages can have such blocks as well.
+/// Storage that keeps files in blocks of this size is at the other end of a network, unless it [is
+/// near](mounts::is_near). ZFS on a disk and memory with large pages can have such blocks as well.
 const LARGE_BLOCKS: u64 = 1 << 20;
 /// A read from there also takes what is around it, so many bytes together, because that takes hardly longer.
 pub const AROUND: u64 = 256 << 10;
@@ -804,9 +809,9 @@ pub fn will_need(file: &std::fs::File, range: Range<u64>) {
     hint(file, range, AT_ONCE);
 }
 
-/// Let a disk in this machine bring these ranges of a file with so many bytes, one after the other, if the page cache does
-/// not have the first of them. When a thread waits for a small range, a disk that is told of a longer one behind it brings
-/// both, and the thread can go on as soon as the small one is there.
+/// Let a disk in this machine bring these ranges of a file with so many bytes, one after the other, if the page cache
+/// does not have the first of them. When a thread waits for a small range, a disk that is told of a longer one behind
+/// it brings both, and the thread can go on as soon as the small one is there.
 pub fn begin(file: &std::fs::File, size: u64, ranges: &[Range<u64>]) {
     let is_cold = |first: &Range<u64>| direct::is_cached(file, first.start) == Some(false);
     if ranges.first().is_some_and(is_cold) {
@@ -840,8 +845,8 @@ pub fn known_from_afar(file: &std::fs::File) -> u64 {
     }
 }
 
-/// Fill `out` with the bytes of a file from `at` on. An error says at which byte it happened, because a disk can fail to give
-/// a small part of a file only.
+/// Fill `out` with the bytes of a file from `at` on. An error says at which byte it happened, because a disk can fail
+/// to give a small part of a file only.
 #[inline]
 pub fn fill(file: &std::fs::File, out: &mut [u8], at: u64) -> io::Result<()> {
     let mut done = 0;

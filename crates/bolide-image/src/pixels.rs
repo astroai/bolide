@@ -144,8 +144,8 @@ pub fn mark_flags<T: Flags>(numbers: &[T], without: u64, with: u64, out: &mut [u
     );
 }
 
-/// The inverse variances for these variances, or for the sigmas whose squares they are. A variance that is not finite or
-/// not greater than 0 says nothing about its number, and its inverse is 0.
+/// The inverse variances for these variances, or for the sigmas whose squares they are. A variance that is not finite
+/// or not greater than 0 says nothing about its number, and its inverse is 0.
 pub fn inverse_variances<T: Real>(numbers: &[T], are_sigmas: bool, out: &mut [T]) {
     let nothing = T::of(0.0);
     map(
@@ -193,8 +193,8 @@ fn says_something<T: Real>(variance: T) -> bool {
     variance.is_finite() & (variance > T::of(0.0))
 }
 
-/// The inverse variances of numbers that somebody has multiplied, where `square` is the square of the inverse factor. It
-/// is computed in 64 bits. For a number that is missing, nothing is known.
+/// The inverse variances of numbers that somebody has multiplied, where `square` is the square of the inverse factor.
+/// It is computed in 64 bits. For a number that is missing, nothing is known.
 pub fn scale_inverse_variances<T: Number, W: Real>(
     numbers: Partial<'_, T>,
     variances: &[W],

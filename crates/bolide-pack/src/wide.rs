@@ -26,8 +26,8 @@ pub fn with_wide_vectors<W: Work>(work: W) -> W::Result {
     work.run()
 }
 
-/// The same with AVX-512, for loops that calculate more than they read and write. It takes a processor where such vectors
-/// do not slow the clock down much: those from Ice Lake and Zen 4 on, which have VBMI.
+/// The same with AVX-512, for loops that calculate more than they read and write. It takes a processor where such
+/// vectors do not slow the clock down much: those from Ice Lake and Zen 4 on, which have VBMI.
 pub fn with_widest_vectors<W: Work>(work: W) -> W::Result {
     #[cfg(target_arch = "x86_64")]
     {

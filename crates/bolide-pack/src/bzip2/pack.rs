@@ -83,8 +83,8 @@ impl Packer {
     }
 }
 
-/// Replace a run of 4 to 255 bytes by the first four and the number of the others, for as many bytes as go into a block.
-/// Return how many these are.
+/// Replace a run of 4 to 255 bytes by the first four and the number of the others, for as many bytes as go into a
+/// block. Return how many these are.
 fn shorten_runs(bytes: &[u8], block: &mut Vec<u8>) -> usize {
     block.clear();
     let mut taken = 0;

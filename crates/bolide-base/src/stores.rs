@@ -1,10 +1,11 @@
 //! Large results past the processor's caches.
 //!
-//! An ordinary store reads the memory that it changes first, and what it has changed waits in the caches until there is no
-//! more room. For a result that is larger than the caches, both are in vain, and take most of the time. [`fill`] writes
-//! whole lines straight to memory instead. A small result should stay in the caches, because somebody needs it soon. And
-//! memory that nobody has used yet is in the caches anyway: the system fills each page with zeros when somebody writes to
-//! it for the first time, and to throw those out for each line takes longer than all the rest. [`pays`] knows.
+//! An ordinary store reads the memory that it changes first, and what it has changed waits in the caches until there is
+//! no more room. For a result that is larger than the caches, both are in vain, and take most of the time. [`fill`]
+//! writes whole lines straight to memory instead. A small result should stay in the caches, because somebody needs it
+//! soon. And memory that nobody has used yet is in the caches anyway: the system fills each page with zeros when
+//! somebody writes to it for the first time, and to throw those out for each line takes longer than all the rest.
+//! [`pays`] knows.
 
 use crate::lock::Once;
 
@@ -70,9 +71,9 @@ const BLOCK: usize = 1 << 10;
 #[repr(align(64))]
 struct Block([u8; BLOCK]);
 
-/// Fill these bytes from the first to the last. `next` gets one block after the other for that. Each has a multiple of 64
-/// bytes, apart from the first and the last one, and all of them end where a number ends, if `out` begins where one of its
-/// type can.
+/// Fill these bytes from the first to the last. `next` gets one block after the other for that. Each has a multiple of
+/// 64 bytes, apart from the first and the last one, and all of them end where a number ends, if `out` begins where one
+/// of its type can.
 #[inline(always)]
 pub fn fill(out: &mut [u8], mut next: impl FnMut(&mut [u8])) {
     let first = out.as_ptr().align_offset(LINE).min(out.len());
@@ -108,8 +109,8 @@ pub fn copy(from: &[u8], out: &mut [u8]) {
         let (pages, rest) = lines.as_chunks::<PAGES>();
         let (pages_out, rest_out) = lines_out.as_chunks_mut::<PAGES>();
         for (from, to) in pages.iter().zip(pages_out) {
-            // The processor fetches ahead only up to the end of a page, because the next one can be anywhere. So the first
-            // lines of each page take long, and meanwhile those of the others come.
+            // The processor fetches ahead only up to the end of a page, because the next one can be anywhere. So the
+            // first lines of each page take long, and meanwhile those of the others come.
             for line in 0..PAGE {
                 for at in (line..PAGES).step_by(PAGE) {
                     if let Some(line) = from.get(at + AHEAD) {
@@ -187,7 +188,8 @@ fn stream(from: &[[u8; LINE]], to: &mut [[u8; LINE]]) {
             for (from, to) in from.iter().zip(to) {
                 let (from, to) = (from.as_ptr().cast::<__m256i>(), to.as_mut_ptr().cast::<__m256i>());
                 for i in 0..LINE / size_of::<__m256i>() {
-                    // SAFETY: both have a whole line, `to` begins where one does, and nobody looks at it before the fence.
+                    // SAFETY: both have a whole line, `to` begins where one does, and nobody looks at it before the
+                    // fence.
                     unsafe { _mm256_stream_si256(to.add(i), _mm256_loadu_si256(from.add(i))) };
                 }
             }

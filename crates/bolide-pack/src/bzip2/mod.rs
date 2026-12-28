@@ -40,15 +40,15 @@ fn read_all(stream: &mut impl Read, out: &mut Vec<u8>) -> io::Result<()> {
 pub struct Unpacker(Vec<u32>);
 
 impl Unpacker {
-    /// Put the content of a stream into `out`, which loses what it has. None means that the stream is damaged, or that it
-    /// holds more than `most` bytes.
+    /// Put the content of a stream into `out`, which loses what it has. None means that the stream is damaged, or that
+    /// it holds more than `most` bytes.
     pub fn unpack(&mut self, packed: &[u8], most: usize, out: &mut Vec<u8>) -> Option<()> {
         out.clear();
         if unpack::usual(packed, most, &mut self.0, out).is_some() {
             return Some(());
         }
-        // The library knows all kinds of streams, but it sets 464 KB to zero or more for each. That takes longer than to
-        // unpack a small tile.
+        // The library knows all kinds of streams, but it sets 464 KB to zero or more for each. That takes longer than
+        // to unpack a small tile.
         out.clear();
         // One more, to see whether there are too many. Nobody has room for all that a `usize` can say.
         let one_more = (most as u64).saturating_add(1);

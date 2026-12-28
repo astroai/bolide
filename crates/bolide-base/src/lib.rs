@@ -6,8 +6,8 @@
 //! ahead of time where a disk or a network takes a while to answer, and [`direct`] reads long parts of files without
 //! the copy that the system keeps. [`memory`] keeps what was freed for the next array, and [`stores`] writes large
 //! results past the processor's caches. [`recent`] has what was unpacked last. [`rows`] shares the rows of arrays among
-//! threads, [`padding`] gives things of different sizes the same room, and [`arrow`] has columns for libraries of tables.
-//! [`numbers`] are those of somebody else that go into a file. [`publish`] gives a new file its name once it is
+//! threads, [`padding`] gives things of different sizes the same room, and [`arrow`] has columns for libraries of
+//! tables. [`numbers`] are those of somebody else that go into a file. [`publish`] gives a new file its name once it is
 //! complete, and [`changing`] is about files that change in their place. [`steady`](mod@steady) reads a file again if
 //! another program has written to it meanwhile, and [`lost`] knows those that a disk could not show. [`lock`] is a lock
 //! that a child process can open. On Linux, there is also `between` for memory that goes to another process and comes
@@ -17,8 +17,8 @@
 //! With the feature `python` there is `python`, which hands arrays to other libraries and takes theirs. A crate for a
 //! format has a function `register()` that adds its functions to a module, and so can go into any wheel.
 //!
-//! This is a reader for files that hold nothing but numbers. Several threads read them, and if another program writes to
-//! the file meanwhile, they do it again:
+//! This is a reader for files that hold nothing but numbers. Several threads read them, and if another program writes
+//! to the file meanwhile, they do it again:
 //!
 //! ```
 //! use bolide_base::{Array, DType, Result, Source, files, pool, steady::steady};

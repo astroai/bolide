@@ -284,8 +284,8 @@ fn sum_of_first_tile(pixels: Pixels, shape: &[usize], tile: &[usize]) -> usize {
     })
 }
 
-/// Write `count` pixels of the type `kind` from the one with the number `first` on, counted from 1. `progress` hears how
-/// many tiles that will be, and that another one is done. It runs on any thread, but only on one at a time.
+/// Write `count` pixels of the type `kind` from the one with the number `first` on, counted from 1. `progress` hears
+/// how many tiles that will be, and that another one is done. It runs on any thread, but only on one at a time.
 pub fn write(
     file: &mut File,
     kind: i32,

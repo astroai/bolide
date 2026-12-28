@@ -132,11 +132,11 @@ impl PyFile {
         self.pixels(py, hdu, |image| images::read_window(image, [x1, y1, x2, y2]))
     }
 
-    /// The window of an image that `key` names, with a number or a slice for the rows and one for the columns, or one alone
-    /// for the rows, or for the pixels if there are no rows. A number stands for a slice of one row or column.
+    /// The window of an image that `key` names, with a number or a slice for the rows and one for the columns, or one
+    /// alone for the rows, or for the pixels if there are no rows. A number stands for a slice of one row or column.
     ///
-    /// This is a quick way to what is asked for most of the time. None if `key` is something else, if nobody has read this
-    /// image before, or if the file is not the one any more that was opened.
+    /// This is a quick way to what is asked for most of the time. None if `key` is something else, if nobody has read
+    /// this image before, or if the file is not the one any more that was opened.
     fn cut<'py>(&self, py: Python<'py>, hdu: i64, key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let Some(fits) = self.held.last().filter(|fits| fits.version() == self.first) else {
             return Ok(None);
@@ -238,8 +238,8 @@ impl PyFile {
         Ok(self.at(py, hdu)?.kind == Kind::CompressedImage)
     }
 
-    /// The type that holds all values of an image and the codec of its tiles, as `bolide.open` has them, or None if it cannot
-    /// read this image.
+    /// The type that holds all values of an image and the codec of its tiles, as `bolide.open` has them, or None if it
+    /// cannot read this image.
     fn type_of_values(&self, py: Python<'_>, hdu: i64) -> PyResult<Option<(String, Option<&'static str>)>> {
         let found = self.with(py, |fits| fits.type_of_values(hdu))?;
         Ok(found.map(|(values, codec)| (values.to_string(), codec.and_then(|codec| codec.to_str().ok()))))

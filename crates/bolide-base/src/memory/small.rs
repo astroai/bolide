@@ -1,7 +1,7 @@
 //! Small blocks that were freed.
 //!
-//! Whoever frees a batch of cutouts gives back hundreds at once, and an allocator hands their pages back to the system. The
-//! next batch would wait for new ones, for longer than it takes to read it.
+//! Whoever frees a batch of cutouts gives back hundreds at once, and an allocator hands their pages back to the system.
+//! The next batch would wait for new ones, for longer than it takes to read it.
 
 use std::time::Instant;
 
@@ -62,8 +62,8 @@ impl Small {
         Some(block)
     }
 
-    /// Let one more wait if there is room for it among `most` bytes. What comes back is for the caller to free, once the
-    /// lock is open again.
+    /// Let one more wait if there is room for it among `most` bytes. What comes back is for the caller to free, once
+    /// the lock is open again.
     pub fn put(&mut self, block: Block, most: usize) -> Vec<Block> {
         if self.process != process() {
             // They belong to the parent. To free them would copy their pages.

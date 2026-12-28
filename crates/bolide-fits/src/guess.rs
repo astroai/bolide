@@ -2,8 +2,9 @@
 //!
 //! A training reads a part of an image from one file after the other, and the files of a survey have their pixels at
 //! nearly the same places. A disk takes a while for each answer, and a network much longer. So when a file is not in
-//! memory yet, what the request will need is asked for together with the header, at the places where the last file of this
-//! kind had it. A wrong guess costs some bytes that nobody needs. How far it was from the truth decides about the next one.
+//! memory yet, what the request will need is asked for together with the header, at the places where the last file of
+//! this kind had it. A wrong guess costs some bytes that nobody needs. How far it was from the truth decides about the
+//! next one.
 
 use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
@@ -53,7 +54,8 @@ struct Last {
     name: u64,
     size: u64,
     layout: Arc<Layout>,
-    /// How far its tiles were from where the file before it said, if that one was alike. What came before counts for half.
+    /// How far its tiles were from where the file before it said, if that one was alike. What came before counts for
+    /// half.
     miss: Option<u64>,
 }
 
@@ -227,7 +229,8 @@ mod tests {
             Folder(folder)
         }
 
-        /// A file with an image of 16-bit integers in the first HDU, which has so many blocks of cards. Its pixels count from
+        /// A file with an image of 16-bit integers in the first HDU, which has so many blocks of cards. Its pixels
+        /// count from
         /// `first` on.
         fn image(&self, name: &str, blocks: usize, [rows, columns]: [usize; 2], first: usize) -> String {
             let card = |text: String| format!("{text:<80}");

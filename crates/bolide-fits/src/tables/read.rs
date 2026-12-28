@@ -21,18 +21,21 @@ use super::layout::{Column, Element, Form, Table};
 const PIECE: usize = 128 << 10;
 /// Rows are read from the file in pieces of this size. Fewer and larger pieces are better then.
 const READ_PIECE: usize = 256 << 10;
-/// The most rows of a piece, and the most of them that are not side by side, because each of those is a read of its own.
+/// The most rows of a piece, and the most of them that are not side by side, because each of those is a read of its
+/// own.
 const MOST_ROWS: usize = 16 << 10;
 const APART: usize = 256;
 /// It takes about as long to read so many bytes as to begin another read.
 const GAP: usize = 4 << 10;
-/// A look at the file where the system has it is faster than reads, unless so many bytes lie between two rows on average.
+/// A look at the file where the system has it is faster than reads, unless so many bytes lie between two rows on
+/// average.
 const SEEN_GAP: usize = 16 << 10;
-/// The rows that come to the cache at once, before they are made into values. Together they fit into the smallest cache.
-/// But every block of rows has a cost for each column, so there are more rows in it if they are long.
+/// The rows that come to the cache at once, before they are made into values. Together they fit into the smallest
+/// cache. But every block of rows has a cost for each column, so there are more rows in it if they are long.
 const SMALLEST_CACHE: usize = 32 << 10;
 pub(super) const LEAST_ROWS: usize = 256;
-/// With more than this part of each row, all of it comes to the cache, and otherwise only the cells that somebody wants.
+/// With more than this part of each row, all of it comes to the cache, and otherwise only the cells that somebody
+/// wants.
 const MOST_SEEN_PART: usize = 4;
 /// The bytes that a processor takes from memory at once. Some take twice as many.
 const LINE: usize = 64;
@@ -207,8 +210,8 @@ pub(super) struct Near<'a> {
     was_slow: AtomicBool,
 }
 
-/// Where to ask for the cells of a row, whose wanted part begins at `first`. That is once for all that begin in the same
-/// line, or nearly so: a processor that takes a line often brings the one next to it.
+/// Where to ask for the cells of a row, whose wanted part begins at `first`. That is once for all that begin in the
+/// same line, or nearly so: a processor that takes a line often brings the one next to it.
 fn lines(jobs: &[Job], first: usize) -> Vec<usize> {
     let mut cells: Vec<_> = jobs.iter().map(|job| job.cell.clone()).collect();
     cells.sort_unstable_by_key(|cell| cell.start);
@@ -287,9 +290,9 @@ impl<'a> Near<'a> {
         direct::seems_cached(file.file(), &ranges) == Some(true)
     }
 
-    /// The way past the page cache, if that is the best one. It is only for those who take nearly everything that the rows
-    /// have. Everybody else may come back for other columns, and wants to find the rows in memory then. So do those who
-    /// want the same again, because it takes hardly any time to gather what is there.
+    /// The way past the page cache, if that is the best one. It is only for those who take nearly everything that the
+    /// rows have. Everybody else may come back for other columns, and wants to find the rows in memory then. So do
+    /// those who want the same again, because it takes hardly any time to gather what is there.
     fn way(&mut self) -> Option<Way<'a>> {
         let wanted: usize = self.jobs.iter().map(|job| job.cell.len()).sum();
         if wanted < self.reader.table.row / 4 * 3 {
@@ -380,8 +383,8 @@ impl<'a> Near<'a> {
         (SMALLEST_CACHE / row).max(LEAST_ROWS.min(READ_PIECE / row)).max(1)
     }
 
-    /// Have these rows on their way to the cache, or the wanted cells in them. The processor asks for as many lines at the
-    /// same time as it can, so nobody waits for them one after the other.
+    /// Have these rows on their way to the cache, or the wanted cells in them. The processor asks for as many lines at
+    /// the same time as it can, so nobody waits for them one after the other.
     #[inline(always)]
     fn fetch(&self, bytes: &[u8]) {
         let Some(lines) = &self.lines else {
@@ -425,8 +428,8 @@ impl<'a> Near<'a> {
         done
     }
 
-    /// Fill `out`, which has a part for each job, with the values in a piece of the rows, which has `at_once` of them. An
-    /// error can say which of the jobs failed.
+    /// Fill `out`, which has a part for each job, with the values in a piece of the rows, which has `at_once` of them.
+    /// An error can say which of the jobs failed.
     pub fn gather(
         &self,
         rows: Range<usize>,
@@ -637,7 +640,8 @@ fn fetch_row(cells: &[u8], stride: usize, rows: &[usize], at: usize) {
     }
 }
 
-/// Columns for somebody who has room for the values and takes some rows at a time. Each row has the same number of them.
+/// Columns for somebody who has room for the values and takes some rows at a time. Each row has the same number of
+/// them.
 pub struct Parts<'a> {
     reader: Reader<'a>,
     choice: Choice<'a>,
@@ -674,8 +678,8 @@ fn of_column(column: Option<&Column>, error: Error) -> Error {
 }
 
 impl<'a> Reader<'a> {
-    /// The same columns and rows as [`Reader::read`] has them, in parts. The result is None if the table has to be unpacked
-    /// first, or if rows of a column have different numbers of values.
+    /// The same columns and rows as [`Reader::read`] has them, in parts. The result is None if the table has to be
+    /// unpacked first, or if rows of a column have different numbers of values.
     pub fn parts(&self, choice: Choice<'a>, indexes: &[usize]) -> Result<Option<Parts<'a>>> {
         let columns: Vec<_> = indexes.iter().map(|&index| &self.table.columns[index]).collect();
         columns.iter().try_for_each(|column| column.check())?;

@@ -2,8 +2,9 @@
 //!
 //! Every tile has a state at the start of each cell, and one more after its last pixel. A cell was decoded correctly
 //! when its decoder ends in the state that comes next. The index fills itself: a tile gets its states from a saved
-//! index when it is first touched, or without one when it is decoded for the second time. Those of a long tile are found
-//! by a [`scan`], which takes less time than to decode it from its start. `docs/index-format.md` describes the file.
+//! index when it is first touched, or without one when it is decoded for the second time. Those of a long tile are
+//! found by a [`scan`], which takes less time than to decode it from its start. `docs/index-format.md` describes the
+//! file.
 
 use std::fmt::Display;
 use std::fs;
@@ -166,8 +167,8 @@ impl Index {
             && (end >= n_px / 2 || self.visited[tile].load(Relaxed))
     }
 
-    /// Find the states of a long tile, whose stream comes with its padding. If that does not work out, the tile has none,
-    /// and whoever decodes it from its start says what is wrong with it.
+    /// Find the states of a long tile, whose stream comes with its padding. If that does not work out, the tile has
+    /// none, and whoever decodes it from its start says what is wrong with it.
     pub fn scan(&self, layout: &Layout, kernels: &Kernels, tile: usize, stream: &[u8], threads: usize) {
         let n_px = layout.grid.pixels(tile);
         if let Some(states) = scan::states(stream, n_px, self.cell_px, layout.rice, kernels, threads) {
@@ -184,8 +185,8 @@ impl Index {
         }
     }
 
-    /// Decode tiles from their starts, and give their pixels to `see`, in pieces that follow each other in the tile: the
-    /// place of the tile in `visits`, the number of the first pixel, and the pixels.
+    /// Decode tiles from their starts, and give their pixels to `see`, in pieces that follow each other in the tile:
+    /// the place of the tile in `visits`, the number of the first pixel, and the pixels.
     ///
     /// The first visit of a tile ends after the last pixel that is wanted, because there may never be another one. The
     /// second visit goes on to the end of the tile and notes its states, and then there is no third. Those who want all

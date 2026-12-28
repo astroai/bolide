@@ -91,8 +91,8 @@ pub fn bytes_of(image: &Image, is_raw: bool) -> usize {
     dtype.size() * shape.iter().product::<usize>()
 }
 
-/// An image in parts of up to so many pixels, for [`read_part`]. There are none if it takes less time to read all of it at
-/// once.
+/// An image in parts of up to so many pixels, for [`read_part`]. There are none if it takes less time to read all of it
+/// at once.
 pub fn parts(image: &Image, most: usize) -> Result<Vec<(Vec<i64>, Vec<usize>)>> {
     // From a disk, a part of a long image comes more slowly than all of it.
     let is_near = image.is_near().map_err(|error| failed(image, &error))?;
@@ -194,9 +194,9 @@ impl Cutouts {
     }
 }
 
-/// The first pixel of each box, with a number for every axis of the image, and the size of all of them. An image with more
-/// than two axes gives all of its planes. `corners` holds the first column and row of each box, and `size` the number of
-/// columns and rows.
+/// The first pixel of each box, with a number for every axis of the image, and the size of all of them. An image with
+/// more than two axes gives all of its planes. `corners` holds the first column and row of each box, and `size` the
+/// number of columns and rows.
 pub(crate) fn boxes(of_image: &[usize], corners: &[i64], [width, height]: [i64; 2]) -> Result<(Vec<i64>, Vec<usize>)> {
     let (Ok(wide), Ok(high)) = (usize::try_from(width), usize::try_from(height)) else {
         return Err(Error::Argument("the size of a cutout cannot be negative".into()));
@@ -238,7 +238,8 @@ pub fn open_with_two_axes(name: &str, hdu: &Which, needs: Needs) -> Result<Arc<I
     Ok(image)
 }
 
-/// The image in an HDU of a file. Without `hdu`, that is the first one with any data, or the first one of all if none has any.
+/// The image in an HDU of a file. Without `hdu`, that is the first one with any data, or the first one of all if none
+/// has any.
 pub fn open_or_first(name: &str, hdu: Option<&Which>) -> Result<Arc<Image>> {
     if let Some(hdu) = hdu {
         return Fits::open_image_of(name, hdu, Needs::All);
@@ -248,8 +249,8 @@ pub fn open_or_first(name: &str, hdu: Option<&Which>) -> Result<Arc<Image>> {
     fits.image(first.unwrap_or(0))
 }
 
-/// An image if there is one, or else nothing, as [`Fits::open_with_image`] gives it. Without `hdu`, it is the first HDU with
-/// any data.
+/// An image if there is one, or else nothing, as [`Fits::open_with_image`] gives it. Without `hdu`, it is the first HDU
+/// with any data.
 pub fn open_if_there(name: &str, hdu: Option<&Which>) -> Option<(Fits, i64, Arc<Image>)> {
     if !names::is_plain(name) {
         return None;

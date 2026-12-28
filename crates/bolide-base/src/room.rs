@@ -1,10 +1,10 @@
 //! Room for many open files in a process.
 //!
-//! Linux begins with room for 64 of them, and makes twice as much whenever a process needs more. If it has several threads
-//! then, whoever opens the next file waits until every processor knows about that: 15 to 30 ms each time, for the files
-//! with the numbers 64, 128, 256 and 512. In that time, a loader reads a thousand small images. A process with one thread
-//! does not wait at all. So room for all of them is best made early, and otherwise in the background, while few files stay
-//! open.
+//! Linux begins with room for 64 of them, and makes twice as much whenever a process needs more. If it has several
+//! threads then, whoever opens the next file waits until every processor knows about that: 15 to 30 ms each time, for
+//! the files with the numbers 64, 128, 256 and 512. In that time, a loader reads a thousand small images. A process
+//! with one thread does not wait at all. So room for all of them is best made early, and otherwise in the background,
+//! while few files stay open.
 
 use std::fs::File;
 use std::thread;

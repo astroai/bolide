@@ -1,15 +1,15 @@
 //! Large blocks straight from the system.
 //!
-//! An allocator gets such blocks from the system as well, but only at first. Once some were freed, it takes the next ones
-//! from memory that it has, where smaller things have been. That has small pages, which stay small for as long as the
-//! block is used, and whoever writes to it needs up to a third longer each time. What is new has large pages.
+//! An allocator gets such blocks from the system as well, but only at first. Once some were freed, it takes the next
+//! ones from memory that it has, where smaller things have been. That has small pages, which stay small for as long as
+//! the block is used, and whoever writes to it needs up to a third longer each time. What is new has large pages.
 
 use std::ptr::{NonNull, null_mut};
 
 use super::PAGE;
 
-/// So many bytes that begin where a large page does. The size is a multiple of the small ones, and not 0. There is nothing
-/// if the system has no room.
+/// So many bytes that begin where a large page does. The size is a multiple of the small ones, and not 0. There is
+/// nothing if the system has no room.
 pub fn new(size: usize) -> Option<NonNull<u8>> {
     // Whatever place the system chooses, a large page begins in the first `PAGE` bytes.
     let more = size.checked_add(PAGE)?;
@@ -24,8 +24,8 @@ pub fn new(size: usize) -> Option<NonNull<u8>> {
     }
     let whole = NonNull::new(whole.cast::<u8>())?;
     let before = whole.align_offset(PAGE);
-    // SAFETY: `before` is at most `PAGE`, so the block and what is around it are in what we just got. Nobody has seen the
-    // two parts that go. The last call only says what kind of pages would be best.
+    // SAFETY: `before` is at most `PAGE`, so the block and what is around it are in what we just got. Nobody has seen
+    // the two parts that go. The last call only says what kind of pages would be best.
     unsafe {
         let start = whole.add(before);
         free(whole, before);

@@ -1,5 +1,5 @@
-//! Boxes of an image that is not compressed. Their rows are ranges of the file, and equally far apart, so nothing has to
-//! be planned.
+//! Boxes of an image that is not compressed. Their rows are ranges of the file, and equally far apart, so nothing has
+//! to be planned.
 
 use std::ops::Range;
 

@@ -55,8 +55,8 @@ pub struct Versioned {
     pub tensor: Tensor,
 }
 
-/// The functions that a library has in C for its tensors, since version 1.3 of DLPack. They do in a small part of the time
-/// what `__dlpack__` does in Python.
+/// The functions that a library has in C for its tensors, since version 1.3 of DLPack. They do in a small part of the
+/// time what `__dlpack__` does in Python.
 #[repr(C)]
 pub struct Exchange {
     version: [u32; 2],

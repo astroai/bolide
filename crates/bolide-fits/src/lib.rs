@@ -25,8 +25,8 @@
 //! # Ok::<_, bolide_base::Error>(())
 //! ```
 //!
-//! `docs/from-rust.md` in the repository shows tables and cutouts as well, and what to do when other programs write to the
-//! file.
+//! `docs/from-rust.md` in the repository shows tables and cutouts as well, and what to do when other programs write to
+//! the file.
 #![deny(unsafe_code)]
 
 pub mod about;

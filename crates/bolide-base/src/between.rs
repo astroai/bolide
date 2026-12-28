@@ -1,4 +1,5 @@
-//! Memory between two processes: one fills it, the other one uses it and gives it back, and the first one fills it again.
+//! Memory between two processes: one fills it, the other one uses it and gives it back, and the first one fills it
+//! again.
 //!
 //! The worker of a training loader makes batches for the main process. New memory for each of them takes longer than to
 //! read the pixels, because the system sets every page to 0 first. So a [`Block`] stays with the worker, and the main
@@ -7,10 +8,10 @@
 //! The other process opens a block through `/proc` and needs no connection to this one for that. Not every system lets
 //! it. So there is no [`room`] until another process has answered a [`knock`].
 //!
-//! Only one of them has the numbers at a time. A block that was [sent](Block::send) is not filled again before it is back,
-//! and it only comes back when the other process has dropped the [`Loan`]. After that, other numbers are in it. So each
-//! sending has a number, and nobody can open the same one twice. If either process forks while it has the numbers,
-//! its child has them as well, for as long as it wants. So nobody fills such a block again.
+//! Only one of them has the numbers at a time. A block that was [sent](Block::send) is not filled again before it is
+//! back, and it only comes back when the other process has dropped the [`Loan`]. After that, other numbers are in it.
+//! So each sending has a number, and nobody can open the same one twice. If either process forks while it has the
+//! numbers, its child has them as well, for as long as it wants. So nobody fills such a block again.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -170,8 +171,8 @@ impl Block {
         }
     }
 
-    /// Whether nobody here has it, and every process to which it was sent has opened it. Then nobody needs the file of this
-    /// one any more.
+    /// Whether nobody here has it, and every process to which it was sent has opened it. Then nobody needs the file of
+    /// this one any more.
     fn has_left(this: &mut Arc<Block>) -> bool {
         let Some(block) = Arc::get_mut(this) else { return false };
         block.map.head().arrived.load(Ordering::Acquire) == *block.sent.get_mut()
@@ -316,8 +317,9 @@ impl Ours {
     }
 }
 
-/// Room for so many bytes that another process can have later without a copy. What is in it can be anything. It is None as
-/// long as nobody has answered a [`knock`], if the system has no such memory, and if no memory is [kept](crate::memory::keep).
+/// Room for so many bytes that another process can have later without a copy. What is in it can be anything. It is None
+/// as long as nobody has answered a [`knock`], if the system has no such memory, and if no memory is
+/// [kept](crate::memory::keep).
 pub fn room(size: usize) -> Option<Arc<Block>> {
     see_forks();
     {
@@ -363,8 +365,8 @@ pub fn is_answered() -> bool {
     OURS.lock().is_answered()
 }
 
-/// Asks whoever gets this token whether they can open a block of this process: [`Token::open`] is the answer. It is None if
-/// somebody has answered already, and if nobody ever does.
+/// Asks whoever gets this token whether they can open a block of this process: [`Token::open`] is the answer. It is
+/// None if somebody has answered already, and if nobody ever does.
 pub fn knock() -> Option<Token> {
     let known = {
         let mut ours = OURS.lock();

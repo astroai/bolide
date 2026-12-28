@@ -6,7 +6,8 @@
 //! branch here depends on whether a literal or a match comes next: that only changes numbers, which say how far to go
 //! on in the stream and in the output, and from where to copy. Only what is rare has a branch.
 //!
-//! What a step is made of was chosen by measurements, with real images on processors with 4 to 6 instructions per cycle.
+//! What a step is made of was chosen by measurements, with real images on processors with 4 to 6 instructions per
+//! cycle.
 
 use std::hint::assert_unchecked;
 use std::ptr;
@@ -37,8 +38,8 @@ const ROOM_AHEAD: usize = 40;
 pub const SPARE: usize = ROOM_AHEAD;
 
 const _: () = {
-    // What is left of a read after one symbol of any kind is enough for some literals, and the other way around. That it
-    // is enough for another symbol of any kind depends on the codes.
+    // What is left of a read after one symbol of any kind is enough for some literals, and the other way around. That
+    // it is enough for another symbol of any kind depends on the codes.
     assert!(ROOT + DISTANCE_ROOT + EXTRA + LITERALS * ROOT < READ);
     assert!(ONLY_LITERALS * ROOT < READ);
     assert!(2 * ONLY_LITERALS <= ROOM_AHEAD && 2 * LITERALS + 2 + SHORT <= ROOM_AHEAD && PIECE <= SPARE);
@@ -219,16 +220,16 @@ unsafe fn literals<const N: usize>(tables: *const Flat, lane: &mut Lane, word: &
     count > 0
 }
 
-/// One entry for literals, or a match, which can have a literal before it. A literal alone is a match without any bytes.
-/// After it, `word` has the bits that are left of `next`, which was read at the start. If something rare comes, this
-/// returns `false`, and what it wrote does not count.
+/// One entry for literals, or a match, which can have a literal before it. A literal alone is a match without any
+/// bytes. After it, `word` has the bits that are left of `next`, which was read at the start. If something rare comes,
+/// this returns `false`, and what it wrote does not count.
 ///
 /// The processor can only look at so many instructions at once, so each one less makes this faster. That is why every
 /// field is read for itself, and why the two checks stay apart.
 #[inline(always)]
 unsafe fn any(tables: *const Flat, lane: &mut Lane, word: &mut u64, next: u64) -> bool {
-    // SAFETY: an entry of the first table is for no more than 2 literals and `SHORT` bytes of a match, and there is room
-    // for both. The bytes of the match are read only if they are behind the start.
+    // SAFETY: an entry of the first table is for no more than 2 literals and `SHORT` bytes of a match, and there is
+    // room for both. The bytes of the match are read only if they are behind the start.
     unsafe {
         let symbol = symbol(tables, *word);
         let bits = u32::from((*symbol).bits);

@@ -1,5 +1,5 @@
-//! Tables with so many rows that bolide looks at them where the page cache has them, and takes the values in the same go
-//! as the test. Whoever has the file in memory gets them in a simpler way, and both have to be the same.
+//! Tables with so many rows that bolide looks at them where the page cache has them, and takes the values in the same
+//! go as the test. Whoever has the file in memory gets them in a simpler way, and both have to be the same.
 
 use bolide_fits::Fits;
 use bolide_fits::tables::{Choice, Literal, Op, Plan, Reader, Step, Terms, Test, Values};

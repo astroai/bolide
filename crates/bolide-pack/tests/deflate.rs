@@ -312,8 +312,8 @@ fn unpacks_one_stream_on_several_threads() {
         let (size, threads) = (stream.len() / (1 + random.below(20)), 1 + random.below(4));
         let about = format!("seed {seed}, level {level:?}, parts of {size} bytes, {threads} threads");
         let all = unpack_parts(Parts::of(&stream, size - 20), threads);
-        // The second part can only begin when the first one has as many bytes as a match can go back, and bytes that are
-        // not packed can look like a block.
+        // The second part can only begin when the first one has as many bytes as a match can go back, and bytes that
+        // are not packed can look like a block.
         assert!(all.is_some() || size < 34_000 || level == Some(0), "{about}");
         assert!(all.is_none_or(|all| all == (bytes, stream.len())), "{about}");
 

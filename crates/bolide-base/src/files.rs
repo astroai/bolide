@@ -5,12 +5,12 @@
 //! by another program, it gets the new version.
 //!
 //! The system keeps the bytes of a file that somebody deletes for as long as it is open, and it does not unmount a file
-//! system with open files. So a file leaves this list as soon as somebody finds its name gone, or leading to another file,
-//! and now and then this looks for one that has lost its last name. [`forget`] and [`clear`] close the others.
+//! system with open files. So a file leaves this list as soon as somebody finds its name gone, or leading to another
+//! file, and now and then this looks for one that has lost its last name. [`forget`] and [`clear`] close the others.
 //!
-//! Somebody who goes through thousands of small files uses each of them once. To sort out those before them takes longer
-//! than to read them. So when many files are open, the next small ones only stay for a moment, each until some others have
-//! come, unless somebody uses them again.
+//! Somebody who goes through thousands of small files uses each of them once. To sort out those before them takes
+//! longer than to read them. So when many files are open, the next small ones only stay for a moment, each until some
+//! others have come, unless somebody uses them again.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -38,14 +38,14 @@ const USES: u64 = 64;
 /// The same when a file comes that was not open, but only for the files that were used since then.
 const NEW_USES: u64 = 8;
 
-/// A file of this size stays open in any case, and one that took so long to open. That is little to what it takes to open
-/// it again. In the tests, no file takes too long.
+/// A file of this size stays open in any case, and one that took so long to open. That is little to what it takes to
+/// open it again. In the tests, no file takes too long.
 const LARGE: u64 = 1 << 20;
 const SLOW: Duration = Duration::from_micros(if cfg!(test) { 60_000_000 } else { 50 });
 /// One of so many small files stays open too, so that others make place that nobody uses any more.
 const SOME: u64 = 1024;
-/// In this time, no more than one of the open files is asked whether it still has a name. Each question takes a quarter of a
-/// microsecond.
+/// In this time, no more than one of the open files is asked whether it still has a name. Each question takes a quarter
+/// of a microsecond.
 const NEXT_LOOK_NS: i64 = 4_000_000;
 /// The table for small files that did not stay has so many places.
 const PLACES: usize = 1024;
@@ -65,7 +65,8 @@ struct Open {
     /// The process that opened them.
     process: u32,
     uses: u64,
-    /// Small files that stay for a moment, with the number of the use that opened them, and the place of the oldest one.
+    /// Small files that stay for a moment, with the number of the use that opened them, and the place of the oldest
+    /// one.
     fresh: [Option<(Arc<OsStr>, u64)>; MOST_FRESH],
     next: usize,
     /// The last small files that came: a part of a hash of the name, and the last bits of the number of the use.
@@ -73,7 +74,8 @@ struct Open {
     /// The number of the use when somebody looked last how much memory they take, and what all of them took.
     looked: u64,
     memory: usize,
-    /// When somebody asked last whether a file still has a name, in units of [`NEXT_LOOK_NS`], and the place of that one.
+    /// When somebody asked last whether a file still has a name, in units of [`NEXT_LOOK_NS`], and the place of that
+    /// one.
     asked: (i64, usize),
     most_files: usize,
     most_memory: usize,
@@ -147,8 +149,8 @@ impl Open {
         self.looked = self.uses;
     }
 
-    /// The next one of the files, if it is time to look whether somebody has deleted it. That could take a while for those
-    /// of another machine.
+    /// The next one of the files, if it is time to look whether somebody has deleted it. That could take a while for
+    /// those of another machine.
     fn next_to_ask(&mut self, now: Option<i64>) -> Option<(Arc<OsStr>, Arc<File>)> {
         let now = now? / NEXT_LOOK_NS;
         if now == self.asked.0 {
@@ -160,8 +162,8 @@ impl Open {
         (!one.file.is_far()).then(|| (name.clone(), one.file.clone()))
     }
 
-    /// Take out the files that were not used for longest, if there are too many or if they take too much memory. Whoever
-    /// calls this drops them without the lock.
+    /// Take out the files that were not used for longest, if there are too many or if they take too much memory.
+    /// Whoever calls this drops them without the lock.
     fn limit(&mut self) -> Vec<One> {
         if self.files.len() <= self.most_files && self.memory <= self.most_memory {
             return Vec::new();
@@ -229,15 +231,15 @@ pub(crate) fn limit() -> Option<libc::rlim_t> {
 /// The version of a file that `path` leads to now. It is open already if somebody has used it not long ago.
 ///
 /// A file whose last change is less than some seconds old does not stay open, because another change could go unnoticed
-/// there. Where another machine may give it its times, that is a minute, so that the clocks of the two can differ by nearly
-/// as much. No file stays open on a file system whose times say too little.
+/// there. Where another machine may give it its times, that is a minute, so that the clocks of the two can differ by
+/// nearly as much. No file stays open on a file system whose times say too little.
 pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
     open_with(path, &[], 0, |_| Vec::new()).map(|(file, _)| file)
 }
 
 /// The same for somebody who needs the ranges `first` of the file next. If it was not open yet, a disk
-/// [begins](crate::file::begin) with them at once. If they have to come from a disk or through a network, `more` is asked
-/// what else will be needed, and all of it comes at the same time.
+/// [begins](crate::file::begin) with them at once. If they have to come from a disk or through a network, `more` is
+/// asked what else will be needed, and all of it comes at the same time.
 ///
 /// If the file was not open yet and is in memory, its first `start` bytes come along, or all if there are fewer. Two
 /// questions to the system are only one then.

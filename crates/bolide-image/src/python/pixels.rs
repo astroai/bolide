@@ -38,8 +38,8 @@ impl Curve {
     }
 }
 
-/// A tensor of `float32` after a [`Curve`]: `arcsinh`, `log`, `power`, `root` or `sinh`. The numbers for the curve are those that
-/// it has. What is not finite or not to `keep` becomes NaN.
+/// A tensor of `float32` after a [`Curve`]: `arcsinh`, `log`, `power`, `root` or `sinh`. The numbers for the curve are
+/// those that it has. What is not finite or not to `keep` becomes NaN.
 #[pyfunction]
 #[pyo3(signature = (tensor, curve, factor=1.0, norm=1.0, least=0.0, *, keep=None))]
 fn stretched<'py>(
@@ -92,8 +92,8 @@ fn stretched_ivar<'py>(
     into_tensor(tensor.py(), Some(out))
 }
 
-/// The inverse variances `ivar` of a tensor that is multiplied by something, where `square` is one over the square of it:
-/// a number, or a tensor that [`is_for_parts`]. For what is not finite or not to `keep`, they are 0.
+/// The inverse variances `ivar` of a tensor that is multiplied by something, where `square` is one over the square of
+/// it: a number, or a tensor that [`is_for_parts`]. For what is not finite or not to `keep`, they are 0.
 #[pyfunction]
 #[pyo3(signature = (tensor, ivar, square, *, keep=None))]
 fn scaled_ivar<'py>(
@@ -299,8 +299,8 @@ fn valid<'py>(
     into_tensor(tensor.py(), out)
 }
 
-/// Which integers have none of the `bad` bits and all of the `good` ones, as a tensor of truth values. The bits are those
-/// of the type that the tensor has.
+/// Which integers have none of the `bad` bits and all of the `good` ones, as a tensor of truth values. The bits are
+/// those of the type that the tensor has.
 #[pyfunction]
 fn without_flags<'py>(tensor: &Bound<'py, PyAny>, bad: u64, good: u64) -> PyResult<Option<Bound<'py, PyAny>>> {
     fn of_type<T: Flags>(view: &View, bad: u64, good: u64) -> Result<Array> {
@@ -350,8 +350,8 @@ fn inverse_variances<'py>(tensor: &Bound<'py, PyAny>, are_sigmas: bool) -> PyRes
     into_tensor(tensor.py(), out)
 }
 
-/// The square roots of a tensor of variances, or if they `are_inverse`, of one over them. For one that is not finite and
-/// greater than 0, it is infinity.
+/// The square roots of a tensor of variances, or if they `are_inverse`, of one over them. For one that is not finite
+/// and greater than 0, it is infinity.
 #[pyfunction]
 fn sigmas<'py>(tensor: &Bound<'py, PyAny>, are_inverse: bool) -> PyResult<Option<Bound<'py, PyAny>>> {
     fn of_type<T: Real>(view: &View, are_inverse: bool) -> Result<Array> {
@@ -368,8 +368,8 @@ fn sigmas<'py>(tensor: &Bound<'py, PyAny>, are_inverse: bool) -> PyResult<Option
     into_tensor(tensor.py(), out)
 }
 
-/// A tensor with noise as large as its inverse variances `ivar` say (see [`pixels::add_noise`]). The noise for a variance
-/// of 1 is given, and all three have the same shape and type. What is not to `keep` stays as it is.
+/// A tensor with noise as large as its inverse variances `ivar` say (see [`pixels::add_noise`]). The noise for a
+/// variance of 1 is given, and all three have the same shape and type. What is not to `keep` stays as it is.
 #[pyfunction]
 #[pyo3(signature = (tensor, ivar, noise, scale, *, keep=None))]
 fn with_noise<'py>(

@@ -187,8 +187,8 @@ impl Grid {
         rows.len() * depth * self.columns(tile % self.across).len()
     }
 
-    /// The image in bands of whole rows of tiles, one after the other. Each has up to so many pixels, or one row of tiles
-    /// if that has more. There are none if a tile can hold pixels of several planes.
+    /// The image in bands of whole rows of tiles, one after the other. Each has up to so many pixels, or one row of
+    /// tiles if that has more. There are none if a tile can hold pixels of several planes.
     pub fn bands(&self, pixels: usize) -> Vec<Range<usize>> {
         if self.depths.iter().any(|&depth| depth > 1) {
             return Vec::new();
@@ -202,9 +202,9 @@ impl Grid {
         (0..self.depths.len()).flat_map(of_layer).collect()
     }
 
-    /// The image in boxes whose pixels follow each other in memory, for somebody who has no room for all of it at once: the
-    /// first pixel of each, and its sides. They have up to so many pixels, and hold whole tiles. There are none if a tile
-    /// has more, or if no box of whole tiles has all of its pixels next to each other.
+    /// The image in boxes whose pixels follow each other in memory, for somebody who has no room for all of it at once:
+    /// the first pixel of each, and its sides. They have up to so many pixels, and hold whole tiles. There are none if
+    /// a tile has more, or if no box of whole tiles has all of its pixels next to each other.
     pub fn parts(&self, pixels: usize) -> Vec<(Vec<i64>, Vec<usize>)> {
         let after = |axis: usize| self.shape[axis + 1..].iter().product::<usize>();
         let fits = |&axis: &usize| self.tile[axis] * after(axis) <= pixels;
@@ -682,7 +682,8 @@ impl Layout {
         }))
     }
 
-    /// Where the file has what these boxes need, in its order. Compressed tiles count as a whole. Ranges that are closer than
+    /// Where the file has what these boxes need, in its order. Compressed tiles count as a whole. Ranges that are
+    /// closer than
     /// `gap` become one.
     pub fn ranges_of(&self, starts: &[i64], shape: &[usize], gap: u64) -> Result<Vec<Range<u64>>> {
         self.check_boxes(starts, shape)?;
@@ -1083,8 +1084,8 @@ impl Columns {
         damaged
     }
 
-    /// How many bytes so many pixels need at least. Every pixel takes some room, so no header can claim more of them than
-    /// the file has bytes for.
+    /// How many bytes so many pixels need at least. Every pixel takes some room, so no header can claim more of them
+    /// than the file has bytes for.
     fn least(&self, coding: Coding, pixels: u64) -> Result<u64> {
         Ok(match coding {
             Coding::Rice => self.rice.least_bits(pixels).div_ceil(8),
@@ -1113,7 +1114,8 @@ impl Columns {
         })
     }
 
-    /// Where a column says that the bytes of a tile are: their number, and the first one in the heap. There can be none.
+    /// Where a column says that the bytes of a tile are: their number, and the first one in the heap. There can be
+    /// none.
     fn find(row: &[u8], place: Option<(Column, Coding)>) -> Option<(u64, u64)> {
         let Some((column, _)) = place else { return Some((0, 0)) };
         let (count, offset) = column.descriptor(row)?;

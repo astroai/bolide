@@ -228,9 +228,9 @@ fn apart<const N: usize, const M: usize, const K: usize>(
     }
 }
 
-/// Make cells of `count` values in steps of `K` values, which a processor does at once. The last step also writes to the
-/// next cell, whose turn comes later. This leaves out the last cells, where there is no room for that, and returns how
-/// many are done.
+/// Make cells of `count` values in steps of `K` values, which a processor does at once. The last step also writes to
+/// the next cell, whose turn comes later. This leaves out the last cells, where there is no room for that, and returns
+/// how many are done.
 #[inline(always)]
 fn short<const N: usize, const M: usize, const K: usize>(
     cells: Cells<'_>,

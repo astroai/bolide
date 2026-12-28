@@ -1,9 +1,9 @@
 //! Writes that go past the page cache.
 //!
-//! An ordinary write copies its bytes into the page cache, and the system gives them to the disk later. The copy takes a
-//! processor up to half a millisecond for each megabyte, and when several threads write to one file, all but one of them
-//! wait. A good disk takes the same bytes in half of the time. So a few pieces go one way, and a few the other, and tell
-//! which one is quicker here. While some pieces are on their way to the disk, each thread makes the next one.
+//! An ordinary write copies its bytes into the page cache, and the system gives them to the disk later. The copy takes
+//! a processor up to half a millisecond for each megabyte, and when several threads write to one file, all but one of
+//! them wait. A good disk takes the same bytes in half of the time. So a few pieces go one way, and a few the other,
+//! and tell which one is quicker here. While some pieces are on their way to the disk, each thread makes the next one.
 
 use std::array;
 use std::fs::File;
@@ -27,8 +27,8 @@ const MOST_THREADS: usize = 4;
 /// Write pieces past the page cache as long as that is the quicker way. What is left has to go through it.
 pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) -> io::Result<()> {
     let known = disk.writes();
-    // Two pieces can share a block, and then its two parts go the usual way. Where the system has larger pages than this,
-    // it would write back the rest of such a page as well, and maybe over what the disk has got in the meantime.
+    // Two pieces can share a block, and then its two parts go the usual way. Where the system has larger pages than
+    // this, it would write back the rest of such a page as well, and maybe over what the disk has got in the meantime.
     // SAFETY: this only looks up a number.
     let has_our_pages = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } == PAGE as libc::c_long;
     let block = usize::try_from(pieces.file.metadata()?.blksize()).map_or(PAGE, |block| block.max(PAGE));
@@ -85,7 +85,8 @@ pub fn write_past<F: Make>(disk: &Disk, pieces: &Pieces<'_, F>, threads: usize) 
     Ok(())
 }
 
-/// Write some pieces through the page cache, and as many past it. The disk is quick if it has its pieces in the same time.
+/// Write some pieces through the page cache, and as many past it. The disk is quick if it has its pieces in the same
+/// time.
 fn try_both<F: Make>(pieces: &Pieces<'_, F>, direct: &File, block: usize) -> io::Result<Option<Writes>> {
     let Some(mut way) = Way::new(pieces, direct, block)? else {
         return Ok(None);
@@ -134,8 +135,8 @@ impl Place {
     }
 
     /// The whole blocks of the piece. Others may write to the rest of the first and the last one. A file system takes a
-    /// block from memory to the disk as a whole, so what goes there past the page cache must not share one with what does
-    /// not.
+    /// block from memory to the disk as a whole, so what goes there past the page cache must not share one with what
+    /// does not.
     fn blocks(&self, block: usize) -> (usize, usize) {
         let end = self.end / block * block;
         (self.start.next_multiple_of(block).min(end), end)

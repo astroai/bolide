@@ -9,8 +9,8 @@
 //! decoder that comes from the start of the stream arrives at a block that this one has seen.
 //!
 //! So the stream is cut into regions, and a decoder notes the blocks of each. In the end one walk goes through all of
-//! them, from the first block of the tile to the last one. It believes a region only from a block on that it has reached
-//! itself, so the states are the same as those of a single decoder, whatever is in the stream.
+//! them, from the first block of the tile to the last one. It believes a region only from a block on that it has
+//! reached itself, so the states are the same as those of a single decoder, whatever is in the stream.
 
 use std::iter;
 use std::ops::Range;
@@ -23,8 +23,8 @@ use crate::rice::{self, Rice, State, field_bits, wrap};
 
 /// Each thread has so many decoders side by side, as many as the fastest kernel takes at once.
 const SIDE_BY_SIDE: usize = 48;
-/// A region has about so many blocks, or fewer if all decoders get one then. Every region takes a search, and with large
-/// ones, some decoders have nothing left to do at the end while others are not done yet.
+/// A region has about so many blocks, or fewer if all decoders get one then. Every region takes a search, and with
+/// large ones, some decoders have nothing left to do at the end while others are not done yet.
 const BLOCKS: usize = 2048;
 const FEWEST_BLOCKS: usize = 512;
 /// A decoder notes no more blocks than this. Blocks without differences take so few bits that a damaged stream could

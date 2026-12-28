@@ -15,8 +15,8 @@
 //!
 //! Files and indexes are untrusted, so everything except [`kernels`] and `c_api` is safe Rust.
 //!
-//! For everything else that is in a FITS file, use the crate `bolide-fits`, which stands on this one. This reads two boxes
-//! of 64 x 64 pixels:
+//! For everything else that is in a FITS file, use the crate `bolide-fits`, which stands on this one. This reads two
+//! boxes of 64 x 64 pixels:
 //!
 //! ```no_run
 //! use bolide::image::{Image, Options};
@@ -93,8 +93,8 @@ impl From<bolide_base::Error> for Error {
     }
 }
 
-/// The same error for [`steady`](bolide_base::steady::steady), which belongs to the crate below. With a `From` for it, the
-/// compiler would not know any more which error a `?` makes in the crates above.
+/// The same error for [`steady`](bolide_base::steady::steady), which belongs to the crate below. With a `From` for it,
+/// the compiler would not know any more which error a `?` makes in the crates above.
 pub(crate) fn below(error: Error) -> bolide_base::Error {
     match error {
         Error::Argument(text) => bolide_base::Error::Argument(text),

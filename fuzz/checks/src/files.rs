@@ -299,8 +299,8 @@ pub fn image(bytes: &[u8]) {
     });
 }
 
-/// The first image of a file in many small ways: parts that cover all of it, windows and boxes that reach over its edges,
-/// and so many small boxes that it keeps whole rows in memory.
+/// The first image of a file in many small ways: parts that cover all of it, windows and boxes that reach over its
+/// edges, and so many small boxes that it keeps whole rows in memory.
 pub fn parts(bytes: &[u8]) {
     let choices = &mut Choices::new(bytes);
     let head = &mut Choices::new(choices.bytes(24));

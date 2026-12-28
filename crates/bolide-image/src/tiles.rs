@@ -1,5 +1,5 @@
-//! The brightness of the sky in each part of an image, as SExtractor finds it: tiles that cover the image, and in each of
-//! them the median of what is not a star.
+//! The brightness of the sky in each part of an image, as SExtractor finds it: tiles that cover the image, and in each
+//! of them the median of what is not a star.
 
 use std::convert::Infallible;
 
@@ -14,8 +14,8 @@ pub struct Tiles<'a> {
     pub rows: &'a [usize],
     /// The same for the columns.
     pub columns: &'a [usize],
-    /// Row and column in a tile of each pixel that counts. A tile can be too small for some of them. None stands for all
-    /// pixels.
+    /// Row and column in a tile of each pixel that counts. A tile can be too small for some of them. None stands for
+    /// all pixels.
     pub places: Option<&'a [(usize, usize)]>,
 }
 
@@ -24,8 +24,8 @@ pub struct Tiles<'a> {
 pub struct Clip {
     pub limit: f64,
     pub passes: usize,
-    /// With fewer pixels in all of a tile, it has no median. If one looks at a part of them, that part says how many there
-    /// are.
+    /// With fewer pixels in all of a tile, it has no median. If one looks at a part of them, that part says how many
+    /// there are.
     pub least: usize,
 }
 

@@ -94,8 +94,8 @@ impl Texts<'_> {
         })
     }
 
-    /// Write the texts from the row `first` on into cells of `size` bytes, which begin `stride` bytes apart. They are cut
-    /// or filled up with blanks. A cell consists of parts with `part` bytes, and a zero byte ends each of them.
+    /// Write the texts from the row `first` on into cells of `size` bytes, which begin `stride` bytes apart. They are
+    /// cut or filled up with blanks. A cell consists of parts with `part` bytes, and a zero byte ends each of them.
     pub fn write(&self, first: usize, size: usize, part: usize, out: &mut [u8], stride: usize) {
         if let Texts::Fixed { bytes, size: given } = self
             && *given == size

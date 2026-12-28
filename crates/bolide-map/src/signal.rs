@@ -80,8 +80,8 @@ struct Other {
 }
 
 /// All that were there, and not only the last one. Two copies of this library, in two modules of a process, put their
-/// handlers in front of each other again and again. So each finds the other one there, and what was there before both is
-/// farther back.
+/// handlers in front of each other again and again. So each finds the other one there, and what was there before both
+/// is farther back.
 static OTHERS: [Other; 16] = [const {
     Other {
         action: AtomicPtr::new(ptr::null_mut()),
@@ -95,9 +95,9 @@ fn address(handler: Handler) -> libc::sighandler_t {
     handler as *const () as libc::sighandler_t
 }
 
-/// See that our handler is still the first one, but not more than once in each tick of the clock of the system, which is a
-/// few milliseconds. It takes longer to ask for the handler than to copy a small part of a file. A handler would have to
-/// come and a page to go within the same tick to get by.
+/// See that our handler is still the first one, but not more than once in each tick of the clock of the system, which
+/// is a few milliseconds. It takes longer to ask for the handler than to copy a small part of a file. A handler would
+/// have to come and a page to go within the same tick to get by.
 pub fn stay_first() {
     /// The tick in which somebody has looked. A child process has not, because it often begins with a handler.
     static SEEN: AtomicI64 = AtomicI64::new(-1);
@@ -191,8 +191,8 @@ fn keep(action: Action) {
 }
 
 /// Who gets a signal that so many others have got already and given back to us: the last handler that was there before
-/// ours, then the one before that, and so on. After the first of all, that one comes again. If it is another copy of this
-/// library, it goes on in the same way, until one of them gets to what was there before all copies.
+/// ours, then the one before that, and so on. After the first of all, that one comes again. If it is another copy of
+/// this library, it goes on in the same way, until one of them gets to what was there before all copies.
 fn before_us(tried: usize) -> Option<&'static Action> {
     let (mut found, mut end) = (ptr::null_mut::<Action>(), usize::MAX);
     for _ in 0..=tried {
@@ -208,8 +208,8 @@ fn before_us(tried: usize) -> Option<&'static Action> {
 }
 
 extern "C" fn on_bus_error(signal: libc::c_int, about: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    // SAFETY: the system gives a valid `about`. Each thread has an `errno` of its own, which the interrupted code may be
-    // about to look at.
+    // SAFETY: the system gives a valid `about`. Each thread has an `errno` of its own, which the interrupted code may
+    // be about to look at.
     unsafe {
         let place = errno();
         let error = *place;
@@ -230,8 +230,8 @@ unsafe fn errno() -> *mut libc::c_int {
     }
 }
 
-/// Put empty pages from the one with this address to the end of its map, if it is in one of ours. So there is one signal,
-/// and not one for each page.
+/// Put empty pages from the one with this address to the end of its map, if it is in one of ours. So there is one
+/// signal, and not one for each page.
 fn put_empty_pages(at: usize) -> bool {
     for entry in &ENTRIES[..USED.load(SeqCst)] {
         let (start, end) = (entry.start.load(SeqCst), entry.end.load(SeqCst));
@@ -241,8 +241,8 @@ fn put_empty_pages(at: usize) -> bool {
         entry.is_lost.store(true, SeqCst);
         let page = at - at % page_size();
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
-        // SAFETY: these pages belong to a map that stays until the interrupted thread is done with it. Other threads that
-        // look at them see the old pages or the new ones.
+        // SAFETY: these pages belong to a map that stays until the interrupted thread is done with it. Other threads
+        // that look at them see the old pages or the new ones.
         let new = unsafe { libc::mmap(page as *mut libc::c_void, end - page, libc::PROT_READ, flags, -1, 0) };
         return new != libc::MAP_FAILED;
     }
@@ -255,8 +255,8 @@ fn put_empty_pages(at: usize) -> bool {
 ///
 /// Only for the handler, with what the system gave it.
 unsafe fn pass_on(signal: libc::c_int, about: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    /// The threads that are in the handler of somebody else now, once for each of them. If that one passes the signal on to
-    /// us, the next one gets it.
+    /// The threads that are in the handler of somebody else now, once for each of them. If that one passes the signal
+    /// on to us, the next one gets it.
     static PASSING: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
     // SAFETY: it has no conditions.
     let thread = unsafe { libc::pthread_self() } as usize;
@@ -266,8 +266,8 @@ unsafe fn pass_on(signal: libc::c_int, about: *mut libc::siginfo_t, context: *mu
         tried < PASSING.len() && before.sa_sigaction != libc::SIG_DFL && before.sa_sigaction != libc::SIG_IGN
     });
     let Some(before) = before else {
-        // SAFETY: the default action is always possible. After an error of the program, it is repeated at once and ends the
-        // process, and so does the signal if somebody sent it.
+        // SAFETY: the default action is always possible. After an error of the program, it is repeated at once and ends
+        // the process, and so does the signal if somebody sent it.
         unsafe {
             let mut nothing: Action = std::mem::zeroed();
             nothing.sa_sigaction = libc::SIG_DFL;

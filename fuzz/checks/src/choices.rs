@@ -51,8 +51,8 @@ impl<'a> Choices<'a> {
         self.0.is_empty()
     }
 
-    /// Whole numbers of 32 bits in as many bytes as a choice says, so that small ones take few bytes. `n` are wanted, and
-    /// the last ones repeat the first ones when the bytes are too few.
+    /// Whole numbers of 32 bits in as many bytes as a choice says, so that small ones take few bytes. `n` are wanted,
+    /// and the last ones repeat the first ones when the bytes are too few.
     pub fn numbers(&mut self, n: usize, bytepix: usize) -> Vec<i32> {
         let size = 1 + self.below(bytepix);
         let bytes = self.rest();

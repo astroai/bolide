@@ -27,8 +27,8 @@ pub fn pack(path: &str, hdu: usize, out: &str, at: u64, codecs: &[String], rows:
     })
 }
 
-/// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and ends
-/// there. After an error, it still does. Return where the file ends then.
+/// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and
+/// ends there. After an error, it still does. Return where the file ends then.
 pub fn unpack(path: &str, hdu: usize, out: &str, at: u64) -> Result<u64> {
     let (fits, table) = open(path, hdu)?;
     let without = || Error::Argument("not a tile-compressed table (ZTABLE is not T)".into());

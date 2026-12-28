@@ -71,8 +71,8 @@ pub unsafe extern "C" fn bolide_ffgkys(
 }
 
 /// # Safety
-/// As for [`bolide_ffgkey`], but `value` points to a number of the type that `code` says, or to two of them for the complex
-/// types.
+/// As for [`bolide_ffgkey`], but `value` points to a number of the type that `code` says, or to two of them for the
+/// complex types.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_ffgky(
     handle: *mut Handle,
@@ -257,7 +257,8 @@ unsafe fn optional<'a>(text: *const c_char) -> Option<&'a [u8]> {
 macro_rules! writers {
     ($($cover:ident($($argument:ident: $type:ty),*) = $write:ident($value:expr);)*) => { $(
         /// # Safety
-        /// See [`with`], and that every text is a C string, but the comment can be NULL. A complex number has two parts.
+        /// See [`with`], and that every text is a C string, but the comment can be NULL. A complex number has two
+        /// parts.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $cover(
             handle: *mut Handle,

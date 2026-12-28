@@ -219,8 +219,8 @@ impl<'a> Iterator for Cards<'a> {
             let (kind, key) = if is_segment(card) {
                 (Kind::Orphan, "CONTINUE")
             } else if let Some(key) = equals.map(|at| strip(&card[..at])).filter(|&key| key != "END") {
-                // The text of these begins in column 9, where it always does. When a tab is in front of a `=` there, this
-                // is another name.
+                // The text of these begins in column 9, where it always does. When a tab is in front of a `=` there,
+                // this is another name.
                 let is_text = value == 8 && (key == "COMMENT" || key == "HISTORY");
                 (if is_text { Kind::Text } else { Kind::Value }, key)
             } else if card.starts_with("END     ") {

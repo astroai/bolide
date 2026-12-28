@@ -39,8 +39,8 @@ impl Image {
         self.read_apart_filled(to, is_raw, starts, shape, threads, fill, is_long, &mut outs)
     }
 
-    /// The same for boxes whose pixels go to different places. The image has as many axes, and numbers of this type, and
-    /// each box has an output of its size.
+    /// The same for boxes whose pixels go to different places. The image has as many axes, and numbers of this type,
+    /// and each box has an output of its size.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_apart_filled(
         &self,

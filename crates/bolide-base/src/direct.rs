@@ -1,34 +1,35 @@
 //! Long reads and writes that go past the page cache.
 //!
 //! What a file has that is not in memory normally comes in two steps: the system reads it into its page cache, and
-//! copies it from there. The first step alone takes a processor longer than a good disk needs for the same bytes, on some
-//! machines several times as long. Here a disk writes straight to where the bytes are wanted. Many such reads are on their
-//! way at the same time, and the threads of the caller work with those that have arrived.
+//! copies it from there. The first step alone takes a processor longer than a good disk needs for the same bytes, on
+//! some machines several times as long. Here a disk writes straight to where the bytes are wanted. Many such reads are
+//! on their way at the same time, and the threads of the caller work with those that have arrived.
 //!
-//! But then nothing stays in memory, and whoever reads the same again, also with another process, needs the disk again. So
-//! this way is for two cases:
+//! But then nothing stays in memory, and whoever reads the same again, also with another process, needs the disk again.
+//! So this way is for two cases:
 //! - What would not stay there: something very large, and what a process reads once it has gone through more than the
 //!   memory can hold, such as a training with a large set of files.
-//! - Disks that keep up with the threads. The best ones give a byte in less time than a processor needs to bring it to the
-//!   page cache and to copy it. And if threads unpack what comes, they can have so much to do that they do not wait for
-//!   any disk.
+//! - Disks that keep up with the threads. The best ones give a byte in less time than a processor needs to bring it to
+//!   the page cache and to copy it. And if threads unpack what comes, they can have so much to do that they do not wait
+//!   for any disk.
 //!
-//! A process does not know a disk before it has seen it, and others may use it at the same time. So the first bytes that its
-//! first request needs from there come through the page cache, which shows for how long they keep a processor busy. The next
-//! ones come past it, unless the thread had to wait for the disk already, and the request measures what they cost. If that
-//! is more, it leaves the rest to the page cache, and so do the next requests for a while.
+//! A process does not know a disk before it has seen it, and others may use it at the same time. So the first bytes
+//! that its first request needs from there come through the page cache, which shows for how long they keep a processor
+//! busy. The next ones come past it, unless the thread had to wait for the disk already, and the request measures what
+//! they cost. If that is more, it leaves the rest to the page cache, and so do the next requests for a while.
 //!
-//! Most files are read once. Of those that come again and again, a copy from the page cache takes less time than any disk.
-//! So a request that has come often goes there: once the disk has cost as much more as it takes to bring the bytes there.
+//! Most files are read once. Of those that come again and again, a copy from the page cache takes less time than any
+//! disk. So a request that has come often goes there: once the disk has cost as much more as it takes to bring the
+//! bytes there.
 //!
-//! A long range from a slower disk comes through the page cache with one read after the other, without a word to the system
-//! about what comes next. Newer ones read ahead just as far then, and keep the file in larger pages than after such hints.
-//! That takes less work, and everybody who reads or maps the file later needs up to a third less time. Other systems need
-//! the hints. So the first long range that a process reads that way shows both.
+//! A long range from a slower disk comes through the page cache with one read after the other, without a word to the
+//! system about what comes next. Newer ones read ahead just as far then, and keep the file in larger pages than after
+//! such hints. That takes less work, and everybody who reads or maps the file later needs up to a third less time.
+//! Other systems need the hints. So the first long range that a process reads that way shows both.
 //!
 //! At the other end of a network are many disks, and what they bring depends on how much is asked for at the same time.
-//! The page cache cannot take as much as they give, so a very long range comes past it the first time, and through it as
-//! soon as somebody wants it again, also another process.
+//! The page cache cannot take as much as they give, so a very long range comes past it the first time, and through it
+//! as soon as somebody wants it again, also another process.
 //!
 //! [`write_new`] does the same for new parts of files.
 
@@ -75,8 +76,8 @@ pub const PAGE: usize = 1 << 12;
 pub const LEAST: u64 = 1 << 20;
 /// Those for ranges that have fewer bytes on average as well, unless each read is a round trip through a network.
 const SHORT: u64 = 32 << 10;
-/// Ranges that are closer than this are read as one, because one more read costs as much as so many bytes. If each read is
-/// a round trip, that is more.
+/// Ranges that are closer than this are read as one, because one more read costs as much as so many bytes. If each read
+/// is a round trip, that is more.
 const GAP: u64 = 64 << 10;
 const FAR_GAP: u64 = 512 << 10;
 /// If that makes the reads so many times larger, it is not the best way. The page cache takes only the pages with
@@ -99,8 +100,8 @@ pub struct Direct {
     file: Once<Option<File>>,
 }
 
-/// The way past the page cache for a request. It takes the bytes through the page cache even so when that turns out to be
-/// better.
+/// The way past the page cache for a request. It takes the bytes through the page cache even so when that turns out to
+/// be better.
 #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "nobody has one there"))]
 pub struct Way<'a> {
     file: &'a File,
@@ -134,10 +135,10 @@ pub fn seems_cached(file: &File, ranges: &[Range<u64>]) -> Option<bool> {
     Some(here > SAMPLES / 2)
 }
 
-/// Whether the system shows these bytes of a file on this disk in less time than it takes to copy them to a thread. Newer
-/// systems show many pages at once, and older ones show each alone, and hold up other threads of the process meanwhile.
-/// If this process has not seen that lately, a look at some of these bytes tells, unless the page cache does not have
-/// them.
+/// Whether the system shows these bytes of a file on this disk in less time than it takes to copy them to a thread.
+/// Newer systems show many pages at once, and older ones show each alone, and hold up other threads of the process
+/// meanwhile. If this process has not seen that lately, a look at some of these bytes tells, unless the page cache does
+/// not have them.
 pub fn shows_quickly(file: &Arc<File>, device: u64, range: &Range<u64>) -> bool {
     let disk = Disk::on(device);
     disk.shows_quickly().unwrap_or_else(|| {
@@ -170,8 +171,9 @@ fn somewhere(end: u64) -> u64 {
     ((u128::from(next) * u128::from(end)) >> 64) as u64
 }
 
-/// Whether nobody has read this range of a file from afar yet, as far as the page cache tells. Whoever asks is the one who
-/// reads it now, so a page in the middle of it goes there for the others. Few read only some bytes of a file just there.
+/// Whether nobody has read this range of a file from afar yet, as far as the page cache tells. Whoever asks is the one
+/// who reads it now, so a page in the middle of it goes there for the others. Few read only some bytes of a file just
+/// there.
 fn is_first(file: &File, range: &Range<u64>) -> bool {
     let place = range.start + (range.end - range.start) / 8 * 5;
     let is_first = is_cached(file, place) == Some(false);
@@ -181,8 +183,9 @@ fn is_first(file: &File, range: &Range<u64>) -> bool {
     is_first
 }
 
-/// Whether so many bytes from afar come past the page cache in less time. That is for those who only bring them to where
-/// they are wanted. Threads that work with them would not wait for all of the time. Of other systems, nobody has seen it.
+/// Whether so many bytes from afar come past the page cache in less time. That is for those who only bring them to
+/// where they are wanted. Threads that work with them would not wait for all of the time. Of other systems, nobody has
+/// seen it.
 fn is_better_from_afar(kind: Kind, counts: Counts, bytes: u64) -> bool {
     matches!((kind, counts), (Kind::Ceph, Counts::All)) && bytes >= LONG_FROM_AFAR
 }
@@ -225,8 +228,8 @@ impl Direct {
         self.way_from(id, is_far, counts, file, ranges)
     }
 
-    /// The same for a file with this number, if nothing speaks against it but how quick its disk is, and who else has read
-    /// these ranges.
+    /// The same for a file with this number, if nothing speaks against it but how quick its disk is, and who else has
+    /// read these ranges.
     fn way_from<'a>(
         &'a self,
         id: Id,
@@ -291,9 +294,9 @@ impl Direct {
 
 impl Way<'_> {
     /// Fill `out` with the bytes from `at` on, and give each part of them to `work` as soon as it is there, on up to
-    /// `threads` threads. Each part begins at a multiple of 64 bytes from the start of `out`, so that numbers which begin
-    /// there are never cut in two, wherever `at` is. If the bytes do not [fit](Direct::fits), that is as right, but it can
-    /// take another copy.
+    /// `threads` threads. Each part begins at a multiple of 64 bytes from the start of `out`, so that numbers which
+    /// begin there are never cut in two, wherever `at` is. If the bytes do not [fit](Direct::fits), that is as right,
+    /// but it can take another copy.
     pub fn read_into(&self, at: u64, out: &mut [u8], threads: usize, work: impl Fn(&mut [u8]) + Sync) -> Result<()> {
         system::read_into(self, at, out, threads, work)
     }
@@ -309,14 +312,14 @@ impl Way<'_> {
         system::read_each(self, jobs, threads, work)
     }
 
-    /// Whether the bytes would stay in the page cache until somebody wants them again. Whoever could work with them there
-    /// in much less time than any disk takes should leave this way then.
+    /// Whether the bytes would stay in the page cache until somebody wants them again. Whoever could work with them
+    /// there in much less time than any disk takes should leave this way then.
     pub fn stays(&self) -> bool {
         self.stays.is_some()
     }
 
-    /// Whether all bytes come through the page cache, because this is known to be better. It is still the best way to bring
-    /// a long range there.
+    /// Whether all bytes come through the page cache, because this is known to be better. It is still the best way to
+    /// bring a long range there.
     pub fn is_usual(&self) -> bool {
         self.is_usual
     }

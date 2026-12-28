@@ -580,8 +580,8 @@ fn printable(text: &[u8]) -> Card {
     card
 }
 
-/// Check the name in the first 8 characters of a card as `fftkey` does: capitals, digits, `-` and `_`, and blanks at the
-/// end.
+/// Check the name in the first 8 characters of a card as `fftkey` does: capitals, digits, `-` and `_`, and blanks at
+/// the end.
 pub fn check_name(text: &[u8]) -> Done {
     let name = first(text, 8);
     let used = without_blanks_at_end(name);

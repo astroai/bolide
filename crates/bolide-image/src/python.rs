@@ -53,8 +53,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     weighted::register(module)
 }
 
-/// Whether these are numbers for a tensor, one for all of it or one for each part: they have as many axes, the first ones
-/// of them are as long as those of the tensor, and the others are 1.
+/// Whether these are numbers for a tensor, one for all of it or one for each part: they have as many axes, the first
+/// ones of them are as long as those of the tensor, and the others are 1.
 fn is_for_parts(view: &View, values: &View) -> bool {
     let (all, shape) = (view.shape(), values.shape());
     let same = all.iter().zip(shape).take_while(|(a, b)| a == b).count();
@@ -62,8 +62,8 @@ fn is_for_parts(view: &View, values: &View) -> bool {
     fits && !values.is_swapped() && values.is_contiguous()
 }
 
-/// The answers of `work`, which gets each of so many parts of a tensor with its number, and the place for what becomes of
-/// it.
+/// The answers of `work`, which gets each of so many parts of a tensor with its number, and the place for what becomes
+/// of it.
 fn in_parts<T: Element + Number, R: Element>(
     view: &View,
     keep: Option<&View>,
@@ -183,9 +183,9 @@ fn into_tuple<'py>(py: Python<'py>, arrays: Option<Vec<Array>>) -> PyResult<Opti
 }
 
 /// The numbers next to some quantiles of each row, which is the last axis, and how far the quantile is on the way from
-/// the lower to the upper one: three tensors of PyTorch, with one more axis in front for the quantiles, and one number in
-/// each row. What is not finite or not to `keep` does not count. The rule is that of `torch.nanquantile`, which only has
-/// to go this way then.
+/// the lower to the upper one: three tensors of PyTorch, with one more axis in front for the quantiles, and one number
+/// in each row. What is not finite or not to `keep` does not count. The rule is that of `torch.nanquantile`, which only
+/// has to go this way then.
 #[pyfunction]
 #[pyo3(signature = (tensor, q, keep=None))]
 fn quantile_neighbours<'py>(
@@ -296,9 +296,9 @@ fn block_sums<'py>(
     into_tuple(tensor.py(), found)
 }
 
-/// One window of `size` out of each image, as a new tensor. The axes of the tensor are the windows, the planes that share
-/// one, rows and columns. A window is `(first, by_row, by_column)` (see [`Window`]), so it can also mirror or turn its
-/// image.
+/// One window of `size` out of each image, as a new tensor. The axes of the tensor are the windows, the planes that
+/// share one, rows and columns. A window is `(first, by_row, by_column)` (see [`Window`]), so it can also mirror or
+/// turn its image.
 #[pyfunction]
 fn windows_of<'py>(
     tensor: &Bound<'py, PyAny>,
@@ -426,10 +426,10 @@ fn of_kept<T: Real>(view: &View, keep: &View, limit: f64, passes: usize) -> Resu
     Array::of(&medians, &shape)
 }
 
-/// The medians of the tiles of each image, which has the last two axes, or if `together`, one median of all of them (see
-/// [`Tiles`] and [`Clip`]). The tiles begin at these `rows` and `columns`, which also have the end of the last ones.
-/// `places` are the pixels of a tile that count, numbered row by row in one that is as large as the largest. None stands
-/// for all of them. What is not finite or not to `keep` does not count.
+/// The medians of the tiles of each image, which has the last two axes, or if `together`, one median of all of them
+/// (see [`Tiles`] and [`Clip`]). The tiles begin at these `rows` and `columns`, which also have the end of the last
+/// ones. `places` are the pixels of a tile that count, numbered row by row in one that is as large as the largest. None
+/// stands for all of them. What is not finite or not to `keep` does not count.
 #[pyfunction]
 #[pyo3(signature = (tensor, rows, columns, places, limit, passes, least, *, keep=None, together=false))]
 #[allow(clippy::too_many_arguments)]
@@ -521,8 +521,8 @@ fn tile_medians<'py>(
 }
 
 /// At how many places two tensors differ (see [`statistics::count_differences`]). With a tolerance that is not 0, real
-/// numbers may be as far apart (see [`statistics::count_distant`]). Numbers of two types are compared as `float64`, or if
-/// both are integers, as they are. The answer is None for other shapes, and if we do not know a type.
+/// numbers may be as far apart (see [`statistics::count_distant`]). Numbers of two types are compared as `float64`, or
+/// if both are integers, as they are. The answer is None for other shapes, and if we do not know a type.
 #[pyfunction]
 #[pyo3(signature = (one, other, *, relative=0.0, absolute=0.0))]
 fn count_differences(

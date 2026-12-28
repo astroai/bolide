@@ -136,8 +136,8 @@ pub struct Request<'a> {
     pub to: Type,
     /// Whether BSCALE and BZERO are left out.
     pub is_raw: bool,
-    /// Whether the whole result is so long that plain numbers should go past the processor's caches. Decoders have so much
-    /// else to do that they gain nothing from that.
+    /// Whether the whole result is so long that plain numbers should go past the processor's caches. Decoders have so
+    /// much else to do that they gain nothing from that.
     pub is_long: bool,
     /// Where whole tiles stay that somebody needs again, if they may.
     pub kept: Option<&'a Kept>,

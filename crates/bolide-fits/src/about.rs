@@ -74,8 +74,8 @@ pub fn rows(hdu: &Hdu, reader: &str) -> Result<i64> {
     rows.ok_or_else(|| Error::Argument("corrupt tile-compressed table: missing ZNAXIS2 keyword".into()))
 }
 
-/// The number of the HDU that a user wants to see who does not say which one: the first with pixels, or the first table,
-/// or the first image without pixels that says what shape it has.
+/// The number of the HDU that a user wants to see who does not say which one: the first with pixels, or the first
+/// table, or the first image without pixels that says what shape it has.
 pub fn first_with_data(fits: &Fits) -> Result<Option<i64>> {
     const COMPRESSED: [&[u8]; 5] = [b"ZIMAGE", b"ZCMPTYPE", b"ZBITPIX", b"ZNAXIS", b"ZTILE1"];
     let (mut table, mut empty) = (None, None);

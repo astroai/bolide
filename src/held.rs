@@ -22,9 +22,10 @@ use crate::{Error, Result, below, file_error};
 pub struct Held {
     /// As the last request has found it.
     image: Latest<Image>,
-    /// None until the caller knows something that is only true for this version of the file. From then on, these are the
-    /// images of this version that had to be opened again, because the caller can point to something in them. Whoever puts
-    /// another image into the place of the last one has this lock, and so does whoever changes the last one.
+    /// None until the caller knows something that is only true for this version of the file. From then on, these are
+    /// the images of this version that had to be opened again, because the caller can point to something in them.
+    /// Whoever puts another image into the place of the last one has this lock, and so does whoever changes the last
+    /// one.
     known: Lock<Option<Vec<Arc<Image>>>>,
     /// As the caller has given it, for errors.
     path: Option<PathBuf>,
@@ -144,8 +145,8 @@ impl Held {
     }
 
     /// The same for somebody who learns something about the tiles of the image, or relies on that. From then on, a
-    /// change of the file is an error, because that would not be true any more. What belongs to the image stays where it is
-    /// until this is dropped.
+    /// change of the file is an error, because that would not be true any more. What belongs to the image stays where
+    /// it is until this is dropped.
     pub fn with_tiles<T: Hash>(&self, mut work: impl FnMut(&Image) -> Result<T>) -> Result<T> {
         // An earlier change concerns nobody, unless somebody has been here before.
         self.with(Image::look_at_file)?;

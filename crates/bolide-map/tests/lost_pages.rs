@@ -110,8 +110,8 @@ fn there_are_only_so_many() {
     assert!(map(&file, 0..10).is_whole());
 }
 
-/// Two copies of the library put their handlers in front of each other all the time. Each gives the other one what is not
-/// about its own maps.
+/// Two copies of the library put their handlers in front of each other all the time. Each gives the other one what is
+/// not about its own maps.
 #[test]
 fn two_copies_get_along() {
     let (file, bytes) = file("copies");

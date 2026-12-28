@@ -93,8 +93,8 @@ impl Ready {
 
     /// Put everything that these places want into their outputs, when all their tiles are here.
     pub fn write(&self, request: &Request, places: &[Place], width: usize, outputs: &mut [&mut [u8]]) -> Result<()> {
-        // Every tile has its own memory. If it is no longer in a cache, all of them are on their way before the first one is
-        // read.
+        // Every tile has its own memory. If it is no longer in a cache, all of them are on their way before the first
+        // one is read.
         let (grid, mut tiles) = (&request.layout.grid, self.0.iter());
         walk(grid, places, width, |_, _, segments| {
             let (_, unpacked) = tiles.next().expect("every tile is ready");
@@ -127,8 +127,8 @@ fn plain_range(tile: &Tile, kind: Kind, segment: &Segment) -> Range<u64> {
     at(segment.pixel)..at(segment.pixel + segment.n)
 }
 
-/// Put the numbers of these segments of a tile into the outputs, now or together with those of others. `bytes` holds the
-/// ranges that `locate` returns, unless the tile is `ready`.
+/// Put the numbers of these segments of a tile into the outputs, now or together with those of others. `bytes` holds
+/// the ranges that `locate` returns, unless the tile is `ready`.
 pub fn read(
     request: &Request,
     tile: usize,
@@ -246,8 +246,8 @@ pub fn finish(request: &Request, bytes: &Bytes, outputs: &mut [&mut [u8]], room:
     if let Some(kept) = request.kept {
         let is_whole = |one: &Gzipped| pixels_of(&room.wanted[one.wanted.clone()]) >= layout.grid.pixels(one.tile);
         if room.gzipped.iter().all(is_whole) {
-            // Somebody who reads whole images gets the same tiles together each time, so one of them counts for all. Threads
-            // that count every tile take the numbers away from each other.
+            // Somebody who reads whole images gets the same tiles together each time, so one of them counts for all.
+            // Threads that count every tile take the numbers away from each other.
             let readings = kept.times(room.gzipped[0].tile);
             room.gzipped.iter_mut().for_each(|one| one.readings = readings);
         } else {
@@ -337,8 +337,8 @@ impl<'a, 'r> Jobs<'a> for Unpacking<'a, 'r, '_> {
     }
 }
 
-/// So many tiles with the same numbers. If they are kept, they share them. So whoever reads one after the other finds those
-/// of the second one in the cache.
+/// So many tiles with the same numbers. If they are kept, they share them. So whoever reads one after the other finds
+/// those of the second one in the cache.
 struct Same {
     count: usize,
     unpacked: Option<Arc<Unpacked>>,
@@ -384,8 +384,9 @@ fn write(
     let kind = kind.ok_or_else(|| damaged(tile))?;
     let is_shuffled = matches!(coding, Coding::Gzip { shuffled: true, .. }) && kind.size() > 1;
     let is_whole = pixels_of(segments) >= pixels;
-    // It takes about as long to keep a tile as to unpack it again. That pays off soon for somebody who wants a part of it,
-    // but whoever reads whole images has to come more often. They often read all tiles, so none of these drives out others.
+    // It takes about as long to keep a tile as to unpack it again. That pays off soon for somebody who wants a part of
+    // it, but whoever reads whole images has to come more often. They often read all tiles, so none of these drives out
+    // others.
     let is_short = (request.layout.tiles[tile].len as usize).saturating_mul(SHORT_STREAM) < data.len();
     let enough = if is_short { READINGS_OF_SHORT } else { READINGS };
     let pays = match is_whole {

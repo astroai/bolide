@@ -1,5 +1,5 @@
-//! Which cores of a machine share a processor and its memory. What one of them has written comes to another one there far
-//! sooner than through the connection between two processors.
+//! Which cores of a machine share a processor and its memory. What one of them has written comes to another one there
+//! far sooner than through the connection between two processors.
 
 #[cfg(target_os = "linux")]
 use std::ffi::{CStr, c_int, c_void};
@@ -89,9 +89,9 @@ fn own() -> Option<Vec<usize>> {
     Some((0..libc::CPU_SETSIZE as usize).filter(is_in).collect())
 }
 
-/// The numbers of the cores that threads may use which this one starts, or None if nobody knows. A new thread gets those of
-/// the one that starts it. But if OpenMP binds threads, it does so with the one that loads it too, often the only one that
-/// there is, to a single core. That is not meant for others, so they get all cores that OpenMP has found.
+/// The numbers of the cores that threads may use which this one starts, or None if nobody knows. A new thread gets
+/// those of the one that starts it. But if OpenMP binds threads, it does so with the one that loads it too, often the
+/// only one that there is, to a single core. That is not meant for others, so they get all cores that OpenMP has found.
 #[cfg(target_os = "linux")]
 pub fn allowed() -> Option<Vec<usize>> {
     let own = own()?;
@@ -147,8 +147,8 @@ fn of_openmp() -> Option<Vec<Vec<usize>>> {
 pub fn stay_on(cores: &[usize]) {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: a set without cores is all zeros, and only cores that have a place in it are added. Then the system only
-        // reads it.
+        // SAFETY: a set without cores is all zeros, and only cores that have a place in it are added. Then the system
+        // only reads it.
         unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             let has_place = |core: &&usize| **core < libc::CPU_SETSIZE as usize;

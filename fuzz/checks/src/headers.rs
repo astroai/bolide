@@ -140,8 +140,8 @@ pub fn headers(bytes: &[u8]) {
             let core = core(&disk, hdu.start);
             let ours = (hdu.data.start, hdu.data.end, hdu.is_image());
             // The core refuses a value that is no text, whatever its first letter says, a count that is no number, a
-            // size that no file can have, and a header whose last block is cut. It does not know that its names can stand
-            // behind HIERARCH as well.
+            // size that no file can have, and a header whose last block is cut. It does not know that its names can
+            // stand behind HIERARCH as well.
             let cards = file
                 .get(hdu.start as usize..hdu.data.start as usize)
                 .unwrap_or_default();

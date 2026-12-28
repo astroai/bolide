@@ -20,8 +20,8 @@ use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThread, GetThreadTimes};
 
-/// Reads and writes at an offset, with the names that they have on other systems. The place where the next ordinary read
-/// begins is another one afterwards.
+/// Reads and writes at an offset, with the names that they have on other systems. The place where the next ordinary
+/// read begins is another one afterwards.
 pub trait FileExt {
     /// Read some bytes from `at` on. There are 0 behind the end of the file.
     fn read_at(&self, out: &mut [u8], at: u64) -> io::Result<usize>;
@@ -52,8 +52,8 @@ pub trait FileExt {
     }
 }
 
-/// Files that are opened with this flag do one thing for each thread at the same time. Only this trait knows how to wait for
-/// them, and not the standard library.
+/// Files that are opened with this flag do one thing for each thread at the same time. Only this trait knows how to
+/// wait for them, and not the standard library.
 pub(crate) const MANY_AT_ONCE: u32 = FILE_FLAG_OVERLAPPED;
 
 /// One call can read or write no more than this, and a multiple of a page is quicker.
@@ -81,8 +81,8 @@ impl FileExt for File {
     }
 }
 
-/// Begin to read or write with `begin` at this place of a file, and wait until that is complete. The result is the number of
-/// bytes.
+/// Begin to read or write with `begin` at this place of a file, and wait until that is complete. The result is the
+/// number of bytes.
 ///
 /// With an ordinary handle, the system does one thing after the other, also for several threads. One that is made with
 /// [`MANY_AT_ONCE`] works on all of them at once. Then each thread waits for an event of its own, because the handle
@@ -112,7 +112,8 @@ fn at_offset(
                 return Err(error);
             }
         }
-        // SAFETY: `way` belongs to what has just begun, and stays until this comes back. It waits for as long as that takes.
+        // SAFETY: `way` belongs to what has just begun, and stays until this comes back. It waits for as long as that
+        // takes.
         if unsafe { GetOverlappedResult(file.as_raw_handle(), &way, &mut done, 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -182,7 +183,8 @@ pub fn about(file: &File) -> io::Result<About> {
 
 /// The same for the file or folder that a path leads to.
 pub fn about_at(path: &Path) -> io::Result<About> {
-    // Without the flag, there are no folders. Whoever wants no rights can also ask about a file that nobody may read now.
+    // Without the flag, there are no folders. Whoever wants no rights can also ask about a file that nobody may read
+    // now.
     let mut options = OpenOptions::new();
     let file = options
         .access_mode(0)
@@ -202,12 +204,13 @@ pub fn is_remote(file: &File) -> bool {
     let mut about = MaybeUninit::<FILE_REMOTE_PROTOCOL_INFO>::uninit();
     let size = size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32;
     let handle = file.as_raw_handle();
-    // SAFETY: the file is open, and this kind of answer is this struct with this size. It is an error for all other files.
+    // SAFETY: the file is open, and this kind of answer is this struct with this size. It is an error for all other
+    // files.
     unsafe { GetFileInformationByHandleEx(handle, FileRemoteProtocolInfo, about.as_mut_ptr().cast(), size) != 0 }
 }
 
-/// What gets locked. On Windows, nobody can read or write what somebody else has locked. So this is a byte where no file has
-/// one, and whoever does not ask for the lock sees nothing of it, as on other systems.
+/// What gets locked. On Windows, nobody can read or write what somebody else has locked. So this is a byte where no
+/// file has one, and whoever does not ask for the lock sees nothing of it, as on other systems.
 const LOCKED: u64 = i64::MAX as u64 - 1;
 
 /// Lock a file as [`File::try_lock`] or [`File::try_lock_shared`] do on other systems: nobody else gets the lock, but

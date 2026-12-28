@@ -232,11 +232,12 @@ impl Batch {
     }
 }
 
-/// Tensors as the columns of a table: each has one number for each row, or a list of numbers. Arrow uses them where they
-/// are, apart from truth values, which it wants as bits.
+/// Tensors as the columns of a table: each has one number for each row, or a list of numbers. Arrow uses them where
+/// they are, apart from truth values, which it wants as bits.
 ///
-/// It is None if there is any reason to look at the tensors one by one: they do not all have the same number of rows, or
-/// Arrow has no type for the numbers, or one of them has gaps, needs its history, or is not in the memory of the CPU.
+/// It is None if there is any reason to look at the tensors one by one: they do not all have the same number of rows,
+/// or Arrow has no type for the numbers, or one of them has gaps, needs its history, or is not in the memory of the
+/// CPU.
 #[pyfunction]
 pub fn tensors_to_arrow(tensors: &Bound<'_, PyDict>) -> PyResult<Option<Batch>> {
     let (mut columns, mut rows) = (Vec::with_capacity(tensors.len()), None);
@@ -310,8 +311,8 @@ impl<'py> LentRows<'py> {
     pub fn columns(&self) -> PyResult<(usize, Vec<Lent<'_>>)> {
         let schema = pointer(&self.schema, SCHEMA)?.cast::<Schema>();
         let data = pointer(&self.data, DATA)?.cast::<Data>();
-        // SAFETY: the names of the capsules say what is in them, and it stays there as long as they do. The library that
-        // has made them promises that all pointers and lengths are right.
+        // SAFETY: the names of the capsules say what is in them, and it stays there as long as they do. The library
+        // that has made them promises that all pointers and lengths are right.
         unsafe {
             let (schema, data) = (&*schema, &*data);
             if schema.release.is_none() || data.release.is_none() {

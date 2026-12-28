@@ -387,8 +387,8 @@ fn with_gap(gap: usize, arrays: &[&[i32]]) -> Vec<u8> {
     [first, hdu(&cards, &[rows, heap].concat()), last].concat()
 }
 
-/// The standard counts the gap in PCOUNT, and CFITSIO does not. If the gap is longer than what is left of a block, they do
-/// not agree where the next HDU starts.
+/// The standard counts the gap in PCOUNT, and CFITSIO does not. If the gap is longer than what is left of a block, they
+/// do not agree where the next HDU starts.
 #[test]
 fn a_gap_before_the_heap() {
     let found = |name: &str| {

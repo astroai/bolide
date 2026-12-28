@@ -16,8 +16,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(zscale, module)?)
 }
 
-/// The limits between which a screen shows each row best, which is the last axis (see [`contrast::zscale`]): two tensors
-/// with one number in each row. What is not finite or not to `keep` does not count.
+/// The limits between which a screen shows each row best, which is the last axis (see [`contrast::zscale`]): two
+/// tensors with one number in each row. What is not finite or not to `keep` does not count.
 #[pyfunction]
 #[pyo3(signature = (tensor, contrast, samples, keep=None))]
 fn zscale<'py>(
@@ -37,8 +37,8 @@ fn zscale<'py>(
     into_tuple(tensor.py(), found)
 }
 
-/// The colours of three bands of the same shape and type after Lupton et al. (see [`Lupton`]), as a tensor with one more
-/// axis at the end for red, green and blue. They are computed in 64 bits, and have the type of the bands.
+/// The colours of three bands of the same shape and type after Lupton et al. (see [`Lupton`]), as a tensor with one
+/// more axis at the end for red, green and blue. They are computed in 64 bits, and have the type of the bands.
 #[pyfunction]
 fn lupton_rgb<'py>(
     red: &Bound<'py, PyAny>,
@@ -74,12 +74,12 @@ fn are_alike(bands: &[View]) -> bool {
     })
 }
 
-/// Images for a screen out of several bands (see [`colours::mix`]), as a tensor of `float32` with the axes images, rows,
-/// columns, and red, green and blue. The bands are `float32` as well: either one tensor for each of them with the axes
-/// images, rows and columns, or a single one that has the bands as second axis.
+/// Images for a screen out of several bands (see [`colours::mix`]), as a tensor of `float32` with the axes images,
+/// rows, columns, and red, green and blue. The bands are `float32` as well: either one tensor for each of them with the
+/// axes images, rows and columns, or a single one that has the bands as second axis.
 ///
-/// Each image has its own `stretches` (one number), `offsets` (three, for red, green and blue) and `factors` (three times
-/// as many as there are bands).
+/// Each image has its own `stretches` (one number), `offsets` (three, for red, green and blue) and `factors` (three
+/// times as many as there are bands).
 #[pyfunction]
 fn mixed_rgb<'py>(
     py: Python<'py>,

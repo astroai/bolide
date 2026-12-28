@@ -1,11 +1,11 @@
 //! Batches that go from a worker process to the main one, in [memory that comes back](crate::between).
 //!
-//! PyTorch sends each tensor in new shared memory, and through a connection of its own. Here the tensors of a batch that
-//! [`shared_room`] has made stay where they are, and all others go together into one more block. What is left for the queue
-//! is a message of some hundred bytes.
+//! PyTorch sends each tensor in new shared memory, and through a connection of its own. Here the tensors of a batch
+//! that [`shared_room`] has made stay where they are, and all others go together into one more block. What is left for
+//! the queue is a message of some hundred bytes.
 //!
-//! Only pickle knows how all the objects of a batch hang together. So it takes them apart and puts them together again, and
-//! a tensor that goes in a block is a number for it.
+//! Only pickle knows how all the objects of a batch hang together. So it takes them apart and puts them together again,
+//! and a tensor that goes in a block is a number for it.
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -69,8 +69,8 @@ impl Leaving {
     }
 }
 
-/// What [`Leaving`] becomes in the other process. The parcel has the batch and the function that makes something of it. It is
-/// pickled if there are tensors for it in the message.
+/// What [`Leaving`] becomes in the other process. The parcel has the batch and the function that makes something of it.
+/// It is pickled if there are tensors for it in the message.
 #[pyfunction]
 fn arrive<'py>(message: &[u8], parcel: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     #[cfg(target_os = "linux")]
@@ -103,8 +103,8 @@ mod parcel {
     const LARGE: usize = 1 << 20;
     /// So many bytes between tensors that share memory cost next to nothing.
     const NEAR: usize = 64 << 10;
-    /// What a message begins with. It has to be another number after each change of what follows, because a program that
-    /// runs for days can start a process after somebody has put another version of this library in place.
+    /// What a message begins with. It has to be another number after each change of what follows, because a program
+    /// that runs for days can start a process after somebody has put another version of this library in place.
     const FORMAT: u64 = 0xb011_de00_0000_0001;
     /// A message that is only a question begins with this one.
     const KNOCK: u64 = u64::MAX;
@@ -123,8 +123,8 @@ mod parcel {
         array.into_python(py, Library::PyTorch).map(Some)
     }
 
-    /// Says for each object on its way through a pickler whether it is a tensor that can go in a block, and gives it a number
-    /// then.
+    /// Says for each object on its way through a pickler whether it is a tensor that can go in a block, and gives it a
+    /// number then.
     #[pyclass(module = "bolide")]
     struct Taker {
         looks: Looks,
@@ -167,8 +167,8 @@ mod parcel {
         }
     }
 
-    /// A message with all tensors of a batch that can go in blocks, and what is left of the batch, pickled. If no tensor
-    /// can, the message is only a question or nothing, and the batch stays as it is.
+    /// A message with all tensors of a batch that can go in blocks, and what is left of the batch, pickled. If no
+    /// tensor can, the message is only a question or nothing, and the batch stays as it is.
     pub fn pack<'py>(both: Bound<'py, PyTuple>) -> PyResult<(Vec<u8>, Bound<'py, PyAny>)> {
         let py = both.py();
         if !between::is_answered() {

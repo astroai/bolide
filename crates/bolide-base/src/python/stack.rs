@@ -17,8 +17,8 @@ use crate::{Array, DType, Error, Result, intern, pool, stores};
 const LARGE: usize = 1 << 20;
 /// A thread copies so many bytes at a time. Numbers of every type end where such a part does.
 const PART: usize = 256 << 10;
-/// Rows can be anywhere in a column, so the processor has to hear so many rows ahead which ones come. Of long ones it only
-/// gets so many bytes, and sees by itself how they go on.
+/// Rows can be anywhere in a column, so the processor has to hear so many rows ahead which ones come. Of long ones it
+/// only gets so many bytes, and sees by itself how they go on.
 const AHEAD: usize = 16;
 const LINES: usize = 256;
 /// A column with no more bytes than this is in the caches of the processor anyway.
@@ -27,8 +27,8 @@ const NEAR: usize = 256 << 10;
 const SMALL: usize = 4 << 10;
 const FEW: usize = 256 << 10;
 
-/// Looks at the memory of many tensors of one class. Nobody counts that it is in use, so what it says is true for as long
-/// as somebody has the tensor and does not change its size.
+/// Looks at the memory of many tensors of one class. Nobody counts that it is in use, so what it says is true for as
+/// long as somebody has the tensor and does not change its size.
 pub(super) struct Looks {
     class: Py<PyType>,
     look: unsafe extern "C" fn(*mut ffi::PyObject, *mut Tensor) -> std::ffi::c_int,
@@ -121,8 +121,8 @@ pub(super) fn class_of_pytorch(py: Python<'_>) -> PyResult<Bound<'_, PyType>> {
     Ok(function(py, &CLASS, "torch", "Tensor")?.cast::<PyType>()?.clone())
 }
 
-/// A tensor that the caller has made for a result, and where its numbers go. `room` gets the shape and the name of the type.
-/// It is None if there is no `room`, or if that gives None, and so leaves it to us.
+/// A tensor that the caller has made for a result, and where its numbers go. `room` gets the shape and the name of the
+/// type. It is None if there is no `room`, or if that gives None, and so leaves it to us.
 pub fn room_for<'py>(
     py: Python<'py>,
     room: Option<&Bound<'py, PyAny>>,
@@ -143,8 +143,8 @@ pub fn room_for<'py>(
     Ok(Some((made, view)))
 }
 
-/// A tensor of PyTorch in memory of ours, which is used again. It can hold any numbers until somebody has written all of
-/// them. It is None if we do not know this type.
+/// A tensor of PyTorch in memory of ours, which is used again. It can hold any numbers until somebody has written all
+/// of them. It is None if we do not know this type.
 #[pyfunction]
 pub fn room<'py>(py: Python<'py>, shape: Vec<usize>, dtype: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Some(dtype) = DType::named(dtype) else {
@@ -217,8 +217,8 @@ struct Samples<'py> {
 }
 
 impl<'py> Samples<'py> {
-    /// `fits` hears of the type and the shape of each, and says whether it is of use. It is None if one is not, and also if
-    /// one of them is no tensor in the memory of the CPU, or if somebody wants its gradients.
+    /// `fits` hears of the type and the shape of each, and says whether it is of use. It is None if one is not, and
+    /// also if one of them is no tensor in the memory of the CPU, or if somebody wants its gradients.
     fn of(tensors: &Bound<'py, PyList>, mut fits: impl FnMut(DType, &[i64]) -> bool) -> PyResult<Option<Samples<'py>>> {
         let Some(looks) = Looks::of(class_of_pytorch(tensors.py())?)? else {
             return Ok(None);
@@ -277,11 +277,11 @@ pub(super) fn sides(shape: &[i64]) -> Vec<usize> {
 /// Tensors of PyTorch that have the same type and shape, as the rows of a new one. They can be parts of others, such as
 /// cutouts.
 ///
-/// It is None if there is any reason to leave that to PyTorch: they are not all tensors of the same type and shape in the
-/// memory of the CPU, somebody wants their gradients, or they are so few or small that PyTorch is quicker.
+/// It is None if there is any reason to leave that to PyTorch: they are not all tensors of the same type and shape in
+/// the memory of the CPU, somebody wants their gradients, or they are so few or small that PyTorch is quicker.
 ///
-/// The new one lies where [`room_for`] says, or in memory of ours, which is used again. The first use of new memory takes
-/// longer than the copy.
+/// The new one lies where [`room_for`] says, or in memory of ours, which is used again. The first use of new memory
+/// takes longer than the copy.
 pub fn stack<'py>(
     tensors: &Bound<'py, PyList>,
     room: Option<&Bound<'py, PyAny>>,
@@ -308,8 +308,8 @@ pub fn stack<'py>(
     .map(Some)
 }
 
-/// The same for tensors of different sizes. Each has as much room in the new one as the largest one needs, and behind its
-/// numbers comes `gap`, which is a tensor of the same type with one number, or zeros.
+/// The same for tensors of different sizes. Each has as much room in the new one as the largest one needs, and behind
+/// its numbers comes `gap`, which is a tensor of the same type with one number, or zeros.
 pub fn pad<'py>(
     tensors: &Bound<'py, PyList>,
     gap: Option<&Bound<'py, PyAny>>,
@@ -353,8 +353,8 @@ pub fn pad<'py>(
     .map(Some)
 }
 
-/// A tensor of PyTorch that marks what is no padding in one of [`pad`] or of any other source: True for the first so many
-/// numbers along each axis of a room with this shape, for each of these sizes.
+/// A tensor of PyTorch that marks what is no padding in one of [`pad`] or of any other source: True for the first so
+/// many numbers along each axis of a room with this shape, for each of these sizes.
 pub fn mark<'py>(
     py: Python<'py>,
     sizes: &[Vec<usize>],
@@ -467,9 +467,9 @@ fn fill(py: Python<'_>, all: &[Numbers], shape: &[usize], size: usize, out: &mut
     })
 }
 
-/// Some rows of a table, whose columns are tensors of PyTorch. The table can come in several parts, one after the other,
-/// each a list with the same columns. As in Python, a negative number counts from the end, and it is an `IndexError` if
-/// there is no such row.
+/// Some rows of a table, whose columns are tensors of PyTorch. The table can come in several parts, one after the
+/// other, each a list with the same columns. As in Python, a negative number counts from the end, and it is an
+/// `IndexError` if there is no such row.
 ///
 /// It is None if there is any reason to leave that to PyTorch: a column is not in the memory of the CPU, somebody wants
 /// gradients, the parts do not fit together, there are no columns, or `rows` is neither a list of whole numbers nor a
@@ -543,11 +543,11 @@ pub fn take<'py>(
     made.collect::<PyResult<Vec<_>>>().map(Some)
 }
 
-/// These rows of a tensor of PyTorch, from `first` on, as tensors of their own. They are copies, in memory that is used again
-/// after the last one of them is gone.
+/// These rows of a tensor of PyTorch, from `first` on, as tensors of their own. They are copies, in memory that is used
+/// again after the last one of them is gone.
 ///
-/// It is None if there is any reason to leave that to PyTorch: the tensor is not in the memory of the CPU, somebody wants its
-/// gradients, or it has gaps or fewer rows.
+/// It is None if there is any reason to leave that to PyTorch: the tensor is not in the memory of the CPU, somebody
+/// wants its gradients, or it has gaps or fewer rows.
 pub fn split<'py>(tensor: &Bound<'py, PyAny>, first: usize, count: usize) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
     let py = tensor.py();
     let Some(looks) = Looks::of(class_of_pytorch(py)?)? else {

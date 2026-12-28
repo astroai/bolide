@@ -12,8 +12,8 @@ use crate::header::Header;
 use crate::status;
 use crate::structure::{RECORD, whole_records};
 
-/// A value for a keyword. Real numbers come with their decimals, as in `%E` of C, or with the number of digits that count
-/// and a minus, as in `%G`.
+/// A value for a keyword. Real numbers come with their decimals, as in `%E` of C, or with the number of digits that
+/// count and a minus, as in `%G`.
 #[derive(Clone, Copy, Debug)]
 pub enum Value<'a> {
     /// It ends after 68 characters, or fewer with quotes in it. [`File::set_text`] writes longer ones.
@@ -132,8 +132,8 @@ impl File {
         Ok(())
     }
 
-    /// Give the next keyword with this name another value (`ffmkyj`, `ffmkys` and others). The comment stays when there is
-    /// no new one, or one that begins with `&`.
+    /// Give the next keyword with this name another value (`ffmkyj`, `ffmkys` and others). The comment stays when there
+    /// is no new one, or one that begins with `&`.
     pub fn change_key(&mut self, name: &[u8], value: Value, comment: Option<&[u8]>) -> Done {
         let (old_value, old_comment) = self.header.entry(name)?;
         let comment = new_comment(comment).unwrap_or(&old_comment);
@@ -403,8 +403,8 @@ fn long_cards(name: &[u8], text: &[u8], comment: &[u8]) -> Done<Vec<Vec<u8>>> {
     Ok(cards)
 }
 
-/// Where the value begins in the card for a long text. [`cards::make`] decides that in another way when there are blanks
-/// or strange characters in a short name, and then the text may lose its end, as in CFITSIO.
+/// Where the value begins in the card for a long text. [`cards::make`] decides that in another way when there are
+/// blanks or strange characters in a short name, and then the text may lose its end, as in CFITSIO.
 fn value_start(name: &[u8]) -> Done<usize> {
     let asked = name;
     let name = cards::without_blanks_at_start(name);

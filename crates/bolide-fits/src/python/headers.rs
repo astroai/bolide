@@ -174,8 +174,8 @@ unsafe fn set_default(mapping: &Bound<'_, PyDict>, key: &Bound<'_, PyAny>, value
     }
 }
 
-/// The cards of a header text as a list of `card`, a subclass of tuple for (keyword, value, comment). `mapping` gets the
-/// value for each keyword.
+/// The cards of a header text as a list of `card`, a subclass of tuple for (keyword, value, comment). `mapping` gets
+/// the value for each keyword.
 #[pyfunction]
 fn parse_header<'py>(
     text: &str,
@@ -204,8 +204,8 @@ impl Fact for Parsed {
     }
 }
 
-/// What a function of the caller has made of the texts of the headers of a file: that function, the class of what it gave,
-/// and the contents.
+/// What a function of the caller has made of the texts of the headers of a file: that function, the class of what it
+/// gave, and the contents.
 type Made = (Py<PyAny>, Py<PyType>, Contents);
 
 /// The same for each HDU that somebody asked for.
@@ -218,8 +218,8 @@ impl Fact for AllMade {
     }
 }
 
-/// A new header: an object of a subclass of dict, with a tuple of the cards as `_cards`. The caller can change what it gets,
-/// so each one gets a dict of its own. The cards never change.
+/// A new header: an object of a subclass of dict, with a tuple of the cards as `_cards`. The caller can change what it
+/// gets, so each one gets a dict of its own. The cards never change.
 fn new_header<'py>(
     class: &Bound<'py, PyType>,
     mapping: &Bound<'py, PyDict>,
@@ -243,8 +243,8 @@ fn new_header<'py>(
     Ok(out)
 }
 
-/// The header that `make` gives for the text of an HDU, for a caller who can change it. It is an object of a subclass of
-/// dict with its cards as `_cards`, of which this makes a tuple. `make` is called once for each header.
+/// The header that `make` gives for the text of an HDU, for a caller who can change it. It is an object of a subclass
+/// of dict with its cards as `_cards`, of which this makes a tuple. `make` is called once for each header.
 pub(super) fn header_by<'py>(make: &Bound<'py, PyAny>, fits: &Fits, hdu: &Hdu) -> PyResult<Bound<'py, PyAny>> {
     let py = make.py();
     let all = fits.file().map(|file| file.known::<AllMade>());

@@ -1,5 +1,5 @@
-//! A quick hasher for maps in which nobody can do harm with the keys that they choose: small numbers, or the names of a few
-//! hundred files.
+//! A quick hasher for maps in which nobody can do harm with the keys that they choose: small numbers, or the names of a
+//! few hundred files.
 
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -36,8 +36,8 @@ impl Hasher for Mixer {
     }
 
     fn finish(&self) -> u64 {
-        // The highest bits are the best ones, and a map takes some of both ends. The last letters of a name may have changed
-        // nothing but the highest eight, so all of them are mixed once more.
+        // The highest bits are the best ones, and a map takes some of both ends. The last letters of a name may have
+        // changed nothing but the highest eight, so all of them are mixed once more.
         let number = (self.0 ^ self.0 >> 32).wrapping_mul(FACTOR);
         number ^ number >> 32
     }

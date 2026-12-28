@@ -5,10 +5,10 @@
 //! because a table is often one call for each of its columns.
 //!
 //! In a machine with several processors, each of them has its own pool, and a call gets the threads of the one that its
-//! caller runs on. The system would send new threads to any core that has nothing to do. But what the threads of one call
-//! write, they often write again in the next one, or the caller reads it. If it has to come from the other processor each
-//! time, four threads can take longer than one. Only a call with more threads than one processor has cores gets some that
-//! run anywhere.
+//! caller runs on. The system would send new threads to any core that has nothing to do. But what the threads of one
+//! call write, they often write again in the next one, or the caller reads it. If it has to come from the other
+//! processor each time, four threads can take longer than one. Only a call with more threads than one processor has
+//! cores gets some that run anywhere.
 //!
 //! A call gets no more threads than there are cores for them at that moment, unless somebody has asked for a number of
 //! threads. A program can take cores from a process that runs already, and give some back.
@@ -60,7 +60,8 @@ thread_local! {
 }
 
 /// Calls `work` with every number below `n`, on up to `threads` threads, of which the caller is one. In a thread of the
-/// pool it all happens there. The numbers are given out in rising order, so a call can wait for one with a smaller number.
+/// pool it all happens there. The numbers are given out in rising order, so a call can wait for one with a smaller
+/// number.
 ///
 /// If a call of `work` panics, this panics too, once no thread works on it any more.
 pub fn run(n: usize, threads: usize, work: impl Fn(usize) + Sync) {
@@ -159,9 +160,9 @@ pub(crate) trait Run: Sized {
     }
 }
 
-/// The same parts in another order for [`run_each`], so that those which threads work on at the same time are far away from
-/// each other. Threads that need new pages close to each other, in a mapped file or in new memory, wait for the same lock
-/// of the system.
+/// The same parts in another order for [`run_each`], so that those which threads work on at the same time are far away
+/// from each other. Threads that need new pages close to each other, in a mapped file or in new memory, wait for the
+/// same lock of the system.
 pub fn far_apart<T>(parts: Vec<T>, threads: usize) -> Vec<T> {
     let each = parts.len().div_ceil(threads.max(1)).max(1);
     let mut parts: Vec<_> = parts.into_iter().enumerate().collect();
@@ -258,8 +259,8 @@ thread_local! {
 }
 
 /// How often this thread has waited for something, such as a disk, or None if the system does not tell. It does not
-/// count when another one took its processor. The pool asks before a thread begins to work and after it has slept, so that
-/// [`last_waits`] knows about that.
+/// count when another one took its processor. The pool asks before a thread begins to work and after it has slept, so
+/// that [`last_waits`] knows about that.
 pub fn waits() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -275,8 +276,8 @@ pub fn waits() -> Option<u64> {
     None
 }
 
-/// What [`waits`] has told this thread the last time. That takes no time at all. A child process does not know it, because
-/// its count begins at 0.
+/// What [`waits`] has told this thread the last time. That takes no time at all. A child process does not know it,
+/// because its count begins at 0.
 pub fn last_waits() -> Option<u64> {
     let (owner, waits) = LAST_WAITS.get();
     waits.filter(|_| owner == process())
@@ -358,7 +359,8 @@ struct Pool {
     begun: AtomicUsize,
     /// When the system had no more threads the last time.
     failed: Mutex<Option<Instant>>,
-    /// How many threads can have a core if one calls that may use so many cores. The upper half is the number of its cores.
+    /// How many threads can have a core if one calls that may use so many cores. The upper half is the number of its
+    /// cores.
     room: AtomicU32,
 }
 
