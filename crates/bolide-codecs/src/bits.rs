@@ -195,5 +195,16 @@ mod tests {
         bits.check().unwrap();
         bits.zeros();
         assert!(bits.check().is_err());
+        // The data can also end where nothing else is ready.
+        for len in 0..30 {
+            for before in 0..=8 * len {
+                let data = vec![0; len];
+                let mut bits = Bits::new(&data);
+                (0..before).for_each(|_| assert_eq!(bits.get(1), 0));
+                bits.check().unwrap();
+                bits.zeros();
+                assert!(bits.check().is_err(), "{before} bits of {len} bytes");
+            }
+        }
     }
 }

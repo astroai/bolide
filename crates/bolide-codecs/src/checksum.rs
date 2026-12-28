@@ -69,6 +69,8 @@ mod tests {
 
     #[test]
     fn it_is_the_same_word_by_word() {
+        // Another way to say it, which nobody would call quick.
+        let fold = |sum: u64| if sum == 0 { 0 } else { (sum - 1) % 0xffff + 1 };
         let one_by_one = |bytes: &[u8]| {
             let (mut a, mut b) = (0u64, 0u64);
             for word in bytes.chunks(2) {
@@ -91,5 +93,8 @@ mod tests {
         bytes.fill(0xff);
         assert_eq!(fletcher32(&bytes), one_by_one(&bytes));
         assert_eq!(fletcher32(&[0; 99]), 0);
+        // What others say about these, for words with the low byte first.
+        assert_eq!(fletcher32(b"abcde").swap_bytes(), 0xc729_f04f);
+        assert_eq!(fletcher32(b"abcdefgh").swap_bytes(), 0x9591_ebe1);
     }
 }

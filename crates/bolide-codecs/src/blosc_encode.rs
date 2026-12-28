@@ -204,6 +204,48 @@ mod tests {
     use crate::Decoder;
 
     #[test]
+    fn heads_and_levels() {
+        let numbers: Vec<u8> = (0..150_000u32).flat_map(|i| i.wrapping_mul(i).to_le_bytes()).collect();
+        let (mut encoder, mut packed) = (Encoder::default(), Buffer::default());
+        let mut chunk = |codec, level, sort, size, bytes: &[u8]| {
+            let how = Blosc {
+                codec,
+                level,
+                sort,
+                size,
+            };
+            let len = encoder.blosc(&how, bytes, &mut packed).unwrap();
+            packed.bytes()[..len].to_vec()
+        };
+        let block = |chunk: &[u8]| u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as usize;
+        for size in [1, 3, 7, 8, 100] {
+            for codec in [BloscCodec::Lz4, BloscCodec::Zlib] {
+                let chunk = chunk(codec, 1, Sort::Bits, size, &numbers);
+                assert_eq!(
+                    (chunk[2] >> 5, chunk[3]),
+                    (if codec == BloscCodec::Lz4 { 1 } else { 3 }, size as u8)
+                );
+                // Whole numbers, as many as a cache has room for, and eights of them for their bits.
+                let most = match codec {
+                    BloscCodec::Lz4 if size <= 16 => 32 * 1024 * size,
+                    _ => 256 * 1024,
+                };
+                assert!(block(&chunk) % (8 * size) == 0 && (most - 8 * size..=most).contains(&block(&chunk)));
+            }
+        }
+        // Level 0 is a copy, and also what does not get shorter.
+        let copy = chunk(BloscCodec::Lz4, 0, Sort::Bytes, 4, &numbers);
+        assert!(copy[2] & IS_COPY != 0 && copy[HEAD..] == numbers);
+        // One block, and one stream in it.
+        let mut own = Buffer::default();
+        for (level, theirs) in [(1, 1), (5, 9), (8, 15), (9, 22)] {
+            let len = Encoder::default().zstd(theirs, &numbers[..200_000], &mut own).unwrap();
+            let chunk = chunk(BloscCodec::Zstd, level, Sort::Nothing, 4, &numbers[..200_000]);
+            assert!(chunk[HEAD + 8..] == own.bytes()[..len], "level {level}");
+        }
+    }
+
+    #[test]
     fn there_and_back() {
         let numbers: Vec<u8> = (0..150_001u32).flat_map(|i| (i / 3 * 7).to_le_bytes()).collect();
         let noise: Vec<u8> = (0..70_000u64)
