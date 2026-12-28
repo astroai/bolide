@@ -449,13 +449,16 @@ impl Layout {
 
     fn plain(disk: &Disk, hdu: &Hdu, shape: Vec<usize>, rules: Rules) -> Result<Layout> {
         let (header, start, hdu) = (&hdu.header, hdu.start + hdu.header.size, hdu.number);
-        if header.is_true("GROUPS") {
+        // They say so with a first axis of 0.
+        if hdu == 0 && shape.ends_with(&[0]) && header.size("NAXIS", None)? > 0 && header.is_true("GROUPS") {
             return Err(file_error!("HDU {hdu} holds random groups"));
         }
         let (grid, kind) = (Grid::plain(shape), Kind::of_header(header, "BITPIX")?);
         let size = kind.size() as u64;
-        // There can be parameters before the pixels. `shape` has checked that the size of the image fits into 64 bits.
-        let first = header.count("PCOUNT", 0)?.saturating_mul(size).saturating_add(start);
+        // There can be parameters before the pixels, but never fewer than none. `shape` has checked that the size of the
+        // image fits into 64 bits.
+        let parameters = header.count("PCOUNT", 0)?.max(0) as u64;
+        let first = parameters.saturating_mul(size).saturating_add(start);
         check_end(disk, &grid, first.saturating_add(grid.size() as u64 * size))?;
         let (scale, unread) = scale(header, false, rules);
         // It means nothing for floats.
@@ -527,7 +530,7 @@ impl Layout {
         let grid = Grid::compressed(shape, tile.iter().map(|&tile| tile as usize).collect());
         let end = start
             .saturating_add(table_size)
-            .saturating_add(header.count("PCOUNT", 0)?);
+            .saturating_add(header.count("PCOUNT", 0)?.max(0) as u64);
         check_end(disk, &grid, end)?;
         let (rice, (scale, unread)) = (rice(header)?, scale(header, true, rules));
         let heap = start.saturating_add(header.size("THEAP", Some(table_size))?);

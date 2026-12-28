@@ -7,8 +7,9 @@
 //! [`writing`] makes files and changes them, [`checksums`] tells whether they are as somebody wrote them, and [`compare`]
 //! whether two are the same.
 //!
-//! What a header means is decided in `bolide-compat`, which follows CFITSIO. With the feature `python`, there is
-//! `python::register`, which adds the functions for Python to a module.
+//! What a header means is decided in `bolide-compat`, which follows CFITSIO. Only for pixels, the crate `bolide` has a
+//! small parser of its own, because it needs nothing else. It follows the same rules, and a test in `tests/test_headers.py`
+//! compares both. With the feature `python`, there is `python::register`, which adds the functions for Python to a module.
 #![deny(unsafe_code)]
 
 pub mod about;

@@ -73,13 +73,9 @@ impl Header {
     /// Every header begins with the same keywords. Like CFITSIO, this refuses the ones where a keyword is missing or
     /// elsewhere, or where its number is no plain integer.
     fn check(&self) -> Result<()> {
-        let is_logical = |text: &&str| text.starts_with(['T', 'F']);
-        if self
-            .text("SIMPLE")
-            .filter(is_logical)
-            .or(self.text("XTENSION"))
-            .is_none()
-        {
+        let first = |name| self.cards().first().and_then(|card| value(card, name));
+        let is_simple = first("SIMPLE").is_some_and(|value| value.starts_with(['T', 'F']));
+        if !is_simple && first("XTENSION").is_none_or(str::is_empty) {
             return Err(file_error!("the first card of a header has no value"));
         }
         let expect = |place: usize, name: &str, allowed: RangeInclusive<i64>| {
@@ -102,10 +98,11 @@ impl Header {
         Ok(())
     }
 
-    /// Whether this is the header of a table. CFITSIO takes every other extension for an image.
+    /// Whether this is the header of a table, which its first card says. CFITSIO takes every other extension for an image.
     pub fn is_table(&self) -> bool {
-        let is_known = |name: &str| name.starts_with("TABLE") || ["BINTABLE", "A3DTABLE", "3DTABLE"].contains(&name);
-        self.text("XTENSION").is_some_and(is_known)
+        let first = self.cards().first().and_then(|card| value(card, "XTENSION"));
+        let name = first.map(|text| text.trim_matches(['\'', ' ']));
+        name.is_some_and(|name| ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name))
     }
 
     /// What is on the cards with this keyword, in the order of the file: numbers and words without the comment, and
@@ -168,30 +165,36 @@ impl Header {
         }
     }
 
-    /// PCOUNT or GCOUNT. When a header has one of them twice, the last one counts.
-    pub fn count(&self, name: &str, default: u64) -> Result<u64> {
-        let count = self.values(name).last();
-        count.map_or(Ok(default), |count| {
-            let number = count.parse();
-            number.map_err(|_| file_error!("{name} = {count} is not a count"))
-        })
+    /// PCOUNT or GCOUNT. When the header of an image has one of them twice, the last one counts, but all of them have to be
+    /// integers. An empty one is 0.
+    pub fn count(&self, name: &str, default: i64) -> Result<i64> {
+        let read = |count: &str| match count {
+            "" => Ok(0),
+            _ => count
+                .parse()
+                .map_err(|_| file_error!("{name} = {count} is not a count")),
+        };
+        // Those of a table have their places.
+        let counts = self.values(name).take(if self.is_table() { 1 } else { usize::MAX });
+        counts.map(read).try_fold(default, |_, count| count)
     }
 
     /// Bytes from the end of this header to the start of the next one.
     pub fn data_size(&self) -> Result<u64> {
         let axes = self.size("NAXIS", None)?.min(MOST);
-        let mut size = Some(u64::from(axes > 0));
+        let mut size = Some(i64::from(axes > 0));
         for axis in 1..=axes {
             let length = self.size(&Numbered::new("NAXIS", axis as usize), None)?;
             // Random groups say with a first axis of 0 what they are. It does not count.
             if axis > 1 || length > 0 || !self.is_true("GROUPS") {
-                size = size.and_then(|size| size.checked_mul(length));
+                size = size.and_then(|size| size.checked_mul(length.try_into().ok()?));
             }
         }
         let (parameters, groups) = (self.count("PCOUNT", 0)?, self.count("GCOUNT", 1)?);
-        let bytes = self.integer("BITPIX")?.unwrap_or(8).unsigned_abs() / 8;
+        let bytes = self.integer("BITPIX")?.unwrap_or(8).abs() / 8;
         size.and_then(|size| size.checked_add(parameters)?.checked_mul(groups)?.checked_mul(bytes))
-            .and_then(|size| size.checked_next_multiple_of(BLOCK))
+            // As for CFITSIO, nothing is there a negative number of times.
+            .and_then(|size| (size.max(0) as u64).checked_next_multiple_of(BLOCK))
             .ok_or_else(|| file_error!("an HDU claims to be larger than any file"))
     }
 
@@ -264,7 +267,8 @@ impl Work for Names<'_> {
 
     #[inline(always)]
     fn run(self) -> Option<usize> {
-        const END: u64 = u64::from_le_bytes(*b"END     ");
+        // As for CFITSIO, whatever else is on that card.
+        const END: u64 = u64::from_le_bytes(*b"END\0\0\0\0\0");
         let mut words = [0; CARDS];
         for (word, card) in words.iter_mut().zip(self.cards) {
             *word = u64::from_le_bytes(*card.first_chunk().expect("a card has 80 characters"));
@@ -272,7 +276,7 @@ impl Work for Names<'_> {
         for (name, word) in self.names.iter_mut().zip(words) {
             *name = name_of(word);
         }
-        let (names, wanted) = (&words, END);
+        let (names, wanted) = (&*self.names, END);
         Search { names, wanted }.run()
     }
 }

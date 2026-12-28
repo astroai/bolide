@@ -223,7 +223,6 @@ REFUSED = (
     ("NAXIS1  =", "NAXIS1  =                  5.0"),
     ("NAXIS1  =", "NAXIS1  =  9223372036854775807"),
     ("NAXIS1  =", "NAXIS2  =                    5"),
-    ("EXTEND  =", "GROUPS  =                    T"),
     ("EXTEND  =", "PCOUNT  =                  1.5"),
 )
 REFUSED_TABLES = (
@@ -259,6 +258,21 @@ def test_headers_that_torchfits_refuses(hdu, name, card, tmp_path):
         torchfits.read_tensor(str(path), hdu)
     with pytest.raises(OSError):
         open_image(path, hdu).read()
+
+
+@pytest.mark.parametrize("first_axis, is_image", [(5, True), (0, False)])
+def test_random_groups_have_a_first_axis_of_zero(first_axis, is_image, tmp_path):
+    """`GROUPS = T` alone changes nothing, as in CFITSIO: only the axis of length 0 says that groups follow."""
+    path, pixels = tmp_path / "image.fits", np.arange(20, dtype="i2").reshape(4, 5)
+    header = fits.PrimaryHDU(pixels).header
+    header["NAXIS1"] = first_axis
+    header["GROUPS"] = True
+    path.write_bytes(header.tostring().encode() + pixels.astype(">i2").tobytes().ljust(2880, b"\0"))
+    if is_image:
+        assert equal(open_image(path).read(), torch.from_numpy(pixels))
+    else:
+        with pytest.raises(OSError, match="random groups"):
+            open_image(path, 0)
 
 
 OPEN = """

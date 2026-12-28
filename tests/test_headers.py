@@ -1,7 +1,9 @@
 """Headers through the functions for FITS files, against Astropy."""
 
 import itertools
+import math
 import warnings
+from random import Random
 
 import numpy as np
 import pytest
@@ -91,3 +93,67 @@ def test_scales_are_what_astropy_says_and_scale_info_knows_them(dtype, tmp_path)
         # Astropy adds in float32, where a sum around 0 has fewer digits.
         most = 1e-6 * (abs(plus) + 200)
         assert np.allclose(found.astype("f8"), expected.astype("f8"), 1e-6, most, equal_nan=True), cards
+
+
+# Cards that are twice there, elsewhere, or that hold something else than they should.
+ODD = """NAXIS1  = 7|NAXIS   = 1|BITPIX  = 8|PCOUNT  = 10|PCOUNT  = 0|GCOUNT  = 2|GCOUNT  = 0|PCOUNT  = 2880|PCOUNT  = -5
+PCOUNT  = 1.0|PCOUNT= 5000|pcount  = 5000|PCOUNT  = '5000'|GCOUNT  = 3.0|GROUPS  = T|GROUPS  = 'T'|ZIMAGE  = T|TFIELDS = 0
+THEAP   = 9999|XTENSION= 'BINTABLE'|XTENSION= 'TABLE   '|SIMPLE  = F|BSCALE  = 2.0|BZERO   = 32768|BLANK   = 3||END     x
+ENDX|END=|PCOUNT  =|PCOUNT|PCOUNT  /|NAXIS1  = junk|CONTINUE  'abc'|HIERARCH NAXIS1 = 9|HISTORY = 5"""
+ODD = ODD.replace("\n", "|").split("|")
+STARTS = """XTENSION= 'IMAGE   '|XTENSION= 'IUEIMAGE'|XTENSION= 'FOO     '|XTENSION=IMAGE|XTENSION= ''|XTENSION=
+XTENSION= 'TABLE   '|XTENSION= 'TABLEX  '|xtension= 'IMAGE   '"""
+STARTS = STARTS.replace("\n", "|").split("|")
+
+
+def odd_hdu(random, number):
+    dtype, bitpix = random.choice([("u1", 8), (">i2", 16), (">i4", 32), (">f4", -32)])
+    shape = random.choices([0, 1, 2, 3, 5, 40], k=random.choice([0, 1, 2, 2, 3]))
+    pixels = (np.arange(math.prod(shape)) % 100 + number).astype(dtype)
+    cards = [random.choice(STARTS[:1] * 9 + STARTS) if number else "SIMPLE  = T", f"BITPIX  = {bitpix}"]
+    cards += [f"NAXIS   = {len(shape)}", *(f"NAXIS{axis}  = {side}" for axis, side in enumerate(shape[::-1], 1))]
+    for _ in range(random.choice([0, 0, 1, 2])):
+        first = 3 + len(shape) if random.random() < 0.8 else 1
+        cards.insert(random.randint(first, len(cards)), random.choice(ODD))
+    cards += ["COMMENT"] * random.choice([0, 0, 0, 40, 150])
+    header = "".join(card.ljust(80) for card in [*cards, "END"]).encode()
+    data = pixels.tobytes()
+    return header.ljust(-(-len(header) // 2880) * 2880) + data.ljust(-(-len(data) // 2880) * 2880, b"\0")
+
+
+def answer(function, *args):
+    try:
+        return function(*args)
+    except (RuntimeError, ValueError) as error:
+        return error
+
+
+def image_of(path, hdu):
+    pixels = np.asarray(_native.read_image(path, hdu))
+    return pixels.shape, pixels.dtype.str, pixels.tobytes()
+
+
+def test_everybody_understands_an_odd_header_in_the_same_way(tmp_path):
+    random, path = Random(1), str(tmp_path / "file.fits")
+    agreed = refused = 0
+    for _ in range(250):
+        with open(path, "wb") as out:
+            out.write(b"".join(odd_hdu(random, number) for number in range(3)))
+        # At once, when nobody knows what is in front of it, and after somebody has looked at all of them.
+        quickly = []
+        for hdu in range(3):
+            _native.forget_all_files()
+            quickly.append(answer(image_of, path, hdu))
+        answer(_native.read_num_hdus, path)
+        file = answer(_native.FitsFile, path)
+        for hdu, image in enumerate(quickly):
+            assert str(answer(image_of, path, hdu)) == str(image)
+            shape = answer(_native.read_shape, path, hdu)
+            if isinstance(shape, Exception):
+                assert isinstance(image, Exception), (hdu, shape)
+                refused += 1
+            elif "truncated" not in str(image):
+                assert image[0] == (shape[1] or (0,)), (hdu, shape, image)
+                assert file.hdu_type(hdu) == "IMAGE" and len(file.scale_info(hdu)) == 4
+                agreed += 1
+    assert agreed > 350 and refused > 70, (agreed, refused)

@@ -13,22 +13,22 @@ use crate::fits::{Fits, Hdu, Kind};
 /// The type of an HDU, as torchfits calls it.
 pub fn kind(hdu: &Hdu) -> &'static str {
     match hdu.kind {
-        // Random groups are no image. They say so with a first axis of 0.
-        Kind::Image if hdu.index == 0 && hdu.axes.first() == Some(&0) && has_groups(hdu) => "RANDOM_GROUPS",
+        Kind::Image if has_groups(hdu) => "RANDOM_GROUPS",
         Kind::Image | Kind::CompressedImage => "IMAGE",
         Kind::AsciiTable => "ASCII_TABLE",
         Kind::BinaryTable => "BINARY_TABLE",
     }
 }
 
+/// Whether this is no image, but random groups. They are in the first HDU, and say so with a first axis of 0.
 fn has_groups(hdu: &Hdu) -> bool {
-    hdu.value(b"GROUPS")
-        .is_some_and(|value| raw::logical(&value).unwrap_or(false))
+    let is_true = |value: Vec<u8>| raw::logical(&value).unwrap_or(false);
+    hdu.index == 0 && hdu.axes.first() == Some(&0) && hdu.value(b"GROUPS").is_some_and(is_true)
 }
 
 /// BITPIX and the axes of an image, in the order of NAXISn.
 pub fn image(hdu: &Hdu) -> Result<(i32, &[i64])> {
-    if has_groups(hdu) {
+    if hdu.kind == Kind::Image && has_groups(hdu) {
         return Err(Error::File(
             "Random Groups FITS images (GROUPS=T) are not a single image: read them with torchfits.read(path, hdu=0), \
              which returns torchfits.hdu.RandomGroups"
