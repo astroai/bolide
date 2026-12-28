@@ -19,50 +19,64 @@ ways, for speed.
    memory that the size of the file does not explain. Where CFITSIO crashes or reads outside of its memory, this library
    returns the status that fits best.
 3. **No state is shared.** CFITSIO has global tables behind one lock. Here a handle owns all that it needs, so threads
-   that read, or write files of their own, never wait for each other. A handle is used by one thread at a time. The
-   stack of messages belongs to the thread. Only files that are open for writing are in a list: who opens one of them
-   for writing again gets a handle on the same open file, because two that know nothing of each other would undo each
-   other's changes. Other threads can have such handles too, and wait for each other in every call. That keeps the file
-   sound, but not together what takes several calls, like looking for the last row and writing behind it.
-   A fork waits for the lock of the list, so that the child does not find it locked for ever.
+   that read never wait for each other, and neither do those that write files of their own, once these are open. A
+   handle is used by one thread at a time. The stack of messages belongs to the thread. Only files that are open for
+   writing are in a list: who opens one of them for writing again gets a handle on the same open file, because two that
+   know nothing of each other would undo each other's changes. Whoever opens or creates a file for writing holds this
+   list until the first header is read, and others who want to do the same wait. Other threads can have handles on the
+   same open file too, and wait for each other in every call. That keeps the file sound, but not together what takes
+   several calls, like looking for the last row and writing behind it. A fork waits for the lock of the list, so that
+   the child does not find it locked for ever.
 4. **Fast by default.** Opening a file and moving to an HDU takes as few reads as possible, a header is parsed once, and
    large arrays go straight between the file and the memory of the caller.
 
 ### Where it differs from CFITSIO, on purpose
 
-- File names: `file.fits`, `file.fits.gz`, `file.fits[2]`, `file.fits[SCI,1]`, and sections of images such as
-  `file.fits[1:100,1:200]`. No expressions that select rows, columns or pixels, no histograms, no templates, no IRAF
-  images. They end with status 125 (URL_PARSE_ERROR) and a message that says so, and `[1:100]` behind a table with 233
-  (NOT_IMAGE).
-- A section with steps backwards, such as `[13:4:2,*]`, begins with the first pixel that it names. In compressed images,
-  CFITSIO begins with pixel 12 here, although CRPIX1 of the section is that of pixel 13.
-- Drivers: files on disk, and files packed as a whole with gzip, compress or bzip2, which are unpacked into memory. The
-  first bytes of a file tell that, not its name, and if several packed files follow each other, all of them count. No
-  networks, no shared memory, no pipes (status 124).
-- A file that is open for reading can be opened for writing as well, which CFITSIO refuses (104). Writing to a file that
-  is open for reading fails at once (112), and not when it is closed.
-- When a header, a table or its heap has to grow and the disk is full, the file stays as it was. CFITSIO has overwritten
-  data by then.
-- In a damaged file, the next HDU always starts behind the header of this one, where CFITSIO can go in circles. A header
-  that is cut has no END, and that is an error every time. CFITSIO accepts some of them once, without their last card.
-  The search for END gives up after 2^20 cards.
-- Pixels are written with `fits_write_pixels`, which takes a number of threads. A compressed image gets its pixels once,
-  right after it was created: all at once, or whole rows of tiles, one band behind the other. CFITSIO can also change
-  parts of tiles, for which it has to unpack and pack them again.
-- What cannot be compressed fails when the image is created, before anything is written.
-- Tables: a table whose rows are cut off, or whose heap starts within its rows, gets no new rows, and loses neither rows
-  nor columns (an error comes before any change). CFITSIO clears bytes of such a heap's rows whenever it closes the
-  table, as if the data ended with the heap. In the heap, a new array takes the place of the old one only when both are
-  inside of the heap, and arrays that share bytes stay as they are. When a row is appended to a table whose heap is
-  empty, THEAP follows.
-- `ffgerr` knows the statuses that this library returns, and no others.
-- Columns with the codes S, U and V (signed bytes, and unsigned numbers of 16 and 32 bits) can be written. CFITSIO knows
-  the codes, but not what to do with them.
-- Numbers of a wrong type are refused before the table grows for them, and there is no limit of 28,799 bytes for a text.
-- The bytes of tiles that are compressed with GZIP or BZIP2 differ, because they come from other encoders. They unpack to
-  the same numbers.
-- The stack of messages says why the system did not write something. It says nothing about ZSCALE and ZZERO when a
-  compressed image does not need them.
+These are all differences that we know. Whoever finds another one has found a mistake, unless CFITSIO would lose data,
+crash, or read memory that is not its own.
+
+| What | CFITSIO | This library |
+| --- | --- | --- |
+| **Files** | | |
+| names with expressions that select rows, columns or pixels, histograms, templates, IRAF images | does what they say | status 125 (URL_PARSE_ERROR) and a message. Known are `file.fits`, `file.fits.gz`, `file.fits[2]`, `file.fits[SCI,1]` and sections of images such as `file.fits[1:100,1:200]` |
+| `[1:100]` behind a table | reads columns | 233 (NOT_IMAGE) |
+| a number with an exponent in a section, such as `[1:1e2,*]` | reads it up to the `e`, here as `[1:1,*]` | 125 |
+| a section with steps backwards in a compressed image, such as `[13:4:2,*]` | begins with pixel 12, although CRPIX1 is that of pixel 13 | begins with pixel 13, as in other images |
+| networks, shared memory, pipes | has drivers for them | 124. Files are on disk, or packed as a whole with gzip, compress or bzip2 and unpacked into memory. Their first bytes tell that, not their name, and if several packed files follow each other, all of them count |
+| opening a file for writing that is open for reading | 104 | works |
+| writing to a file that is open for reading | an error when it is closed, or none | 112 at once |
+| a closed file: closing it again, or using it | reads memory that it has given back | 114, until 1,000 others are closed |
+| **Damage and limits** | | |
+| the disk is full when a header, a table or its heap has to grow | has overwritten data by then | the file stays as it was, because the room for new blocks is taken before anything moves |
+| a header that points backwards to the next HDU | can go in circles | the next HDU always starts behind the header of this one |
+| a header without END, because the file was cut | sometimes accepts it once, without its last card | an error every time |
+| more than 2^20 cards in a header | writes and reads them | no search for END goes on that far, so `ffhdef` and all that adds a card or a block there give 203 (KEY_OUT_BOUNDS) |
+| rows that are cut off, or a heap that starts within the rows | clears bytes of these rows whenever it closes the table | the table gets no new rows and loses neither rows nor columns. The error comes before any change |
+| a new array for a row whose old one is not wholly inside of the heap | writes over the old one | gets a new place |
+| arrays in the heap that share bytes, when it is packed again | get their own copies, for which there may be no room | stay as they are |
+| **Images** | | |
+| pixels | `ffppr` and others | `fits_write_pixels`, which takes a number of threads |
+| a `progress` function that uses the file which is being written | has no such function | 1 (PROGRAM_ERROR), because it would wait for itself |
+| pixels of a compressed image | can change parts of tiles, for which it unpacks them and packs them again | they come once, right after the image was created: all at once, or whole rows of tiles, one band behind the other |
+| an image that its codec cannot compress | fails when the pixels come | fails when it is created, before anything is written |
+| `fits_set_compression_type(NOCOMPRESS)` | writes tiles that are not compressed, for tests of its own | writes a plain image |
+| tiles with GZIP or BZIP2 | are packed by zlib and libbzip2 | are packed by other encoders. They have other bytes, and unpack to the same numbers |
+| **Tables** | | |
+| rows written behind the end, then `ffirow`, then more rows behind the end | leaves the last ones out of NAXIS2 | counts all of them |
+| a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
+| a scale that `ffpscl` or `fftscl` has set, when a call needs more than one new block | is forgotten, and the next numbers are stored without it | stays until the header is read again |
+| what nobody has written, in new rows and arrays | can be what was there before | is 0 |
+| integers with 64 bits that do not fit into 32 | lose their upper bits, without an error | become the limit, with 412 (NUM_OVERFLOW), as other types do in both |
+| numbers in a column of bits with variable length (`PX`) | the descriptor counts bytes | the descriptor counts bits, as the FITS standard wants |
+| `ffpclu` that goes on behind the end of an array of variable length | writes somewhere behind it | stops at its end |
+| columns with the codes S, U and V (signed bytes, unsigned numbers of 16 and 32 bits) | reads the codes, and cannot write the numbers | writes them |
+| values of a type that the column cannot take | an error after the table has grown | the same error before |
+| a text of more than 28,799 bytes | an error | works |
+| `ffgcno` with some wildcards, such as `#*` | never ends | ends |
+| **Messages** | | |
+| `ffgerr` | knows all statuses | knows those that this library returns |
+| the stack of messages | does not say why the system did not write something | also says why the system did not write something, and says nothing about ZSCALE and ZZERO when a compressed image does not need them |
+| a pointer that is NULL | often ends the program | 115 (NULL_INPUT_PTR), or nobody hears that answer |
 
 ## The parts
 
@@ -92,9 +106,10 @@ ways, for speed.
 calls `FITSfile`. It is `#[repr(C)]` and starts with the members that `fitsio.h` shows, which are the truth and not a
 copy. What only Rust needs comes after them.
 
-Everything outside of `c` is safe Rust. A function there takes the status, turns pointers into references and slices,
-and calls one function of a module. Functions of the modules return `Done<T>`, which is `Result<T, Fail>`, and a `Fail`
-means that the messages are on the stack already:
+Everything outside of `c` is safe Rust. A function there takes the status, turns pointers into slices and texts, and
+calls one function of a module. Where answers go stays a pointer (`Out` in `c/pointers.rs`), because C programs give the
+same variable for all that they do not want. Functions of the modules return `Done<T>`, which is `Result<T, Fail>`, and
+a `Fail` means that the messages are on the stack already:
 
 ```rust
 return fail(status::BAD_DIMEN, format!("this image has {naxis} axes"));
@@ -109,7 +124,11 @@ A test for a function calls it on many inputs, ordinary and odd ones, in both li
 number, text or a header, a loop over random ones finds what nobody thought of. Rust's own tests are for what no C
 function shows.
 
-One of them, [tests/attack.rs](tests/attack.rs), calls the functions at random on damaged files and compares nothing:
+[tests/test_calls.py](tests/test_calls.py) has at least one call of each function with a file. It makes them after an
+error, with NULL, with one variable for all outputs, after a scale was set, and on a closed file. A new function needs a
+line there.
+
+One test, [tests/attack.rs](tests/attack.rs), calls the functions at random on damaged files and compares nothing:
 the library only has to survive. Whoever changes how files are read should let it run for some minutes, with checks for
 overflows:
 
