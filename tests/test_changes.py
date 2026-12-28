@@ -318,12 +318,15 @@ class Disk:
             self.hook.arm(0, 0)
 
     def die(self, change, number):
-        """The same for a program that ends there."""
+        """The same for a program that ends there. Tells whether it has come to this write: a copy has more writes on one
+        way to the disk than on the other one, and which of them seems to be quicker can change at any time."""
         child = os.fork()
         if not child:
-            self.run(change, number, dies=True)
-            os._exit(0)
-        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+            is_done = self.run(change, number, dies=True) is None and self.count < number
+            os._exit(0 if is_done else 1)
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        assert code in (0, 9), (number, code)
+        return code == 9
 
     def check(self, error, after):
         """After an error, the file has its old bytes, or the error says which ones it has not. Tells whether it has."""
@@ -360,7 +363,7 @@ def fail_everywhere(folder, hook):
                 what = kind, name, number, error
                 assert disk.check(error, after) or not is_behind_all, what
                 if is_behind_all:
-                    disk.die(change, number)
+                    assert disk.die(change, number), what
                     assert read_all(disk.path) == disk.old, what
                     # What it has left is in the way of nobody.
                     change(str(disk.path), disk.new)
@@ -374,8 +377,8 @@ def fail_everywhere(folder, hook):
             for number in range(1, disk.count + 1):
                 error = disk.run(change, number)
                 assert disk.check(error, after) and os.listdir(folder) == [disk.path.name], (name, number, error)
-                disk.die(change, number)
-                assert disk.path.read_bytes() == disk.before, (name, number)
+                has_died = disk.die(change, number)
+                assert disk.check("it has died" if has_died else None, after), (name, number)
                 for draft in set(folder.iterdir()) - {disk.path}:
                     draft.unlink()
 
@@ -388,7 +391,7 @@ def fail_everywhere(folder, hook):
                 assert read_all(disk.path) in (states if error else states[-1:]), (kind, number, error)
             if not (has_arrays or is_followed):
                 assert not error or "is damaged" not in error, (kind, number, error)
-                disk.die(batches[-1], number)
+                assert disk.die(batches[-1], number), (kind, number)
                 assert read_all(disk.path) in states, (kind, number)
 
 
