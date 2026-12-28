@@ -113,7 +113,10 @@ pub fn text_with(cards: &[Card], names: &[&str]) -> String {
         }
         // Characters below the blank, and those that are not ASCII. All of them can count as a blank.
         let is_odd = (word | (word.wrapping_sub(EACH * u64::from(b' ')) & !word)) & (EACH << 7) != 0;
-        is_with_it = is_odd || word == long || wanted.contains(&(word | CASE));
+        // A name can end at a `=`.
+        let other = word ^ (EACH * u64::from(b'='));
+        let has_equals = other.wrapping_sub(EACH) & !other & (EACH << 7) != 0;
+        is_with_it = is_odd || has_equals || word == long || wanted.contains(&(word | CASE));
         is_with_it
     });
     let some: Vec<Card> = some.copied().collect();
@@ -178,6 +181,13 @@ impl<'a> Cards<'a> {
     }
 }
 
+/// The name of a card with a `=`. That belongs into column 9, but some programs put it right behind the name, and CFITSIO
+/// reads that as well.
+fn name_before_value(card: &str) -> Option<&str> {
+    let equals = card.bytes().take(9).position(|c| c == b'=')?;
+    (equals > 0 && !card.starts_with(' ')).then(|| strip(&card[..equals]))
+}
+
 fn is_segment(card: &str) -> bool {
     card.starts_with("CONTINUE") && card.as_bytes().get(8) != Some(&b'=')
 }
@@ -192,8 +202,10 @@ impl<'a> Iterator for Cards<'a> {
             let is_text = card.starts_with("COMMENT ") || card.starts_with("HISTORY ");
             let (kind, key) = if is_segment(card) {
                 (Kind::Orphan, "CONTINUE")
-            } else if bytes.get(8) == Some(&b'=') && bytes[0] != b' ' && !is_text && !card.starts_with("END     ") {
-                (Kind::Value, strip(&card[..8]))
+            } else if let Some(key) = name_before_value(card).filter(|&key| !is_text && key != "END") {
+                // The text of these begins in column 9, where it always does.
+                let is_text = key == "COMMENT" || key == "HISTORY";
+                (if is_text { Kind::Text } else { Kind::Value }, key)
             } else if card.starts_with("END     ") {
                 self.text = "";
                 return None;
@@ -238,12 +250,7 @@ impl<'a> Iterator for Cards<'a> {
 impl<'a> Raw<'a> {
     /// Where the value and the comment are, for a card that has a value.
     fn field(&self) -> &'a str {
-        let start = if self.kind == Kind::Long {
-            self.card.find('=').map_or(CARD, |at| at + 1)
-        } else {
-            9
-        };
-        tail(self.card, start)
+        tail(self.card, self.card.find('=').map_or(CARD, |at| at + 1))
     }
 
     /// The value of the first card, and whether its string goes on.
@@ -538,6 +545,13 @@ mod tests {
             "CONTINUE  '     &'",
             "CONTINUE  '' / of a program that fills its texts up",
             "HIERARCH ESO TEL AMBI = 12.5 / C",
+            "EXPTIME= 30.0 / s",
+            "FILTER='r &'",
+            "CONTINUE  'band'",
+            "HISTORY= text",
+            "======= text",
+            "END= 5",
+            "ENDDATE = 5",
             "HISTORY = not a value",
             "COMMENT   col1   col2",
             " text",
@@ -555,6 +569,12 @@ mod tests {
             ("C", text("open&"), ""),
             ("PADDED", text("many blanks"), "of a program that fills its texts up"),
             ("ESO TEL AMBI", Value::Real(12.5), "C"),
+            ("EXPTIME", Value::Real(30.0), "s"),
+            ("FILTER", text("r band"), ""),
+            ("HISTORY", text(" text"), ""),
+            ("=======", text("text"), ""),
+            ("END= 5", text(""), ""),
+            ("ENDDATE", Value::Integer(5), ""),
             ("HISTORY", text("= not a value"), ""),
             ("COMMENT", text("  col1   col2"), ""),
             ("", text(""), ""),
@@ -568,7 +588,7 @@ mod tests {
     /// Whoever looks for some names finds the same in the short text as in all of it, whatever the cards are.
     #[test]
     fn some_names_need_few_cards() {
-        const STARTS: [&[u8]; 20] = [
+        const STARTS: [&[u8]; 24] = [
             b"TELESCOP= ",
             b"telescop= ",
             b"EXPTIME = ",
@@ -587,6 +607,10 @@ mod tests {
             b"FILTER\0 = ",
             b"FIL\xe9ER  = ",
             b"OTHER   = ",
+            b"EXPTIME= ",
+            b"FILTER =",
+            b"COMMENT= ",
+            b"A=B     = ",
             b"END\xff\xff\xff\xff\xff ",
             b"",
         ];

@@ -68,7 +68,9 @@ def test_random_cards_are_what_astropy_says():
         value = any_value(random).rjust(random.choice([0, 0, 20]))
         comment = "".join(random.choices("abc /=&(1.", k=random.randint(0, 20)))
         slash = random.choice(["", " / ", "/", " /", "   /  "])
-        card = f"{name:8}{equals}{value}{slash and slash + comment}"
+        # Some programs put the `=` right behind the name.
+        width = random.choice([8, 8, 8, 0])
+        card = f"{name:{width}}{equals}{value}{slash and slash + comment}"
         if len(card) > 80:
             continue
         try:
