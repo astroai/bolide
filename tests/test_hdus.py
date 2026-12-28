@@ -112,6 +112,17 @@ def test_everybody_finds_the_same_hdu_by_its_name(tmp_path):
                     assert of_cfitsio == next((i + 1 for i in found), None)
 
 
+def test_the_first_of_several_cards_counts(tmp_path):
+    """That is so for whoever wants all values as well, and so everybody finds the same table by its name."""
+    path = str(tmp_path / "twice.fits")
+    cards = "SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 0", "EXTNAME = 'ONE'", "EXTNAME = 'TWO'", "HISTORY a", "HISTORY b"
+    Path(path).write_bytes("".join(card.ljust(80) for card in [*cards, "END"]).ljust(2880).encode())
+    values = _native.FitsFile(path).header_values(0)
+    assert (values["EXTNAME"], values["HISTORY"]) == ("ONE", "b")
+    assert _native.read_keys(path, 0, ["EXTNAME", "HISTORY"]) == {"EXTNAME": "ONE", "HISTORY": "b"}
+    assert (_native.find_hdu(path, "ONE"), answer(_native.find_hdu, path, "TWO")) == (0, None)
+
+
 def answer(find, *args, **options):
     """The number of an HDU, or None if there is none with this name."""
     try:

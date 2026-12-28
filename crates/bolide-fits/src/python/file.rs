@@ -206,11 +206,14 @@ impl PyFile {
         Ok(Table::of(fits, &self.name, Which::Number(hdu), hdu))
     }
 
-    /// The values of the keywords as text. A keyword with several cards has the value of the last one.
+    /// The values of the keywords as text. Of several cards with one keyword, the first one counts, as for everybody
+    /// who looks for a name.
     fn header_values<'py>(&self, py: Python<'py>, hdu: i64) -> PyResult<Bound<'py, PyDict>> {
         let values = PyDict::new(py);
         for (name, value, _comment) in card_texts(&*self.at(py, hdu)?) {
-            values.set_item(name, value)?;
+            if cards::shows_last(&name) || !values.contains(&name)? {
+                values.set_item(name, value)?;
+            }
         }
         Ok(values)
     }
