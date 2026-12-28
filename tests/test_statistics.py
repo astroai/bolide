@@ -3,6 +3,7 @@
 import itertools
 import math
 
+import numpy as np
 import pytest
 
 from bolide import _native
@@ -508,6 +509,38 @@ def test_limits_for_a_screen(image, keep, dtype, samples):
     for i in range(3):
         expected = zscale_of(there[i].tolist(), 0.25, samples)
         assert [float(limit[i, 0]) for limit in found] == pytest.approx(expected, rel=1e-6)
+
+
+KINDS = {
+    "sky": lambda rng, n: rng.normal(100, 10, n),
+    "counts": lambda rng, n: rng.integers(0, 5, n),
+    "steep": lambda rng, n: rng.exponential(1000, n),
+    "constant": lambda rng, n: np.full(n, 3.7),
+    "two": lambda rng, n: np.where(rng.random(n) < 0.3, 1e5, rng.normal(size=n)),
+    "bright": lambda rng, n: np.where(rng.random(n) < 0.02, 5000, rng.normal(100, 10, n)),
+}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_clips_and_limits_are_those_of_astropy(kind):
+    from astropy.stats import sigma_clip
+    from astropy.visualization import ZScaleInterval
+
+    rng = np.random.default_rng(6)
+    for size in 1, 2, 4, 5, 6, 9, 10, 11, 37, 100, 999, 1000, 1001, 2500, 70_000:
+        row = KINDS[kind](rng, size).astype(rng.choice(["f4", "f8"]))
+        keep = torch.ones(1, size, dtype=torch.bool)
+        _native.clip_by_deviation(torch.from_numpy(row)[None], keep, 3.0, 1000)
+        clipped = sigma_clip(row.astype("f8"), 3, maxiters=None, cenfunc="mean", stdfunc="std")
+        assert np.array_equal(keep[0], ~np.ma.getmaskarray(clipped)), size
+
+        row[rng.random(size) < 0.1] = NAN
+        if not np.isfinite(row).any():
+            continue
+        contrast, samples = float(rng.choice([0.1, 0.25, 1.0, 3.0])), int(rng.choice([1, 5, 7, 600, 1000]))
+        found = [limit.item() for limit in _native.zscale(torch.from_numpy(row)[None], contrast, samples)]
+        limits = ZScaleInterval(n_samples=samples, contrast=contrast).get_limits(row.astype("f8"))
+        assert found == pytest.approx(limits, rel=1e-5, abs=1e-5 * float(np.nanmax(row))), (size, contrast, samples)
 
 
 def shown(red, green, blue, q, stretch):
