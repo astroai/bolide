@@ -36,7 +36,9 @@ bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features
 - What is in a file is untrusted. It may lead to an error, and never to a panic, a crash, an endless loop, a wrong
   number, or memory that the size of the file does not explain. Every reader has a test that damages files.
 - Numbers never change silently. JAX makes int32 of int64 without a word, unless `jax_enable_x64` is on, so
-  `bolide-base` raises an error.
+  `bolide-base` raises an error. A number that a column or an image cannot hold is an error that says where it is. Only
+  digits behind the last one that fits go without a word, and the ends of texts that are too long for their column, as
+  they do in CFITSIO.
 - `unsafe` is an error, except in modules that say why they need it, and each block says why it is sound.
 
 ## Files
@@ -93,6 +95,31 @@ nothing changes, or until the same comes out often enough. After two seconds it 
 
 Two kinds of writes do not always change the time of a file, and nobody can notice them: those to memory to which a
 program has mapped the file, and `O_DIRECT` over old bytes. Say so wherever you promise whole versions.
+
+## Files that you change
+
+A value can be wrong, a disk can be full, and a program can be stopped at any moment. So a new file gets its name when
+it is complete ([`publish.rs`](../crates/bolide-base/src/publish.rs)), and a change inside of a file has an order
+([`edit.rs`](../crates/bolide-fits/src/writing/edit.rs)):
+
+1. Look for everything that can be wrong with the new values, and with the file.
+2. Take room on the disk for the whole new file, with `changing::take_room`.
+3. Write what comes behind the old bytes, then what takes the place of others, and last the header, which says what all
+   of it means.
+
+So the file has its old bytes and its old length after an error. The exception is a disk that breaks after the first old
+byte has changed. Then the error says that the file is damaged, and where.
+
+A program that is stopped does no harm while it adds rows behind the last ones of a file. Where old bytes have to move,
+such as those of the rows behind a new one, it leaves a damaged file. Whoever cannot risk that makes the change in a
+copy, which then takes the place of the file. The functions of `bolide._native` that change rows, columns and headers do
+that with `atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and
+ZFS, where a full disk can refuse new bytes in the place of old ones.
+
+`changing::open` gives a file to one change at a time, also among several programs. The others wait, and it is an error
+if that takes too long. Look at the file again once you have it, because the one before may have changed it. All of this
+rests on `flock`, so programs that do not ask for that lock, such as CFITSIO, change the file whenever they want to. Who
+only reads never waits, and neither does anybody where a file system has no locks.
 
 ## Threads
 
