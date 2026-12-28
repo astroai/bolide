@@ -179,6 +179,49 @@ fn questions_do_not_go_further_ahead_than_a_window() {
     assert!((64 * MB..=256 * MB).contains(&bytes), "{} MB", bytes / MB);
 }
 
+#[test]
+fn very_long_pieces_come_in_parts() {
+    let of = |encoding, run: usize, goal: Goal| {
+        let file = Arc::new(Watched::default());
+        let source: Arc<dyn Origin> = file.clone();
+        let mut gather = Gather::new(&source, encoding, goal);
+        gather.add(Block::run(5, 11, 0, run)).unwrap();
+        gather.finish().unwrap();
+        drop(source);
+        Arc::into_inner(file).unwrap()
+    };
+    let words = Encoding::Plain {
+        size: 4,
+        swapped: Some(4),
+    };
+    let count = 5 * MB as usize + 3;
+    let asked = of(words, count, Goal::Ask).questions.into_inner().unwrap();
+    assert_eq!(
+        asked,
+        [49..49 + 4 * count as u64],
+        "whoever gets the question can cut it"
+    );
+    let mut out = vec![0; 4 * count];
+    let reads = of(words, count, Goal::Read(&mut out)).reads.into_inner().unwrap();
+    assert!(reads.iter().all(|(read, _)| read.end - read.start <= 512 * KB));
+    out.chunks_mut(4).for_each(<[u8]>::reverse);
+    assert!(out.iter().copied().eq((49..49 + 4 * count as u64).map(byte)));
+
+    // Bits come with other bits of the same byte, and the same is true for the parts of a long row of them.
+    let mut out = vec![0; 10 * MB as usize];
+    let reads = of(Encoding::Bits, out.len(), Goal::Read(&mut out))
+        .reads
+        .into_inner()
+        .unwrap();
+    let longest = reads.iter().map(|(read, _)| read.end - read.start).max().unwrap();
+    assert!(
+        reads.len() == 3 && (512 * KB - 1..=512 * KB).contains(&longest),
+        "{reads:?}"
+    );
+    let bit = |at: u64| byte(5 + at / 8) >> (at % 8) & 1;
+    assert!(out.iter().copied().eq((11..11 + 10 * MB).map(bit)));
+}
+
 /// Rows can go to memory in another order than the one that they have in the file.
 #[test]
 fn rows_in_any_order() {
