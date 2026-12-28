@@ -187,9 +187,9 @@ already.
 ## Memory
 
 - The system clears every new page, and that costs as much as a copy. So freed memory waits for the next result: up to
-  256 MB, and larger blocks for at most ten seconds. `Array::new` and `Buffer` use it. A thread of the pool that has no
-  work gives back what nobody has needed for ten seconds. A process that never had such a thread does that at the next
-  call, or with `memory::trim()`.
+  256 MB, and larger blocks for at most ten seconds. `Array::new` and `Buffer` use it. If the system has no more, all of
+  it goes back before that is an error. A thread of the pool that has no work gives back what nobody has needed for ten
+  seconds. A process that never had such a thread does that at the next call, or with `memory::trim()`.
 - `stores::fill` writes a long result past the caches. Ask `stores::pays(out)` before anybody has written to it.
 - `recent` keeps tiles and chunks that somebody has unpacked, up to 256 MB for the whole process. Keep something from
   the second use on, and not from the first, or a single pass over a large file drives out all that is useful.
