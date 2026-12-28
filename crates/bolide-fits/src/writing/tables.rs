@@ -267,6 +267,7 @@ pub fn add(
             return column.wrong("another one has the same name, whatever the case of its letters");
         }
         check_text(&column.schema.unit, "table column unit")?;
+        let format = column.format(is_ascii)?;
         if column.rows() != rows {
             let text = format!(
                 "Column row count mismatch: '{}' has {} rows, not {rows}",
@@ -275,7 +276,6 @@ pub fn add(
             );
             return Err(Error::Internal(text));
         }
-        let format = column.format(is_ascii)?;
         let (has_long, added) = column.heap(&format);
         (is_long, bytes) = (is_long | has_long, bytes.saturating_add(added));
         table.push(format);

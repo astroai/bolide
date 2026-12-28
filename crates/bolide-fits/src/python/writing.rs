@@ -1,7 +1,7 @@
 //! New files, and changes to files, from what Python has.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -188,15 +188,12 @@ impl Column {
         }
         let numbers = View::of(&object).map_err(|error| wrong_column(py, name, &error))?;
         if is_text {
-            // A column of texts without any row can be an array of anything.
+            // Texts without any character can be an array of anything.
             if numbers.count() > 0 {
                 let text = format!("column '{name}' has a character TFORM ('A') but non-string values");
                 return Err(PyValueError::new_err(text));
             }
-            return Ok(Column::Texts(Texts::List {
-                bytes: Vec::new(),
-                ends: Vec::new(),
-            }));
+            return Ok(Column::Texts(Texts::empty(numbers.shape()[0])));
         }
         Ok(Column::Numbers(numbers))
     }
@@ -301,6 +298,12 @@ impl Column {
         if values.count() != mask.count() {
             return wrong(format!("{} null flags for {} values", mask.count(), values.count()));
         }
+        // Whether each row has one value or an axis with one value makes no difference.
+        let rows = |view: &View| view.shape().first().copied().unwrap_or(1);
+        if rows(&values) != rows(&mask) {
+            let (values, mask) = (rows(&values), rows(&mask));
+            return wrong(format!("the null flags have {mask} rows, and the values {values}"));
+        }
         Ok(Column::Logicals(values, mask))
     }
 
@@ -311,22 +314,13 @@ impl Column {
             Column::Logicals(view, nulls) => Payload::Logicals(view, nulls),
             Column::Fixed(view) => match *view.shape() {
                 // Texts without any character are there all the same.
-                [rows, 0] => Payload::Texts(Texts::List {
-                    bytes: Vec::new(),
-                    ends: vec![0; rows],
-                }),
+                [rows, 0] => Payload::Texts(Texts::empty(rows)),
                 ref shape => Payload::Texts(Texts::Fixed {
                     bytes: view.bytes()?.into(),
                     size: shape[1],
                 }),
             },
-            Column::Texts(texts) => {
-                let none = Texts::List {
-                    bytes: Vec::new(),
-                    ends: Vec::new(),
-                };
-                Payload::Texts(std::mem::replace(texts, none))
-            }
+            Column::Texts(texts) => Payload::Texts(std::mem::replace(texts, Texts::empty(0))),
             Column::Arrays(rows) => Payload::Arrays(Lists::Each(rows.iter().map(row).collect())),
             Column::Joined(values, starts) => Payload::Arrays(Lists::Joined(row(values), starts)),
             Column::Missing => Payload::Missing,
@@ -1011,7 +1005,7 @@ fn rename_columns(
     py: Python<'_>,
     path: &str,
     hdu: usize,
-    names: HashMap<String, String>,
+    names: BTreeMap<String, String>,
     atomic: bool,
 ) -> PyResult<()> {
     change(py, (path, hdu, atomic), |at| rows::rename(at, &names))

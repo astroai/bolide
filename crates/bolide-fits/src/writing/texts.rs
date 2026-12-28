@@ -18,6 +18,14 @@ pub enum Texts<'a> {
 }
 
 impl Texts<'_> {
+    /// So many texts without any character.
+    pub fn empty(rows: usize) -> Texts<'static> {
+        Texts::List {
+            bytes: Vec::new(),
+            ends: vec![0; rows],
+        }
+    }
+
     /// How many texts there are.
     pub fn count(&self) -> usize {
         match self {

@@ -5,7 +5,7 @@
 //! other bytes have to move for new rows. Whoever is stopped in the middle of that leaves a damaged file, unless the
 //! change [`At::is_atomic`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
 use bolide_base::{Error, Result};
@@ -700,7 +700,7 @@ pub fn delete(at: At<'_>, first: usize, count: usize) -> Result<()> {
 }
 
 /// Give columns other names. All of them get theirs at once, so two can trade names.
-pub fn rename(at: At<'_>, names_of: &HashMap<String, String>) -> Result<()> {
+pub fn rename(at: At<'_>, names_of: &BTreeMap<String, String>) -> Result<()> {
     let (edit, _) = table(at)?;
     let there = names(&edit.columns);
     let mut new: BTreeMap<usize, &str> = BTreeMap::new();
