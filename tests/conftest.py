@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from servers import BYTES, Server
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
 
@@ -51,3 +53,18 @@ def load(build):
     yield load
     for folder in folders:
         sys.path.remove(folder)
+
+
+@pytest.fixture(scope="session")
+def far(load):
+    return load("bolide-far", "from_afar")
+
+
+@pytest.fixture
+def server(tmp_path):
+    pytest.importorskip("aiohttp")
+    (tmp_path / "numbers").write_bytes(BYTES)
+    server = Server(tmp_path)
+    yield server
+    server.shutdown()
+    server.server_close()

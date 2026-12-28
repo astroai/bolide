@@ -114,6 +114,17 @@ pub enum Part {
     Between(u64, u64),
 }
 
+impl Part {
+    /// Whether nobody has to ask for this.
+    fn is_nothing(self) -> bool {
+        match self {
+            Part::Whole(_) => false,
+            Part::Last(count) => count == 0,
+            Part::Between(start, end) => end <= start,
+        }
+    }
+}
+
 /// A store, and what somebody has asked it for.
 pub struct Far {
     store: Arc<dyn Store>,
@@ -149,44 +160,45 @@ impl Far {
     }
 
     /// Ask for all of these that are not on their way yet, and do not wait for any.
+    ///
+    /// Parts that lie close together come with one answer. If that is an error, or the file ends within it, all of them
+    /// fail, so a reader should compare what it has read from a file with the size of the file before it asks. The size
+    /// also tells a server that sends its whole files, because the length of such an answer is wrong, unless the part
+    /// begins behind the end of the file.
     pub fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Asked>> {
-        let mut asked: Vec<_> = {
-            let coming = self.coming.lock();
-            let known = |wanted: &Wanted| {
-                if matches!(wanted.part, Part::Between(start, end) if end <= start) {
-                    return Some(Asked::nothing());
-                }
-                let known = coming.get(wanted)?;
-                let answer = known.coming.upgrade().filter(|answer| answer.is_of_use())?;
-                Some(Asked {
-                    coming: answer,
-                    range: known.range.clone(),
-                })
-            };
-            wanted.iter().map(known).collect()
+        let mut coming = self.coming.lock();
+        let known = |wanted: &Wanted| {
+            if wanted.part.is_nothing() {
+                return Some(Asked::nothing());
+            }
+            let known = coming.get(wanted)?;
+            let answer = known.coming.upgrade().filter(|answer| answer.is_of_use())?;
+            Some(Asked {
+                coming: answer,
+                range: known.range.clone(),
+            })
         };
+        let mut asked: Vec<_> = wanted.iter().map(known).collect();
         let missing: Vec<_> = (0..wanted.len()).filter(|&i| asked[i].is_none()).collect();
         if missing.is_empty() {
             return Ok(asked.into_iter().flatten().collect());
         }
         let questions = together(wanted, missing);
-        let whole: Vec<_> = questions.iter().map(|question| question.whole.clone()).collect();
-        let answers = self.store.ask(&whole)?;
-        if answers.len() != questions.len() {
-            let text = format!("{} questions have {} answers", questions.len(), answers.len());
-            return Err(Error::Internal(text));
-        }
-        let mut coming = self.coming.lock();
         // Those that nobody has any more go when there are many, and then not again before there are twice as many.
         let count: usize = questions.iter().map(|question| question.parts.len()).sum();
         if coming.len() + count > coming.capacity().max(1024) {
             coming.retain(|_, known| known.coming.strong_count() > 0);
         }
-        for (question, answer) in questions.into_iter().zip(answers) {
-            let answer = Arc::new(Coming::new(question.whole.part, answer));
+        let new = questions
+            .iter()
+            .map(|question| Arc::new(Coming::new(question.whole.part)));
+        let open = Open(new.collect());
+        let mut whole = Vec::with_capacity(questions.len());
+        for (question, answer) in questions.into_iter().zip(&open.0) {
+            whole.push(question.whole);
             for (i, range) in question.parts {
                 let known = Known {
-                    coming: Arc::downgrade(&answer),
+                    coming: Arc::downgrade(answer),
                     range: range.clone(),
                 };
                 coming.insert(wanted[i].clone(), known);
@@ -196,7 +208,48 @@ impl Far {
                 });
             }
         }
+        // Everybody else who wants the same finds it now. To send a question can take a while.
+        drop(coming);
+        open.get(self.store.ask(&whole))?;
         Ok(asked.into_iter().flatten().collect())
+    }
+}
+
+/// Questions that are about to go out. If nobody can send them, all who wait for the answers have to hear of it.
+struct Open(Vec<Arc<Coming>>);
+
+impl Open {
+    fn get(self, answers: Result<Vec<Box<dyn Answer>>>) -> Result<()> {
+        let count = self.0.len();
+        let all = answers.and_then(|answers| {
+            let text = || format!("{count} questions have {} answers", answers.len());
+            if answers.len() == count {
+                Ok(answers)
+            } else {
+                Err(Error::Internal(text()))
+            }
+        });
+        match all {
+            Ok(answers) => self
+                .0
+                .iter()
+                .zip(answers)
+                .for_each(|(coming, answer)| coming.get(Ok(answer))),
+            Err(error) => {
+                self.0.iter().for_each(|coming| coming.get(Err(error.clone())));
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Open {
+    /// This only does something after a panic in the store.
+    fn drop(&mut self) {
+        for coming in &self.0 {
+            coming.get(Err(Error::Internal("nobody has asked for this".into())));
+        }
     }
 }
 
@@ -292,8 +345,8 @@ impl Asked {
 
     /// Wait for the bytes. There are none if there is no such file.
     ///
-    /// What has gone wrong is not asked for again by this, but by the next [`Far::ask`], once everybody has let go of
-    /// what they have. That is also the way for a child process that has this from its parent.
+    /// What has gone wrong is not asked for again by this, but by the next [`Far::ask`]. That is also the way for a child
+    /// process that has this from its parent.
     pub fn wait(&self) -> Result<Option<Piece>> {
         let Some(bytes) = self.coming.wait()? else {
             return Ok(None);
@@ -505,8 +558,50 @@ mod tests {
             assert!(asked.wait().err().unwrap().to_string().contains("busy"));
         }
         assert_eq!(server.questions(), 1);
-        drop(asked);
+        // Even while somebody still has the error.
         assert!(far.ask(&[between(0, 10)]).unwrap()[0].wait().is_ok());
+    }
+
+    /// Those who want the same while a question goes out must not wait for ever if that goes wrong.
+    #[test]
+    fn a_question_that_nobody_can_send() {
+        struct Broken(std::sync::Barrier, bool);
+
+        impl Store for Broken {
+            fn ask(&self, _: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
+                self.0.wait();
+                // The other one has time to ask for the same.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(!self.1, "a fault in the store");
+                Err(Error::File("no network".into()))
+            }
+
+            fn size(&self) -> Result<u64> {
+                Ok(10)
+            }
+        }
+
+        for (panics, says) in [(false, "no network"), (true, "nobody has asked for this")] {
+            let store = Arc::new(Broken(std::sync::Barrier::new(2), panics));
+            let far = Far::new(store.clone());
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| far.ask(&[between(0, 5)]).map(drop));
+                store.0.wait();
+                let second = far.ask(&[between(0, 5)]).unwrap().remove(0);
+                assert!(second.wait().err().unwrap().to_string().contains(says));
+                assert_eq!(first.join().is_err(), panics);
+            });
+        }
+    }
+
+    #[test]
+    fn nobody_asks_for_no_bytes() {
+        let server = Server::new(10);
+        let none = [between(5, 5), between(5, 3), wanted("", Part::Last(0))];
+        let far = Far::new(server.clone());
+        let empty = |asked: &Asked| asked.wait().unwrap().unwrap().get().is_empty();
+        assert!(far.ask(&none).unwrap().iter().all(empty));
+        assert_eq!(server.questions(), 0);
     }
 
     #[test]

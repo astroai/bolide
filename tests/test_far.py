@@ -4,7 +4,6 @@ import asyncio
 import collections
 import concurrent.futures
 import gzip
-import http.server
 import io
 import os
 import pathlib
@@ -18,89 +17,9 @@ import time
 
 import pytest
 
+from servers import BYTES
+
 fsspec = pytest.importorskip("fsspec")
-
-BYTES = random.Random(1).randbytes(300_000)
-
-
-@pytest.fixture(scope="module")
-def far(load):
-    return load("bolide-far", "from_afar")
-
-
-class Server(http.server.ThreadingHTTPServer):
-    """The files of a folder over HTTP."""
-
-    daemon_threads = True
-    request_queue_size = 256
-
-    def __init__(self, folder):
-        self.folder, self.delay = pathlib.Path(folder), 0
-        # The path and the range of everything that somebody has asked for, and how many answers were due at most.
-        self.questions, self.busy, self.most = [], 0, 0
-        # What to say instead of the right answer, or None: from the path, how often it was asked for, and the bytes.
-        self.change = lambda path, times, body: None
-        # The status and the bytes for a file and a range, or None if this server is like others.
-        self.find = lambda path, part: None
-        self.times, self.lock = collections.Counter(), threading.Lock()
-        super().__init__(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.serve_forever, daemon=True).start()
-
-    def __truediv__(self, name):
-        return f"http://127.0.0.1:{self.server_port}/{name}"
-
-    def take(self):
-        """The questions since the last time, without those that only ask for the size of a file."""
-        questions, self.questions = self.questions, []
-        return [(name, part) for command, name, part in questions if command == "GET"]
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def do_GET(self):
-        server, name, part = self.server, self.path.lstrip("/"), self.headers.get("Range")
-        with server.lock:
-            server.questions.append((self.command, name, part))
-            server.times[name, part] += 1
-            times = server.times[name, part]
-            server.busy += 1
-            server.most = max(server.most, server.busy)
-        time.sleep(server.delay)
-        status, body = server.find(server.folder / name, part) or self.find(server.folder / name, part)
-        status, body = server.change(name, times, body) or (status, body)
-        with server.lock:
-            server.busy -= 1
-        self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if self.command == "GET":
-            self.wfile.write(body)
-
-    do_HEAD = do_GET
-
-    def find(self, path, part):
-        if not path.is_file():
-            return 404, b""
-        body = path.read_bytes()
-        if part is None:
-            return 200, body
-        start, end = part.removeprefix("bytes=").split("-")
-        body = body[-int(end) :] if not start else body[int(start) : int(end) + 1 if end else None]
-        return 206, body
-
-    def log_message(self, *text):
-        pass
-
-
-@pytest.fixture
-def server(tmp_path):
-    pytest.importorskip("aiohttp")
-    (tmp_path / "numbers").write_bytes(BYTES)
-    server = Server(tmp_path)
-    yield server
-    server.shutdown()
-    server.server_close()
 
 
 def test_a_file_on_a_server(far, server):

@@ -12,12 +12,14 @@ late. This crate does the rest:
 - An answer of another length than the question is an error. Some servers do not know parts of files and send the whole
   file, whose bytes at the same places are others.
 - A server that is busy gets the same question again, up to three times.
+- What has gone wrong is no answer for the next one who asks.
 
 ## A file, or many
 
 `FarFile` is one file. It has the trait `Source` of [`bolide-base`](../bolide-base/README.md), as a file on a disk has,
 so a reader for these works without a change. `prepare` and `begin` ask for ranges and do not wait, and `read_at` waits
-for them. What helps a slow disk, such as `slow::Soon`, helps here too.
+for them. What helps a slow disk, such as `slow::Soon`, helps here too. Up to 256 MB can be on their way or wait for
+somebody to read them, and of what has been read, the last 64 MB stay.
 
 `Far` is for a folder with many files, or for a reader that wants to know when each part comes. `ask` takes a list of
 what is `Wanted`, and `wait` gives the bytes of each, or None if there is no such file.
@@ -34,7 +36,7 @@ With the feature `python`, `Given::of` takes what somebody gives for a file:
 | a path, or `file://` and a path | the path, for the short way to a file on a disk |
 | `s3://…`, `https://…`, `memory://…`, `zip://…::…` and all others that `fsspec` knows | a `Store` |
 | what `fsspec.open` and `get_mapper` return, a `UPath`, a store of Zarr | a `Store` |
-| a file that is open for reading, such as `io.BytesIO` or a member of an archive | a `Store` for one file |
+| a file that is open for reading, such as `io.BytesIO` or a member of an archive, but no stream | a `Store` for one file |
 | an object with a `size` and a function `read_many(ranges)` that returns the bytes of each pair of numbers | the same |
 | `bytes`, a `memoryview`, and everything else with a buffer | the bytes, without a copy |
 
@@ -58,11 +60,14 @@ fn first(source: &dyn Source, count: usize) -> Result<Vec<u8>> {
 `fsspec` and what it needs for an address have to be installed for addresses only.
 
 A child process that comes from a `fork`, such as a worker of a `DataLoader`, opens connections of its own, and leaves
-those of its parent alone. What the parent has asked for, it asks for again.
+those of its parent alone. What the parent has asked for, it asks for again. It can also read files that the parent has
+opened in Python, if they are plain files on a disk or bytes in memory. Others, such as `gzip.open` gives, would read at
+the places of their parent, so they give an error there. Somebody can close a plain file, and it can still be read.
 
 ## What it does not do
 
 Such a file has no version that would tell whether somebody has changed it, so nobody would notice a mix of two. It has
 to stay as it is for as long as somebody has it open.
 
-`tests/test_far.py` tries all of this with a server that makes the mistakes that real ones make.
+`tests/test_far.py` and `tests/test_far_again.py` try all of this with a server that makes the mistakes that real ones
+make.

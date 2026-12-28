@@ -1,22 +1,25 @@
 //! One file that is far away, for readers that know nothing about servers.
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::ops::Range;
-use std::slice;
 use std::sync::Arc;
 
 use bolide_base::file::check;
 use bolide_base::lock::Lock;
-use bolide_base::slow::timed;
+use bolide_base::slow::{WINDOW, timed};
 use bolide_base::{Error, Result, Source};
 
-use crate::{Asked, Far, Part, Store, Wanted};
+use crate::coming::Coming;
+use crate::{Asked, Far, GAP, Part, Store, Wanted};
 
 /// Who reads less than this gets it with what is behind it, because a reader often goes through the head of a file in
 /// small steps. A question about so many bytes takes hardly longer than one about a few.
 const LEAST: u64 = 1 << 16;
-/// So many bytes stay in memory, or are on their way. What was asked for first goes first.
+/// So many bytes that somebody has read stay in memory. What was read first goes first.
 const KEPT: u64 = 1 << 26;
+/// So many bytes can be on their way, or here for somebody who has not read them yet. [`WINDOW`] says how many a reader
+/// asks for ahead of time, and if the first ones were let go of before their turn, they would all come twice.
+const AHEAD: u64 = 2 * WINDOW;
 /// Who reads as much at once hardly comes back for it, so it does not stay.
 const LONG: u64 = 1 << 22;
 
@@ -32,33 +35,109 @@ pub struct FarFile {
     here: Lock<Here>,
 }
 
-/// What somebody has asked for, the last one at the end.
+/// Answers that are here or on their way, by the place of their first byte. None of them lies within another one, so the
+/// last one that begins before some place also ends last.
 #[derive(Default)]
 struct Here {
-    parts: VecDeque<Known>,
+    parts: BTreeMap<u64, Known>,
+    /// Those that somebody still wants to read, and those that have been read.
+    ahead: Line,
+    read: Line,
+    /// How many numbers have been given out in the two lines.
+    count: u64,
+}
+
+struct Known {
+    coming: Arc<Coming>,
+    /// How many bytes of it somebody still wants to read.
+    left: u64,
+    /// Its number in the line where it stands.
+    number: u64,
+}
+
+/// The first bytes of answers, those that go first at the beginning, and how many bytes all of them have.
+#[derive(Default)]
+struct Line {
+    starts: BTreeMap<u64, u64>,
     bytes: u64,
 }
 
-#[derive(Clone)]
-struct Known {
-    range: Range<u64>,
-    asked: Asked,
-}
-
 impl Known {
-    fn has(&self, range: &Range<u64>) -> bool {
-        self.range.start <= range.start && range.end <= self.range.end
-    }
-
     fn size(&self) -> u64 {
-        self.range.end - self.range.start
+        let range = self.coming.range();
+        range.end - range.start
     }
 }
 
 impl Here {
-    fn find(&self, range: &Range<u64>) -> Option<&Known> {
-        let is_right = |known: &&Known| known.has(range) && known.asked.coming.is_of_use();
-        self.parts.iter().rev().find(is_right)
+    /// The answer that has these bytes. So many of them are read now, or so many more will be.
+    fn find(&mut self, range: &Range<u64>, change: impl FnOnce(u64) -> u64) -> Option<Arc<Coming>> {
+        loop {
+            let (&start, known) = self.parts.range(..=range.start).next_back()?;
+            if known.coming.range().end < range.end {
+                return None;
+            }
+            if known.coming.is_of_use() {
+                let known = self.take(start)?;
+                let coming = known.coming.clone();
+                self.put(known.coming, change(known.left));
+                return Some(coming);
+            }
+            self.take(start);
+        }
+    }
+
+    fn line(&mut self, left: u64) -> &mut Line {
+        if left > 0 { &mut self.ahead } else { &mut self.read }
+    }
+
+    fn take(&mut self, start: u64) -> Option<Known> {
+        let known = self.parts.remove(&start)?;
+        let line = self.line(known.left);
+        line.starts.remove(&known.number);
+        line.bytes -= known.size();
+        Some(known)
+    }
+
+    fn put(&mut self, coming: Arc<Coming>, left: u64) {
+        self.count += 1;
+        let (start, number) = (coming.range().start, self.count);
+        let known = Known { coming, left, number };
+        let line = self.line(left);
+        line.starts.insert(number, start);
+        line.bytes += known.size();
+        self.parts.insert(start, known);
+    }
+
+    /// Keep an answer of which somebody wants to read so many bytes.
+    fn keep(&mut self, coming: Arc<Coming>, mut left: u64, old: &mut Vec<Known>) {
+        let range = coming.range();
+        // Another thread may have been quicker.
+        if self.find(&range, |before| before + left).is_none() {
+            while let Some((&start, known)) = self.parts.range(range.start..).next()
+                && known.coming.range().end <= range.end
+                && let Some(known) = self.take(start)
+            {
+                left += known.left;
+                old.push(known);
+            }
+            self.put(coming, left);
+        }
+    }
+
+    /// What nobody needs any more, or what is too much. To give back its memory can take a while, so whoever gets it
+    /// lets others go on before that.
+    fn shrink(&mut self, old: &mut Vec<Known>) {
+        while self.read.bytes > KEPT
+            && let Some((_, &start)) = self.read.starts.first_key_value()
+        {
+            old.extend(self.take(start));
+        }
+        while self.ahead.bytes > AHEAD
+            && let Some((_, &start)) = self.ahead.starts.first_key_value()
+        {
+            old.extend(self.take(start));
+        }
     }
 }
 
@@ -94,78 +173,86 @@ impl FarFile {
 
     /// Ask for those of the ranges that are not here, and keep what comes.
     fn bring(&self, ranges: &[Range<u64>]) {
-        let mut bytes = 0;
+        let (mut bytes, mut end) = (0, 0);
         let mut wanted: Vec<Range<u64>> = Vec::new();
         for range in ranges {
-            if check(range, self.size).is_err() || range.is_empty() || self.here.lock().find(range).is_some() {
+            let size = range.end.saturating_sub(range.start);
+            if size == 0 || check(range, self.size).is_err() {
                 continue;
             }
-            bytes += range.end - range.start;
-            if bytes > KEPT {
+            if self.here.lock().find(range, |left| left + size).is_some() {
+                continue;
+            }
+            // What lies between two parts can come with them.
+            let between = range
+                .start
+                .checked_sub(end)
+                .filter(|&between| end > 0 && between <= GAP);
+            bytes += size + between.unwrap_or(0);
+            if bytes > AHEAD {
                 break;
             }
+            end = range.end;
             wanted.push(range.clone());
         }
         if wanted.is_empty() {
             return;
         }
         // If this fails, so does the read, which then says why.
-        if let Ok(asked) = self.ask(&wanted) {
-            self.keep(
-                wanted
-                    .into_iter()
-                    .zip(asked)
-                    .map(|(range, asked)| Known { range, asked }),
-            );
-        }
-    }
-
-    fn keep(&self, new: impl Iterator<Item = Known>) {
-        let mut here = self.here.lock();
-        for known in new {
-            here.bytes += known.size();
-            here.parts.push_back(known);
-        }
+        let Ok(asked) = self.ask(&wanted) else { return };
+        // Several of them can have the same answer, and it counts once.
+        let mut answers: Vec<_> = asked
+            .into_iter()
+            .zip(wanted)
+            .map(|(asked, range)| (asked.coming, range))
+            .collect();
+        answers.sort_by_key(|(coming, range)| (coming.range().start, Arc::as_ptr(coming), range.start));
         let mut old = Vec::new();
-        while here.bytes > KEPT
-            && let Some(known) = here.parts.pop_front()
-        {
-            here.bytes -= known.size();
-            old.push(known);
+        for those in answers.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
+            let left = those.iter().map(|(_, range)| range.end - range.start).sum();
+            let mut here = self.here.lock();
+            here.keep(those[0].0.clone(), left, &mut old);
+            here.shrink(&mut old);
         }
-        // To give back their memory can take a while.
-        drop(here);
-        drop(old);
     }
 
     /// Let go of an answer that is no use, so that the next one who wants the same asks again.
-    fn forget(&self, range: &Range<u64>) {
+    fn forget(&self, coming: &Arc<Coming>) {
         let mut here = self.here.lock();
-        let mut old = Vec::new();
-        here.parts.retain(|known| {
-            let is_old = known.has(range);
-            old.extend(is_old.then(|| known.clone()));
-            !is_old
-        });
-        here.bytes -= old.iter().map(Known::size).sum::<u64>();
+        let start = coming.range().start;
+        let is_same = here
+            .parts
+            .get(&start)
+            .is_some_and(|known| Arc::ptr_eq(&known.coming, coming));
+        let old = if is_same { here.take(start) } else { None };
         drop(here);
         drop(old);
     }
 
-    /// What has these bytes, and maybe some behind them.
-    fn known(&self, range: &Range<u64>) -> Result<Known> {
-        if let Some(known) = self.here.lock().find(range) {
-            return Ok(known.clone());
+    /// What has these bytes, and maybe some around them.
+    fn known(&self, range: &Range<u64>) -> Result<Arc<Coming>> {
+        let size = range.end - range.start;
+        let mut old = Vec::new();
+        let found = {
+            let mut here = self.here.lock();
+            let found = here.find(range, |left| left.saturating_sub(size));
+            here.shrink(&mut old);
+            found
+        };
+        if let Some(coming) = found {
+            return Ok(coming);
         }
         let end = range.end.max(range.start.saturating_add(LEAST).min(self.size));
-        let range = range.start..end;
-        let asked = self.ask(slice::from_ref(&range))?.pop();
-        let asked = asked.ok_or_else(|| Error::Internal("a question has no answer".into()))?;
-        let known = Known { range, asked };
-        if known.size() < LONG {
-            self.keep([known.clone()].into_iter());
+        let asked = self.ask(&[range.start..end])?.pop();
+        let coming = asked
+            .ok_or_else(|| Error::Internal("a question has no answer".into()))?
+            .coming;
+        if end - range.start < LONG {
+            let mut here = self.here.lock();
+            here.keep(coming.clone(), 0, &mut old);
+            here.shrink(&mut old);
         }
-        Ok(known)
+        Ok(coming)
     }
 }
 
@@ -181,11 +268,11 @@ impl Source for FarFile {
             return Ok(());
         }
         timed(range.end - range.start, || {
-            let known = self.known(&range)?;
+            let coming = self.known(&range)?;
             let gone = || Err(Error::Missing("the server does not have this file any more".into()));
-            let piece = known.asked.wait().and_then(|piece| piece.map_or_else(gone, Ok));
-            let piece = piece.inspect_err(|_| self.forget(&range))?;
-            out.copy_from_slice(&piece.get()[(at - known.range.start) as usize..][..out.len()]);
+            let bytes = coming.wait().and_then(|bytes| bytes.map_or_else(gone, Ok));
+            let bytes = bytes.inspect_err(|_| self.forget(&coming))?;
+            out.copy_from_slice(&(*bytes).as_ref()[(at - coming.range().start) as usize..][..out.len()]);
             Ok(())
         })
     }
@@ -207,6 +294,26 @@ mod tests {
     fn read(file: &FarFile, range: Range<usize>) -> Result<Vec<u8>> {
         let mut out = vec![0; range.len()];
         file.read_at(&mut out, range.start as u64).map(|()| out)
+    }
+
+    /// So many bytes are here for somebody who will read them, and so many have been read. All of it has to be in order.
+    fn in_memory(file: &FarFile) -> (u64, u64) {
+        let here = file.here.lock();
+        for (line, is_ahead) in [(&here.ahead, true), (&here.read, false)] {
+            let those = here.parts.values().filter(|known| (known.left > 0) == is_ahead);
+            assert_eq!(those.map(Known::size).sum::<u64>(), line.bytes);
+            for (number, start) in &line.starts {
+                assert_eq!(here.parts[start].number, *number);
+            }
+        }
+        assert_eq!(here.parts.len(), here.ahead.starts.len() + here.read.starts.len());
+        let ranges: Vec<_> = here.parts.values().map(|known| known.coming.range()).collect();
+        assert!(
+            ranges
+                .windows(2)
+                .all(|two| two[0].start < two[1].start && two[0].end < two[1].end)
+        );
+        (here.ahead.bytes, here.read.bytes)
     }
 
     #[test]
@@ -260,23 +367,79 @@ mod tests {
     fn only_so_much_stays_in_memory() {
         let server = Server::new(200 << 20);
         let file = FarFile::open(server.clone()).unwrap();
+        let here = |file: &FarFile| {
+            let (ahead, read) = in_memory(file);
+            (ahead >> 20, read >> 20)
+        };
         for i in 0..200 {
             file.prepare(i << 20..(i + 1) << 20);
         }
-        assert_eq!(server.questions(), 200);
-        let here = |file: &FarFile| {
-            let here = file.here.lock();
-            (here.bytes, here.parts.len())
-        };
-        assert_eq!(here(&file), (KEPT, 64));
+        assert_eq!((server.questions(), here(&file)), (200, (200, 0)));
+        for i in 0..200 {
+            read(&file, i << 20..(i + 1) << 20).unwrap();
+        }
+        assert_eq!((server.questions(), here(&file)), (0, (0, 64)));
         // The last ones are here, and the first ones are not.
         read(&file, 199 << 20..200 << 20).unwrap();
         assert_eq!(server.questions(), 0);
         read(&file, 0..1 << 20).unwrap();
         assert_eq!(server.questions(), 1);
-        // Nobody asks for more than that at once.
-        file.begin(&(0..100).map(|i| i << 20..(i + 1) << 20).collect::<Vec<_>>());
-        assert!(here(&file).0 <= KEPT);
+        // Who asks for one of them again wants to read it.
+        file.prepare(199 << 20..200 << 20);
+        assert_eq!((server.questions(), here(&file)), (0, (1, 63)));
+
+        let server = Server::new(300 << 20);
+        let file = FarFile::open(server.clone()).unwrap();
+        // Nobody asks for more than that at once, and what nobody reads goes in the end.
+        file.begin(&(0..300).map(|i| i << 20..(i + 1) << 20).collect::<Vec<_>>());
+        assert_eq!((server.questions(), here(&file)), (16, (AHEAD >> 20, 0)));
+        file.prepare(299 << 20..300 << 20);
+        assert_eq!(here(&file), (241, 0), "16 MB have come together, and go together");
+    }
+
+    /// Whatever somebody asks for, reads, and does not get.
+    #[test]
+    fn it_stays_in_order() {
+        let mut state = 1u64;
+        let mut random = |most: u64| {
+            state = state
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            (state >> 33) % most
+        };
+        let server = Server::new(3 << 20);
+        let all_right = |file: &FarFile, range: Range<u64>| {
+            let range = range.start as usize..range.end as usize;
+            // Each question that went wrong is only found out about once.
+            let found = (0..100).find_map(|_| read(file, range.clone()).ok());
+            assert!(found.unwrap() == server.bytes[range]);
+        };
+        for _ in 0..30 {
+            let file = FarFile::open(server.clone()).unwrap();
+            let mut wanted = Vec::new();
+            for _ in 0..100 {
+                let mut some = || {
+                    let start = random(3 << 20);
+                    let most = [100, 10_000, 1 << 20][random(3) as usize];
+                    start..(start + random(most)).min(3 << 20)
+                };
+                let ranges: Vec<_> = (0..5).map(|_| some()).collect();
+                match random(4) {
+                    0 => {
+                        file.begin(&ranges);
+                        wanted.extend(ranges);
+                    }
+                    1 => server.fail(1),
+                    _ => {
+                        let range = wanted.pop().unwrap_or(ranges[0].clone());
+                        all_right(&file, range);
+                    }
+                }
+                in_memory(&file);
+            }
+            wanted.into_iter().for_each(|range| all_right(&file, range));
+            in_memory(&file);
+        }
     }
 
     #[test]

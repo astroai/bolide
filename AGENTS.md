@@ -32,7 +32,7 @@ The tests of a library skip what is not installed, so add as much as you like of
 | DEFLATE, BZIP2, wide registers | `crates/bolide-pack` | `crates/bolide-pack/tests`, `fuzz` |
 | all other codecs | `crates/bolide-codecs` | `crates/bolide-codecs/tests`, with chunks of the original libraries, and `fuzz` |
 | small pieces of a file | `crates/bolide-gather` | next to the code |
-| files on servers | `crates/bolide-far`. The part in Python is `src/far.py` | next to the code, and `tests/test_far.py` with a server that makes mistakes |
+| files on servers | `crates/bolide-far`. The part in Python is `src/far.py` | next to the code, and `tests/test_far*.py` with a server that makes mistakes |
 | the example for a new format | `examples/npy_reader` | `tests/test_documents.py` |
 
 Before you change something in `bolide-base`, read [docs/crates.md](docs/crates.md): files, threads, memory, and what a

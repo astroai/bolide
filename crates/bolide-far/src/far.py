@@ -4,7 +4,11 @@ import asyncio
 import errno
 import io
 import os
+import pickle
+import stat
+import tempfile
 import threading
+import time
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -14,11 +18,13 @@ TRIES = 4
 CONNECTIONS = 64
 
 # Ways to ask for all of a file, but for no more than so many bytes. s3fs looks up the size of a file before it asks for
-# all of it, so the first way is a part. A few servers refuse one that ends behind the end of its file, although RFC 9110
-# says that they send what there is. They send the last bytes of a file, even if there are fewer. And nobody has a part
-# of an empty file, so the last way is to ask for no part.
+# all of it, so the first way is a part. A few servers refuse one that ends behind the end of its file, although RFC
+# 9110 says that they send what there is. They send the last bytes of a file, even if there are fewer. And nobody has a
+# part of an empty file, so the last way is to ask for no part.
 WHOLE = (lambda most: (0, most), lambda most: (-most, None), lambda most: (None, None))
 
+# What is wrong with a question or with a program stays wrong.
+LASTING = (PermissionError, ValueError, TypeError, LookupError, AttributeError, NotImplementedError)
 NOBODY = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
 
 # The file systems of this process, and those of the processes that it was forked from. A child has the connections of
@@ -60,17 +66,52 @@ def find(source):
             return Opened(source)
         text = "it takes a path, an address such as s3://bucket/numbers, or a file that is open for reading"
         raise TypeError(f"{text}, and not {type(source).__name__}")
+    if packing := getattr(source, "compression", None):
+        raise TypeError(
+            f"this file is packed with {packing}. Give the open file, which unpacks it: with source as file"
+        )
     store = Store(source)
     # There is a shorter way to a file on a disk.
-    is_near = "file" in (
-        store.system.protocol if isinstance(store.system.protocol, tuple) else (store.system.protocol,)
-    )
-    return store.path if is_near else store
+    return store.path if "file" in protocols(store.system) else store
 
 
 def has_system(source):
     path = getattr(source, "path", None) or getattr(source, "root", None)
     return hasattr(getattr(source, "fs", None), "cat_ranges") and isinstance(path, str)
+
+
+def protocols(system):
+    return system.protocol if isinstance(system.protocol, tuple) else (system.protocol,)
+
+
+def is_async(system):
+    """Whether one thread can ask it many things at the same time. A folder of another file system always says so."""
+    return system.async_impl and ("dir" not in protocols(system) or is_async(system.fs))
+
+
+class Packer(pickle.Pickler):
+    """Takes file systems to where nothing runs yet, with those inside of them. None of them belongs to a program with
+    an event loop there, because that would wait for us, and we for it."""
+
+    def reducer_override(self, value):
+        if isinstance(value, type) or not (hasattr(value, "storage_options") and hasattr(value, "storage_args")):
+            return NotImplemented
+        from fsspec.spec import make_instance
+
+        changes = {"asynchronous": False} if getattr(value, "asynchronous", False) else {}
+        return make_instance, (type(value), value.storage_args, {**value.storage_options, **changes})
+
+
+def anew(system):
+    """The same file system, but nothing of what it has open."""
+    packed = io.BytesIO()
+    make, parts = Packer(packed).reducer_override(system)
+    try:
+        Packer(packed).dump(parts)
+    except Exception:
+        # Somebody has given it something that only this process knows, such as a function.
+        return make(*parts)
+    return make(*pickle.loads(packed.getvalue()))
 
 
 class Store:
@@ -88,7 +129,8 @@ class Store:
             self.system = source.fs
             path = getattr(source, "path", None) or source.root
             self.name = self.system.unstrip_protocol(path).rstrip("/")
-        self.path = path.rstrip("/")
+        # The address of a file can end with a slash as well.
+        self.path = path
         self.process = None
         # The first of the ways that this server may understand.
         self.way = 0
@@ -99,18 +141,17 @@ class Store:
         if self.process == os.getpid():
             return
         old = self.system
-        # One that belongs to a program with an event loop would wait for us, and we for it.
         is_foreign = getattr(old, "asynchronous", False)
         if self.process is not None or is_foreign or getattr(old, "_pid", os.getpid()) != os.getpid():
-            changes = {"asynchronous": False} if is_foreign else {}
-            self.system = type(old)(*old.storage_args, **{**old.storage_options, **changes})
+            self.system = anew(old)
             OURS[id(self.system)] = self.system
         # Nobody knows which of the others can do several things at the same time.
-        self.worker = None if self.system.async_impl else ThreadPoolExecutor(1)
+        self.worker = None if is_async(self.system) else ThreadPoolExecutor(1)
         self.process = os.getpid()
 
     def join(self, path):
-        return f"{self.path}/{path}" if path else self.path
+        # At the root of some file systems, nothing stands in front of a name.
+        return f"{self.path.rstrip('/')}/{path}" if self.path and path else self.path or path
 
     def ask(self, wanted):
         """Ask for parts of files, from the first byte up to the last one. Without a first one, it is all of a file, but
@@ -140,19 +181,40 @@ class Store:
                 return found
 
     def get_all(self, wanted, futures):
+        for left in reversed(range(TRIES)):
+            # Whoever lets go of an answer cancels it, and then nobody may set it any more.
+            needed = [each for each in zip(wanted, futures) if each[1].running() or is_needed(each[1])]
+            if not needed:
+                return
+            wanted, futures = zip(*needed)
+            again = []
+            for part, future, answer in zip(wanted, futures, self.get_these(wanted)):
+                if isinstance(answer, NOBODY):
+                    future.set_result(None)
+                elif not isinstance(answer, Exception):
+                    future.set_result(answer)
+                elif left and is_passing(answer):
+                    again.append((part, future))
+                else:
+                    future.set_exception(answer)
+            if not again:
+                return
+            wanted, futures = zip(*again)
+            time.sleep(0.25 * 2 ** (TRIES - left))
+
+    def get_these(self, wanted):
+        """An answer or an error for each, whatever happens, because somebody waits for all of them."""
         paths, starts, ends = (list(some) for some in zip(*wanted))
         starts = [start or 0 for start in starts]
         try:
             answers = self.system.cat_ranges(paths, starts, ends, on_error="return")
+            if len(answers) != len(wanted):
+                raise ValueError(f"{len(answers)} parts have come instead of {len(wanted)}")
         except Exception as error:
-            answers = [error] * len(futures)
-        for future, answer in zip(futures, answers):
-            if isinstance(answer, NOBODY):
-                future.set_result(None)
-            elif isinstance(answer, Exception):
-                future.set_exception(answer)
-            else:
-                future.set_result(answer)
+            answers = [error] * len(wanted)
+        except BaseException as error:  # such as a panic in Rust, or something that asyncio has cancelled
+            answers = [OSError(f"{type(error).__name__}: {error}")] * len(wanted)
+        return answers
 
     def size(self):
         self.begin()
@@ -171,6 +233,11 @@ class Store:
         return [entry["name"].rstrip("/").rsplit("/", 1)[-1] for entry in found if entry["type"] == "directory"]
 
 
+def is_needed(future):
+    """Whether somebody still waits for this. From here on, nobody can cancel it."""
+    return future.set_running_or_notify_cancel()
+
+
 async def get(system, path, start, end):
     for left in reversed(range(TRIES)):
         try:
@@ -185,9 +252,9 @@ async def get(system, path, start, end):
 
 def is_passing(error):
     """Whether the same question may have an answer a little later."""
-    if is_refused(error) or isinstance(error, (PermissionError, ValueError, TypeError, NotImplementedError)):
+    if is_refused(error) or isinstance(error, LASTING):
         return False
-    status = getattr(error, "status", None)
+    status = getattr(error, "status", None) or getattr(getattr(error, "response", None), "status_code", None)
     return status is None or status >= 500 or status in (408, 429)
 
 
@@ -210,15 +277,17 @@ class Single:
     """One file whose bytes come at once, from some function of Python."""
 
     def ask(self, wanted):
-        ranges = []
-        for path, start, end in wanted:
+        futures, needed, ranges = [Future() for _ in wanted], [], []
+        for future, (path, start, end) in zip(futures, wanted):
             if path:
-                raise ValueError(f"this is a file, and there is no {path} in it")
+                # This is no folder, so there are no files in it.
+                future.set_result(None)
+                continue
             start, end = (
                 (0, end) if start is None else (max(start + self.size(), 0), None) if start < 0 else (start, end)
             )
             ranges.append((start, self.size() if end is None else min(end, self.size())))
-        futures = [Future() for _ in wanted]
+            needed.append(future)
         try:
             answers = [part if isinstance(part, bytes) else bytes(memoryview(part)) for part in self.read_many(ranges)]
             if len(answers) != len(ranges):
@@ -226,10 +295,10 @@ class Single:
                     f"{len(answers)} parts have come instead of {len(ranges)}, which are fewer bytes than there are"
                 )
         except Exception as error:
-            for future in futures:
+            for future in needed:
                 future.set_exception(error)
         else:
-            for future, answer in zip(futures, answers):
+            for future, answer in zip(needed, answers):
                 future.set_result(answer)
         return futures
 
@@ -241,26 +310,35 @@ class Opened(Single):
     """A file that is open in Python, of which one thread reads at a time."""
 
     def __init__(self, file):
-        self.file, self.lock = file, threading.Lock()
         self.name = str(getattr(file, "name", None) or f"<{type(file).__name__}>")
+        if isinstance(file, tempfile._TemporaryFileWrapper):
+            file = file.file
+        if hasattr(file, "seekable") and not file.seekable():
+            raise io.UnsupportedOperation(f"{self.name} is a stream. Read all of it, and give the bytes")
+        self.file, self.lock, self.process = file, threading.Lock(), os.getpid()
+        self.number, self.bytes = None, 0
         # The system can read at any place of these, so nobody has to wait, and a child process does not move the place
         # of its parent. Others can also have a number, such as gzip.GzipFile, but that is of the file behind them.
-        self.number = file.fileno() if type(file) is io.FileIO or is_buffered(file) else None
-        self.bytes = self.length()
+        if hasattr(os, "pread") and has_all(file) and stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            # Once somebody closes the file, the next one that they open would get its number.
+            self.number = os.dup(file.fileno())
+            weakref.finalize(self, os.close, self.number).atexit = False
+            self.bytes = os.fstat(self.number).st_size
+        else:
+            self.bytes = file.seek(0, io.SEEK_END)
         OPENED.add(self)
-
-    def length(self):
-        if self.number is not None:
-            return os.fstat(self.number).st_size
-        with self.lock:
-            return self.file.seek(0, io.SEEK_END)
 
     def size(self):
         return self.bytes
 
     def read_many(self, ranges):
-        if self.number is not None and hasattr(os, "pread"):
+        if self.number is not None:
             return [self.read_all(lambda n, at: os.pread(self.number, n, at), *part) for part in ranges]
+        # Such a file goes to a place and reads there, and the system has one place for both processes.
+        if self.process != os.getpid() and not isinstance(self.file, io.BytesIO):
+            raise OSError(
+                "another process has opened this file, and both would read at each other's places. Open it here"
+            )
         with self.lock:
             return [self.read_all(self.read_there, *part) for part in ranges]
 
@@ -276,8 +354,12 @@ class Opened(Single):
         return part
 
 
-def is_buffered(file):
-    return type(file) is io.BufferedReader and type(file.raw) is io.FileIO
+def has_all(file):
+    """Whether all bytes of this file are those of a file of the system."""
+    if type(file) is io.BufferedRandom:
+        file.flush()
+    is_buffered = type(file) in (io.BufferedReader, io.BufferedRandom)
+    return type(file.raw if is_buffered else file) is io.FileIO
 
 
 class Given(Single):
