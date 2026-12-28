@@ -47,10 +47,16 @@ def differences(path):
     return found
 
 
+def of_machine(numbers):
+    """Numbers in the order of bytes that this machine has."""
+    numbers = np.asarray(numbers)
+    return numbers.astype(numbers.dtype.newbyteorder("="))
+
+
 def same(ours, expected):
-    """The same bits, but every NaN is like any other."""
-    ours, expected = np.asarray(ours), np.asarray(expected)
-    if (ours.shape, ours.dtype) != (expected.shape, expected.dtype.newbyteorder("=")):
+    """The same numbers in either order of bytes, and every NaN is like any other."""
+    ours, expected = of_machine(ours), of_machine(expected)
+    if (ours.shape, ours.dtype) != (expected.shape, expected.dtype):
         return False
     if ours.dtype.kind == "c":
         real = ours.real.dtype
@@ -60,8 +66,8 @@ def same(ours, expected):
 
 def shown(ours, expected):
     """Where two arrays differ first."""
-    ours, expected = np.asarray(ours), np.asarray(expected)
-    if (ours.shape, ours.dtype) != (expected.shape, expected.dtype.newbyteorder("=")):
+    ours, expected = of_machine(ours), of_machine(expected)
+    if (ours.shape, ours.dtype) != (expected.shape, expected.dtype):
         return f"{ours.dtype} {ours.shape} instead of {expected.dtype} {expected.shape}"
     is_other = (ours != expected) & ((ours == ours) | (expected == expected))
     if not is_other.any():
@@ -293,15 +299,22 @@ def in_column(numbers, column):
     return values
 
 
+def heap(hdu):
+    """The bytes behind the rows of a table, straight from the file. Astropy scales some, and fails with others."""
+    place, cards = hdu.fileinfo(), hdu.header
+    with get_readable_fileobj(place["file"].name, "binary") as file:
+        file.seek(place["datLoc"] + cards.get("THEAP", cards["NAXIS1"] * cards["NAXIS2"]))
+        return file.read(place["datSpan"])
+
+
 def arrays(hdu, place, column, ours):
-    """Astropy scales only some of these arrays, so their numbers come from the heap."""
     values, ends = map(np.asarray, ours)
     letter = column.format.lstrip("0123456789")[1]
     if letter in "XL":
         cells = [np.ravel(hdu.data.field(place)[row]) for row in range(len(hdu.data))]
     else:
-        dtype, heap = np.dtype(LETTERS[letter]), hdu.data._get_heap_data().tobytes()
-        cells = [np.frombuffer(heap, dtype, count, start) for count, start in raw_field(hdu, place).tolist()]
+        dtype, data = np.dtype(LETTERS[letter]), heap(hdu)
+        cells = [np.frombuffer(data, dtype, count, start) for count, start in raw_field(hdu, place).tolist()]
     if ends.tolist() != np.cumsum([0, *map(len, cells)]).tolist():
         yield "the arrays have other lengths"
         return
