@@ -40,6 +40,9 @@ const LOOKS_AT_MOST: Duration = Duration::from_millis(2);
 /// How often the caller looks for the end of the last pieces before it sleeps.
 const LOOKS: usize = 200;
 
+/// If the system has no more threads for a process, a call asks again after this.
+const NEXT_TRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
+
 /// The size that somebody has asked for, or 0.
 static SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The most threads of one call, or 0 for all.
@@ -351,8 +354,10 @@ struct Pool {
     batches: AtomicUsize,
     looking: AtomicUsize,
     workers: AtomicUsize,
-    /// So many threads somebody has started, or does so now. Some of them may not have come.
+    /// So many threads somebody has started, or does so now.
     begun: AtomicUsize,
+    /// When the system had no more threads the last time.
+    failed: Mutex<Option<Instant>>,
     /// How many threads can have a core if one calls that may use so many cores. The upper half is the number of its cores.
     room: AtomicU32,
 }
@@ -454,11 +459,21 @@ impl Pool {
         let cores = cores().min(usize::from(u16::MAX)) as u32;
         let known = self.room.load(Ordering::Relaxed);
         if known >> 16 == cores {
-            return (known & 0xffff) as usize;
+            let room = (known & 0xffff) as usize;
+            if room <= self.begun.load(Ordering::Relaxed) + 1 || !self.can_try_again() {
+                return room;
+            }
         }
         let room = self.start(group);
         self.room.store(cores << 16 | room as u32, Ordering::Relaxed);
         room
+    }
+
+    /// Whether it is time to ask for the threads that the system did not have the last time.
+    #[cold]
+    fn can_try_again(&self) -> bool {
+        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.is_none_or(|failed| failed.elapsed() >= NEXT_TRY)
     }
 
     /// Starts the threads that are missing, and returns how many there can be. They stay with this group of cores, or
@@ -481,7 +496,7 @@ impl Pool {
             size => group.map_or(size, |group| group.threads.min(size)),
         };
         let count = room.saturating_sub(1);
-        for _ in self.begun.fetch_max(count, Ordering::Relaxed)..count {
+        for started in self.begun.fetch_max(count, Ordering::Relaxed)..count {
             let cores = cores.clone();
             let work = move || {
                 if let Some(cores) = cores {
@@ -489,10 +504,12 @@ impl Pool {
                 }
                 self.work();
             };
-            // Where no more threads are allowed, there are fewer, and the caller does the rest.
+            // Where no more threads are allowed, there are fewer, and the caller does the rest. Later, there may be some.
             AWAKE.fetch_add(1, Ordering::Relaxed);
-            if thread::Builder::new().name("bolide".into()).spawn(work).is_err() {
+            if !begin(work) {
                 AWAKE.fetch_sub(1, Ordering::Relaxed);
+                *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                self.begun.fetch_sub(count - started, Ordering::Relaxed);
                 break;
             }
             self.workers.fetch_add(1, Ordering::Relaxed);
@@ -648,6 +665,15 @@ impl Pool {
     }
 }
 
+/// Start a thread, if the system has one.
+fn begin(work: impl FnOnce() + Send + 'static) -> bool {
+    #[cfg(test)]
+    if tests::HAS_NO_MORE.get() {
+        return false;
+    }
+    thread::Builder::new().name("bolide".into()).spawn(work).is_ok()
+}
+
 /// Give back the memory that has waited for long. Whether this thread has to see to the rest of it later.
 fn goes_on() -> bool {
     if memory::let_old_go() {
@@ -688,6 +714,28 @@ mod tests {
             assert_eq!(patience(Duration::from_micros(last)).as_micros(), looks, "after {last}");
         }
         assert_eq!(patience(Duration::MAX), LOOKS_AT_LEAST);
+    }
+
+    thread_local! {
+        /// Whether the system has no more threads for this one.
+        pub static HAS_NO_MORE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Many processes that start at the same time can want more threads together than a container may have.
+    #[test]
+    fn threads_that_could_not_start_come_later() {
+        set_size(8);
+        let pool: &'static Pool = Box::leak(Box::default());
+        let started = || {
+            assert!(pool.room(None) > 1);
+            pool.workers.load(Ordering::Relaxed)
+        };
+        HAS_NO_MORE.set(true);
+        assert_eq!([started(), started()], [0, 0]);
+        HAS_NO_MORE.set(false);
+        thread::sleep(NEXT_TRY);
+        let all = started();
+        assert!(all > 0 && started() == all);
     }
 
     #[test]
