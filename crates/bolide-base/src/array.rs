@@ -117,7 +117,8 @@ impl DType {
 /// A type of Rust with the layout of a [`DType`]. There is none for floats of 16 bits.
 ///
 /// # Safety
-/// Any bytes have to be a valid value of it. Its alignment must not be more than [`ALIGNED`].
+/// Any bytes have to be a valid value of it. Its alignment must not be more than [`DType::unit`] of the type, because
+/// numbers of somebody else can begin at any multiple of that.
 pub unsafe trait Element: Copy + Send + Sync + 'static {
     /// The type that a library knows it by.
     const DTYPE: DType;
@@ -394,9 +395,10 @@ impl Array {
     }
 
     /// The same bytes as numbers of another type of the same size, for example what was read as int16 and has got the
-    /// bytes of uint16 meanwhile.
+    /// bytes of uint16 meanwhile. It is an error if such a number cannot begin where the bytes do.
     pub fn with_dtype(mut self, dtype: DType) -> Result<Array> {
-        if self.dtype.size() != dtype.size() {
+        let can_begin_here = self.memory.start.addr().get().is_multiple_of(dtype.unit());
+        if self.dtype.size() != dtype.size() || !can_begin_here {
             let text = format!("{} does not become {}", self.dtype.name(), dtype.name());
             return Err(Error::Argument(text));
         }
@@ -425,7 +427,7 @@ impl Array {
     pub fn numbers<T: Element>(&self) -> &[T] {
         assert_eq!(self.dtype, T::DTYPE);
         let bytes = self.bytes();
-        // SAFETY: any bytes are numbers of this type. `new` and `shared` see to their alignment.
+        // SAFETY: any bytes are numbers of this type. Whoever makes an array or changes its type sees to the alignment.
         unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) }
     }
 
@@ -474,6 +476,21 @@ mod tests {
             [[0.0; 2]; 2]
         );
         assert_eq!(Array::of(&[1.5f32, 2.0], &[2]).unwrap().numbers::<f32>(), [1.5, 2.0]);
+    }
+
+    #[test]
+    fn numbers_begin_where_the_processor_wants_them_to() {
+        let bytes: Shared = Arc::new([1u32, 2, 3, 4].map(u32::to_ne_bytes).as_flattened().to_vec());
+        // One of these two places is no multiple of 8, and a complex number of two times 4 bytes can begin at both.
+        for at in [0, 4] {
+            let pairs = Array::shared(bytes.clone(), at, DType::Complex64, &[1]).unwrap();
+            let start = pairs.bytes().as_ptr().addr();
+            let long = pairs.with_dtype(DType::Int64);
+            assert_eq!(long.is_ok(), start.is_multiple_of(8));
+            if let Ok(long) = long {
+                assert_eq!(long.numbers::<i64>()[0].to_ne_bytes(), long.bytes());
+            }
+        }
     }
 
     #[test]
