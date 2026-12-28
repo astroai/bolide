@@ -372,7 +372,7 @@ impl File {
     }
 
     /// Write the card END and the blanks around it, unless they are there (`ffwend`).
-    fn end_header(&mut self) -> Done {
+    pub(crate) fn end_header(&mut self) -> Done {
         let headend = self.layout.headend;
         if self.layout.datastart == DATA_UNDEFINED {
             self.layout.datastart = (headend / RECORD + 1) * RECORD;

@@ -285,9 +285,11 @@ impl File {
                 push("DATASUM keyword not found (ffupck");
             }
         })?;
+        self.define()?;
         let is_there = self.find("CHECKSUM", 0).is_some();
         self.text_or(b"CHECKSUM", NO_CHECKSUM, &comment)?;
-        self.redefine()?;
+        // As in CFITSIO, a scale that somebody has set stays, and NAXIS2 does not tell of new rows yet.
+        self.end_header()?;
         self.complete_checksum(sum_from(&sum), is_there, &comment)
     }
 
