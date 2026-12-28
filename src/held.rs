@@ -157,12 +157,16 @@ impl Held {
     pub fn with_tiles<T: Hash>(&self, mut work: impl FnMut(&Image) -> Result<T>) -> Result<T> {
         // An earlier change concerns nobody, unless somebody has been here before. A later one has to be seen.
         let start = Instant::now();
-        self.with(Image::look_at_file)?;
-        while self.last().is_fresh() && start.elapsed() < LONGEST {
-            sleep(PAUSE);
+        loop {
             self.with(Image::look_at_file)?;
+            let mut known = self.known.lock();
+            if known.is_some() || !self.last().is_fresh() || start.elapsed() > LONGEST {
+                known.get_or_insert_default();
+                break;
+            }
+            drop(known);
+            sleep(PAUSE);
         }
-        self.known.lock().get_or_insert_default();
         self.with(|image| {
             let made = work(image)?;
             image.look_at_file()?;
@@ -184,11 +188,17 @@ impl Held {
             return Err(Error::File(text.to_owned()));
         }
         let mut known = self.known.lock();
-        // Another thread can have opened this version meanwhile, and asked for its tiles.
         let last = self.last();
-        // If only its disk has failed for a moment, the tiles are the same.
-        if known.is_some() && !new.disk().is_same_version(last.disk()) {
-            return Err(is_known());
+        if known.is_some() {
+            // Another thread can have opened it again too, and asked for its tiles. If the file has changed since then,
+            // `work` finds that out.
+            if !Arc::ptr_eq(&last, &image) && !last.is_fresh() {
+                return Ok(last);
+            }
+            // If only its disk has failed for a moment, the tiles are the same.
+            if !new.disk().is_same_version(last.disk()) {
+                return Err(is_known());
+            }
         }
         new.take_kernels_of(&last);
         let old = self.image.replace(new.clone());
@@ -278,6 +288,7 @@ fn at_rest(mut open: impl FnMut() -> Result<Image>) -> Result<Image> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::thread;
 
     use super::*;
@@ -349,7 +360,7 @@ pub(crate) mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// Both threads open the image again, and only one of them gets to know its tiles.
+    /// All of them open the image again, some of them more than once, and only one gets to know its tiles.
     #[test]
     fn a_thread_that_asks_for_tiles_is_no_error_for_others() {
         let path = std::env::temp_dir().join(format!("bolide-held-threads-{}", std::process::id()));
@@ -357,14 +368,23 @@ pub(crate) mod tests {
             std::fs::write(&path, row(&[1, 2, 3])).unwrap();
             let held = Held::open(&path, None, &SEEN).unwrap();
             std::fs::write(&path, row(&[4, 5, 6])).unwrap();
-            let start = Barrier::new(2);
+            let (start, is_known) = (Barrier::new(9), AtomicBool::new(false));
             thread::scope(|scope| {
-                scope.spawn(|| {
-                    start.wait();
-                    assert_eq!(numbers(&held).unwrap(), [4, 5, 6]);
-                });
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        loop {
+                            let is_last = is_known.load(Relaxed);
+                            assert_eq!(numbers(&held).unwrap(), [4, 5, 6]);
+                            if is_last {
+                                break;
+                            }
+                        }
+                    });
+                }
                 start.wait();
                 held.with_tiles(|image| Ok(image.layout().tiles.len())).unwrap();
+                is_known.store(true, Relaxed);
             });
         }
         std::fs::remove_file(&path).unwrap();
