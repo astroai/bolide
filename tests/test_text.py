@@ -83,6 +83,47 @@ def test_what_csv_cannot_have(tmp_path):
         _native.append_csv(tmp_path / "none" / "a.csv", pa.record_batch({"A": [1]}))
 
 
+class Rows:
+    """Rows of the schema of one table and the data of another one."""
+
+    def __init__(self, schema, data):
+        self.answer = schema.__arrow_c_array__()[0], data.__arrow_c_array__()[1]
+
+    def __arrow_c_array__(self, requested_schema=None):
+        return self.answer
+
+
+def test_rows_that_are_none():
+    """Whatever an object gives in place of rows is an error, as far as somebody can see it."""
+    numbers, texts, lists, two = (
+        pa.record_batch(columns) for columns in ({"A": [1]}, {"A": ["a"]}, {"A": pa.array([[1]])}, {"A": [1], "B": [2]})
+    )
+    longer = pa.StructArray.from_arrays([pa.array([1, 2, 3])], ["A"])
+    good, swapped, taken, no_tuple, no_capsules = (Rows(numbers, numbers) for _ in range(5))
+    assert _native.votable_rows(good, [None]) == b"<TR><TD>1</TD></TR>\n"
+    swapped.answer = swapped.answer[::-1]
+    pa.RecordBatch._import_from_c_capsule(*taken.answer)
+    no_tuple.answer, no_capsules.answer = list(good.answer), (1, 2)
+    for rows, kind, text in (
+        (swapped, ValueError, "incorrect name"),
+        (taken, ValueError, "somebody has taken these rows already"),
+        (no_tuple, TypeError, "tuple"),
+        (no_capsules, ValueError, "invalid PyCapsule"),
+        (object(), TypeError, "object has no rows for Arrow"),
+        (pa.array([1]), TypeError, "this is one column, and no table"),
+        (Rows(two, numbers), ValueError, "the columns do not fit to their names"),
+        (Rows(numbers, two), ValueError, "the columns do not fit to their names"),
+        (Rows(texts, numbers), ValueError, "a column has not what Arrow says that it has"),
+        (Rows(lists, numbers), ValueError, "a column has not what Arrow says that it has"),
+        (Rows(lists, texts), ValueError, "a column has not what Arrow says that it has"),
+    ):
+        for write in (_native.votable_rows, lambda rows, _: _native.append_csv("/dev/null", rows)):
+            with pytest.raises(kind, match=text):
+                write(rows, [None])
+    # What nobody asks for does not matter.
+    assert _native.votable_rows(longer.slice(1, 1), [None]) == b"<TR><TD>2</TD></TR>\n"
+
+
 def cells(column, missing=None):
     """The cells of a column in a VOTable."""
     rows = _native.votable_rows(pa.record_batch({"A": column}), [missing]).decode()

@@ -74,3 +74,39 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever says where an error happened changes nothing about what kind of error it is, on which the exception of
+    /// Python depends.
+    #[test]
+    fn a_place_in_front_keeps_the_kind() {
+        let kinds = [
+            Error::Argument,
+            Error::Encoding,
+            Error::File,
+            Error::Missing,
+            Error::Forbidden,
+            Error::Unsupported,
+            Error::Memory,
+            Error::Internal,
+        ];
+        for kind in kinds {
+            let (before, after) = (kind("why".into()), kind("why".into()).at("HDU 3"));
+            assert_eq!((before.text(), after.to_string().as_str()), ("why", "HDU 3: why"));
+            assert_eq!(std::mem::discriminant(&before), std::mem::discriminant(&after), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_system_says_has_a_kind() {
+        let path = Path::new("a.fits");
+        let of = |number| Error::io(path, &io::Error::from_raw_os_error(number));
+        assert!(matches!(of(libc::ENOENT), Error::Missing(text) if text.starts_with("a.fits: ")));
+        assert!(matches!(of(libc::EACCES), Error::Forbidden(_)) && matches!(of(libc::EPERM), Error::Forbidden(_)));
+        assert!(matches!(of(libc::ENOMEM), Error::Memory(_)));
+        assert!(matches!(of(libc::EIO), Error::File(_)) && matches!(of(libc::ENOSPC), Error::File(_)));
+    }
+}
