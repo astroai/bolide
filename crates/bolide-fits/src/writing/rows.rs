@@ -320,7 +320,8 @@ fn put_cells(file: &mut File, cells: &[Put<'_>], rows: Rows, sum: Option<&Sum>, 
 /// Find a place in the heap for each array, and tell how many bytes the heap has then. An array takes the place of the
 /// one that its row had, if that is not shorter, and if no other row has a byte of it. All others come behind the end.
 pub(super) fn place_arrays(file: &mut File, ready: &mut [Ready<'_>], rows: Rows) -> Done<u64> {
-    let mut end = file.layout.heapsize.max(0) as u64;
+    // If there is a gap before the heap, this is what is left when that is closed.
+    let mut end = tables::heap_size(file).max(0) as u64;
     let mut columns: Vec<_> = arrays(ready).collect();
     if columns.is_empty() {
         return Ok(end);
@@ -348,7 +349,7 @@ pub(super) fn place_arrays(file: &mut File, ready: &mut [Ready<'_>], rows: Rows)
 
 /// Where the arrays begin that the rows have now, for each column, as far as the new ones can take their places.
 fn old_places(file: &mut File, columns: &[&mut Arrays<'_>], rows: Rows) -> Done<Vec<Vec<Option<u64>>>> {
-    let size = file.layout.heapsize.max(0) as u64;
+    let size = tables::heap_size(file).max(0) as u64;
     let mut found = Vec::new();
     for (index, column) in columns.iter().enumerate() {
         let mut wanted = column

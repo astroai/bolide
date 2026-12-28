@@ -479,22 +479,36 @@ fn get_ready(file: &mut File) -> Done {
     check_heap(file)?;
     // Nobody may have written the last rows of a new table yet. Then the file is still shorter.
     file.fill_up()?;
-    let (gap, layout) = (file.layout.gap(), &file.layout);
-    if layout.hdutype != BINARY_TBL || gap <= 0 {
+    let gap = file.layout.gap();
+    if file.layout.hdutype != BINARY_TBL || gap <= 0 {
         return Ok(());
     }
-    let (heap, size) = (layout.datastart + layout.heapstart, layout.heapsize);
-    if size > 0 {
-        // The file does not say which of both has counted here. So everything moves that can belong to the heap.
-        let there = size.min(file.next_start().min(file.size()) - heap);
-        if there <= 0 {
-            return fail(status::BAD_HEAP_PTR, "the heap of this table starts behind its end");
-        }
-        file.shift(heap, there, -gap)?;
-        file.remove_blocks((file.next_start() - whole_records(heap - gap + size)) / RECORD)?;
+    let (heap, size) = (file.layout.datastart + file.layout.heapstart, heap_size(file));
+    if size == 0 && file.layout.heapsize > 0 {
+        return fail(status::BAD_HEAP_PTR, "the heap of this table starts behind its end");
     }
+    if size > 0 {
+        file.shift(heap, size, -gap)?;
+    }
+    if size != file.layout.heapsize {
+        file.layout.heapsize = size;
+        file.change_key(b"PCOUNT", Value::Integer(size), None)?;
+    }
+    file.remove_blocks((file.next_start() - whole_records(heap - gap + size)) / RECORD)?;
     move_heap(file, -gap);
     Ok(())
+}
+
+/// How many bytes the heap of a table has. With a gap before it, the file does not say whether PCOUNT counts the gap as
+/// well. So these are all that can belong to the heap: no more than PCOUNT says, and none of the next HDU.
+pub fn heap_size(file: &File) -> i64 {
+    let layout = &file.layout;
+    if layout.gap() <= 0 {
+        return layout.heapsize;
+    }
+    let heap = layout.datastart.saturating_add(layout.heapstart);
+    let end = file.next_start().min(file.size());
+    layout.heapsize.min(end.saturating_sub(heap)).max(0)
 }
 
 /// The same for a change of the heap alone, which only needs it if there is a gap.

@@ -179,11 +179,11 @@ def test_a_wrong_start_of_the_heap_costs_no_rows(tmp_path, start):
 
 
 @pytest.mark.parametrize(("name", "change"), [("ffirow", (1, 2)), ("ffdrow", (1, 2)), ("ffdcol", (1,))])
-@pytest.mark.parametrize("counted", [3100, 100])
+@pytest.mark.parametrize("counted", [3100, 100, 0])
 def test_a_gap_before_the_heap(tmp_path, name, change, counted):
     """The standard counts it in PCOUNT. CFITSIO does not, and so looks for the next HDU too far behind."""
-    rows, last = b"".join(map(row, range(5))), image(4, primary=False)
-    content = binary(5, rows + b"?" * 3000, 100, THEAP=len(rows) + 3000, PCOUNT=counted) + last
+    rows, last, heap = b"".join(map(row, range(5))), image(4, primary=False), 100 * (counted > 0)
+    content = binary(5, rows + b"?" * 3000, heap, THEAP=len(rows) + 3000, PCOUNT=counted) + last
     table, count = Changed(tmp_path / "file.fits", content), c_int()
     assert getattr(table, name)(*change) == 0
     assert table.ffthdu(byref(count)) == 0
@@ -192,8 +192,10 @@ def test_a_gap_before_the_heap(tmp_path, name, change, counted):
     assert changed.endswith(last)
     with fits.open(io.BytesIO(changed)) as file:
         assert len(file) == 3
+        # What the gap took is free again, whoever has counted it.
+        assert file[1].header["PCOUNT"] < 2880
     if name != "ffdrow":  # which removes from the heap what no row points to
-        assert bytes(range(100)) in changed
+        assert bytes(range(heap)) in changed
 
 
 NUMBERS = (0, 1, 2, 7, 100, -1, 2**20, 2**31 - 1, 2**31, 2**40, 2**62, 2**63 - 1)
