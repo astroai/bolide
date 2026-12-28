@@ -1346,7 +1346,8 @@ impl TableStream {
     }
 
     /// Add rows, whose values are what the file has, whatever TSCAL and TZERO say. If something is wrong with them, or
-    /// if the disk is full, those before them stay, and others can follow.
+    /// if the disk is full, those before them stay, and others can follow. When a disk fails for good, `close` is an error
+    /// as well, because the file may lack all of them.
     #[pyo3(signature = (columns, logical_nulls=None))]
     fn write(
         &self,

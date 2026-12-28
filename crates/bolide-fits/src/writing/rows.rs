@@ -876,14 +876,19 @@ impl Stream {
     }
 
     fn next(&self, count: usize) -> Result<Rows> {
-        if self.is_over {
-            return Err(Error::Internal("an error has ended this stream".into()));
-        }
+        self.check()?;
         Ok(Rows {
             first: self.rows,
             count,
             are_new: true,
         })
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.is_over {
+            return Err(Error::Internal("an error has ended this stream".into()));
+        }
+        Ok(())
     }
 
     /// Count rows that are written now, or take them back.
@@ -907,8 +912,10 @@ impl Stream {
         Err(error)
     }
 
-    /// Let the header tell of all rows, and bring the checksums up to date.
+    /// Let the header tell of all rows, and bring the checksums up to date. If a disk has failed so that nobody can do
+    /// that, this is an error, because the file may lack rows of the batches that were written before.
     pub fn finish(mut self) -> Result<()> {
+        self.check()?;
         self.complete()
     }
 

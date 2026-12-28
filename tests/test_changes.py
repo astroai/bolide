@@ -257,8 +257,9 @@ def test_an_image_that_is_not_complete_is_no_file(tmp_path):
 
 
 # It stands before the system. Of all calls that change a file, one fails. If it has many bytes, a half of them is
-# written, and the call after it fails. Or the program ends there. It also counts those that come before others can know
-# that the file changes.
+# written, and the call after it fails. Or the program ends there, or all others that follow fail as well. It also counts
+# those that come before others can know that the file changes, and how often a file has to be on the disk itself, which
+# nobody has to wait for.
 HOOK = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -268,23 +269,30 @@ HOOK = r"""
 #include <sys/types.h>
 #include <unistd.h>
 
-static int calls, last, kills, secrets;
-void arm(int number, int how) { calls = secrets = 0; last = number; kills = how; }
+enum { ONE_FAILS, PROGRAM_ENDS, ALL_FAIL };
+static int calls, last, how, secrets, syncs;
+void arm(int number, int what) { calls = secrets = syncs = 0; last = number; how = what; }
 int count(void) { return calls; }
 int count_secrets(void) { return secrets; }
+int count_syncs(void) { return syncs; }
 
-static int is_last(int file) {
+static int is_marked(int file) {
     /* A handle does not see its own locks, but another one of the same file does. */
     char name[40];
     snprintf(name, sizeof name, "/proc/self/fd/%d", file);
     int other = open(name, O_RDONLY);
     struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 0x7ffffffffffffffe, .l_len = 1};
-    if (other < 0 || fcntl(other, F_OFD_GETLK, &lock) || lock.l_type == F_UNLCK) __sync_add_and_fetch(&secrets, 1);
+    int is_marked = other >= 0 && !fcntl(other, F_OFD_GETLK, &lock) && lock.l_type != F_UNLCK;
     close(other);
-    return __sync_add_and_fetch(&calls, 1) == last;
+    return is_marked;
+}
+static int is_last(int file) {
+    if (!is_marked(file)) __sync_add_and_fetch(&secrets, 1);
+    int number = __sync_add_and_fetch(&calls, 1);
+    return number == last || (how == ALL_FAIL && last && number > last);
 }
 static int fail(void) {
-    if (kills) _exit(9);
+    if (how == PROGRAM_ENDS) _exit(9);
     errno = EIO;
     return -1;
 }
@@ -295,7 +303,7 @@ static int fail(void) {
         if (!is_last(file)) return write(file, bytes, size, at); \
         size_t half = size / 2 / 4096 * 4096; \
         if (half) write(file, bytes, half, at); \
-        if (!half || kills) return fail(); \
+        if (!half || how == PROGRAM_ENDS) return fail(); \
         last++; \
         return half; \
     }
@@ -308,6 +316,10 @@ WRITE(pwrite64)
     }
 TRUNCATE(ftruncate)
 TRUNCATE(ftruncate64)
+int fsync(int file) {
+    if (!is_marked(file)) syncs++;
+    return 0;
+}
 
 /* No file system has to know this. Nobody waits then, and everything else is the same. */
 int flock(int file, int how) {
@@ -316,6 +328,7 @@ int flock(int file, int how) {
     return -1;
 }
 """
+ONE_FAILS, PROGRAM_ENDS, ALL_FAIL = range(3)
 
 
 class Disk:
@@ -331,16 +344,18 @@ class Disk:
             file.write(content)
             file.truncate()  # to do that first takes much longer
 
-    def run(self, change, number=0, dies=False):
+    def run(self, change, number=0, how=ONE_FAILS):
         """The error, if there is one, after a change whose write with this number is the last one."""
         self.write(self.before)
-        self.hook.arm(number, dies)
+        self.hook.arm(number, how)
         try:
             change(str(self.path), self.new)
         except Exception as error:
             return str(error)
         finally:
-            self.count, self.secrets = self.hook.count(), self.hook.count_secrets()
+            self.count, self.secrets, self.syncs = (
+                getattr(self.hook, what)() for what in ("count", "count_secrets", "count_syncs")
+            )
             self.hook.arm(0, 0)
             assert not is_marked(self.path)
 
@@ -349,7 +364,7 @@ class Disk:
         way to the disk than on the other one, and which of them seems to be quicker can change at any time."""
         child = os.fork()
         if not child:
-            is_done = self.run(change, number, dies=True) is None and self.count < number
+            is_done = self.run(change, number, PROGRAM_ENDS) is None and self.count < number
             os._exit(0 if is_done else 1)
         code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
         assert code in (0, 9), (number, code)
@@ -374,6 +389,18 @@ def stream(path, new, counts=(1, 100, 20)):
     rows = _native.TableStream(path, 1)
     for count in counts:
         rows.write(new(count))
+    rows.close()
+
+
+def stream_in_spite_of_errors(path, new, written):
+    """The same for somebody who goes on after an error, and notes which batches had none."""
+    rows = _native.TableStream(path, 1)
+    for count in (1, 1000):  # so many that they do not wait in memory for the end
+        try:
+            rows.write(new(count))
+            written.append(count)
+        except RuntimeError:
+            pass
     rows.close()
 
 
@@ -421,11 +448,22 @@ def fail_everywhere(folder, hook):
                 assert not error or "is damaged" not in error, (kind, number, error)
                 assert disk.die(batches[-1], number), (kind, number)
                 assert read_all(disk.path) in states, (kind, number)
+        # When a disk fails for good, whoever closes the stream hears of it, unless the file has all that was written.
+        some = [(), (1,), (1, 1000)]
+        states = {counts: disk.run(partial(stream, counts=counts)) or read_all(disk.path) for counts in some}
+        for number in range(1, disk.count + 1):
+            written = []
+            error = disk.run(partial(stream_in_spite_of_errors, written=written), number, ALL_FAIL)
+            assert error or read_all(disk.path) == states[tuple(written)], (kind, number, written)
+
+
+def one_more_hdu(path, new, **how):
+    _native.write_file(path, [{"data": np.ones(9), "header": {}}], at_end=True, **how)
 
 
 # Changes that only add bytes to a file.
 BEHIND = {
-    "one more HDU": lambda path, new: _native.write_file(path, [{"data": np.ones(9), "header": {}}], at_end=True),
+    "one more HDU": one_more_hdu,
     "one more piece": lambda path, new: _native.assemble_file(path, [b"END".ljust(2880)], at_end=True),
 }
 # New files that have their name from the beginning.
