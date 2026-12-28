@@ -122,7 +122,7 @@ def test_a_file_of_parts(tmp_path):
         ((2**62, [(str(path), start, 4)], [(0, 0, 4)] * 2), "end|bytes"),
         ((1, 2, 3, 4), "tuple"),
         ("text", "'str' object is not an instance of 'tuple'"),
-        (None, "'NoneType' object is not an instance of 'tuple'"),
+        (None, "'None' is not an instance of 'tuple'"),
     ]
     for piece, why in wrong:
         for at_end in (False, True):
