@@ -125,6 +125,27 @@ fn what_lies_between_the_parts_counts_as_memory_too() {
 }
 
 #[test]
+fn only_what_comes_counts_as_asked_for() {
+    let server = Arc::new(Zeros {
+        size: 40 << 30,
+        ..Zeros::default()
+    });
+    let file = FarFile::open(server.clone()).unwrap();
+    // What lies between those parts comes with them, so that they are far too much for one time.
+    let close: Vec<_> = (0..80_000).map(|i| i * 50_000..i * 50_000 + 100).collect();
+    file.begin(&close);
+    let sent = server.bytes.swap(0, Relaxed) >> 20;
+    assert!((128..=264).contains(&sent), "{sent} MB");
+    // Between these is much more, and it stays where it is.
+    let first = 8_u64 << 30;
+    let apart: Vec<_> = (0..1000).map(|i| first + (i << 24)..first + (i << 24) + 100).collect();
+    server.questions.store(0, Relaxed);
+    file.begin(&apart);
+    let asked = (server.questions.load(Relaxed), server.bytes.load(Relaxed));
+    assert_eq!(asked, (1000, 100_000));
+}
+
+#[test]
 fn soon_helps_a_file_on_a_server() {
     const PIECE: u64 = 1 << 20;
     const COUNT: usize = 256;

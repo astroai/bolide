@@ -524,6 +524,48 @@ mod tests {
         assert_eq!(here(&file), (249, 0), "8 MB have come together, and go together");
     }
 
+    #[test]
+    fn a_part_that_was_read_leaves_the_rest_to_be_read() {
+        let server = Server::new(1_000_000);
+        let file = FarFile::open(server.clone()).unwrap();
+        file.begin(&[500_000..600_000]);
+        assert_eq!(in_memory(&file), (100_000, 0));
+        read(&file, 510_000..520_000).unwrap();
+        assert_eq!(in_memory(&file), (100_000, 0), "90,000 are left");
+        read(&file, 500_000..590_000).unwrap();
+        assert_eq!(in_memory(&file), (0, 100_000));
+        // Two threads can ask at the same time. The answer of the first one stays, for both.
+        let answer = |start, end| Arc::new(Coming::new(Part::Between(start, end)));
+        let mut here = Here::default();
+        here.keep(answer(1000, 2000), 1000, &mut Vec::new());
+        here.keep(answer(1000, 1500), 500, &mut Vec::new());
+        let left: Vec<_> = here.parts.values().map(|known| known.left).collect();
+        assert_eq!((left, here.ahead.bytes), (vec![1500], 1000));
+    }
+
+    #[test]
+    fn short_reads_stay_wherever_they_are() {
+        let server = Server::new(20_000_000);
+        let file = FarFile::open(server.clone()).unwrap();
+        for (at, len, questions) in [(15_000_000, 1000, [1, 0]), (3, PASSING as usize, [1, 1])] {
+            for count in questions {
+                assert_eq!(read(&file, at..at + len).unwrap(), server.bytes[at..at + len]);
+                assert_eq!(server.questions(), count, "{len} bytes at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_that_the_file_does_not_have_does_not_matter_for_the_others() {
+        let server = Server::new(1_000_000);
+        let file = FarFile::open(server.clone()).unwrap();
+        file.begin(&[0..100, 7..7, 999_999..1_000_001, 500_000..500_100]);
+        assert_eq!(server.questions(), 2);
+        read(&file, 0..100).unwrap();
+        read(&file, 500_000..500_100).unwrap();
+        assert_eq!(server.questions(), 0);
+    }
+
     /// Whatever somebody asks for, reads, and does not get.
     #[test]
     fn it_stays_in_order() {
