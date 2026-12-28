@@ -408,7 +408,7 @@ impl Drop for Buffer {
 }
 
 /// New bytes, at least so many. A small file can claim to be larger than the memory, so there may be no room.
-fn zeros(size: usize) -> Result<Vec<u8>> {
+pub fn zeros(size: usize) -> Result<Vec<u8>> {
     let no_room = || Error::Memory(format!("there is no room for {size} bytes"));
     if size == 0 {
         return Ok(Vec::new());

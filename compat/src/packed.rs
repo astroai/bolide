@@ -2,8 +2,9 @@
 //! and packed with gzip when they are closed.
 //!
 //! A packed file that ends too early is like any other file that does: what is there can be read. Whoever opens it should
-//! tell the user, because a single wrong bit can also look like that. Memory grows with what comes out. The size that somebody wrote into the file only says for how much there should be room, and room takes
-//! no memory before something is written there.
+//! tell the user, because a single wrong bit can also look like that. Memory grows with what comes out. The size that
+//! somebody wrote into the file only says for how much there should be room, and room takes no memory before something is
+//! written there.
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
@@ -11,7 +12,7 @@ use std::io::{self, ErrorKind, Read};
 use ::bzip2::bufread::BzDecoder;
 use bolide_base::{memory, pool};
 use bolide_pack::bzip2;
-use bolide_pack::deflate::{self, Packer, Parts, Trouble, Unpacker, Wrapper};
+use bolide_pack::deflate::{self, Job, Jobs, Packer, Parts, Trouble, Unpacker, Wrapper};
 
 const GZIP: &[u8] = &[0x1f, 0x8b];
 const BZIP2: &[u8] = b"BZ";
@@ -55,7 +56,7 @@ pub fn unpack(packed: &[u8]) -> io::Result<Unpacked> {
 /// several threads write several, one after the other. Something else behind them does not count.
 fn unpack_gzip(packed: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
     let mut rest = packed;
-    if let Some((bytes, read)) = unpack_together(packed) {
+    if let Some((bytes, read)) = unpack_members(packed).or_else(|| unpack_together(packed)) {
         *out = bytes;
         rest = &packed[read..];
     } else if let Some(size) = deflate::size_of_all(packed)
@@ -82,6 +83,79 @@ fn unpack_together(packed: &[u8]) -> Option<(Vec<u8>, usize)> {
     memory::prefer_large_pages(parts.room());
     pool::run(parts.count(), threads, |part| parts.unpack(part));
     parts.finish()
+}
+
+/// Unpack the members at the beginning that say how long they are, on several threads, if there are enough of them and all
+/// are right. Returns how many bytes they have as well.
+fn unpack_members(packed: &[u8]) -> Option<(Vec<u8>, usize)> {
+    /// Fewer take no longer one after the other.
+    const FEWEST: usize = 4;
+    /// So many make a part, from which up to 1 MB comes out.
+    const TOGETHER: usize = 16;
+    let mut sizes = Vec::new();
+    let mut read = 0;
+    while let Some(member) = sizes_of(&packed[read..]) {
+        read += member.0;
+        sizes.push(member);
+    }
+    if sizes.len() < FEWEST {
+        return None;
+    }
+    let size = sizes.iter().map(|&(_, size)| size).sum();
+    let mut bytes = memory::zeros(size).ok()?;
+    bytes.truncate(size);
+    let (mut packed, mut out) = (packed, &mut bytes[..]);
+    let parts = sizes.chunks(TOGETHER).map(|sizes| {
+        let sum = |of: fn(&(usize, usize)) -> usize| sizes.iter().map(of).sum::<usize>();
+        Some(Members {
+            packed: packed.split_off(..sum(|&(packed, _)| packed))?,
+            out: out.split_off_mut(..sum(|&(_, size)| size))?,
+            are_right: true,
+        })
+    });
+    let parts = parts.collect::<Option<Vec<_>>>()?;
+    let unpack = |mut members: Members| {
+        Unpacker::default().unpack_each(Wrapper::Gzip, &mut members);
+        (members.are_right && members.out.is_empty()).then_some(()).ok_or(())
+    };
+    pool::run_each(parts, pool::available(), unpack).ok()?;
+    Some((bytes, read))
+}
+
+/// How many bytes the member at the beginning has, and how many come out of it, if it says so. Those from `bgzip` do that
+/// in an extra field, and none of them holds more than 64 KB.
+fn sizes_of(packed: &[u8]) -> Option<(usize, usize)> {
+    // The field has 6 bytes: its name, the size of what follows, and that of the whole member less 1.
+    let &[0x1f, 0x8b, 8, 4, _, _, _, _, _, _, 6, 0, b'B', b'C', 2, 0, low, high] = packed.first_chunk()? else {
+        return None;
+    };
+    let member = packed.get(..=u16::from_le_bytes([low, high]).into())?;
+    let size = u32::from_le_bytes(*member.last_chunk()?) as usize;
+    (size <= 1 << 16).then_some((member.len(), size))
+}
+
+/// Members that follow each other, and room for what they say that they hold.
+struct Members<'a> {
+    packed: &'a [u8],
+    out: &'a mut [u8],
+    are_right: bool,
+}
+
+impl<'a> Jobs<'a> for Members<'a> {
+    type Label = ();
+
+    fn next(&mut self) -> Option<Job<'a, ()>> {
+        let (packed, size) = sizes_of(self.packed)?;
+        Some(Job {
+            packed: self.packed.split_off(..packed)?,
+            out: self.out.split_off_mut(..size)?,
+            label: (),
+        })
+    }
+
+    fn done(&mut self, job: Job<'a, ()>, result: Result<(usize, usize), Trouble>) {
+        self.are_right &= result == Ok((job.packed.len(), job.out.len()));
+    }
 }
 
 /// The same as [`unpack_gzip`] for bzip2, whose blocks have checksums of their own.
@@ -223,6 +297,43 @@ mod tests {
             out
         };
         contents.iter().map(pack).collect()
+    }
+
+    /// What `bgzip` writes: members of 65,280 bytes that say how long they are, and an empty one at the end.
+    fn members_with_sizes(content: &[u8]) -> Vec<Vec<u8>> {
+        let contents: Vec<_> = content.chunks(65_280).chain([&b""[..]]).collect();
+        let with_size = |member: Vec<u8>| {
+            let [low, high] = u16::try_from(member.len() + 7).unwrap().to_le_bytes();
+            let start = [0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, b'B', b'C', 2, 0, low, high];
+            [&start, &member[10..]].concat()
+        };
+        members(GZIP, &contents).into_iter().map(with_size).collect()
+    }
+
+    #[test]
+    fn members_that_say_how_long_they_are_get_several_threads() {
+        let content: Vec<u8> = (0..400_000_u32)
+            .flat_map(|i| (i.wrapping_mul(i) >> 12).to_be_bytes())
+            .collect();
+        let all = members_with_sizes(&content);
+        let file = all.concat();
+        assert_eq!(unpack_members(&file), Some((content.clone(), file.len())));
+        let whole = |file: &[u8]| unpack(file).ok().filter(|unpacked| !unpacked.is_cut).unwrap().bytes;
+        // Others can follow them, or stand in front of them, or something else.
+        let other = members(GZIP, &[b"short"]).concat();
+        assert!(whole(&[&file[..], &other].concat()) == [&content[..], b"short"].concat());
+        assert!(whole(&[&other[..], &file].concat()) == [b"short", &content[..]].concat());
+        assert!(whole(&[&file[..], b"something else"].concat()) == content);
+        // The end can be missing.
+        let (begin, size) = (all[..9].concat().len(), all[9].len());
+        let cut = unpack(&file[..begin + 100]).unwrap();
+        assert!(cut.is_cut && cut.bytes.len() >= 9 * 65_280 && content.starts_with(&cut.bytes));
+        // A wrong bit is an error, if it is not only about where the next one begins.
+        for (at, is_right) in [(16, true), (30, false), (size - 6, false), (size - 1, false)] {
+            let mut file = file.clone();
+            file[begin + at] ^= 1;
+            assert_eq!(unpack(&file).is_ok_and(|unpacked| unpacked.bytes == content), is_right);
+        }
     }
 
     #[test]
