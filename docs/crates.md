@@ -142,8 +142,10 @@ that with `atomic=True`. It is also the way for file systems that never write to
 ZFS, where a full disk can refuse new bytes in the place of old ones.
 
 `changing::open` gives a file to one change at a time, also among several programs. The others wait, and it is an error
-if that takes too long. Look at the file again once you have it, because the one before may have changed it. All of this
-rests on `flock`, so programs that do not ask for that lock, such as CFITSIO, change the file whenever they want to.
+if that takes too long. They also wait for a new file that is not complete, if it has the mark that the next part is
+about. Look at the file again once you have it, because the one before may have changed it: also which HDU has a name, and
+where the file ends. All of this rests on `flock`, so programs that do not ask for that lock, such as CFITSIO, change the
+file whenever they want to.
 
 **Tell the readers.** `changing::begin(&file)` comes before the first write, and `changing::end(&file)` after the last
 one, also after an error. Whoever opens the file meanwhile, in any thread or program, waits for the end. Nobody waits

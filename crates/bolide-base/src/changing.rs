@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::lock::Lock;
 use crate::system::{FileExt, try_lock, unlock};
-use crate::{Version, file, mounts};
+use crate::{Version, file, lock, mounts};
 
 /// The first pause of somebody who waits for a file, and the longest one. Each is twice as long as the one before.
 const PAUSES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(10));
@@ -36,18 +36,22 @@ const AGAIN: Duration = Duration::from_secs(1);
 pub const UNDER_WAY: &str = "another program or thread is in the middle of a change to this file, and has not come to its \
                              end in 10 s";
 
-/// The files that this process is changing, and the thread that began with each. Nobody else would end that while this one
-/// waits.
-static OURS: Lock<Vec<((u64, u64), ThreadId)>> = Lock::new(Vec::new());
+/// Who changes a file: a process, by its [number](lock::process), and a thread. After a fork, the child has a thread with the
+/// same id.
+type Who = (u32, ThreadId);
+
+/// The files that this process is changing, and who began with each. Nobody else would end that while this one waits.
+static OURS: Lock<Vec<((u64, u64), Who)>> = Lock::new(Vec::new());
 
 thread_local! {
     /// The file for which this thread has waited in vain, and when that was.
     static IN_VAIN: Cell<Option<((u64, u64), Instant)>> = const { Cell::new(None) };
 }
 
-/// Open a file to change it. Whoever else does so here has to wait until this one is closed, or until [`let_go`]. After
-/// so much `patience`, that is an error. Nobody who only reads has to wait before the change [begins](begin), and nobody
-/// at all if the file system has no locks.
+/// Open a file to change it. Whoever else does so here has to wait until this one is closed, or until [`let_go`], and so
+/// does this one if somebody is in the middle of [making the file](crate::publish::Draft::with_its_name). After so much
+/// `patience`, that is an error. Nobody who only reads has to wait before the change [begins](begin), and nobody at all if
+/// the file system has no locks.
 pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
     let begin = Instant::now();
     let mut pause = PAUSES.0;
@@ -59,11 +63,13 @@ pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
             // There are no locks, so everybody goes on without them, unless it was only a signal.
             Err(TryLockError::Error(error)) => error.kind() != io::ErrorKind::Interrupted,
         };
+        // Whoever makes a new file has no other lock than the mark. This thread cannot end what it began while it waits.
+        let marked = place_with_marks(&file).filter(|_| is_marked(&file));
         // The one before may have put another file in the place of this one, whose changes nobody would ever see.
-        if is_free && place(Version::now(&file)?) == place(Version::at_path(path)?) {
+        if is_free && marked.is_none() && place(Version::now(&file)?) == place(Version::at_path(path)?) {
             return Ok(file);
         }
-        if begin.elapsed() > patience {
+        if marked.is_some_and(is_ours) || begin.elapsed() > patience {
             let why = "somebody else is changing it: another program, or a stream that is still open";
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
         }
@@ -87,7 +93,7 @@ pub fn let_go(file: &File) {
 /// it changes.
 pub fn begin(file: &File) {
     if let Some(place) = place_with_marks(file) {
-        OURS.lock().push((place, thread::current().id()));
+        OURS.lock().push((place, this_one()));
         mark(file, true);
     }
 }
@@ -124,8 +130,16 @@ pub(crate) fn wait_for_end(file: &File, patience: Duration) -> bool {
 /// Whether another thread or another program is in the middle of a change to this file, as far as they [say so](begin).
 /// This takes less than a microsecond on a disk of this machine.
 pub fn is_under_way(file: &File) -> bool {
-    let is_ours = |place| OURS.lock().contains(&(place, thread::current().id()));
     is_marked(file) && !place_with_marks(file).is_none_or(is_ours)
+}
+
+fn this_one() -> Who {
+    (lock::process(), thread::current().id())
+}
+
+/// Whether this thread is in the middle of a change to the file at this place.
+fn is_ours(place: (u64, u64)) -> bool {
+    OURS.lock().contains(&(place, this_one()))
 }
 
 /// Where a file is, if those who change it can tell others about it. A server may take long to answer that there are no
@@ -324,6 +338,45 @@ mod tests {
         // SAFETY: the file is open, and the struct is what this call needs.
         assert!(unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_OFD_SETLK, &all) } == 0);
         assert!(!is_marked(&File::open(&path).unwrap()));
+        fs::remove_file(&path).unwrap();
+    }
+
+    /// A child has a copy of everything, also of the note that its only thread changes the file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_waits_for_the_end_of_a_change_of_its_parent() {
+        let path = std::env::temp_dir().join(format!("bolide-changing-child-{}", std::process::id()));
+        fs::write(&path, b"old").unwrap();
+        let (file, other) = (open(&path, Duration::ZERO).unwrap(), File::open(&path).unwrap());
+        let waits = || !wait_for_end(&other, Duration::from_millis(2));
+        begin(&file);
+        assert!(!waits() && lock::tests::holds_in_a_child(waits));
+        end(&file);
+        assert!(!waits() && lock::tests::holds_in_a_child(|| !waits()));
+        fs::remove_file(&path).unwrap();
+    }
+
+    /// It is there under its name, but has no other lock than the mark.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nobody_changes_a_file_that_somebody_is_making() {
+        use crate::publish::Draft;
+        let path = std::env::temp_dir().join(format!("bolide-changing-made-{}", std::process::id()));
+        let (draft, file) = Draft::with_its_name(&path).unwrap();
+        file.write_all_at(b"a part", 0).unwrap();
+        let change = |patience| open(&path, patience).map_err(|error| error.kind());
+        let (start, busy) = (Instant::now(), io::ErrorKind::ResourceBusy);
+        assert_eq!(change(LONGEST).unwrap_err(), busy, "this thread would wait for itself");
+        assert!(start.elapsed() < LONGEST / 2);
+        std::thread::scope(|scope| {
+            let short = scope.spawn(|| change(Duration::from_millis(3)));
+            assert_eq!(short.join().unwrap().unwrap_err(), busy);
+            let next = scope.spawn(|| change(LONGEST));
+            sleep(Duration::from_millis(20));
+            assert!(!next.is_finished());
+            draft.publish(false).unwrap();
+            next.join().unwrap().unwrap();
+        });
         fs::remove_file(&path).unwrap();
     }
 
