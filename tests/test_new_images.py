@@ -149,6 +149,26 @@ def wrong_images():
     yield real, "RICE_1", {"dither_seed": -1}, "dither_seed is a number from 0 to 10000, not -1"
 
 
+@pytest.mark.parametrize(
+    "hdus, why",
+    [
+        ([{"dat": np.ones(3)}], "an HDU has `data` and `header`, and no 'dat'"),
+        ([{"data": np.ones(3), "name": "SCI"}], "an HDU has `data` and `header`, and no 'name'"),
+        ([{"data": np.ones(3), 5: 5}], "an HDU has `data` and `header`, and no '5'"),
+        ([{"data": np.ones(3), "header": [("A", 1)]}], "the `header` of an HDU is a dict, and not list"),
+        ([3], "an HDU is a dict with `data` and `header`, or .*, and not int"),
+        ({"data": np.ones(3)}, "an HDU is a dict with `data` and `header`, or .*, and not str"),
+    ],
+)
+def test_what_is_no_hdu(tmp_path, hdus, why):
+    """Most of these made an HDU without the rest, or with nothing in it."""
+    with pytest.raises((TypeError, ValueError), match=why):
+        _native.write_file(str(tmp_path / "a.fits"), hdus)
+    assert os.listdir(tmp_path) == []
+    # Whoever calls this can have notes of their own there.
+    _native.write_file(str(tmp_path / "a.fits"), [{"data": None, "header": {"A": 1}, "_note": 5}, {}])
+
+
 def test_wrong_images(tmp_path):
     """There is no new file, also if an HDU before the wrong one was fine, and an old one stays as it was."""
     path, fine = tmp_path / "a.fits", Pixels(np.zeros((8, 9), "i2"))

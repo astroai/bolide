@@ -27,8 +27,8 @@ pub enum Payload<'a> {
     Texts(Texts<'a>),
     /// Arrays of different lengths.
     Arrays(Lists<'a>),
-    /// The value that stands for a missing one, in every row.
-    Missing,
+    /// Nothing in any row, of which there are so many, or as many as the others have.
+    Missing(Option<usize>),
 }
 
 impl Payload<'_> {
@@ -1045,13 +1045,29 @@ impl Target<'_> {
                 Err(self.wrong("column length mismatch"))
             }
         };
-        if let Payload::Missing = payload {
-            let (size, cell) = self.missing_cell(file, &column, is_ascii)?;
-            return Ok(Ready::Cells(put(size, How::Same(cell), Default::default())));
-        }
+        let payload = match payload {
+            Payload::Missing(found) => {
+                found.map_or(Ok(()), count)?;
+                if code < 0 {
+                    let nothing = Row {
+                        dtype: DType::UInt8,
+                        bytes: Cow::Borrowed(&[]),
+                    };
+                    Payload::Arrays(Lists::Each(vec![nothing; rows]))
+                } else if holds_text(&column, is_ascii) {
+                    Payload::Texts(Texts::empty(rows))
+                } else {
+                    let (size, cell) = self.missing_cell(file, &column, is_ascii)?;
+                    return Ok(Ready::Cells(put(size, How::Same(cell), Default::default())));
+                }
+            }
+            payload => payload,
+        };
         if code < 0 {
-            let Payload::Arrays(arrays) = payload else {
-                return Err(self.wrong("VLA column expects list/tuple"));
+            let arrays = match payload {
+                Payload::Arrays(arrays) => arrays,
+                Payload::Texts(texts) if code == -TSTRING => texts.lists(),
+                _ => return Err(self.wrong("VLA column expects list/tuple")),
             };
             count(arrays.rows())?;
             if column.trepeat < 1 {
@@ -1218,9 +1234,12 @@ impl Target<'_> {
             let text = self.missing_text(file, column)?;
             return Ok((text.len(), text));
         }
+        let repeat = column.trepeat.max(0) as usize;
+        if code == TLOGICAL {
+            return Ok((repeat, vec![0; repeat]));
+        }
         let none = || Error::Internal(format!("No undefined value to fill column {}", self.name));
         let stored = stored_type(code).filter(|_| !is_ascii).ok_or_else(none)?;
-        let repeat = column.trepeat.max(0) as usize;
         let cell = match stored {
             DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128 => vec![0xff; stored.size()],
             _ => {

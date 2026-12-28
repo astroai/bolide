@@ -155,12 +155,12 @@ impl New<'_> {
         Err(Error::Argument(format!("Column '{}': {why}", self.name)))
     }
 
-    fn rows(&self) -> usize {
+    fn rows(&self) -> Option<usize> {
         match &self.payload {
-            Payload::Numbers(from) | Payload::Logicals(from, _) => from.shape().first().copied().unwrap_or(1),
-            Payload::Texts(texts) => texts.count(),
-            Payload::Arrays(arrays) => arrays.rows(),
-            Payload::Missing => 0,
+            Payload::Numbers(from) | Payload::Logicals(from, _) => Some(from.shape().first().copied().unwrap_or(1)),
+            Payload::Texts(texts) => Some(texts.count()),
+            Payload::Arrays(arrays) => Some(arrays.rows()),
+            &Payload::Missing(rows) => rows,
         }
     }
 
@@ -169,6 +169,13 @@ impl New<'_> {
         let wanted = self.schema.format.as_deref();
         let parts = wanted.map(Format::new).transpose()?;
         let is_scaled = self.schema.scale.is_some() || self.schema.zero.is_some();
+        let unknown = |from: &str| {
+            Error::Argument(format!(
+                "column '{0}': cannot infer a FITS format from {from}; pass an array or schema={{'{0}': {{'format': \
+                 ...}}}}",
+                self.name
+            ))
+        };
         match &self.payload {
             Payload::Numbers(from) | Payload::Logicals(from, _) => {
                 let (rows, each) = match *from.shape() {
@@ -223,14 +230,10 @@ impl New<'_> {
                 match (wanted, dtype.or(rows.first().map(|row| row.dtype))) {
                     (Some(wanted), _) => Ok(wanted.into()),
                     (None, Some(dtype)) => Ok(format!("1P{}", letter(dtype, is_scaled)?)),
-                    (None, None) => Err(Error::Argument(format!(
-                        "column '{0}': cannot infer a FITS format from an empty sequence; pass an array or \
-                         schema={{'{0}': {{'format': ...}}}}",
-                        self.name
-                    ))),
+                    (None, None) => Err(unknown("an empty sequence")),
                 }
             }
-            Payload::Missing => Err(Error::Internal(format!("column '{}' has no values", self.name))),
+            Payload::Missing(_) => wanted.map(Into::into).ok_or_else(|| unknown("nothing but None")),
         }
     }
 
@@ -249,15 +252,26 @@ impl New<'_> {
 /// Add a table to a file.
 pub fn add(
     file: &mut File,
-    columns: Vec<New<'_>>,
+    mut columns: Vec<New<'_>>,
     header: Header<'_>,
     is_ascii: bool,
     has_checksums: bool,
     threads: usize,
 ) -> Result<()> {
-    let Some(rows) = columns.first().map(New::rows) else {
+    let Some(first) = columns.first() else {
         return Err(Error::Internal("a table needs at least one column".into()));
     };
+    let Some(rows) = columns.iter().find_map(New::rows) else {
+        return Err(Error::Internal(format!("column '{}' has no values", first.name)));
+    };
+    for column in &mut columns {
+        let format = column.schema.format.as_deref().map(Format::new).transpose()?;
+        if let Payload::Texts(texts) = &column.payload
+            && format.is_some_and(|format| format.is_array && format.letter == b'A')
+        {
+            column.payload = Payload::Arrays(texts.lists());
+        }
+    }
     let mut table = Vec::new();
     let mut names = HashSet::new();
     let (mut is_long, mut bytes) = (false, 0u64);
@@ -268,11 +282,10 @@ pub fn add(
         }
         check_text(&column.schema.unit, "table column unit")?;
         let format = column.format(is_ascii)?;
-        if column.rows() != rows {
+        if let Some(found) = column.rows().filter(|&found| found != rows) {
             let text = format!(
-                "Column row count mismatch: '{}' has {} rows, not {rows}",
-                column.name,
-                column.rows()
+                "Column row count mismatch: '{}' has {found} rows, not {rows}",
+                column.name
             );
             return Err(Error::Internal(text));
         }

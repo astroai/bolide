@@ -2,11 +2,11 @@
 
 use std::borrow::Cow;
 
-use bolide_base::Result;
+use bolide_base::{DType, Result};
 use bolide_pack::wide::{Work, with_wide_vectors};
 
 use super::cards::check_text;
-use super::columns::one_in_each_row;
+use super::columns::{Lists, Row, one_in_each_row};
 
 /// One text for each row.
 #[derive(Clone)]
@@ -51,6 +51,15 @@ impl Texts<'_> {
             Texts::Fixed { bytes, size } => &bytes[row * size..][..*size],
             Texts::List { bytes, ends } => &bytes[row.checked_sub(1).map_or(0, |before| ends[before])..ends[row]],
         }
+    }
+
+    /// The same as arrays of characters, for a column that has them.
+    pub(super) fn lists(&self) -> Lists<'static> {
+        let list = |row| Row {
+            dtype: DType::UInt8,
+            bytes: without_zeros(self.get(row)).to_vec().into(),
+        };
+        Lists::Each((0..self.count()).map(list).collect())
     }
 
     /// The length of the longest one.

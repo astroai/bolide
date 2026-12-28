@@ -150,7 +150,8 @@ enum Column {
     Arrays(Vec<View>),
     /// The arrays of all rows in one, and where each of them begins and the last one ends.
     Joined(View, Vec<usize>),
-    Missing,
+    /// Nothing but None, for so many rows or for all of them.
+    Missing(Option<usize>),
 }
 
 impl Column {
@@ -158,10 +159,11 @@ impl Column {
     fn new(name: &str, object: &Bound<'_, PyAny>, format: Option<Format>) -> PyResult<Column> {
         let py = object.py();
         if object.is_none() {
-            return Ok(Column::Missing);
+            return Ok(Column::Missing(None));
         }
-        let is_text = format.is_some_and(|format| format.letter == b'A' && !format.is_array);
+        let has_letters = format.is_some_and(|format| format.letter == b'A');
         let is_array = format.is_some_and(|format| format.is_array);
+        let is_text = has_letters && !is_array;
         if let Some(joined) = object.getattr_opt(intern!(py, "_fits_ragged"))? {
             let (values, starts) = joined.extract()?;
             return Column::joined(name, &values, &starts);
@@ -177,14 +179,19 @@ impl Column {
         let first = if is_list { first_of(&object)? } else { None };
         let is_str =
             |object: &Bound<'_, PyAny>| object.is_instance_of::<PyString>() || object.is_instance_of::<PyBytes>();
-        if is_array || (!is_text && first.as_ref().is_some_and(|first| !is_str(first))) {
+        // An array of letters can be a text as well.
+        let is_each_str = first.as_ref().is_some_and(is_str);
+        if (is_array && !(has_letters && is_each_str)) || (!is_text && first.is_some() && !is_each_str) {
             return Column::arrays(name, &object);
         } else if is_list && (is_text || first.is_some()) {
             return Column::texts(name, &object);
         } else if is_str(&object) {
             return Column::texts(name, PyTuple::new(py, [object])?.as_any());
         } else if is_list {
-            return Ok(Column::Arrays(Vec::new()));
+            return Ok(match object.len()? {
+                0 => Column::Arrays(Vec::new()),
+                rows => Column::Missing(Some(rows)),
+            });
         }
         let numbers = View::of(&object).map_err(|error| wrong_column(py, name, &error))?;
         if is_text {
@@ -276,7 +283,7 @@ impl Column {
             Column::Texts(texts) => Some(texts.count()),
             Column::Arrays(rows) => Some(rows.len()),
             Column::Joined(_, starts) => Some(starts.len() - 1),
-            Column::Missing => None,
+            &Column::Missing(rows) => rows,
         }
     }
 
@@ -323,7 +330,7 @@ impl Column {
             Column::Texts(texts) => Payload::Texts(std::mem::replace(texts, Texts::empty(0))),
             Column::Arrays(rows) => Payload::Arrays(Lists::Each(rows.iter().map(row).collect())),
             Column::Joined(values, starts) => Payload::Arrays(Lists::Joined(row(values), starts)),
-            Column::Missing => Payload::Missing,
+            &mut Column::Missing(rows) => Payload::Missing(rows),
         })
     }
 }
@@ -498,6 +505,28 @@ impl Table {
 struct Hdu<'py>(Bound<'py, PyAny>);
 
 impl<'py> Hdu<'py> {
+    /// What nobody would read is an error. Names that begin with `_` are notes of the caller.
+    fn new(object: Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok(mapping) = object.cast::<PyDict>() {
+            for name in mapping.keys() {
+                let name = name.str()?;
+                let name = name.to_string_lossy();
+                if !name.starts_with('_') && name != "data" && name != "header" {
+                    let text = format!("an HDU has `data` and `header`, and no '{name}'");
+                    return Err(PyValueError::new_err(text));
+                }
+            }
+            return Ok(Hdu(object));
+        }
+        for name in ["to_tensor", "data", "header", "_raw_data"] {
+            if object.hasattr(name)? {
+                return Ok(Hdu(object));
+            }
+        }
+        let text = "an HDU is a dict with `data` and `header`, or an object with these attributes, and not";
+        Err(PyTypeError::new_err(format!("{text} {}", object.get_type().name()?)))
+    }
+
     fn get(&self, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
         let value = match self.0.cast::<PyDict>() {
             Ok(mapping) => mapping.get_item(name)?,
@@ -507,7 +536,15 @@ impl<'py> Hdu<'py> {
     }
 
     fn mapping(&self, name: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
-        self.get(name)?.map(|value| Ok(value.cast_into()?)).transpose()
+        let Some(value) = self.get(name)? else { return Ok(None) };
+        let kind = value.get_type();
+        match value.cast_into() {
+            Ok(mapping) => Ok(Some(mapping)),
+            Err(_) => Err(PyTypeError::new_err(format!(
+                "the `{name}` of an HDU is a dict, and not {}",
+                kind.name()?
+            ))),
+        }
     }
 
     fn pixels(&self) -> PyResult<Option<View>> {
@@ -596,7 +633,7 @@ fn write_file(
     let codec = algorithm.map(images::codec).transpose().map_err(raised)?;
     let mut headers = Vec::new();
     for hdu in hdus.try_iter()? {
-        let hdu = Hdu(hdu?);
+        let hdu = Hdu::new(hdu?)?;
         // Whatever is wrong with a header should be known before there is a file.
         let keys = keys(hdu.mapping("header")?.as_ref())?;
         let cards = cards(hdu.get("_cards")?.as_ref())?;
@@ -891,8 +928,9 @@ fn way(may_widen: bool, most_heap: u64) -> Way {
     }
 }
 
-/// Add rows to a table. Columns that are not there get no values, and those with None get missing ones. `stored` names
-/// columns whose values are what the file has, whatever TSCAL and TZERO say.
+/// Add rows to a table. Columns that are not there get no values, and those with None, or with a list of nothing else, get
+/// missing ones: NaN, an empty text or array, or the number that a column of integers has for them, if it has one.
+/// `stored` names columns whose values are what the file has, whatever TSCAL and TZERO say.
 ///
 /// A value that its column cannot hold is an error with the number of its row among the new ones, and so is a text with
 /// anything but printable ASCII. NaN becomes the number that a column of integers has for missing values, if it has

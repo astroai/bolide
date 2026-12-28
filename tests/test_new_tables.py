@@ -275,7 +275,7 @@ def test_random_columns(tmp_path):
 def wrong_columns():
     """Something for a new column, what the caller says about it, and what the error says."""
     ones, bits = np.ones(3, "i4"), np.ones((3, 9), bool)
-    yield None, {}, "column 'c' has no values"
+    yield None, {}, "column 'c': cannot infer a FITS format from nothing but None"
     yield [], {}, "column 'c': cannot infer a FITS format from an empty sequence"
     yield range(3), {}, "column 'c': range is no tensor and has no buffer"
     yield [1, 2, 3], {}, "column 'c': int is no tensor and has no buffer"
@@ -293,7 +293,11 @@ def wrong_columns():
         "write_table expects numbers, not texts or arrays of different lengths, for c",
     )
     yield Fixed(np.full((3, 2), 65, "u1")), {"format": "J"}, "write_table expects numbers, not texts"
-    yield Fixed(np.full((3, 2), 65, "u1")), {"format": "PA"}, "column 'c': str is no tensor and has no buffer"
+    yield [None, None, None], {}, "column 'c': cannot infer a FITS format from nothing but None"
+    yield [None, None, None], {"format": "J"}, "No TNULL to fill column c"
+    yield [None, None], {"format": "E"}, "Column row count mismatch: 'c' has 2 rows, not 3"
+    yield ["a", "b", 5], {"format": "PA"}, "column 'c' holds texts, and not int"
+    yield ["a", "b", "ä"], {"format": "PA"}, "column 'c'"
     yield Fixed(np.ones((3, 2))), {}, r"column 'c': fixed-width strings must be a C-contiguous \(rows, width\) uint8"
     yield Fixed(np.ones((3, 4), "u1")[:, ::2]), {}, "column 'c': fixed-width strings must be a C-contiguous"
     yield [ones, None, ones], {}, "column 'c': VLA column has a None row"
@@ -466,8 +470,11 @@ def old_table(path):
 def wrong_rows():
     """Columns for two new rows, and what the error says about them."""
     two = np.zeros(2, "i4")
-    for name in "ulxapq":
-        yield {"j": two, name: None}, f"No (undefined value|TNULL) to fill column {name}"
+    for name in "ux":
+        for nothing in (None, [None, None]):
+            yield {"j": two, name: nothing}, f"No (undefined value|TNULL) to fill column {name}"
+    yield {"j": two, "e": [None]}, "append_rows column length mismatch for e"
+    yield {"a": [None], "j": two}, "append_rows column length mismatch for j"
     yield {"z": two}, "Column not found for append_rows: z"
     yield {"j": two, "J": two}, "append_rows: a column has two names here: j"
     yield {"j": two, "e": np.zeros(3, "f4")}, "append_rows column length mismatch for e"
@@ -488,6 +495,7 @@ def wrong_rows():
     yield {"a": ["a", "\udcff"]}, "column 'a', row 1: .* unexpected byte"
     yield {"p": two}, "append_rows VLA column expects list/tuple for p"
     yield {"p": ["a", "b"]}, "append_rows VLA column expects list/tuple for p"
+    yield {"q": ["a", "\x07"]}, "column 'q', row 1: .* unexpected byte 7 at index 0"
     yield {"p": [np.zeros(2), np.array([1, 2**20])]}, "The value 1048576 of row 1 does not go into"
     yield {"p": [np.zeros(2, "c8")] * 2}, "column 'p': complex64 values do not go into a column with the format '1PI"
     yield {"q": [np.zeros(1)] * 2}, "column 'q': float64 values do not go into a column with the format 'PA"
@@ -537,6 +545,32 @@ def test_wrong_rows(tmp_path):
         assert path.read_bytes() == old, why
     assert _native.append_plain(str(path), 0, row) is False
     assert _native.append_plain(str(path), 2, row) is False
+
+
+@pytest.mark.parametrize("how", ["append_rows", "insert_rows", "update_rows"])
+@pytest.mark.parametrize("nothing", [None, [None, None]])
+def test_rows_of_nothing_but_none(tmp_path, how, nothing):
+    """When a list like that was the first column, no row was written, and nobody was told."""
+    path, nan = tmp_path / "a.fits", np.nan
+    where, rows = ((), slice(3, 5)) if how == "append_rows" else ((1,), slice(1, 3))
+    # A truth value that nobody knows is the byte 0, at which NumPy ends a text.
+    for name, missing in {"a": "", "p": [], "q": [], "e": nan, "v": nan, "l": b"", "j": -9}.items():
+        old_table(path)
+        assert getattr(_native, how)(str(path), 1, *where, {name: nothing, "u": np.array([7, 8], "u4")})
+        table = fits.getdata(path, logical_as_bytes=True)
+        assert table["u"][rows].tolist() == [7, 8]
+        for cell in table[name][rows]:
+            assert np.asarray(cell).tolist() == missing or np.isnan(np.asarray(cell, "f8")).all(), (name, cell)
+
+
+def test_texts_of_different_lengths(tmp_path):
+    """A column with arrays of letters takes texts."""
+    path = tmp_path / "a.fits"
+    _native.write_table(str(path), {"q": ["abc", None, b"d", ""]}, schema={"q": {"format": "PA"}})
+    _native.append_rows(str(path), 1, {"q": ["", "xyz"]})
+    _native.update_rows(str(path), 1, 1, {"q": Fixed(np.array([[65, 66], [67, 0]], "u1"))})
+    texts = ["".join(cell) for cell in fits.getdata(path)["q"]]
+    assert texts == ["abc", "AB", "C", "", "", "xyz"]
 
 
 def test_a_stream_goes_on_after_wrong_rows(tmp_path):
