@@ -95,9 +95,9 @@ impl Header {
             number.ok_or_else(|| file_error!("card {} should be {name} with a number that fits", place + 1))
         };
         let is_table = self.is_table;
-        expect(1, "BITPIX", if is_table { 8..=8 } else { -64..=64 })?;
+        let bitpix = expect(1, "BITPIX", if is_table { 8..=8 } else { -64..=64 })?;
         // As for CFITSIO, nothing follows an image whose type nobody knows, also if it has no pixels.
-        Kind::of_header(self, "BITPIX")?;
+        Kind::of_bitpix(bitpix, "BITPIX")?;
         let axes = expect(2, "NAXIS", if is_table { 2..=2 } else { 0..=MOST as i64 })? as usize;
         for axis in 1..=axes {
             expect(2 + axis, &Numbered::new("NAXIS", axis), 0..=i64::MAX)?;
@@ -243,10 +243,14 @@ impl Header {
     }
 }
 
-/// Whether the first card of a header says that this is one of a table.
+/// Whether the first card of a header says that this is one of a table. The name can be without quotes, but a quote only
+/// at its end belongs to the name.
 fn is_table(card: &[u8; CARD]) -> bool {
-    let name = value(card, "XTENSION").map(|text| text.trim_matches(['\'', ' ']));
-    name.is_some_and(|name| ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name))
+    let text = value(card, "XTENSION").unwrap_or_default();
+    let name = text
+        .strip_prefix('\'')
+        .map_or(text, |text| text.strip_suffix('\'').unwrap_or(text));
+    ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name.trim_matches(' '))
 }
 
 /// The first 8 bytes as a number. There can be fewer, and it has zeros for the others.
@@ -340,29 +344,29 @@ impl Deref for Numbered {
 }
 
 /// What a card with this name says: a number or a word without the comment, or text with its quotes. None when the card
-/// has another name. A `=` belongs into the ninth column, but like CFITSIO, this takes the first one wherever it is. And
-/// like there, a card ends at a zero byte.
+/// has another name. A `=` belongs into the ninth column, but if none is there, this takes the first one like CFITSIO,
+/// wherever it is. And like there, a card ends at a zero byte.
 fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
-    let rest = card.strip_prefix(name.as_bytes())?;
-    if !matches!(rest.first(), Some(b' ' | b'=' | 0)) {
+    let text = card.split(|&byte| byte == 0).next().unwrap_or_default();
+    let rest = text.strip_prefix(name.as_bytes())?;
+    if !matches!(rest.first(), Some(b' ' | b'=') | None) {
         return None;
     }
-    let equals = rest.iter().position(|&byte| byte == b'=' || byte == 0);
-    let equals = equals.filter(|&equals| rest[equals] != 0);
-    let field = equals.map_or(&rest[..0], |equals| &rest[equals + 1..]);
+    let equals = match text.get(8..) {
+        None | Some([]) => None,
+        Some([b'=', b' ', ..]) => Some(8),
+        Some(_) => text.iter().position(|&byte| byte == b'='),
+    };
+    let field = equals.map_or(&[][..], |equals| &text[equals + 1..]);
     let field = &field[field.iter().take_while(|&&byte| byte == b' ').count()..];
     let end = match field.first() {
-        Some(b'\'') => {
-            let text = &field[1..];
-            let end = text.iter().position(|&byte| byte == b'\'' || byte == 0);
-            end.map(|end| end + if text[end] == 0 { 1 } else { 2 })
-        }
+        Some(b'\'') => field[1..].iter().position(|&byte| byte == b'\'').map(|end| end + 2),
         // A complex number, whose end has to be there.
-        Some(b'(') => match field.iter().position(|&byte| byte == b')' || byte == 0) {
-            Some(end) if field[end] == b')' => Some(end + 1),
-            _ => return Some(UNKNOWN),
+        Some(b'(') => match field.iter().position(|&byte| byte == b')') {
+            Some(end) => Some(end + 1),
+            None => return Some(UNKNOWN),
         },
-        _ => field.iter().position(|byte| b" /\0".contains(byte)),
+        _ => field.iter().position(|byte| b" /".contains(byte)),
     };
     // A value holds nothing but ASCII. Whatever this is instead, it is none that anybody knows.
     Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or(UNKNOWN))
@@ -526,6 +530,11 @@ mod tests {
             ("NAXIS   = 'two\x00three'", Some("'two")),
             ("NAXIS   = 'two'\x00", Some("'two'")),
             ("NAXI\x00   = 2", None),
+            ("NAXIS  == 2", Some("2")),
+            ("NAXIS =3= 2", Some("2")),
+            // CFITSIO looks for nothing on a card without a ninth character.
+            ("NAXIS=2\x00", Some("")),
+            ("NAXIS=2  \x00", Some("2")),
         ] {
             assert_eq!(value(&card(text), "NAXIS"), expected, "{text:?}");
         }
@@ -536,6 +545,7 @@ mod tests {
             Ok(BLOCK)
         );
         assert!(data_size("SIMPLE  = T|BITPIX  = \x008|NAXIS   = 0").is_err());
+        assert!(data_size("SIMPLE  = T|BITPIX\0X= 8|NAXIS   = 0|BITPIX  = 8").is_err());
     }
 
     #[test]
@@ -564,6 +574,24 @@ mod tests {
             let mut all = vec![String::new(); CARDS];
             all.extend(cards.split('|').map(str::to_owned));
             assert_eq!(Header::read(&disk(&all), BLOCK).is_ok(), is_known, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_table_says_that_it_is_one() {
+        let names = [
+            ("' TABLE  '", true),
+            ("BINTABLE", true),
+            ("TABLE'", false),
+            ("'TABLES'", false),
+        ];
+        for (name, expected) in names {
+            let card = format!("XTENSION= {name:70}");
+            assert_eq!(
+                is_table(card.as_bytes().as_chunks().0.first().unwrap()),
+                expected,
+                "{name}"
+            );
         }
     }
 
