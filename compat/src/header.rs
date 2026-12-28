@@ -178,7 +178,11 @@ impl Header {
                 found = wanted.find(self, 0..next);
             }
         }
-        let found = found.ok_or(Fail(status::KEY_NO_EXIST))?;
+        let Some(found) = found else {
+            // The search has read all cards up to this place, and it cannot be behind all of them any more.
+            self.next = self.next.min(end + 1);
+            return Err(Fail(status::KEY_NO_EXIST));
+        };
         self.next = found + 1;
         Ok(found)
     }

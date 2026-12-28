@@ -242,4 +242,11 @@ def test_a_long_text_after_a_look_behind_the_last_card(tmp_path):
             both.ffgrec(number, Text(81), only_good=True)
             both.ffukls("NAME", f"text {number}", comment)
             assert both.status == (203 if number > count + 2 and comment != "another" else 0)
+        # A search for what is not there leaves another place.
+        both.ffgrec(number, Text(81), only_good=True)
+        both.compares_messages = False
+        both.ffdkey("NONE")
+        both.compares_messages = True
+        both.ffukls("NAME", f"text {number}", "&")
+        assert both.status == 0
     both.close()

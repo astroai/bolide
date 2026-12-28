@@ -70,7 +70,7 @@ crash, or read memory that is not its own.
 | a gap between the rows and the heap, as THEAP can leave it | counts it on top of PCOUNT, although the standard counts it in PCOUNT. So it does not find the HDUs behind, and writes over them | the next HDU is where one begins, first of all where the standard says. The gap goes away before rows move or the heap gets longer. Then both mean the same |
 | a column goes away whose unit is a text of several cards | leaves the cards CONTINUE, which then belong to the text of the card before | removes them, too |
 | a table that gets more than one new block | goes to all HDUs behind on the way, and closes the table for that. So `maxhdu`, the length of the longest array in TFORM and the end that `ffghadll` gives are up to date | they are when the table is closed or left |
-| rows of a new table, or columns, that move before anybody has written the rows | 107 or 108, because the rows are not in the file yet | works. They are 0 |
+| rows that have to move before anybody has written them, as in a new table | 107 or 108, because they are not in the file yet | works. They are 0 |
 | a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
 | a THEAP that points into the rows | ends the HDU there, so that it does not find the next one | the next HDU is where one begins, first of all where the standard says |
 | the same, when the heap is empty | puts the heap there, and new rows can overwrite the next HDU | the heap begins behind the rows |
@@ -90,7 +90,7 @@ crash, or read memory that is not its own.
 | `ffgcno` with some wildcards, such as `#*` | never ends | ends |
 | **Messages** | | |
 | `ffgerr` | knows all statuses | knows those that this library returns |
-| the stack of messages | does not say why the system did not write something | also says why the system did not write something, and says nothing about ZSCALE and ZZERO when a compressed image does not need them |
+| the stack of messages | does not say why the system did not write something | also says why the system did not write something, and says nothing about ZSCALE and ZZERO when a compressed image does not need them, or about the end of a header where a search has begun behind it |
 | a pointer that is NULL | often ends the program | 115 (NULL_INPUT_PTR), or nobody hears that answer |
 
 ## The parts
