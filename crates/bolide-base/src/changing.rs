@@ -178,6 +178,21 @@ fn forget(place: Place) {
 /// After so much `patience`, that is an error. Whoever tries another way to change the file after that does not wait
 /// for so long again. Nobody waits if the file system has no locks.
 pub fn open(path: &Path, patience: Duration) -> io::Result<Changing> {
+    open_when(path, patience, |there, waited| {
+        waited >= patience || !clock::may_begin(there, waited)
+    })
+}
+
+/// Keep others from changing a file as long as the result lives, for somebody who makes a new one from it that takes
+/// its place. Without this, a change that another program makes meanwhile would be gone with the old file. This is the
+/// lock that [`open`] takes, with the same `patience`, but readers do not wait, because this file stays as it is.
+pub fn hold(path: &Path, patience: Duration) -> io::Result<Changing> {
+    let held = open_when(path, patience, |_, _| true)?;
+    held.rest();
+    Ok(held)
+}
+
+fn open_when(path: &Path, patience: Duration, is_time: impl Fn(&Version, Duration) -> bool) -> io::Result<Changing> {
     let start = Instant::now();
     let mut pause = PAUSES.0;
     loop {
@@ -187,8 +202,7 @@ pub fn open(path: &Path, patience: Duration) -> io::Result<Changing> {
         if let Some(change) = begin(file, place, is_far) {
             // The one before may have put another file in the place of this one, whose changes nobody would ever see.
             let there = Version::at_path(path)?;
-            let waited = start.elapsed();
-            if [there.device, there.inode] == place && (waited >= patience || !clock::may_begin(&there, waited)) {
+            if [there.device, there.inode] == place && is_time(&there, start.elapsed()) {
                 return Ok(change);
             }
         } else {
@@ -674,6 +688,52 @@ mod tests {
             assert_eq!(io::read_to_string(&*next).unwrap(), "new");
         });
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_somebody_replaces_does_not_change_meanwhile() {
+        let path = made("held");
+        let (held, reader) = (hold(&path, Duration::ZERO).unwrap(), File::open(&path).unwrap());
+        assert!(!is_under_way(&reader));
+        // Neither in its place, nor with another file. A thread that has waited in vain does not wait again.
+        for way in [open, hold] {
+            assert!(busy(way(&path, Duration::from_millis(3))));
+            assert!(!is_under_way(&reader));
+        }
+        drop(held);
+        let change = open(&path, Duration::ZERO).unwrap();
+        assert!(busy(hold(&path, Duration::ZERO)));
+        drop(change);
+        fs::remove_file(&path).unwrap();
+
+        // Everybody adds a byte, some of them to a copy that takes the place of the file.
+        #[cfg(unix)]
+        {
+            let path = made("many");
+            std::thread::scope(|scope| {
+                for number in 0..4 {
+                    let path = &path;
+                    scope.spawn(move || {
+                        for _ in 0..50 {
+                            if number % 2 == 0 {
+                                let change = open(path, Duration::from_secs(60)).unwrap();
+                                let end = change.metadata().unwrap().len();
+                                change.write_all_at(b"+", end).unwrap();
+                            } else {
+                                let _held = hold(path, Duration::from_secs(60)).unwrap();
+                                let copy = path.with_extension(number.to_string());
+                                let mut bytes = fs::read(path).unwrap();
+                                bytes.push(b'+');
+                                fs::write(&copy, bytes).unwrap();
+                                fs::rename(&copy, path).unwrap();
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(fs::read(&path).unwrap().len(), 3 + 200);
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
