@@ -150,10 +150,15 @@ impl Header {
         let Some(text) = self.text(name) else { return Ok(None) };
         // Some writers put a decimal point behind whole numbers.
         let whole = |number: &f64| number.fract() == 0.0;
-        let number = text
-            .parse()
-            .ok()
-            .or_else(|| text.parse().ok().filter(whole).map(|number| number as i64));
+        let number = match text {
+            // Astropy writes this for SMOOTH if somebody has said `True`.
+            "T" => Some(1),
+            "F" => Some(0),
+            _ => text
+                .parse()
+                .ok()
+                .or_else(|| text.parse().ok().filter(whole).map(|number| number as i64)),
+        };
         number
             .map(Some)
             .ok_or_else(|| file_error!("{name} should be an integer, but it is {text:?}"))

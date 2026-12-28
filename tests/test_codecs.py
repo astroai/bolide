@@ -341,6 +341,17 @@ def test_parameters_have_names_of_any_case(tmp_path):
         assert codec == "RICE_1" or not same_bits(open_image(path).read(dtype="float32"), expected).all()
 
 
+@pytest.mark.parametrize("smooth", [False, True])
+def test_astropy_writes_a_truth_value_for_smooth(smooth, tmp_path):
+    """And CFITSIO reads T as 1, and F as 0."""
+    path, pixels = tmp_path / "image.fits", np.random.default_rng(1).normal(1000, 50, (64, 64)).astype("i2")
+    fits.CompImageHDU(
+        pixels, compression_type="HCOMPRESS_1", tile_shape=(32, 32), hcomp_scale=60, hcomp_smooth=smooth
+    ).writeto(path)
+    assert b"ZVAL2   =                    " + b"FT"[smooth : smooth + 1] in path.read_bytes()
+    check(path, cfitsio(path, 1), np.random.default_rng(2))
+
+
 def test_lossy_tiles_can_leave_the_range_of_their_type(tmp_path):
     """int16 then gets the nearest number, as in CFITSIO, and other types are an error that says how to read them."""
     path, rng = tmp_path / "image.fits", np.random.default_rng(1)
