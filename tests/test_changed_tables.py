@@ -1,5 +1,7 @@
 """Rows and columns of tables after any changes, next to a model in memory. Astropy and CFITSIO read the same."""
 
+import os
+
 import fitsio
 import numpy as np
 import pytest
@@ -7,6 +9,8 @@ from astropy.io import fits
 
 from bolide import _native
 
+# How many random tables there are of each kind.
+TABLES = int(os.environ.get("BOLIDE_CHANGED_TABLES", 12))
 # The letters of TFORM with their numbers. An A is a text, and a P stands before the letter of an array of any length.
 NUMBERS = {"B": "u1", "I": "i2", "J": "i4", "K": "i8", "E": "f4", "D": "f8", "C": "c8", "M": "c16", "L": "?"}
 BINARY = [*NUMBERS, "3I", "5E", "2L", "7B", "8A", "PI", "PD", "PB", "PC"]
@@ -61,16 +65,20 @@ class Table:
             self.rows[name][first : first + count] = rows[name]
         self.count = len(next(iter(self.rows.values())))
 
+    def most_heap(self):
+        """If the arrays need more bytes than this, their places need 16 bytes each, and all rows get longer."""
+        return {"most_heap": int(self.draw.choice([0, 3000, 1 << 31], p=[0.1, 0.3, 0.6]))}
+
     # Each of these changes the file and what it should have.
 
     def append(self):
         rows = self.new(int(self.draw.integers(1, 90)))
-        assert _native.append_rows(self.path, 1, self.for_writing(rows))
+        assert _native.append_rows(self.path, 1, self.for_writing(rows), **self.most_heap())
         self.replace(self.count, 0, rows)
 
     def insert(self):
         first, rows = int(self.draw.integers(0, self.count + 1)), self.new(int(self.draw.integers(1, 90)))
-        assert _native.insert_rows(self.path, 1, first, self.for_writing(rows))
+        assert _native.insert_rows(self.path, 1, first, self.for_writing(rows), **self.most_heap())
         self.replace(first, 0, rows)
 
     def update(self):
@@ -78,7 +86,7 @@ class Table:
         count = int(self.draw.integers(1, self.count - first + 1))
         names = [name for name in self.forms if self.draw.integers(2)] or list(self.forms)
         rows = self.new(count, names)
-        assert _native.update_rows(self.path, 1, first, self.for_writing(rows))
+        assert _native.update_rows(self.path, 1, first, self.for_writing(rows), **self.most_heap())
         self.replace(first, count, rows, names)
 
     def delete(self):
@@ -102,11 +110,11 @@ class Table:
         cards = [(f"K{i}", int(self.draw.integers(99)), "a comment") for i in range(int(self.draw.integers(1, 50)))]
         _native.write_cards(self.path, 1, cards)
 
-    def change(self):
-        """Do something at random, and tell what it was."""
+    def change(self, name=None):
+        """Do this, or something at random, and tell what it was."""
         names = ["append", "insert", "rename", "write_cards"]
         names += ["update", "delete"] * (self.count > 0) + ["drop"] * (len(self.forms) > 1)
-        name = str(self.draw.choice(names))
+        name = name or str(self.draw.choice(names))
         getattr(self, name)()
         return name
 
@@ -150,10 +158,22 @@ def read_by_cfitsio(path, forms):
         return {name: list(rows[name]) for name in names} | {name: None for name in forms if name not in names}
 
 
+def put_gap(path, size, is_counted):
+    """Put so many bytes between the rows of the table and its heap, which nobody but THEAP tells of. The FITS standard
+    counts them in PCOUNT. CFITSIO writes files where they are not counted, and looks for the next HDU accordingly."""
+    _, start, _, header = _native.read_places(str(path))[1]
+    header = fits.Header.fromstring(header.decode())
+    rows, heap = header["NAXIS1"] * header["NAXIS2"], header["PCOUNT"]
+    header["PCOUNT"], header["THEAP"] = heap + size * is_counted, rows + size
+    before, data = path.read_bytes()[:2880], path.read_bytes()[start:]
+    data = data[:rows] + b"?" * size + data[rows:][:heap]
+    path.write_bytes(before + header.tostring().encode() + data + bytes(-len(data) % 2880))
+
+
 @pytest.mark.parametrize("kind", ["binary", "ASCII"])
 def test_random_changes(tmp_path, kind):
     path = tmp_path / "a.fits"
-    for seed in range(8):
+    for seed in range(TABLES):
         draw = np.random.default_rng(seed)
         forms = draw.choice(BINARY if kind == "binary" else list(ASCII), draw.integers(1, 7))
         table = Table(path, {f"C{i}": str(form) for i, form in enumerate(forms)}, draw, int(draw.integers(0, 300)))
@@ -161,12 +181,19 @@ def test_random_changes(tmp_path, kind):
         has_sums, is_followed = seed % 2 == 0, seed % 4 < 2
         rows = table.for_writing(table.rows)
         _native.write_table(str(path), rows, schema=schema, ascii=kind == "ASCII", checksum=has_sums, replace=True)
+        gap = str(draw.choice(["", "counted", "not counted"])) if kind == "binary" else ""
+        if gap:
+            put_gap(path, int(draw.integers(1, 7000)), gap == "counted")
+            if has_sums:
+                _native.write_checksums(str(path), 1)
         pixels = np.arange(600, dtype="i2").reshape(20, 30)
         if is_followed:
             _native.write_file(str(path), [{"data": pixels, "header": {}}], at_end=True)
-        done = []
+            assert np.array_equal(_native.read_image(str(path), 2), pixels), (seed, gap)
+        done = [gap]
         for step in range(8):
-            done.append(table.change())
+            # Astropy finds nothing behind a gap that is not counted. The change of rows closes it.
+            done.append(table.change("append" if step == 0 and gap == "not counted" else None))
             # Astropy cannot read an ASCII table without rows.
             has_others = step % 4 == 3 and (table.count > 0 or kind == "binary")
             for read in (read_by_bolide, read_by_astropy, read_by_cfitsio)[: 3 if has_others else 1]:

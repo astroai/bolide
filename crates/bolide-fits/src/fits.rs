@@ -837,9 +837,19 @@ impl Fits {
             found: known.as_chunks().0.to_vec(),
             more: &mut more,
         };
-        let hdu = understand(cards, index, start);
+        let hdu = understand(cards, index, start, |hdu| self.end_of(hdu));
         // Whatever a header looks like without some of its cards.
         if is_unread { Err(Fail(status::READ_ERROR)) } else { hdu }
+    }
+
+    /// Where the next HDU begins. If the heap of a table begins behind a gap, that is where the FITS standard says, or
+    /// where CFITSIO writes it, for which PCOUNT does not count the gap.
+    fn end_of(&self, hdu: &structure::Hdu) -> i64 {
+        let (at, mut name) = (hdu.next_by_standard as u64, [0; 8]);
+        let is_there = hdu.next == hdu.next_by_standard
+            || at >= self.source.size()
+            || self.source.read_at(&mut name, at).is_ok() && name == *b"XTENSION";
+        if is_there { hdu.next_by_standard } else { hdu.next }
     }
 
     /// How many HDUs the file has.
@@ -1005,9 +1015,15 @@ impl Fits {
     }
 }
 
-/// What the cards of a header say about the HDU that begins at `start`.
-fn understand(cards: structure::Cards<'_>, index: usize, start: u64) -> Done<Hdu> {
+/// What the cards of a header say about the HDU that begins at `start`. `end_of` tells where the next one does.
+fn understand(
+    cards: structure::Cards<'_>,
+    index: usize,
+    start: u64,
+    end_of: impl FnOnce(&structure::Hdu) -> i64,
+) -> Done<Hdu> {
     let hdu = structure::read(cards, index, start as i64)?;
+    let end = end_of(&hdu);
     let layout = hdu.layout;
     let is_compressed = layout.compressimg != 0;
     let mut hdu = Hdu {
@@ -1019,7 +1035,7 @@ fn understand(cards: structure::Cards<'_>, index: usize, start: u64) -> Done<Hdu
             ASCII_TBL => Kind::AsciiTable,
             _ => Kind::BinaryTable,
         },
-        data: layout.datastart as u64..hdu.next as u64,
+        data: layout.datastart as u64..end as u64,
         header: hdu.header,
         bitpix: if is_compressed { layout.zbitpix } else { hdu.bitpix },
         axes: hdu.axes,
@@ -1202,7 +1218,7 @@ impl Hdu {
         end[..3].copy_from_slice(b"END");
         found.push(end);
         let more = &mut |_: &mut Vec<Card>| Err(Fail(status::END_OF_FILE));
-        let hdu = understand(structure::Cards { found, more }, self.index, self.start);
+        let hdu = understand(structure::Cards { found, more }, self.index, self.start, |hdu| hdu.next);
         errors::clear();
         hdu.map_err(|Fail(code)| {
             let what = status::text(code);

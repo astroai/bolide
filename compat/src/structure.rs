@@ -155,6 +155,15 @@ impl Layout {
     }
 }
 
+impl Layout {
+    /// So many bytes are between the rows of a table and its heap. The number is negative if the heap begins within the
+    /// rows, which is wrong.
+    pub fn gap(&self) -> i64 {
+        self.heapstart
+            .saturating_sub(self.rowlength.saturating_mul(self.numrows))
+    }
+}
+
 /// A header that was understood.
 pub struct Hdu {
     pub header: Header,
@@ -165,6 +174,9 @@ pub struct Hdu {
     pub bitpix: i32,
     /// Where the next HDU starts.
     pub next: i64,
+    /// The same as the FITS standard says it. It counts the gap between the rows of a table and a heap that THEAP puts
+    /// further back in PCOUNT, and CFITSIO adds the gap once more.
+    pub next_by_standard: i64,
 }
 
 /// The cards of a header, of which more are read when they are needed.
@@ -248,6 +260,7 @@ pub fn read(mut cards: Cards, index: usize, start: i64) -> Done<Hdu> {
         axes: Vec::new(),
         bitpix: 0,
         next: start,
+        next_by_standard: start,
     };
     match cards::without_blanks_at_end(&first[..first.len().min(8)]) {
         b"SIMPLE" => image(&mut cards, index, &mut hdu)?,
@@ -291,6 +304,14 @@ impl Hdu {
         self.layout.datastart = (end / RECORD + 1) * RECORD;
         // Negative numbers must not lead back to an HDU that was there before.
         self.next = self.layout.datastart.saturating_add(whole_records(bytes.max(0)));
+        let gap = self.layout.gap();
+        self.next_by_standard = if gap > 0 {
+            self.layout
+                .datastart
+                .saturating_add(whole_records((bytes - gap).max(0)))
+        } else {
+            self.next
+        };
     }
 }
 

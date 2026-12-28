@@ -407,7 +407,10 @@ mod tests {
                 // Sums in another order have other last digits, so any number with the sum close to the part is right.
                 let near = |part: f64| slowly(&sorted, part);
                 let (least, most) = (near(part - 1e-12), near(part + 1e-12));
-                assert!((least..=most).contains(&found), "{part} of {total} in {count}: {found}, not {least}..{most}");
+                assert!(
+                    (least..=most).contains(&found),
+                    "{part} of {total} in {count}: {found}, not {least}..{most}"
+                );
             }
         }
     }

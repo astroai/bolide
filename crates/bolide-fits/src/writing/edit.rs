@@ -161,7 +161,8 @@ impl Edit {
     /// Write to a file that was opened just now, and is empty if it is a draft. Its name should be one that
     /// [`names::refuse_programs`] accepts.
     pub fn begin(file: fs::File, draft: Option<Draft>, path: &str, begin: Instant) -> Result<Edit> {
-        let file = File::new(path.as_bytes(), storage(file, path, begin)?, true);
+        let mut file = File::new(path.as_bytes(), storage(file, path, begin)?, true);
+        file.follows_standard = true;
         Ok(Edit::new(file, draft, path))
     }
 

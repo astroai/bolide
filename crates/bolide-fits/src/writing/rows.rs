@@ -585,6 +585,19 @@ fn moves(file: &File, first: usize, old: usize, new: usize) -> What {
     moves().map_or(What::Anything, What::Rows)
 }
 
+/// Get a table ready before some rows make room for `new` ones: its checksums are remembered, and its heap comes right
+/// behind its rows.
+fn get_ready(file: &mut Edit, first: usize, old: usize, new: usize) -> Result<()> {
+    let has_gap = file.layout.hdutype == BINARY_TBL && file.layout.gap() > 0;
+    let what = if has_gap {
+        What::Anything
+    } else {
+        moves(file, first, old, new)
+    };
+    file.keep_sums(what)?;
+    tables::close_gap(file).map_err(|fail| failed("Failed to close the gap before the heap of a table", fail))
+}
+
 /// Add rows behind the last one. It is false, and nothing has changed, when the descriptors have to get longer first and
 /// that is not allowed.
 pub fn append(at: At<'_>, batch: Batch<'_>, way: Way) -> Result<bool> {
@@ -632,7 +645,7 @@ fn append_to(file: &mut Edit, first: usize, batch: Batch<'_>, way: Way) -> Resul
         count: batch.rows,
         are_new: true,
     };
-    file.keep_sums(moves(file, first, 0, batch.rows))?;
+    get_ready(file, first, 0, batch.rows)?;
     write(file, batch, rows, way, "append_rows")
 }
 
@@ -651,7 +664,7 @@ pub fn insert(at: At<'_>, first: usize, batch: Batch<'_>, way: Way) -> Result<bo
         are_new: true,
     };
     edit.change_if("inserting rows", |file| {
-        file.keep_sums(moves(file, first, 0, batch.rows))?;
+        get_ready(file, first, 0, batch.rows)?;
         write(file, batch, rows, way, "insert_rows")
     })
 }
@@ -674,7 +687,7 @@ pub fn update(at: At<'_>, first: usize, batch: Batch<'_>, way: Way) -> Result<bo
         are_new: false,
     };
     edit.change_if("updating rows", |file| {
-        file.keep_sums(moves(file, first, batch.rows, batch.rows))?;
+        get_ready(file, first, batch.rows, batch.rows)?;
         write(file, batch, rows, way, "update_rows")
     })
 }
@@ -692,7 +705,7 @@ pub fn delete(at: At<'_>, first: usize, count: usize) -> Result<()> {
     }
     let count = count.min(there - first);
     edit.change("deleting rows", |file| {
-        file.keep_sums(moves(file, first, count, 0))?;
+        get_ready(file, first, count, 0)?;
         let done = tables::remove_rows(file, first as i64 + 1, count as i64);
         done.and_then(|()| heap::compact(file, false))
             .map_err(|fail| failed("Failed to delete rows from FITS table", fail))
@@ -752,6 +765,7 @@ pub fn drop(at: At<'_>, columns: &[String]) -> Result<()> {
     edit.change("dropping columns", |file| {
         file.keep_sums(What::Anything)?;
         let mut drop = || {
+            tables::close_gap(file)?;
             // Whatever is wrong with the header shows before a row changes.
             let mut header = file.header_alone();
             for &number in numbers.iter().rev() {
@@ -785,8 +799,7 @@ impl Stream {
     /// Open the table in this HDU, to add rows behind those that it has.
     pub fn open(at: At<'_>) -> Result<Stream> {
         let (mut file, rows) = table(at)?;
-        let moves = moves(&file, rows, 0, 0);
-        file.keep_sums(moves)?;
+        get_ready(&mut file, rows, 0, 0)?;
         Ok(Stream {
             file,
             old: rows,

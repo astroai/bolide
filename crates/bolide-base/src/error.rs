@@ -96,7 +96,11 @@ mod tests {
         for kind in kinds {
             let (before, after) = (kind("why".into()), kind("why".into()).at("HDU 3"));
             assert_eq!((before.text(), after.to_string().as_str()), ("why", "HDU 3: why"));
-            assert_eq!(std::mem::discriminant(&before), std::mem::discriminant(&after), "{before:?}");
+            assert_eq!(
+                std::mem::discriminant(&before),
+                std::mem::discriminant(&after),
+                "{before:?}"
+            );
         }
     }
 
