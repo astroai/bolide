@@ -253,8 +253,8 @@ def test_compressed_images(tmp_path, codec, kind):
 
 
 def test_steps_back_in_a_compressed_image(tmp_path):
-    """They begin with the first pixel that the section names, as in every other image, and as CRPIX1 says. CFITSIO begins
-    with the last one from which such steps lead to the other end."""
+    """They begin with the first pixel that the section names, as in every other image, and as CRPIX1 says. CFITSIO
+    begins with the last one from which such steps lead to the other end."""
     both = Both(tmp_path)
     both.create()
     pixels = picture("i2", (23, 50), RICE, np.random.default_rng(1))

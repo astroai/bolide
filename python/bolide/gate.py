@@ -160,7 +160,8 @@ def contest(engines, questions, rng, sessions, lost=math.inf):
 
 
 def _gains(times):
-    """How many times as fast as the last engine the first one was in each session: the geometric mean over all questions."""
+    """How many times as fast as the last engine the first one was in each session: the geometric mean over all
+    questions."""
     return np.exp(np.log(times[-1] / times[0]).mean(axis=1))
 
 
@@ -199,16 +200,16 @@ def _blame(engine, call, *arguments, **others):
 def shared_risk(before):
     """The risk of the range that decides about an engine, when so many have lost against the same best one.
 
-    The true gain lies below a range with half of its risk, so the first engine gets promoted by luck in at most RISK / 2
-    of all cases, the next one in RISK / 6, then RISK / 12, and RISK / ((n + 1) * (n + 2)) after n others. However many
-    engines come, all of this adds up to RISK.
+    The true gain lies below a range with half of its risk, so the first engine gets promoted by luck in at most
+    RISK / 2 of all cases, the next one in RISK / 6, then RISK / 12, and RISK / ((n + 1) * (n + 2)) after n others.
+    However many engines come, all of this adds up to RISK.
     """
     return 2 * RISK / ((before + 1) * (before + 2))
 
 
 def rank_in(n, risk):
-    """The largest k so that the k-th smallest and the k-th largest of n values have the true median between them, except
-    for a `risk`, whatever the noise looks like. It is 0 when there are too few values.
+    """The largest k so that the k-th smallest and the k-th largest of n values have the true median between them,
+    except for a `risk`, whatever the noise looks like. It is 0 when there are too few values.
 
     Each value lies above the true median with a probability of one half. So the k-th smallest of n values lies above it
     as rarely as n coins show fewer than k heads.

@@ -1,5 +1,5 @@
-"""Tables as pyarrow gets them, compared with the values that a slow reader finds, and other things that become columns of
-texts and numbers: lists of Python, cells of bytes, and conditions that nobody can answer."""
+"""Tables as pyarrow gets them, compared with the values that a slow reader finds, and other things that become columns
+of texts and numbers: lists of Python, cells of bytes, and conditions that nobody can answer."""
 
 import re
 
@@ -131,7 +131,8 @@ def test_conditions_that_nobody_can_answer(tmp_path):
 
 
 def test_lists_become_arrays():
-    """A list gives an array only if all of its elements have the same type and fit it. Otherwise it is left to others."""
+    """A list gives an array only if all of its elements have the same type and fit it. Otherwise it is left to
+    others."""
     for good in ([1.5, -0.0, float("inf")], [1, -5, 2**63 - 1, -(2**63)], [True, False]):
         found = _native.numbers_of_list(good, "numpy")
         assert found.tolist() == good and found.dtype == np.array(good).dtype

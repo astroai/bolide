@@ -1,5 +1,5 @@
-"""What a training loader does with its samples: a stack of tensors, also of different sizes, some rows of a table, and rows
-as tensors of their own."""
+"""What a training loader does with its samples: a stack of tensors, also of different sizes, some rows of a table, and
+rows as tensors of their own."""
 
 import pytest
 

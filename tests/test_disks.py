@@ -1,4 +1,5 @@
-"""Disks that fail, and clocks that differ. A small library in front of the system says what such a machine would say."""
+"""Disks that fail, and clocks that differ. A small library in front of the system says what such a machine would
+say."""
 
 import os
 import shutil

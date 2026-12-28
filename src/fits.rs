@@ -148,8 +148,8 @@ impl Header {
     }
 
     /// The text of EXTNAME or HDUNAME, or None when it is absent or empty. The first card counts, and it can have the
-    /// keyword in small letters, as for CFITSIO. Blanks at the end of the text do not matter, but those at its beginning
-    /// do.
+    /// keyword in small letters, as for CFITSIO. Blanks at the end of the text do not matter, but those at its
+    /// beginning do.
     pub(crate) fn title(&self, name: &str) -> Option<String> {
         let value = self.value_of_any_case(name)?;
         // A quote in a text is there twice.

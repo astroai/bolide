@@ -1,7 +1,7 @@
 """The functions of bolide's crates in `crates`. They can change in every minor version.
 
-An array is what `set_library` asks for: a tensor of PyTorch, an array of JAX or NumPy, or an `Array`. This file does not
-import any of them, so arrays are `Any` here.
+An array is what `set_library` asks for: a tensor of PyTorch, an array of JAX or NumPy, or an `Array`. This file does
+not import any of them, so arrays are `Any` here.
 
 All corners here are (x, y): the first column, and then the first row, both counted from 0. The images and cutouts that
 come out have the axes rows and columns, as always in Python. `bolide.open` and `bolide.cutouts` differ: their corners

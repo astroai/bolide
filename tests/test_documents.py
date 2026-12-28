@@ -1,5 +1,5 @@
-"""What README.md and docs/ say is so: their programs run and print what stands there, their tables and the errors in them
-are right, and their links lead somewhere."""
+"""What README.md and docs/ say is so: their programs run and print what stands there, their tables and the errors in
+them are right, and their links lead somewhere."""
 
 import gzip
 import importlib.util
@@ -114,7 +114,8 @@ def test_the_program_in_c(run, folder):
 
 
 def test_the_steps_to_a_reader_are_those_of_the_example():
-    """`tests/test_examples.py` builds it and runs it. The programs of from-rust.md are tests of the crate bolide-fits."""
+    """`tests/test_examples.py` builds it and runs it. The programs of from-rust.md are tests of the crate
+    bolide-fits."""
     page = DOCS / "a-reader-for-your-format.md"
     code = (EXAMPLES / "npy_reader/src/lib.rs").read_text()
     steps = blocks(page, "rust")

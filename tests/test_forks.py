@@ -19,7 +19,8 @@ torch.set_num_threads(1)
 plain, packed, table, new = (f"{sys.argv[1]}/{name}.fits" for name in ("plain", "packed", "table", "new"))
 corners = [(37 * i % 900, 97 * i % 900) for i in range(40)]
 image, parts = torch.ones(700, 1000), [torch.full((40, 400), float(i)) for i in range(20)]
-# PyTorch does some things only once, and a child waits for ever if another thread was about to do them. That is not ours.
+# PyTorch does some things only once, and a child waits for ever if another thread was about to do them. That is not
+# ours.
 assert torch.stack(parts)[3, 0, 0] == 3
 
 def child_ends_well(work):

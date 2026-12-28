@@ -250,8 +250,8 @@ ELEMENTS = {"V": ">i2", "U": ">i4"}
 def with_heap(path, places, heap, gap=0):
     """A table whose rows have a number and arrays of two types, at these places in the heap: (count, offset).
 
-    Between the rows and the heap are `gap` bytes. The standard counts them in PCOUNT. With a negative one, THEAP points into
-    the rows."""
+    Between the rows and the heap are `gap` bytes. The standard counts them in PCOUNT. With a negative one, THEAP points
+    into the rows."""
     rows = np.zeros(len(places), ROW)
     rows["I"], rows["V"], rows["U"] = np.arange(len(places)), places[:, 0], places[:, 1]
     cards = [("XTENSION", "BINTABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", ROW.itemsize), ("NAXIS2", len(rows))]
@@ -293,8 +293,8 @@ CHANGES = {
 @pytest.mark.parametrize("change", CHANGES)
 @pytest.mark.parametrize("gap", [10, 3000, -50])
 def test_a_gap_before_the_heap(tmp_path, gap, change):
-    """It counts once, although THEAP and PCOUNT both have it. Otherwise the HDUs behind the table would be lost. And a heap
-    without a byte begins behind the rows, whatever THEAP says."""
+    """It counts once, although THEAP and PCOUNT both have it. Otherwise the HDUs behind the table would be lost. And a
+    heap without a byte begins behind the rows, whatever THEAP says."""
     path, last = tmp_path / "a.fits", np.arange(9, dtype="i2").reshape(3, 3)
     heap = np.arange(3, dtype=">i2").tobytes() + np.arange(3, 5, dtype=">i4").tobytes()
     places = np.array([[[1, 0], [1, 6]], [[0, 0], [0, 0]], [[2, 2], [1, 10]]])

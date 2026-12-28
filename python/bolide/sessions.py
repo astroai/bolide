@@ -217,7 +217,8 @@ class Kernel:
         return now / first
 
     def survive(self, question):
-        """Ask about a damaged problem. Returns the return code, `out`, and the end states or which boxes are damaged."""
+        """Ask about a damaged problem. Returns the return code, `out`, and the end states or which boxes are
+        damaged."""
         _, _, (code,) = self._pose(question)
         self._check_bounds(question)
         if code not in (0, -1):

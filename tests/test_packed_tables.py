@@ -1,5 +1,5 @@
-"""Tables that are compressed in tiles of rows. What `_native` makes of a table is unpacked again by a slow reader that is
-written here, by CFITSIO, and by `_native`, and each has to find the bytes of the table that was there before."""
+"""Tables that are compressed in tiles of rows. What `_native` makes of a table is unpacked again by a slow reader that
+is written here, by CFITSIO, and by `_native`, and each has to find the bytes of the table that was there before."""
 
 import ctypes
 import gzip
@@ -20,8 +20,8 @@ from test_tables import NUMBERS, any_cards, any_cells, any_choice, block, cut, r
 ROOT = Path(__file__).resolve().parents[1]
 # How many random tables there are.
 TABLES = int(os.environ.get("BOLIDE_PACKED_TABLES", 60))
-# For integers of so many bytes, RICE_1 has these: the bits that say how a block is packed, and the number that says that
-# it is not.
+# For integers of so many bytes, RICE_1 has these: the bits that say how a block is packed, and the number that says
+# that it is not.
 RICE = {1: (3, 7), 2: (4, 15), 4: (5, 26)}
 
 
@@ -104,8 +104,8 @@ def data_of(path):
 
 @pytest.fixture(scope="session")
 def funpack():
-    """What `funpack` does: a function that takes a file with a compressed table, and writes one with it as it was. Without
-    the source of CFITSIO, it is None."""
+    """What `funpack` does: a function that takes a file with a compressed table, and writes one with it as it was.
+    Without the source of CFITSIO, it is None."""
     if "CFITSIO_TREE" not in os.environ:
         return None
     sys.path.append(str(ROOT / "compat" / "tests"))

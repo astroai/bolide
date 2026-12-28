@@ -104,8 +104,8 @@ def change(both, chance):
         case 6:
             chance.choice([both.ffpkyu, both.ffukyu])(name, comment)
         case 7 | 8 | 9:
-            # With a name that is an error, CFITSIO may never return. To keep a comment, it reads the old text twice, and
-            # complains twice when that has no closing quote.
+            # With a name that is an error, CFITSIO may never return. To keep a comment, it reads the old text twice,
+            # and complains twice when that has no closing quote.
             both.compares_messages = comment is not None and not comment.startswith(b"&")
             if b"=" not in name and len(name) < 60:
                 chance.choice([both.ffpkls, both.ffukls, both.ffukls])(name, some_text(chance), comment)

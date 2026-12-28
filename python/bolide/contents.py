@@ -55,7 +55,8 @@ class Hdu(NamedTuple):
 def info(path: str | os.PathLike[str] | IO[bytes] | Any) -> list[Hdu]:
     """All HDUs of a file. This reads their headers, and the tables of compressed images.
 
-    If one of them is damaged, nobody knows what follows, and the `OSError` says what is wrong and lists those before it.
+    If one of them is damaged, nobody knows what follows, and the `OSError` says what is wrong and lists those before
+    it.
 
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file, as in
         `bolide.open`. If gzip or bzip2 has packed the whole file, all of it is unpacked once.

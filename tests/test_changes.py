@@ -365,8 +365,8 @@ class Disk:
             assert not is_marked(self.path)
 
     def die(self, change, number):
-        """The same for a program that ends there. Tells whether it has come to this write: a copy has more writes on one
-        way to the disk than on the other one, and which of them seems to be quicker can change at any time."""
+        """The same for a program that ends there. Tells whether it has come to this write: a copy has more writes on
+        one way to the disk than on the other one, and which of them seems to be quicker can change at any time."""
         child = os.fork()
         if not child:
             is_done = self.run(change, number, PROGRAM_ENDS) is None and self.count < number

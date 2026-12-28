@@ -1,5 +1,5 @@
-"""Files made of parts of others, files that are packed as a whole, whether two HDUs have the same data, and changes that
-nobody can make: they say why, and the file stays as it is."""
+"""Files made of parts of others, files that are packed as a whole, whether two HDUs have the same data, and changes
+that nobody can make: they say why, and the file stays as it is."""
 
 import gzip
 import os

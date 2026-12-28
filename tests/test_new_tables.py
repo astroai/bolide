@@ -1,5 +1,5 @@
-"""Everything that somebody can give as a column: numbers in any order of bytes and with gaps, tensors, lists, texts of any
-kind, arrays of any length in one piece or in many. The file has the bytes that Python makes of the same values."""
+"""Everything that somebody can give as a column: numbers in any order of bytes and with gaps, tensors, lists, texts of
+any kind, arrays of any length in one piece or in many. The file has the bytes that Python makes of the same values."""
 
 import os
 import re
@@ -210,8 +210,8 @@ def missing_rows(random, columns, count):
 
 
 def change_at_random(random, path, columns, rows):
-    """Change the table in some way. Returns which way that was, the first row, the number of old rows that are gone, and
-    the cells of the new ones."""
+    """Change the table in some way. Returns which way that was, the first row, the number of old rows that are gone,
+    and the cells of the new ones."""
     how = str(random.choice(["append_rows", "append_plain", "insert_rows", "update_rows", "write", "write_bytes"]))
     count = int(random.choice([1, 2, 5, 30]))
     first = int(random.integers(0, rows + (how == "insert_rows"))) if how in ("insert_rows", "update_rows") else rows

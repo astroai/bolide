@@ -1,5 +1,5 @@
-"""What works on tensors in memory gives None for those that it cannot work with, so that PyTorch can do it: tensors with
-gaps, in another order of bytes, or of other types. It never gives numbers that are wrong."""
+"""What works on tensors in memory gives None for those that it cannot work with, so that PyTorch can do it: tensors
+with gaps, in another order of bytes, or of other types. It never gives numbers that are wrong."""
 
 import numpy as np
 import pytest
@@ -10,8 +10,8 @@ torch = pytest.importorskip("torch")
 
 
 def functions(like, flags):
-    """Every function that takes a tensor, with arguments that fit to all of these shapes and types. `like` makes a tensor
-    of the kind that is asked for, with one number everywhere."""
+    """Every function that takes a tensor, with arguments that fit to all of these shapes and types. `like` makes a
+    tensor of the kind that is asked for, with one number everywhere."""
     ones, half = like(1.0), like(0.5)
     parts = torch.ones(1, dtype=ones.dtype if isinstance(ones, torch.Tensor) else torch.float32)
     return {

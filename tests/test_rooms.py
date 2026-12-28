@@ -1,5 +1,5 @@
-"""Memory of the caller for a result: `out`, or what `room` makes. It has the right numbers in it afterwards, or there is
-an error that says which argument is wrong."""
+"""Memory of the caller for a result: `out`, or what `room` makes. It has the right numbers in it afterwards, or there
+is an error that says which argument is wrong."""
 
 import numpy as np
 import pytest

@@ -1522,8 +1522,9 @@ class Watched(Story):
             self.states.append({(name, number): ask(self.path, name, number) for name in CALLS for number in range(4)})
 
     def stream(self):
-        """Batches change the file itself. Without marks, nobody sees that behind the last row, if there is no heap that has
-        to move, and if all that changes in the header is on one page, because pages are written one after the other."""
+        """Batches change the file itself. Without marks, nobody sees that behind the last row, if there is no heap that
+        has to move, and if all that changes in the header is on one page, because pages are written one after the
+        other."""
         if HAS_MARKS:
             super().stream()
             self.look()  # Without `close`, the stream has ended only now.

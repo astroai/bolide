@@ -25,7 +25,7 @@
 //! // The first image of the file. `Options { hdu: Some(2), ..Options::default() }` takes the one in HDU 2.
 //! let image = Image::open("stk-r.fits".as_ref(), &Options::default())?;
 //! assert_eq!(image.layout().grid.shape.len(), 2); // a box has a number for each axis
-//! let starts = [3000, 2000, 10, 4500]; // the row and the column of the lowest pixel of the first box, and of the second
+//! let starts = [3000, 2000, 10, 4500]; // the row and the column of the first pixel of each box
 //! let mut pixels = vec![0u8; 2 * 64 * 64 * size_of::<f32>()];
 //! image.read(Type::F32, false, &starts, &[64, 64], 1, &mut pixels)?;
 //! let first = f32::from_ne_bytes(*pixels.first_chunk().unwrap());

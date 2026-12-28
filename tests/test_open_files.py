@@ -231,8 +231,8 @@ def test_values_of_cards():
 
 
 def test_places_that_a_file_does_not_have(path):
-    """The name of a file can say which HDU and which pixels somebody wants. The error for what is not there names it, as
-    does the one for the corners of cutouts that are none."""
+    """The name of a file can say which HDU and which pixels somebody wants. The error for what is not there names it,
+    as does the one for the corners of cutouts that are none."""
     table = "a section selects pixels of an image, and this HDU is a table"
     cases = {
         "[SHIFTED][1:2,1:2,1:1]": None,

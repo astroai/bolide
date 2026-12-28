@@ -476,7 +476,8 @@ def name_of_module(framework):
 
 
 def source_of(path):
-    """What a file is read from: its name from the root, the descriptor of one that is open, or the `View` of its bytes."""
+    """What a file is read from: its name from the root, the descriptor of one that is open, or the `View` of its
+    bytes."""
     if isinstance(path, (str, os.PathLike)):
         return file_name(path, "path")
     if hasattr(path, "fileno"):

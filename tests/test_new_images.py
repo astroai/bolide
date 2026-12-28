@@ -1,5 +1,5 @@
-"""Pixels in any kind of memory, plain and compressed, as one image or in blocks of rows: what Astropy and we ourselves read
-is what was given. And whatever cannot be an image is an error that leaves no file behind."""
+"""Pixels in any kind of memory, plain and compressed, as one image or in blocks of rows: what Astropy and we ourselves
+read is what was given. And whatever cannot be an image is an error that leaves no file behind."""
 
 import os
 import re

@@ -156,8 +156,8 @@ fn forget(place: Place) {
 
 /// Open a file to change it. Whoever else does so here has to wait until this one is dropped, and so does this one if
 /// somebody is in the middle of [making the file](Changing::of_new), or has locked all of it for reasons of their own.
-/// After so much `patience`, that is an error. Whoever tries another way to change the file after that does not wait for
-/// so long again. Nobody waits if the file system has no locks.
+/// After so much `patience`, that is an error. Whoever tries another way to change the file after that does not wait
+/// for so long again. Nobody waits if the file system has no locks.
 pub fn open(path: &Path, patience: Duration) -> io::Result<Changing> {
     let start = Instant::now();
     let mut pause = PAUSES.0;

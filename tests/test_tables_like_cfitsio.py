@@ -1,8 +1,8 @@
 """Tables whose cards are odd, against CFITSIO. Whatever `_native` reads there, CFITSIO finds as well.
 
-They need $CFITSIO_TREE, the source of CFITSIO. With BOLIDE_FILES=5000 they take some seconds. Three things are different on
-purpose: a TSCAL or TNULL without any value is as good as none, an infinite number is a number, and a TNULL that only
-makes sense after TZERO counts, because torchfits 1.3 wrote such ones.
+They need $CFITSIO_TREE, the source of CFITSIO. With BOLIDE_FILES=5000 they take some seconds. Three things are
+different on purpose: a TSCAL or TNULL without any value is as good as none, an infinite number is a number, and a TNULL
+that only makes sense after TZERO counts, because torchfits 1.3 wrote such ones.
 """
 
 import ctypes

@@ -1,4 +1,5 @@
-"""Files that another program writes to while somebody reads them. What comes out is one of its versions, or an error."""
+"""Files that another program writes to while somebody reads them. What comes out is one of its versions, or an
+error."""
 
 import os
 import struct
@@ -19,8 +20,8 @@ if sys.platform == "linux":
 
 needs_marks = pytest.mark.skipif(sys.platform != "linux", reason="only Linux has such locks")
 
-# Cut the file off at any place and restore it, or write the other version over it, or give its name to that in one of four
-# ways, all the time.
+# Cut the file off at any place and restore it, or write the other version over it, or give its name to that in one of
+# four ways, all the time.
 WRITER = """
 import os, random, sys, time
 path, how, *versions = sys.argv[1:]
@@ -273,8 +274,8 @@ def test_every_change_is_seen_at_once(what, tmp_path):
 
 @pytest.mark.parametrize("stays_open", [False, True])
 def test_a_long_write_is_seen_as_a_whole(stays_open, tmp_path):
-    """One call can write a whole image, and that takes some milliseconds. Whoever reads its first and its last rows twice
-    in this time could take the same wrong numbers for right."""
+    """One call can write a whole image, and that takes some milliseconds. Whoever reads its first and its last rows
+    twice in this time could take the same wrong numbers for right."""
     height, width = 4000, 2000
     cards = [("BITPIX", -32), ("NAXIS", 2), ("NAXIS1", width), ("NAXIS2", height)]
     versions = [tmp_path / f"version{number}.fits" for number in range(2)]
@@ -304,7 +305,8 @@ def test_a_long_write_is_seen_as_a_whole(stays_open, tmp_path):
 
 
 def mark(file, is_new):
-    """Say that a file changes from now on, or that it is whole, as bolide does: with a lock on a byte that no file has."""
+    """Say that a file changes from now on, or that it is whole, as bolide does: with a lock on a byte that no file
+    has."""
     kind = fcntl.F_WRLCK if is_new else fcntl.F_UNLCK
     # This is F_OFD_SETLK in Linux, which not every Python has.
     fcntl.fcntl(file, 37, struct.pack("hhqqi", kind, os.SEEK_SET, 2**63 - 2, 1, 0))

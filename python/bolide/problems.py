@@ -200,7 +200,8 @@ def copy_of_cells(rng, image, problems, place, n_px=128):
 
 
 def _streams_in(place, tiles):
-    """The bytes of a file that CFITSIO has written, and where the stream of each tile starts in them, and its length."""
+    """The bytes of a file that CFITSIO has written, and where the stream of each tile starts in them, and its
+    length."""
     with fits.open(place, disable_image_compression=True) as file:
         width, at = file[1].header["NAXIS1"], file[1].fileinfo()["datLoc"]
     data = np.append(np.fromfile(place, "u1")[at:], np.zeros(PADDING, "u1"))

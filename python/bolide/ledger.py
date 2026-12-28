@@ -40,8 +40,8 @@ def _hash(entry):
 def append(verdict, home=None):
     """Add a verdict. Returns the line as it stands in the ledger.
 
-    Raises Outdated when it promotes an engine that has not raced against the one that is first now, because another gate
-    has promoted that one since, or found out that its rival is wrong.
+    Raises Outdated when it promotes an engine that has not raced against the one that is first now, because another
+    gate has promoted that one since, or found out that its rival is wrong.
     """
     place = folder(home)
     place.mkdir(parents=True, exist_ok=True)

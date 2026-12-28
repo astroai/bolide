@@ -1,5 +1,5 @@
-"""What programs do rarely: bytes written over a header, rows longer than any buffer, descriptors at their limits, formats
-that are no arrays any more, names that are blank or very long, and calls that ask for what is not there."""
+"""What programs do rarely: bytes written over a header, rows longer than any buffer, descriptors at their limits,
+formats that are no arrays any more, names that are blank or very long, and calls that ask for what is not there."""
 
 import os
 import random

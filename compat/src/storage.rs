@@ -1133,8 +1133,8 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// Whatever is read, written, grown and cut, it looks like plain bytes, on disk and in memory, and where these begin
-    /// in memory and go on in a file.
+    /// Whatever is read, written, grown and cut, it looks like plain bytes, on disk and in memory, and where these
+    /// begin in memory and go on in a file.
     #[test]
     fn windows_hide_nothing() {
         let path = std::env::temp_dir().join(format!("bolide-storage-{}", std::process::id()));
