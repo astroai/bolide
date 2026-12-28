@@ -31,7 +31,7 @@ pub struct Header {
     names: Vec<u64>,
     /// Bytes in the file.
     pub size: u64,
-    /// Whether this is the header of a table, which its first card says. CFITSIO takes every other extension for an image.
+    /// Whether this is the header of a table, as its first card says. CFITSIO takes all other extensions for images.
     pub is_table: bool,
 }
 
@@ -166,8 +166,8 @@ impl Header {
         }
     }
 
-    /// PCOUNT or GCOUNT. When the header of an image has one of them twice, the last one counts, but all of them have to be
-    /// integers. An empty one is 0.
+    /// PCOUNT or GCOUNT. When the header of an image has one of them twice, the last one counts, but all of them have
+    /// to be integers. An empty one is 0.
     pub fn count(&self, name: &str, default: i64) -> Result<i64> {
         let read = |count: &str| match count {
             "" => Ok(0),

@@ -598,8 +598,8 @@ impl Fits {
         self.load_with(index, &[])
     }
 
-    /// The same for somebody who looks for one. As for CFITSIO, nothing follows a header that is damaged. But when the disk
-    /// fails, nobody knows what there is.
+    /// The same for somebody who looks for one. As for CFITSIO, nothing follows a header that is damaged. But when the
+    /// disk fails, nobody knows what there is.
     fn load_if_sound(&self, index: usize) -> Done<Option<Arc<Hdu>>> {
         match self.load(index) {
             Err(Fail(why)) if why != status::READ_ERROR => Ok(None),
@@ -831,9 +831,9 @@ impl Fits {
 
     /// How many HDUs the file has.
     ///
-    /// The count ends at the first header that is damaged. Anything may follow after the last HDU, but the beginning of a
-    /// header says that one was cut or damaged there, which is an error. Only if the file was packed, and the end of that is
-    /// missing, the user [knows](cut) already that there is no more. When the disk fails, there is no count.
+    /// The count ends at the first header that is damaged. Anything may follow after the last HDU, but the beginning of
+    /// a header says that one was cut or damaged there, which is an error. Only if the file was packed, and the end of
+    /// that is missing, the user [knows](cut) already that there is no more. When the disk fails, there is no count.
     pub fn count(&self) -> Result<usize> {
         let is_cut = {
             let facts = self.known.facts.lock();
@@ -876,8 +876,8 @@ impl Fits {
         Ok(count)
     }
 
-    /// The number of the first HDU with this EXTNAME or HDUNAME, counted from [`Fits::first`]. As in the header, blanks at
-    /// its end do not matter, but those at its beginning do. The first HDU is also called PRIMARY, if no other one is.
+    /// The number of the first HDU with this EXTNAME or HDUNAME, counted from [`Fits::first`]. As in the header, blanks
+    /// at its end do not matter, but those at its beginning do. The first HDU is also PRIMARY, if no other one is.
     pub fn find(&self, name: &str) -> Result<i64> {
         let name = name.trim_end_matches(' ');
         if name.is_empty() {

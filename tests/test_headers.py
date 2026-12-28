@@ -13,10 +13,11 @@ from astropy.io.fits.verify import VerifyError
 
 from bolide import _native
 
-VALUES = """1.D5|1.0D+05|1d5|-0|-0.0|-0.|+0|1E400|-1E400|1E-400|.5|5.|1e5|1E5 / x|1.7976931348623159E308|4.9E-324|0.1|007|+7
-9223372036854775807|9223372036854775808|-9223372036854775809|123456789012345678901234567890|0.30000000000000004|T|F|  5
-T / comment|T/comment|5/comment|5 /|/ only a comment||'abc'|'abc'/c|'abc' / it's a / comment|'it''s' / x|'a/b' / c|''|' '
-'   lead'|'trail   '|'a'''|'''a'|(1.0, 2.0)|(1.D0,2)|( 1 , 2 ) / c|'&'|'a&'|'&&'|3.141592653589793238462643|1D-400"""
+VALUES = """1.D5|1.0D+05|1d5|-0|-0.0|-0.|+0|1E400|-1E400|1E-400|.5|5.|1e5|1E5 / x|1.7976931348623159E308|4.9E-324|0.1
+007|+7|9223372036854775807|9223372036854775808|-9223372036854775809|123456789012345678901234567890
+0.30000000000000004|T|F|  5|T / comment|T/comment|5/comment|5 /|/ only a comment||'abc'|'abc'/c
+'abc' / it's a / comment|'it''s' / x|'a/b' / c|''|' '|'   lead'|'trail   '|'a'''|'''a'|(1.0, 2.0)|(1.D0,2)
+( 1 , 2 ) / c|'&'|'a&'|'&&'|3.141592653589793238462643|1D-400"""
 VALUES = VALUES.replace("\n", "|").split("|")
 TEXTS = ["  col1   col2", " x  ", "text", "= 5", "= 'a'", "", "/ 1", "     indented"]
 
@@ -96,10 +97,11 @@ def test_scales_are_what_astropy_says_and_scale_info_knows_them(dtype, tmp_path)
 
 
 # Cards that are twice there, elsewhere, or that hold something else than they should.
-ODD = """NAXIS1  = 7|NAXIS   = 1|BITPIX  = 8|PCOUNT  = 10|PCOUNT  = 0|GCOUNT  = 2|GCOUNT  = 0|PCOUNT  = 2880|PCOUNT  = -5
-PCOUNT  = 1.0|PCOUNT= 5000|pcount  = 5000|PCOUNT  = '5000'|GCOUNT  = 3.0|GROUPS  = T|GROUPS  = 'T'|ZIMAGE  = T|TFIELDS = 0
-THEAP   = 9999|XTENSION= 'BINTABLE'|XTENSION= 'TABLE   '|SIMPLE  = F|BSCALE  = 2.0|BZERO   = 32768|BLANK   = 3||END     x
-ENDX|END=|PCOUNT  =|PCOUNT|PCOUNT  /|NAXIS1  = junk|CONTINUE  'abc'|HIERARCH NAXIS1 = 9|HISTORY = 5"""
+ODD = """NAXIS1  = 7|NAXIS   = 1|BITPIX  = 8|PCOUNT  = 10|PCOUNT  = 0|GCOUNT  = 2|GCOUNT  = 0|PCOUNT  = 2880
+PCOUNT  = -5|PCOUNT  = 1.0|PCOUNT= 5000|pcount  = 5000|PCOUNT  = '5000'|GCOUNT  = 3.0|GROUPS  = T|GROUPS  = 'T'
+ZIMAGE  = T|TFIELDS = 0|THEAP   = 9999|XTENSION= 'BINTABLE'|XTENSION= 'TABLE   '|SIMPLE  = F|BSCALE  = 2.0
+BZERO   = 32768|BLANK   = 3||END     x|ENDX|END=|PCOUNT  =|PCOUNT|PCOUNT  /|NAXIS1  = junk|CONTINUE  'abc'
+HIERARCH NAXIS1 = 9|HISTORY = 5"""
 ODD = ODD.replace("\n", "|").split("|")
 STARTS = """XTENSION= 'IMAGE   '|XTENSION= 'IUEIMAGE'|XTENSION= 'FOO     '|XTENSION=IMAGE|XTENSION= ''|XTENSION=
 XTENSION= 'TABLE   '|XTENSION= 'TABLEX  '|xtension= 'IMAGE   '"""

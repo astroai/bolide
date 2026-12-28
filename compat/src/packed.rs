@@ -1,10 +1,10 @@
 //! Files that are packed as a whole, with gzip, bzip2 or compress. They are unpacked into memory when they are opened,
 //! and packed with gzip when they are closed.
 //!
-//! A packed file that ends too early is like any other file that does: what is there can be read. Whoever opens it should
-//! tell the user, because a single wrong bit can also look like that. Memory grows with what comes out. The size that
-//! somebody wrote into the file only says for how much there should be room, and room takes no memory before something is
-//! written there.
+//! A packed file that ends too early is like any other file that does: what is there can be read. Whoever opens it
+//! should tell the user, because a single wrong bit can also look like that. Memory grows with what comes out. The size
+//! that somebody wrote into the file only says for how much there should be room, and room takes no memory before
+//! something is written there.
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
@@ -85,8 +85,8 @@ fn unpack_together(packed: &[u8]) -> Option<(Vec<u8>, usize)> {
     parts.finish()
 }
 
-/// Unpack the members at the beginning that say how long they are, on several threads, if there are enough of them and all
-/// are right. Returns how many bytes they have as well.
+/// Unpack the members at the beginning that say how long they are, on several threads, if there are enough of them and
+/// all are right. Returns how many bytes they have as well.
 fn unpack_members(packed: &[u8]) -> Option<(Vec<u8>, usize)> {
     /// Fewer take no longer one after the other.
     const FEWEST: usize = 4;
@@ -122,8 +122,8 @@ fn unpack_members(packed: &[u8]) -> Option<(Vec<u8>, usize)> {
     Some((bytes, read))
 }
 
-/// How many bytes the member at the beginning has, and how many come out of it, if it says so. Those from `bgzip` do that
-/// in an extra field, and none of them holds more than 64 KB.
+/// How many bytes the member at the beginning has, and how many come out of it, if it says so. Those from `bgzip` do
+/// that in an extra field, and none of them holds more than 64 KB.
 fn sizes_of(packed: &[u8]) -> Option<(usize, usize)> {
     // The field has 6 bytes: its name, the size of what follows, and that of the whole member less 1.
     let &[0x1f, 0x8b, 8, 4, _, _, _, _, _, _, 6, 0, b'B', b'C', 2, 0, low, high] = packed.first_chunk()? else {
@@ -171,13 +171,14 @@ fn unpack_bzip2(packed: &[u8], out: &mut Vec<u8>) -> io::Result<bool> {
         if !rest.starts_with(BZIP2) {
             break;
         }
-        // The next one is damaged, or cut, or from before 1997. The library knows which, and so do the others behind it.
+        // The next one is damaged, or cut, or from before 1997. The library knows which.
         let mut member = BzDecoder::new(rest);
         match member.read_to_end(out) {
             Ok(_) => rest = member.into_inner(),
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(true),
             Err(error) => return Err(error),
         }
+        // Many like it can follow, and it would take too long to begin with several blocks for each of them.
         at_once = 1;
     }
     Ok(false)

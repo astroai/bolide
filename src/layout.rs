@@ -455,8 +455,8 @@ impl Layout {
         }
         let (grid, kind) = (Grid::plain(shape), Kind::of_header(header, "BITPIX")?);
         let size = kind.size() as u64;
-        // There can be parameters before the pixels, but never fewer than none. `shape` has checked that the size of the
-        // image fits into 64 bits.
+        // There can be parameters before the pixels, but never fewer than none. `shape` has checked that the size of
+        // the image fits into 64 bits.
         let parameters = header.count("PCOUNT", 0)?.max(0) as u64;
         let first = parameters.saturating_mul(size).saturating_add(start);
         check_end(disk, &grid, first.saturating_add(grid.size() as u64 * size))?;

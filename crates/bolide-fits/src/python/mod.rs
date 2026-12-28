@@ -47,8 +47,8 @@ pub fn raised(error: Error) -> PyErr {
     }
 }
 
-/// Do something without Python, so that other threads of the caller go on meanwhile. All work that opens files goes this
-/// way, because it ends with the warnings about those that are [`cut`].
+/// Do something without Python, so that other threads of the caller go on meanwhile. All work that opens files goes
+/// this way, because it ends with the warnings about those that are [`cut`].
 fn detached<T: Send>(py: Python<'_>, work: impl FnOnce() -> T + Send) -> PyResult<T> {
     let done = py.detach(work);
     let category = || py.get_type::<PyUserWarning>();

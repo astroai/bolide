@@ -69,8 +69,8 @@ struct Room {
     size: usize,
 }
 
-// SAFETY: these are the bytes of a vector, and nobody uses those that another thread writes. Each part has its own ones,
-// and only one thread unpacks a part.
+// SAFETY: these are the bytes of a vector, and nobody uses those that another thread writes. Each part has its own
+// ones, and only one thread unpacks a part.
 unsafe impl Send for Room {}
 // SAFETY: as above.
 unsafe impl Sync for Room {}

@@ -174,8 +174,9 @@ impl<K: Ord + Copy> Seen<K> {
     /// that is not between the limits.
     fn reach(&mut self, part: f64) -> Option<K> {
         let [least, most] = self.limits;
-        // The sum of all weights can be a little less than the total, which was added up in another order. So the greatest
-        // number is the one that is left when nothing else has reached the target, and for all of the total nothing does.
+        // The sum of all weights can be a little less than the total, which was added up in another order. So the
+        // greatest number is the one that is left when nothing else has reached the target, and for all of the total
+        // nothing does.
         let target = if part < 1.0 { part * self.total } else { f64::INFINITY };
         let mut sum = self.below;
         if sum >= target {

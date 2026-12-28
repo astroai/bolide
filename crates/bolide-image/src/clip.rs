@@ -6,10 +6,10 @@ use crate::pixels::map;
 use crate::statistics::{Number, Partial, Real};
 use crate::{PIECE, each};
 
-/// Take out all numbers that are more than `limit` standard deviations away from the mean, and again with those that are
-/// left, until nothing changes or so many passes are over. Only finite numbers that are to `keep` count. These are the
-/// ones where that is not 0, and afterwards it is 1 for those that are left. The answer is their mean, or 0 if there are
-/// none. If the deviation is too large for 64 bits, all of them stay.
+/// Take out all numbers that are more than `limit` standard deviations away from the mean, and again with those that
+/// are left, until nothing changes or so many passes are over. Only finite numbers that are to `keep` count. These are
+/// the ones where that is not 0, and afterwards it is 1 for those that are left. The answer is their mean, or 0 if
+/// there are none. If the deviation is too large for 64 bits, all of them stay.
 ///
 /// # Panics
 /// If the lengths differ.

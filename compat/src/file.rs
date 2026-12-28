@@ -183,8 +183,8 @@ impl File {
         Ok(())
     }
 
-    /// Move to an HDU if there is one. Nothing follows a header that is damaged. But when the disk fails, nobody knows what
-    /// there is, and a new HDU could take the place of others.
+    /// Move to an HDU if there is one. Nothing follows a header that is damaged. But when the disk fails, nobody knows
+    /// what there is, and a new HDU could take the place of others.
     fn move_if_there(&mut self, number: c_int) -> Done<bool> {
         self.has_failed = false;
         match self.move_to(number) {
@@ -1118,8 +1118,8 @@ mod tests {
 
     use super::*;
 
-    /// A new HDU goes behind the last one. When the disk fails on the way there, that is not known, and the new one would
-    /// take the place of others.
+    /// A new HDU goes behind the last one. When the disk fails on the way there, that is not known, and the new one
+    /// would take the place of others.
     #[test]
     fn a_disk_that_fails_is_not_the_end_of_the_file() {
         const ROWS: usize = 200;

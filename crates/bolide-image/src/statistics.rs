@@ -519,9 +519,9 @@ pub fn quantiles<T: Real>(numbers: Partial<'_, T>, q: &[f64]) -> Vec<Quantile<T>
         .collect()
 }
 
-/// The median, and 1.4826 times the median of the distances from it, or infinity if that is too large for the type. For numbers with a normal distribution, that is their
-/// standard deviation, and outliers hardly change it. Both are NaN if there is no number. `room` is as long as the
-/// numbers, and anything can be in it afterwards.
+/// The median, and 1.4826 times the median of the distances from it, or infinity if that is too large for the type. For
+/// numbers with a normal distribution, that is their standard deviation, and outliers hardly change it. Both are NaN if
+/// there is no number. `room` is as long as the numbers, and anything can be in it afterwards.
 pub fn median_and_deviation<T: Real>(numbers: Partial<'_, T>, room: &mut [T]) -> [T; 2] {
     let median = |numbers| {
         let of_all = quantiles(numbers, &[0.5])[0];
@@ -547,7 +547,7 @@ impl<T: Real> Work for Distances<'_, T> {
     fn run(self) {
         self.piece.put(
             self.room,
-            // A distance that is too large for the type is the largest one that it has. Infinity would count as missing.
+            // Infinity would count as missing, so what is too large for the type becomes the largest number in it.
             #[inline(always)]
             |x| not_above((x - self.centre).abs(), T::MAX),
         );

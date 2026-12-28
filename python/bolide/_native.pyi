@@ -336,8 +336,8 @@ def read_nrows(filename: str, hdu: int | str) -> int: ...
 def read_num_hdus(filename: str) -> int: ...
 def read_places(path: str) -> list[tuple[int, int, int, bytes]]: ...
 
-# `read_padded` and `read_stack` return None if anything about the files is not as usual, whatever the reason. The caller
-# then reads each file for itself, and that has the result, or the reason why there is none.
+# `read_padded` and `read_stack` return None if anything about the files is not as usual, whatever the reason. The
+# caller then reads each file for itself, and that has the result, or the reason why there is none.
 def read_padded(
     paths: Sequence[str],
     hdu: _Hdu | Sequence[_Hdu],

@@ -1,8 +1,8 @@
 //! The streams of a file, whose blocks several threads unpack.
 //!
-//! A block begins at any bit, but always with the same 48 bits, which are hardly ever there by accident. So one can find
-//! the next blocks before the one in front of them is unpacked. Each has a checksum of its own, and all of it is only
-//! taken if one block ends where the next one begins.
+//! A block begins at any bit, but always with the same 48 bits, which are hardly ever there by accident. So one can
+//! find the next blocks before the one in front of them is unpacked. Each has a checksum of its own, and all of it is
+//! only taken if one block ends where the next one begins.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
@@ -20,9 +20,9 @@ const MOST_AHEAD: usize = 4 * LARGEST;
 /// Does some work for each number below another one, on any threads, and comes back when all of it is done.
 pub type Run<'r> = &'r dyn Fn(usize, &(dyn Fn(usize) + Sync));
 
-/// Put the content of all streams that follow each other here behind `out`, with up to `at_once` blocks at the same time.
-/// Returns how many bytes these streams have. It ends before the first one that is damaged, or unusual, as those from
-/// before 1997 can be.
+/// Put the content of all streams that follow each other here behind `out`, with up to `at_once` blocks at the same
+/// time. Returns how many bytes these streams have. It ends before the first one that is damaged, or unusual, as those
+/// from before 1997 can be.
 pub fn unpack_together(packed: &[u8], at_once: usize, run: Run, out: &mut Vec<u8>) -> usize {
     let mut blocks = Blocks {
         packed,

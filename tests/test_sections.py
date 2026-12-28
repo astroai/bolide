@@ -13,7 +13,7 @@ TYPES = ["u1", "i1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"]
 
 
 def part(random, side):
-    """A part of an axis: as the name says it, with pixels that count from 1 and an end that belongs to it, and a slice."""
+    """A part of an axis as a name says it, where pixels count from 1 and the end belongs to it, and as a slice."""
     step = random.choice([1, 1, 1, 2, 3, 4])
     if random.random() < 0.4:
         whole = ("*", slice(None)), ("-*", slice(None, None, -1)), (f"*:{step}", slice(None, None, step))
