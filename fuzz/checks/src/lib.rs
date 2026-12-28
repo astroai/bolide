@@ -10,6 +10,7 @@ mod choices;
 mod chunks;
 #[allow(unsafe_code)]
 pub mod limits;
+mod parts;
 
 pub use choices::Choices;
 
@@ -24,6 +25,8 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("bzip2", blocks::bzip2),
     ("chunks", chunks::chunks),
     ("packed_chunks", chunks::packed_chunks),
+    ("pieces", parts::pieces),
+    ("parts", parts::parts),
 ];
 
 /// Run one of [`TARGETS`] by its name.

@@ -4,7 +4,8 @@ A file can be cut, a disk can lose a block, and somebody can write a file by han
 does not panic, does not take memory by the gigabyte, does not go in circles, and never gives other numbers without a
 word. The checks here take any bytes, make something damaged of them, and see that this holds. They also compare what
 does the same in two ways: our DEFLATE and BZIP2 with those of other libraries, many streams in turns with one after the
-other, and what comes out of a chunk with what went into it.
+other, what comes out of a chunk with what went into it, and pieces that were read together, also from a server that
+makes mistakes, with the same bytes of the file.
 
 | Folder | Content |
 | --- | --- |

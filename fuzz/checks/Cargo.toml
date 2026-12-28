@@ -10,7 +10,10 @@ publish = false
 workspace = "../.."
 
 [dependencies]
+bolide-base.workspace = true
 bolide-codecs.workspace = true
+bolide-far = { path = "../../crates/bolide-far" }
+bolide-gather = { path = "../../crates/bolide-gather" }
 bolide-pack.workspace = true
 bzip2.workspace = true
 flate2.workspace = true

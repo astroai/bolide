@@ -21,7 +21,10 @@ dependencies = [
 name = "bolide-checks"
 version = "0.1.0"
 dependencies = [
+ "bolide-base",
  "bolide-codecs",
+ "bolide-far",
+ "bolide-gather",
  "bolide-pack",
  "bzip2",
  "flate2",
@@ -41,11 +44,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-far"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+]
+
+[[package]]
 name = "bolide-fuzz"
 version = "0.0.0"
 dependencies = [
  "bolide-checks",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "bolide-gather"
+version = "0.1.0"
+dependencies = [
+ "bolide-base",
+ "smallvec",
 ]
 
 [[package]]
@@ -199,6 +217,12 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "snap"

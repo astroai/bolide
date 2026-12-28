@@ -145,13 +145,20 @@ impl Block {
     }
 
     /// Repeat everything so far. What follows directly, in the file and in memory, makes the run longer instead.
+    ///
+    /// Any number can come from a damaged file. If that makes places that no file has, [`Gather::add`] says so.
     pub fn repeat(&mut self, count: usize, from: u64, to: usize) {
         if count == 1 {
             return;
         }
         match self.repeats.last_mut() {
-            None if from == self.run as u64 && to == self.run => self.run *= count,
-            Some(last) if last.from * last.count as u64 == from && last.to * last.count == to => last.count *= count,
+            None if from == self.run as u64 && to == self.run => self.run = self.run.saturating_mul(count),
+            Some(last)
+                if last.from.checked_mul(last.count as u64) == Some(from)
+                    && last.to.checked_mul(last.count) == Some(to) =>
+            {
+                last.count = last.count.saturating_mul(count);
+            }
             _ => self.repeats.push(Repeat { count, from, to }),
         }
     }
@@ -821,7 +828,10 @@ mod tests {
                 // More steps than that would only take time.
                 let count = odd() as usize % 6;
                 let (from, to) = (odd(), odd() as usize);
-                block.repeats.push(Repeat { count, from, to });
+                match odd() % 2 {
+                    0 => block.repeats.push(Repeat { count, from, to }),
+                    _ => block.repeat(count, from, to),
+                }
             }
             let encoding = match odd() % 3 {
                 0 => Encoding::Bits,

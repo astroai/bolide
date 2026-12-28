@@ -16,7 +16,10 @@ dependencies = [
 name = "bolide-checks"
 version = "0.1.0"
 dependencies = [
+ "bolide-base",
  "bolide-codecs",
+ "bolide-far",
+ "bolide-gather",
  "bolide-pack",
  "bzip2",
  "flate2",

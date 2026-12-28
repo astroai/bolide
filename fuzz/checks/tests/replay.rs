@@ -159,4 +159,4 @@ macro_rules! replay {
     };
 }
 
-replay!(deflate deflate_together deflate_parts bzip2 chunks packed_chunks);
+replay!(deflate deflate_together deflate_parts bzip2 chunks packed_chunks pieces parts);
