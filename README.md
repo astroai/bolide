@@ -9,11 +9,15 @@ It is made for programs that read many small pieces: cutouts at the positions of
 neural network. It needs nothing but Python and the library whose tensors you want. Its name is that of a very bright
 meteor, and in French also of a very fast car.
 
+This is version 0.1. It is not released yet, and its functions can still change.
+
 ## Install
 
 bolide is not on PyPI yet. In a copy of this repository, with Rust 1.89 or later and a C compiler:
 
     pip install .
+
+If somebody has given you a wheel, `pip install FILE.whl` needs neither of them.
 
 It is tested on Linux with x86-64 processors, and on macOS with an Apple M2. On Linux with 64-bit ARM it has only run in
 an emulator.
