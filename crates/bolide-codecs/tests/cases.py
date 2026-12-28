@@ -1,4 +1,4 @@
-"""Make `cases.zst`: about 1200 small chunks of random kinds that other programs have packed, for `cases.rs`.
+"""Make `cases.zst`: about 1370 small chunks of random kinds that other programs have packed, for `cases.rs`.
 
     pip install numpy blosc2 imagecodecs lz4 zstandard
     python cases.py cases.zst
@@ -363,7 +363,8 @@ def some_pixels(n, top):
     return pixels
 
 
-def jpegls_of_charls(count):
+def by_charls(pixels, bits, width, height, parts, mix, error):
+    """Pack an image and unpack it again, or None if that fails."""
     lib = library("libcharls")
     lib.charls_jpegls_encoder_create.restype = lib.charls_jpegls_decoder_create.restype = C.c_void_p
 
@@ -374,30 +375,52 @@ def jpegls_of_charls(count):
         out = np.zeros(n, np.uint8)
         return out, out.ctypes.data_as(C.c_void_p), C.c_size_t(n)
 
+    pixels = pixels.astype("u1" if bits <= 8 else "<u2").tobytes()
+    encoder = C.c_void_p(lib.charls_jpegls_encoder_create())
+    packed, *there = room(9 * len(pixels) + 5000)
+    call("encoder_set_destination_buffer", encoder, *there)
+    call("encoder_set_frame_info", encoder, C.byref(Frame(width, height, bits, parts)))
+    call("encoder_set_near_lossless", encoder, C.c_int32(error))
+    call("encoder_set_interleave_mode", encoder, C.c_int32(mix))
+    call("encoder_encode_from_buffer", encoder, pixels, C.c_size_t(len(pixels)), C.c_uint32(0))
+    n = C.c_size_t()
+    call("encoder_get_bytes_written", encoder, C.byref(n))
+    packed = packed[: n.value].tobytes()
+    decoder = C.c_void_p(lib.charls_jpegls_decoder_create())
+    out, *there = room(len(pixels))
+    call("decoder_set_source_buffer", decoder, packed, C.c_size_t(len(packed)))
+    call("decoder_read_header", decoder)
+    call("decoder_decode_to_buffer", decoder, *there, C.c_uint32(0))
+    # Its encoder loses pixels of images with four components now and then.
+    return (packed, out) if error or out.tobytes() == pixels else None
+
+
+def jpegls_of_charls(count):
     for _ in range(count):
         bits, width, height = any_of(*range(2, 17), 8, 12, 16), whole(1, 24), whole(1, 16)
         parts = any_of(1, 1, 1, 3, 3, 4)
         mix, top = whole(0, 2) if parts > 1 else 0, (1 << bits) - 1
         error = min(any_of(0, 0, 1, 2, whole(0, 255)), 255, top // 2)
-        pixels = some_pixels(width * height * parts, top).astype("u1" if bits <= 8 else "<u2").tobytes()
-        encoder = C.c_void_p(lib.charls_jpegls_encoder_create())
-        packed, *there = room(9 * len(pixels) + 5000)
-        call("encoder_set_destination_buffer", encoder, *there)
-        call("encoder_set_frame_info", encoder, C.byref(Frame(width, height, bits, parts)))
-        call("encoder_set_near_lossless", encoder, C.c_int32(error))
-        call("encoder_set_interleave_mode", encoder, C.c_int32(mix))
-        call("encoder_encode_from_buffer", encoder, pixels, C.c_size_t(len(pixels)), C.c_uint32(0))
-        n = C.c_size_t()
-        call("encoder_get_bytes_written", encoder, C.byref(n))
-        packed = packed[: n.value].tobytes()
-        decoder = C.c_void_p(lib.charls_jpegls_decoder_create())
-        out, *there = room(len(pixels))
-        call("decoder_set_source_buffer", decoder, packed, C.c_size_t(len(packed)))
-        call("decoder_read_header", decoder)
-        call("decoder_decode_to_buffer", decoder, *there, C.c_uint32(0))
-        # Its encoder loses pixels of images with four components now and then.
-        if error or out.tobytes() == pixels:
-            add(JPEGLS, (), packed, out)
+        pixels = some_pixels(width * height * parts, top)
+        if done := by_charls(pixels, bits, width, height, parts, mix, error):
+            add(JPEGLS, (), *done)
+
+
+def jpegls_of_pictures(count):
+    """Rectangles of one color on each other. The runs in them end where the line above has several colors, too."""
+    for _ in range(count):
+        bits, width, height, parts = any_of(8, 8, 12), whole(8, 40), whole(6, 24), any_of(1, 3, 3, 4)
+        picture, top = np.zeros((height, width, parts), int), (1 << bits) - 1
+        for _ in range(whole(2, 9)):
+            (up, down), (left, right) = (
+                sorted((whole(0, height), whole(0, height))),
+                sorted((whole(0, width), whole(0, width))),
+            )
+            picture[up:down, left:right] = rng.integers(0, top + 1, parts)
+        mix, error = whole(0, 2) if parts > 1 else 0, any_of(0, 0, 0, 3)
+        pixels = picture if mix else np.moveaxis(picture, 2, 0)
+        if done := by_charls(pixels, bits, width, height, parts, mix, error):
+            add(JPEGLS, (), *done)
 
 
 def jpegls_by_the_book(pixels, width, bits, error, largest, thresholds, reset):
@@ -587,6 +610,7 @@ def main():
     jpegls_of_charls(110)
     jpegls_with_presets(90)
     vbz(40)
+    jpegls_of_pictures(60)
     packed = b"".join(
         struct.pack("<B5iII", codec, *(*how, 0, 0, 0, 0, 0)[:5], len(packed), len(out)) + packed + out
         for codec, how, packed, out in cases
