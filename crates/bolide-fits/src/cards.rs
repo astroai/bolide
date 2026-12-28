@@ -257,8 +257,8 @@ impl<'a> Raw<'a> {
             comment: "".into(),
         };
         match self.kind {
-            Kind::Text => return entry(strip(tail(self.card, 8))),
-            Kind::Nameless => return entry(strip_end(tail(self.card, 8))),
+            // Blanks before a text can be the form of a table.
+            Kind::Text | Kind::Nameless => return entry(strip_end(tail(self.card, 8))),
             Kind::Orphan => {
                 let (mut text, goes_on, comment) = segment(self.card);
                 if goes_on {
@@ -521,6 +521,7 @@ mod tests {
             "C       = 'open&'",
             "HIERARCH ESO TEL AMBI = 12.5 / C",
             "HISTORY = not a value",
+            "COMMENT   col1   col2",
             " text",
             "",
             "OBJECT  = 12",
@@ -536,6 +537,7 @@ mod tests {
             ("C", text("open&"), ""),
             ("ESO TEL AMBI", Value::Real(12.5), "C"),
             ("HISTORY", text("= not a value"), ""),
+            ("COMMENT", text("  col1   col2"), ""),
             ("", text(""), ""),
             ("OBJECT", text("12"), ""),
             ("NOTHING", text(""), ""),
