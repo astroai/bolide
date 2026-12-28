@@ -7,7 +7,7 @@ use crate::file::{File, Insert};
 use crate::formats::{TBIT, TCOMPLEX};
 use crate::keys::Value;
 use crate::status;
-use crate::structure::{BINARY_TBL, Column, RECORD, whole_records};
+use crate::structure::{BINARY_TBL, Column, Layout, RECORD, whole_records};
 use crate::tables;
 
 /// Bytes that are read or written at once.
@@ -215,16 +215,15 @@ fn make_room(file: &mut File, end: i64) -> Done {
 /// CFITSIO has nothing like it. This is for whoever is about to change the rows or the heap.
 pub fn close_gap(file: &mut File) -> Done {
     file.define()?;
-    if file.layout.hdutype != BINARY_TBL || file.layout.heapsize <= 0 {
+    let has_gap = |layout: &Layout| layout.rowlength.checked_mul(layout.numrows) != Some(layout.heapstart);
+    if file.layout.hdutype != BINARY_TBL || file.layout.heapsize <= 0 || !has_gap(&file.layout) {
         return Ok(());
     }
     tables::check(file)?;
     let layout = &file.layout;
     let (start, size, rows) = (layout.heapstart, layout.heapsize, layout.rowlength * layout.numrows);
     let end = |start: i64| whole_records(start.saturating_add(size));
-    if start == rows {
-        return Ok(());
-    } else if end(start) != end(rows) {
+    if end(start) != end(rows) {
         let message = "THEAP leaves a gap, and it is not clear where the next HDU starts";
         return fail(status::BAD_HEAP_PTR, message);
     }
