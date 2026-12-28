@@ -134,9 +134,11 @@ def image(random, kind=fits.ImageHDU):
 def packed_image(random):
     """An image in tiles, with every codec and all of its options."""
     codec = pick(random, *CODECS)
-    dtype = pick(
-        random, "u1", "i2", "i4", "f4", "f8", "u2", "u4", ">i2", ">f4", *(["i8"] if codec[:2] in ("GZ", "NO") else [])
-    )
+    dtypes = ["u1", "i2", "i4", ">i2"]
+    # The encoder of PLIO_1 in Astropy writes behind its memory if it gets large numbers, which are those of floats.
+    dtypes += ["f4", "f8", ">f4", "u2", "u4"] if codec != "PLIO_1" else []
+    dtypes += ["i8"] if codec[:2] in ("GZ", "NO") else []
+    dtype = pick(random, *dtypes)
     shape = shape_of_image(random, 2 if codec == "HCOMPRESS_1" else 4)
     shape = tuple(max(side, 5 if codec == "HCOMPRESS_1" else 1) for side in shape)
     if codec == "HCOMPRESS_1" and len(shape) == 1:
