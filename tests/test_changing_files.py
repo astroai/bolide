@@ -21,15 +21,18 @@ if sys.platform == "linux":
 needs_marks = pytest.mark.skipif(sys.platform != "linux", reason="only Linux has such locks")
 
 # Cut the file off at any place and restore it, or write the other version over it, or give its name to that in one of
-# four ways, all the time.
+# four ways, all the time. Where a change takes long, some of the pauses are longer as well, and on a server, where the
+# time of a file can come from the clock of another machine: nobody gets anything from a file that never rests.
 WRITER = """
 import os, random, sys, time
 path, how, *versions = sys.argv[1:]
 versions = [open(version, "rb").read() for version in versions]
 size, turn, draw = len(versions[0]), 0, random.Random(1)
 file = os.open(path, os.O_RDWR)
+is_far = os.fstat(file).st_blksize >= 1 << 20 or "a" in os.environ.get("OLD_SYSTEM", "")
 print("go", flush=True)
 while True:
+    start = time.perf_counter()
     if how == "cut":
         at = draw.randrange(size // 3, size)
         os.ftruncate(file, at)
@@ -47,10 +50,13 @@ while True:
             [os.symlink, os.link][turn % 4 == 3](sys.argv[3 + version], path + ".new")
         if turn % 4 != 2:
             os.replace(path + ".new", path)
+        if turn % 4 == 1:
+            time.sleep(0.01)  # Readers trust a file that is only some milliseconds old: nobody writes over it so soon.
     else:
         turn = 1 - turn
         os.pwrite(file, versions[turn], 0)
-    time.sleep(draw.random() * draw.choice([1e-4, 1e-4, 5e-3]))
+    took = time.perf_counter() - start
+    time.sleep(draw.random() * draw.choice([1e-4, 1e-4, 5e-3, max(20 * took, 5e-2 * is_far)]))
 """
 HEIGHT, WIDTH, ROWS = 300, 200, 3000
 LONGEST = 400  # numbers in a row of the column whose rows have different lengths, so that several threads read it

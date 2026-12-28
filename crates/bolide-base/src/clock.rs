@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
-use crate::mounts::{self, OfDevices, Times};
+use crate::mounts::{self, Kind, OfDevices, Times};
 #[cfg(any(unix, test))]
 use crate::system::FileExt;
 use crate::{Version, changing, files, steady};
@@ -179,8 +179,8 @@ pub(crate) fn is_recent(version: &Version, now: Option<i64>) -> bool {
 pub(crate) fn wait_for_write(file: &File) {
     // Linux does one write to a file after the other. Whoever asks where the next byte is that is no hole has to wait
     // for it as well on ext4, btrfs and tmpfs, and whoever reads on XFS and on file systems that come from other
-    // machines. No file has a byte there, so this fails and leaves the position in the file where it is. It can be
-    // somebody else's.
+    // machines. No file has a byte there. So the question fails and leaves the position in the file where it is, which
+    // can be somebody else's, and no disk or server has to bring anything.
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -189,7 +189,7 @@ pub(crate) fn wait_for_write(file: &File) {
     }
     // On Windows, this would change the position, and nobody waits there.
     #[cfg(unix)]
-    let _ = file.read_at(&mut [0], 0);
+    let _ = file.read_at(&mut [0], i64::MAX as u64 - 1);
     #[cfg(not(unix))]
     let _ = file;
 }
@@ -220,20 +220,18 @@ impl Rest {
 
 /// Wait until nobody writes to the file, which had this version, and until nobody is [in the middle of a
 /// change](changing::Changing). The result is None if that takes too long.
-///
-/// If a server has the file, which `is_far` away, only such changes count, and it is never young.
-pub(crate) fn after_change(file: &File, version: Version, is_far: bool) -> Option<Rest> {
-    steady::lose_step(|| at_rest(file, version, is_far))
+pub(crate) fn after_change(file: &File, version: Version) -> Option<Rest> {
+    steady::lose_step(|| at_rest(file, version))
 }
 
-fn at_rest(file: &File, mut version: Version, is_far: bool) -> Option<Rest> {
+fn at_rest(file: &File, mut version: Version) -> Option<Rest> {
     let mut pause = PAUSES[0];
     while version.size == 0 && pause <= PAUSES[1] && !changing::is_under_way(file) {
         sleep(pause);
         pause *= 2;
         version = Version::now(file).unwrap_or(version);
     }
-    look(&Open { file, is_far }, version)
+    look(&Open(file), version)
 }
 
 /// What somebody asks to know whether a file is at rest. Tests answer for a system of their own.
@@ -250,10 +248,7 @@ trait Questions {
 }
 
 /// A file that is open here.
-struct Open<'a> {
-    file: &'a File,
-    is_far: bool,
-}
+struct Open<'a>(&'a File);
 
 impl Questions for Open<'_> {
     fn clock(&self) -> Option<i64> {
@@ -261,22 +256,21 @@ impl Questions for Open<'_> {
     }
 
     fn wait(&self) -> bool {
-        if !self.is_far {
-            wait_for_write(self.file);
-        }
-        changing::wait_for_end(self.file, changing::LONGEST)
+        // A server lets each read wait. But the file gets longer during a write, and has another size before the end.
+        wait_for_write(self.0);
+        changing::wait_for_end(self.0, changing::LONGEST)
     }
 
     fn version(&self) -> io::Result<Version> {
-        Version::now(self.file)
+        Version::now(self.0)
     }
 
     fn is_fresh(&self, version: &Version, clock: Option<i64>) -> bool {
-        is_fresh(version, clock, self.is_far)
+        is_fresh(version, clock, mounts::kind(version.device) == Kind::Ceph)
     }
 
     fn is_young(&self, version: &Version) -> bool {
-        !self.is_far && !files::is_ours(version) && !is_new(version, self.file)
+        !files::is_ours(version) && !is_new(version, self.0)
     }
 }
 
@@ -313,8 +307,13 @@ fn look(system: &impl Questions, mut version: Version) -> Option<Rest> {
     })
 }
 
-/// A file on a server that does not tell what others do with it.
-pub(crate) fn on_server(version: Version) -> Rest {
+/// The same for a file on a server that does not tell what others do with it. A program on this machine can be writing
+/// to it.
+pub(crate) fn on_server(file: &File, mut version: Version) -> Rest {
+    if is_fresh(&version, clock_of_files(), false) {
+        wait_for_write(file);
+        version = Version::now(file).unwrap_or(version);
+    }
     Rest {
         version,
         is_fresh: is_fresh(&version, clock_of_files(), true),
@@ -331,12 +330,11 @@ fn clock_of_files() -> Option<i64> {
 }
 
 /// Whether the next change of a file could have the same time as its last one, because the clock has not gone on since
-/// then. For nearly all files, it takes no time to know this. If the file `is_far` away, this trusts the clock over
-/// there.
-fn is_fresh(version: &Version, clock: Option<i64>, is_far: bool) -> bool {
-    // Nobody may have waited for a write on a local file system that this does not know. Whoever reads a file on a
-    // server waits there.
-    let writing = if is_far {
+/// then. For nearly all files, it takes no time to know this. If a server has the file, this trusts the clock over
+/// there, and that the last write `is_over` once somebody has [waited](wait_for_write).
+fn is_fresh(version: &Version, clock: Option<i64>, is_over: bool) -> bool {
+    // On a local file system that this does not know, nobody may have waited.
+    let writing = if is_over {
         0
     } else {
         version.size.min(MOST_AT_ONCE) as i64
@@ -453,7 +451,7 @@ mod tests {
             .unwrap();
         file.write_all_at(b"some", 0).unwrap();
         let version = || Version::now(&file).unwrap();
-        let rest = || at_rest(&file, version(), false).unwrap();
+        let rest = || at_rest(&file, version()).unwrap();
         // It is new, so nobody has changed it. Not every system says when somebody made a file.
         assert!(!rest().is_young || file.metadata().unwrap().created().is_err());
         std::thread::sleep(Duration::from_millis(20));
@@ -615,7 +613,8 @@ mod tests {
                 file.seek(SeekFrom::Start(position)).unwrap();
                 wait_for_write(&file);
                 let before = Version::now(&file).unwrap();
-                assert_eq!(after_change(&file, before, false).unwrap().version, before);
+                assert_eq!(after_change(&file, before).unwrap().version, before);
+                assert_eq!(on_server(&file, before).version, before);
                 assert_eq!(file.stream_position().unwrap(), position);
             }
             file.set_len(size + 500_000).unwrap();
@@ -644,17 +643,16 @@ mod tests {
         }
         // About others nobody knows much, and it takes longer to write a long file.
         assert!(same(time, time + STEP_NS, Times::Unknown) && !same(time, time + 5 * STEP_NS, Times::Unknown));
-        let long = |size: u64, now: i64, is_far| {
+        let long = |size: u64, now: i64, is_over| {
             let version = Version {
                 // No mount has this number, so nobody knows how it counts the time.
                 device: u64::MAX,
                 ..changed_at(time, size)
             };
-            is_fresh(&version, Some(now), is_far)
+            is_fresh(&version, Some(now), is_over)
         };
         assert!(long(100_000_000, time + 50_000_000, false) && !long(1000, time + 50_000_000, false));
         assert!(!long(u64::MAX, time + 3 * SECOND_NS, false));
-        // Whoever reads a file on a server has waited for the write.
         assert!(long(100_000_000, time + STEP_NS, true) && !long(100_000_000, time + 50_000_000, true));
 
         // A slow disk can hold up a write for some seconds, but not for ever.

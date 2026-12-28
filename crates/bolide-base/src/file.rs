@@ -126,12 +126,11 @@ impl About {
         if !clock::is_recent(&version, now) {
             return Some(Rest::sure(version));
         }
-        let is_far = is_far_away(self.block, version.device);
         // Most servers do not tell what others do with a file, and some take long to say so.
-        if is_far && mounts::kind(version.device) != Kind::Ceph {
-            return Some(clock::on_server(version));
+        if is_far_away(self.block, version.device) && mounts::kind(version.device) != Kind::Ceph {
+            return Some(clock::on_server(file, version));
         }
-        clock::after_change(file, version, is_far)
+        clock::after_change(file, version)
     }
 
     /// This is the quickest question to the system that tells all of it.

@@ -347,6 +347,12 @@ mod tests {
         thread::sleep(Duration::from_millis(70));
         let file = fs::File::options().write(true).open(&path).unwrap();
         let (is_done, mut answers, mut again, mut wrong) = (AtomicBool::new(false), 0, 0, None);
+        // On a server, one waits for the other much longer, and sees fewer versions.
+        let (many, some) = if file::comes_from_afar(&file).unwrap() {
+            (30, 0)
+        } else {
+            (100, 10)
+        };
         thread::scope(|scope| {
             scope.spawn(|| {
                 // There are only 7 in the file, so that is where this begins.
@@ -363,7 +369,7 @@ mod tests {
             let start = Instant::now();
             // On a machine that is busy, it takes longer to see enough.
             while wrong.is_none()
-                && start.elapsed().as_millis() < if answers > 100 && again > 10 { 700 } else { 10_000 }
+                && start.elapsed().as_millis() < if answers > many && again >= some { 700 } else { 10_000 }
             {
                 let mut tries = 0;
                 let read = steady(|| {
@@ -399,7 +405,7 @@ mod tests {
             "answer {answers} has these bytes, and so many of each: {wrong:?}"
         );
         assert!(
-            answers > 100 && again > 10,
+            answers > many && again >= some,
             "{answers} answers, and {again} of them not at once"
         );
     }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+use bolide_base::file::is_folder_far;
 use bolide_base::steady::{steady, watch};
 use bolide_base::{File, Result, Source};
 
@@ -262,6 +263,9 @@ mod slow {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_write_that_is_held_up_is_complete_before_somebody_reads() {
+    if is_folder_far(&std::env::temp_dir()) {
+        return; // Each read of a file from a server waits itself for such a write.
+    }
     let size = SIZE / 4;
     let memory = match slow::Memory::new(size, 9) {
         Ok(memory) => memory,

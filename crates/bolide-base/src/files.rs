@@ -492,8 +492,9 @@ mod tests {
 
         // While another thread makes room for more of them, a file with a high number does not stay.
         list().room = Room::Large;
-        // Nobody can set the time of the last change, so the clock of this process goes on instead.
-        clock::SKEW.set(10_000_000_000);
+        // Nobody can set the time of the last change, so the clock of this process goes on instead, also for longer
+        // than the files of a server need.
+        clock::SKEW.set(100_000_000_000);
         let one = open(path(0)).unwrap();
         assert!(one.is_settled() && Arc::ptr_eq(&one, &open(path(0)).unwrap()));
         assert!(Arc::ptr_eq(
@@ -599,7 +600,10 @@ mod tests {
         fs::rename(folder.join("new"), &path).unwrap();
         clock::SKEW.set(0);
         assert!(first(&open(&path).unwrap()) == b'n' && is_closed(&file) && count() == 0);
-        clock::SKEW.set(10_000_000_000);
+        clock::SKEW.set(100_000_000_000);
+        if crate::file::is_folder_far(folder) {
+            return; // Nobody asks a server whether a file still has a name.
+        }
         // Nobody asks for it any more, but somebody uses others. One of them still has another name.
         let (path, file) = make("forgotten");
         let (linked, other) = make("linked");
