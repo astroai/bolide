@@ -787,8 +787,13 @@ pub struct Stream {
 const STREAM: &str = "write_rows";
 
 impl Stream {
-    /// Open the table in this HDU, to add rows behind those that it has.
+    /// Open the table in this HDU, to add rows behind those that it has. That happens in the file itself, not in a copy.
     pub fn open(at: At<'_>) -> Result<Stream> {
+        if at.is_atomic {
+            return Err(Error::Argument(
+                "a stream of rows has no copy of the file to write to".into(),
+            ));
+        }
         let (mut file, rows) = table(at)?;
         let moves = moves(&file, rows, 0, 0);
         file.keep_sums(moves)?;

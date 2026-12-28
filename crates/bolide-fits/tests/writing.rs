@@ -311,6 +311,26 @@ fn checksums_follow_from_what_changes() {
     assert!(sums_are_right(name, 1));
 }
 
+#[test]
+fn rows_of_a_stream() {
+    let file = Temporary::new("stream", &all_kinds());
+    let mut wanted = shorts(file.name());
+    let mut stream = rows::Stream::open(At::new(file.name(), 1)).unwrap();
+    for numbers in [[7i16, 8], [9, 10]] {
+        let bytes = bytes_of(&numbers, |v| v.to_ne_bytes());
+        stream.append(batch(&plain(&bytes, DType::Int16, &[2])), WAY).unwrap();
+        wanted.extend(numbers);
+    }
+    stream.finish().unwrap();
+    assert_eq!(shorts(file.name()), wanted);
+    // It would lose all of them with the copy.
+    let copy = At {
+        is_atomic: true,
+        ..At::new(file.name(), 1)
+    };
+    assert!(rows::Stream::open(copy).is_err());
+}
+
 /// A table with an array and a number in each row, and THEAP that leaves a gap before the arrays. An image follows.
 fn with_gap(gap: usize, arrays: &[&[i32]]) -> Vec<u8> {
     let (mut rows, mut heap) = (Vec::new(), vec![0x33; gap]);
