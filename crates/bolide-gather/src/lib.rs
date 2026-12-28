@@ -902,6 +902,63 @@ mod tests {
     }
 
     #[test]
+    fn every_part_comes_once() {
+        let done = Mutex::new(Vec::new());
+        let part = |part: usize| {
+            done.lock().unwrap().push(part);
+            if part == 77 { Err(outside()) } else { Ok(()) }
+        };
+        each_part((0..50).collect(), 10, 1, |_| {}, part).unwrap();
+        assert!(done.lock().unwrap().drain(..).eq(0..50));
+        each_part((0..50).collect(), 10, 4, |_| {}, part).unwrap();
+        let mut all = std::mem::take(&mut *done.lock().unwrap());
+        all.sort_unstable();
+        assert!(all.into_iter().eq(0..50));
+        for threads in [1, 4] {
+            assert!(each_part((0..100).collect(), 10, threads, |_| {}, part).is_err());
+        }
+    }
+
+    #[test]
+    fn pieces_go_past_the_caches_to_any_address() {
+        let from: Vec<u8> = (0..300_000_usize).map(|i| ((i * i) >> 7) as u8).collect();
+        let mut out = vec![0; from.len() + 100];
+        for word in [None, Some(1), Some(2), Some(3), Some(4), Some(8), Some(16), Some(24)] {
+            for at in [0, 1, 2, 4, 8, 12, 16, 33, 63, 64] {
+                for len in [0, 48, 960, 288_000] {
+                    out.fill(0xaa);
+                    copy_past(&from[..len], word, &mut out[at..at + len]);
+                    let mut right = from[..len].to_vec();
+                    right.chunks_mut(word.unwrap_or(1)).for_each(<[u8]>::reverse);
+                    assert!(out[at..at + len] == right, "{word:?} at {at}, {len} bytes");
+                    assert!(out[..at].iter().chain(&out[at + len..]).all(|&byte| byte == 0xaa));
+                }
+            }
+        }
+    }
+
+    /// Bits count from the start of an array, which can be long before the first one that is read.
+    #[test]
+    fn some_bits_of_a_long_array() {
+        let bytes: Vec<u8> = (0..200_000_usize).map(|i| ((i * i) >> 5) as u8).collect();
+        let source: Arc<dyn Origin> = Arc::new(Memory(bytes.clone()));
+        for from in [5, 1_000_003] {
+            let mut block = Block::run(3, from, 1, 10);
+            block.repeat(40, 123, 11);
+            let mut out = vec![9; 440];
+            let mut gather = Gather::new(&source, Encoding::Bits, Goal::Read(&mut out));
+            gather.add(block).unwrap();
+            gather.finish().unwrap();
+            for (i, &found) in out.iter().enumerate() {
+                let bit = |column: usize| from as usize + i / 11 * 123 + column;
+                let bit = (i % 11).checked_sub(1).map(bit);
+                let right = bit.map_or(9, |bit| bytes[3 + bit / 8] >> (bit % 8) & 1);
+                assert_eq!(found, right, "{i}");
+            }
+        }
+    }
+
+    #[test]
     fn repeated_pieces_are_the_same_everywhere() {
         let from: Vec<u8> = (0..240).collect();
         for size in [1, 2, 3, 4, 8, 12, 16, 20, 24] {

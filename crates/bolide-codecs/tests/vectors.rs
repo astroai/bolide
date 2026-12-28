@@ -252,6 +252,23 @@ fn a_chunk_of_blosc_is_no_larger_than_others_can_read() {
     assert!(Encoder::default().blosc(&how, &bytes, &mut Buffer::default()).is_err());
 }
 
+/// They get a bit longer then, and there has to be room for that.
+#[test]
+fn bzip2_packs_bytes_that_look_like_chance() {
+    let mut state = 1u64;
+    let mut next = || {
+        state = state.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) ^ 0x55;
+        (state >> 16) as u8
+    };
+    let bytes: Vec<u8> = (0..1_000_000).map(|_| next()).collect();
+    let (mut room, mut out) = (Buffer::default(), vec![0; bytes.len()]);
+    let len = Encoder::default().bzip2(9, &bytes, &mut room).unwrap();
+    assert!(len > bytes.len());
+    let done = Decoder::default().bzip2(&room.bytes()[..len], &mut out);
+    assert_eq!(done, Ok(bytes.len()));
+    assert!(out == bytes);
+}
+
 #[test]
 fn gzip_does_not_lose_the_second_member() {
     // printf abc | gzip -n; printf defg | gzip -n

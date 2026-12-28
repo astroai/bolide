@@ -719,3 +719,113 @@ impl Bits<'_> {
         (is_end && self.cache == 0).then_some(self.at)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 4 pixels wide, 2 pixels high, 8 bits, 3 components.
+    const SIZE: &[u8] = &[8, 0, 2, 0, 4, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0];
+    const SIZE_OF_ONE: &[u8] = &[8, 0, 2, 0, 4, 1, 1, 0x11, 0];
+
+    /// What is wrong with an image that has these marks, each with its bytes, and then nothing.
+    fn error(marks: &[(u8, &[u8])], len: usize) -> String {
+        let mut packed = vec![0xff, 0xd8];
+        for (kind, segment) in marks {
+            packed.extend([0xff, *kind]);
+            packed.extend((segment.len() as u16 + 2).to_be_bytes());
+            packed.extend(*segment);
+        }
+        jpegls(&packed, &mut vec![0; len]).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn what_programs_add_does_not_matter() {
+        const END: &str = "this file is damaged: JPEG-LS has no mark where one should be";
+        assert_eq!(error(&[], 24), END);
+        for kind in 0xe0..=0xef {
+            assert_eq!(error(&[(kind, b"anything")], 24), END);
+        }
+        assert_eq!(error(&[(0xfe, b"a comment")], 24), END);
+        assert!(error(&[(0xdb, b"tables")], 24).contains("the marker db is not known"));
+        // Colors that nobody has changed.
+        assert_eq!(error(&[(0xe8, b"mrfx\0")], 24), END);
+        assert_eq!(error(&[(0xe8, b"mrfx")], 24), END);
+        assert_eq!(error(&[(0xe8, b"spiff")], 24), END);
+        assert!(error(&[(0xe8, b"mrfx\x01")], 24).contains("transformed colors"));
+    }
+
+    #[test]
+    fn a_mark_has_at_least_one_byte_of_ones() {
+        assert!(jpegls(&[0xd8, 0xff, 0xf7], &mut [0; 24]).is_err_and(|why| why.to_string().contains("no mark")));
+        assert!(jpegls(&[0xff, 0xf7], &mut [0; 24]).is_err_and(|why| why.to_string().contains("this is not JPEG-LS")));
+        let mut at = 1;
+        assert_eq!(marker(&[7, 0xff, 0xff, 0xff, 0xda, 1], &mut at), Ok(0xda));
+        assert_eq!(at, 5);
+    }
+
+    #[test]
+    fn an_image_has_one_size_that_fits() {
+        assert!(error(&[(0xf7, SIZE)], 24).contains("no mark"));
+        assert!(error(&[(0xf7, SIZE)], 23).contains("longer than it should be"));
+        assert!(error(&[(0xf7, SIZE), (0xf7, SIZE)], 24).contains("the marker f7 is not known"));
+        assert!(error(&[(0xda, &[1, 1, 0, 0, 0, 0])], 24).contains("without a size"));
+        assert!(error(&[(0xf7, &SIZE[..5])], 24).contains("has no size"));
+        // The place of a byte, and what it cannot be.
+        for (at, value) in [(0, 1), (0, 17), (2, 0), (4, 0), (5, 0)] {
+            let mut size = SIZE.to_vec();
+            size[at] = value;
+            assert!(
+                error(&[(0xf7, &size)], 24).contains("bits is not known"),
+                "{at} {value}"
+            );
+        }
+        for at in [7, 10, 13] {
+            let mut size = SIZE.to_vec();
+            size[at] = 0x21;
+            assert!(error(&[(0xf7, &size)], 24).contains("several sizes"), "{at}");
+        }
+        for size in [&SIZE[..12], &[SIZE, &[4, 0x11, 0]].concat()] {
+            assert!(error(&[(0xf7, size)], 24).contains("several sizes"));
+        }
+    }
+
+    #[test]
+    fn scans_that_nobody_knows() {
+        let scan = |size: &[u8], scan: &[u8]| error(&[(0xf7, size), (0xda, scan)], 24);
+        // These are known, but nothing comes behind them.
+        for known in [
+            &[1, 1, 0, 0, 0, 0][..],
+            &[3, 1, 0, 2, 0, 3, 0, 0, 1, 0],
+            &[3, 1, 0, 2, 0, 3, 0, 2, 2, 0],
+        ] {
+            assert!(
+                !scan(SIZE, known).contains("not known"),
+                "{known:?}: {}",
+                scan(SIZE, known)
+            );
+        }
+        for (what, unknown) in [
+            ("shifted or mapped", &[1, 1, 0, 0, 0, 4][..]),
+            ("shifted or mapped", &[1, 1, 1, 0, 0, 0]),
+            ("shifted or mapped", &[3, 1, 0, 2, 0, 3, 7, 0, 1, 0]),
+            ("3 components that are mixed as 0", &[3, 1, 0, 2, 0, 3, 0, 0, 0, 0]),
+            ("3 components that are mixed as 3", &[3, 1, 0, 2, 0, 3, 0, 0, 3, 0]),
+            ("1 components that are mixed as 1", &[1, 1, 0, 0, 1, 0]),
+            ("2 components that are mixed as 1", &[2, 1, 0, 2, 0, 0, 1, 0]),
+        ] {
+            assert!(
+                scan(SIZE, unknown).contains(what),
+                "{unknown:?}: {}",
+                scan(SIZE, unknown)
+            );
+        }
+        // All components, but only two.
+        let two = [&[8, 0, 2, 0, 4, 2][..], &[1, 0x11, 0, 2, 0x11, 0]].concat();
+        assert!(scan(&two, &[2, 1, 0, 2, 0, 0, 1, 0]).contains("2 components that are mixed as 1"));
+        assert!(scan(SIZE_OF_ONE, &[1, 1, 0, 0, 1, 0]).contains("1 components that are mixed as 1"));
+        for cut in [&[][..], &[1, 1, 0, 0, 0], &[3, 1, 0, 2, 0, 0]] {
+            assert!(scan(SIZE, cut).contains("without parameters"), "{cut:?}");
+        }
+    }
+}
