@@ -330,6 +330,8 @@ impl Packer {
     #[inline(always)]
     fn far_pays(&self, window: &Window) -> bool {
         const BITS: u32 = 11;
+        /// So many equal bytes are no accident.
+        const LONG: usize = 32;
         let Window {
             bytes,
             start,
@@ -345,16 +347,33 @@ impl Packer {
             *costs = part.counts.costs();
         }
         let mut seen = [0_u16; 1 << BITS];
+        // The same with all 8 bytes, because the first half of a round number is 0.
+        let mut rows = [0_u16; 1 << BITS];
+        let of_all = |now: u64| hash(now ^ now >> 32, BITS);
         let numbers = (bytes.len() - start) / stride;
         let every = (numbers / 1024).max(4);
-        let (mut part, mut looks, mut hits, mut gained) = (0, 0, 0, 0);
+        let (mut part, mut looks, mut hits, mut gained, mut repeats) = (0, 0, 0, 0, 0);
         let mut i = start.next_multiple_of(stride) + every * stride;
         while i + 8 <= bytes.len() {
             let now = eight(bytes, i);
+            looks += 1;
+            // Whatever comes again after a distance that is no multiple of the steps, as rows of images do, is only
+            // seen from a place between them.
+            if looks % 4 == 0 {
+                let i = i - looks / 4 % every * stride;
+                let now = eight(bytes, i);
+                let distance = usize::from((i as u16).wrapping_sub(rows[of_all(now)]));
+                if (2 * stride + 1..=i.min(FARTHEST)).contains(&distance)
+                    && now != eight(bytes, i - stride)
+                    && same(&bytes[i - distance..], &bytes[i..], LONG) == LONG
+                {
+                    repeats += 1;
+                }
+            }
+            rows[of_all(now)] = i as u16;
             let place = &mut seen[hash(now, BITS)];
             let distance = usize::from((i as u16).wrapping_sub(*place));
             *place = i as u16;
-            looks += 1;
             if looks % 4 == 0 && (1..=i.min(FARTHEST)).contains(&distance) {
                 let before = eight(bytes, i - distance);
                 if now as u32 == before as u32 {
@@ -378,13 +397,17 @@ impl Packer {
             }
             i += every * stride;
         }
+        // One of `every` looks finds a row that comes once more, and more of them one that comes again and again.
+        if 16 * repeats * every > looks {
+            return true;
+        }
         // With little noise, two numbers of 16 bits have often been together before. No match gains much then, but when
         // all numbers have one, they need no codes for literals.
         if stride == 2 && numbers >= WINDOW / 4 && hits * 10 > looks {
             return true;
         }
         // With all numbers in the table, there would be more matches.
-        let gained = gained * every as u64 * numbers as u64 / looks.max(1) / COST_OF_BIT as u64;
+        let gained = gained * every as u64 * numbers as u64 / looks.max(1) as u64 / COST_OF_BIT as u64;
         gained > (numbers as u64 * 5 / 16).min(u64::from(bits / 128).max(1024))
     }
 

@@ -233,13 +233,13 @@ impl Shares {
     /// `longest`.
     fn best_width(&self, bits: usize, longest: usize) -> usize {
         /// How many cycles it takes to fill the tables for each entry of the first one.
-        const FILL: usize = 5;
+        const FILL: u64 = 5;
         // A symbol takes about so many bits.
-        let symbols = bits / 8;
+        let symbols = bits as u64 / 8;
         let time = |&width: &usize| {
             // With the widest one, not everything that a step reads stays in the first cache.
             let step = if width == WIDEST { 11 } else { 10 };
-            (FILL << width) + symbols * step * self.steps(width) as usize / ONE_STEP as usize
+            (FILL << width) + symbols * step * u64::from(self.steps(width)) / u64::from(ONE_STEP)
         };
         let narrowest = longest.clamp(NARROWEST_OF_ALL, NARROWEST);
         (narrowest..=WIDEST).min_by_key(time).unwrap_or(WIDEST)

@@ -2,8 +2,9 @@
 //! and kept, as a library for streams has to do it, and that costs as much as the work for a small tile.
 //!
 //! [`unpack`] takes and refuses the same streams as zlib does. [`Unpacker::unpack_each`] does the same for many
-//! streams, some of them at the same time on one core, which takes about half as long. [`Packer`] has one level: about
-//! as small as the fastest one of zlib. Its bytes are the same on every processor.
+//! streams, some of them at the same time on one core, which takes about half as long. [`Packer`] has one level, for
+//! numbers: as small as the fastest one of zlib or smaller, but for a few kinds of round numbers and for texts, which can
+//! be up to twice as large. Its bytes are the same on every processor.
 
 mod codes;
 mod copy;
@@ -197,14 +198,19 @@ fn unpack_more_with(
     let mut stream = Stream::new(&packed[start..]);
     let before = out.len();
     let mut room = match (out.capacity() - before).saturating_sub(ROOM_BEHIND) {
-        spare if spare >= packed.len() => spare,
         // Most streams need no more than this.
-        _ => packed.len().saturating_mul(4),
+        0 => packed.len().saturating_mul(4),
+        spare => spare,
     };
     loop {
         room = room.min(most).saturating_add(ROOM_BEHIND);
-        if out.try_reserve(room - (out.len() - before)).is_err() {
-            return Err(Trouble::TooLong);
+        // What follows the stream can be much longer than what comes out of it, so less than that may be enough.
+        let mut more = room - (out.len() - before);
+        while out.try_reserve(more).is_err() {
+            more /= 2;
+            if more < ROOM_BEHIND {
+                return Err(Trouble::TooLong);
+            }
         }
         let spare = out.capacity() - before;
         // SAFETY: the vector has room for so many bytes from there on, and the first ones are those that are written.
@@ -235,8 +241,11 @@ pub fn size_of_all(packed: &[u8]) -> Option<usize> {
     let low = u64::from(u32::from_le_bytes(*packed.last_chunk()?));
     let least = packed.len() as u64 / 8 * 7;
     let more = least.saturating_sub(low).next_multiple_of(1 << 32);
-    let size = usize::try_from(low + more).ok()?;
-    (size / LARGEST <= packed.len()).then_some(size)
+    // A small file can have more bytes around its stream than in it.
+    [low + more, low]
+        .into_iter()
+        .filter_map(|size| usize::try_from(size).ok())
+        .find(|size| size / LARGEST <= packed.len())
 }
 
 /// Go on with a stream until its end.

@@ -179,7 +179,8 @@ impl<'a> Parts<'a> {
         self.spare.lock().unwrap_or_else(PoisonError::into_inner).push(memory);
     }
 
-    /// All bytes that came out, and how many were packed. None if the guess was wrong.
+    /// All bytes that came out, and how many were packed. None if the guess was wrong. The vector can have far more
+    /// room than bytes, because nobody knew how many there would be, so whoever keeps it should shrink it.
     pub fn finish(self) -> Option<(Vec<u8>, usize)> {
         let end = self.begin + self.end.get()?.div_ceil(8);
         let mut sum = crc32fast::Hasher::new();
@@ -313,11 +314,15 @@ impl Memory {
     }
 }
 
+/// So many places may look like the beginning of a block after a first look and be none. In 256 KB of a real stream there
+/// are about 1000 of them, but somebody can make a file of nothing else, and each of them takes a microsecond.
+const MOST_TRIES: usize = 1 << 12;
+
 /// The first of these bits where a block with codes of its own can begin that is not the last one.
 fn find(stream: &[u8], bits: Range<usize>) -> Option<usize> {
     /// So many places are looked at together.
     const AT_ONCE: usize = 48;
-    let mut codes = BlockCodes::NONE;
+    let (mut codes, mut tries) = (BlockCodes::NONE, 0);
     for first in bits.clone().step_by(AT_ONCE) {
         let word = u64::from_le_bytes(*stream.get(first / 8..)?.first_chunk()?);
         // For each place, whether the next bits are 001, and then come two numbers of 5 bits below 30.
@@ -326,10 +331,13 @@ fn find(stream: &[u8], bits: Range<usize>) -> Option<usize> {
         let mut places = has_codes & !is_large(3) & !is_large(8) & !(u64::MAX << AT_ONCE);
         while places > 0 {
             let place = first + places.trailing_zeros() as usize;
-            if place < bits.end && is_block(stream, place, &mut codes) {
+            if place < bits.end && is_block(stream, place, &mut codes, &mut tries) {
                 return Some(place);
             }
             places &= places - 1;
+        }
+        if tries > MOST_TRIES {
+            break;
         }
     }
     None
@@ -337,7 +345,7 @@ fn find(stream: &[u8], bits: Range<usize>) -> Option<usize> {
 
 /// Whether the codes of a block can begin here, behind the first three bits.
 #[inline(always)]
-fn is_block(stream: &[u8], at: usize, codes: &mut BlockCodes) -> bool {
+fn is_block(stream: &[u8], at: usize, codes: &mut BlockCodes, tries: &mut usize) -> bool {
     /// Whatever codes have to use up together, and how much the codes of four lengths do.
     const FULL: usize = 1 << 7;
     const USED: [u16; 1 << 12] = {
@@ -361,6 +369,7 @@ fn is_block(stream: &[u8], at: usize, codes: &mut BlockCodes) -> bool {
         .sum::<u16>();
     // Nearly all other places end here.
     usize::from(used) == FULL && {
+        *tries += 1;
         let mut bits = Bits::new(stream);
         bits.go_to(at + 3);
         codes.read(&mut bits).is_ok()
@@ -427,7 +436,7 @@ mod tests {
 
         /// A block of a few literals, and many matches from all over the window. Returns the number of its bytes.
         fn push_block(&mut self, seed: usize, is_last: bool, written: usize) -> usize {
-            let random = |i: usize| (seed + i).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+            let random = |i: usize| (((seed + i) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize;
             self.push(0b100 | usize::from(is_last), 3);
             // 286 symbols, 30 distances, and 12 lengths of codes.
             for (number, bits) in [(286 - 257, 5), (30 - 1, 5), (12 - 4, 4)] {
@@ -455,6 +464,23 @@ mod tests {
             }
             self.push_code(256, 226, 9);
             bytes
+        }
+    }
+
+    /// Bytes that look like the beginning of a block again and again must not keep anybody for long.
+    #[test]
+    fn a_search_ends_after_many_tries() {
+        let looks_right = [0x88, 0xce, 0xa8];
+        let mut row = Row::default();
+        row.push_block(1, false, 0);
+        let byte = |bits: &[bool]| bits.iter().rev().fold(0, |byte, &bit| byte << 1 | u8::from(bit));
+        let block: Vec<u8> = row.0.chunks(8).map(byte).collect();
+        for (times, found) in [(100, true), (100_000, false)] {
+            let mut stream = looks_right.repeat(times);
+            let start = 8 * stream.len();
+            stream.extend(&block);
+            let end = 8 * stream.len();
+            assert_eq!(find(&stream, 0..end), found.then_some(start));
         }
     }
 
