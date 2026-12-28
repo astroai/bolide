@@ -1,7 +1,9 @@
 """HDUs by their names, and what is in a file."""
 
 import functools
+import os
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -284,6 +286,16 @@ def test_info_shows_what_is_in_front_of_damage(path, capsys):
                 assert f"another HDU header at byte {header}{name} could not be parsed (" in first and why in first
                 assert others == lines
     assert cli.main(["info", str(path)]) == 2 and lines[1] in capsys.readouterr().err
+
+
+def test_the_command_needs_nothing_but_python(path):
+    """Whoever installs a wheel for JAX or PyTorch may have no NumPy, which only the gate needs."""
+    code = "import sys; sys.modules['numpy'] = None; from bolide import cli; sys.exit(cli.main(['info', sys.argv[1]]))"
+    folder = str(Path(cli.__file__).parents[1])
+    done = subprocess.run(
+        [sys.executable, "-c", code, path], env={**os.environ, "PYTHONPATH": folder}, capture_output=True, text=True
+    )
+    assert done.returncode == 0 and "SCI, 2" in done.stdout, done.stderr
 
 
 def test_the_package_knows_its_version():

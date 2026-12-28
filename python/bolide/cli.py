@@ -8,8 +8,6 @@ import re
 import sys
 import traceback
 
-from bolide import sandbox
-
 UNITS = {"pixel": (1e9, "ns per pixel"), "cutout": (1e6, "us per cutout")}
 
 
@@ -104,6 +102,8 @@ def _limit():
 
 
 def _gate(options):
+    from bolide import sandbox  # which needs NumPy, and `bolide info` does not
+
     if not sandbox.INCLUDE.exists():
         raise sandbox.Unavailable("the gate only works in a copy of the repository, where the engines are")
     from bolide import gate, ledger  # they take a second to load, which the other commands do not need
