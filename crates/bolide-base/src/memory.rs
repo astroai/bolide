@@ -800,13 +800,21 @@ pub(crate) mod tests {
         };
         let _alone = ALONE.lock();
         let size = 8 << 20;
-        let block = Block::new(size).unwrap();
-        // SAFETY: the block has these bytes, and nobody else uses them. They are written before anybody reads them.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(block.start.as_ptr(), size) };
-        populate(bytes.chunks_mut(5000));
-        let before = faults();
-        bytes.fill(1);
-        assert!(faults() - before < 100, "{} faults", faults() - before);
+        let counts = std::array::from_fn::<_, 5, _>(|_| {
+            clear();
+            let block = Block::new(size).unwrap();
+            // SAFETY: the block has these bytes, and nobody else uses them. They are written before anybody reads them.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(block.start.as_ptr(), size) };
+            populate(bytes.chunks_mut(5000));
+            let before = faults();
+            bytes.fill(1);
+            faults() - before
+        });
+        // Now and then, a system with several memories takes some pages away to see who uses them.
+        assert!(
+            counts.iter().filter(|&&faults| faults < 100).count() >= 3,
+            "{counts:?} faults"
+        );
     }
 
     #[test]

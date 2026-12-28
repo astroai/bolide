@@ -79,6 +79,7 @@ unsafe extern "C" {
     #[link_name = "bolide_fffree"]
     fn fffree(memory: *mut c_void, status: Int) -> c_int;
     fn signal(number: c_int, handler: usize) -> usize;
+    fn getrlimit(resource: c_int, limits: *mut [u64; 2]) -> c_int;
     fn setrlimit(resource: c_int, limits: *const [u64; 2]) -> c_int;
 }
 
@@ -921,11 +922,6 @@ fn attack(random: &mut Random, seeds: &[Vec<u8>], path: &Path) -> usize {
 fn nothing_breaks_it() {
     const FILE_SIZE: c_int = 1; // RLIMIT_FSIZE
     const MEMORY: c_int = 9; // RLIMIT_AS
-    const NO_LIMIT: u64 = if cfg!(target_os = "macos") {
-        u64::MAX >> 1
-    } else {
-        u64::MAX
-    };
     let cases = env::var("BOLIDE_FUZZ").map_or(3_000, |text| text.parse().unwrap());
     let threads = env::var("BOLIDE_THREADS").map_or(1, |text| text.parse().unwrap());
     let from = env::var("BOLIDE_FROM").map_or(0, |text| text.parse().unwrap());
@@ -937,10 +933,17 @@ fn nothing_breaks_it() {
     // memory for them.
     unsafe {
         signal(25, 1);
-        assert_eq!(setrlimit(FILE_SIZE, &[1 << 25, NO_LIMIT]), 0);
         // On macOS every program has more addresses than that from the start.
-        if !cfg!(target_os = "macos") {
-            assert_eq!(setrlimit(MEMORY, &[1 << 32, NO_LIMIT]), 0);
+        let is_mac = cfg!(target_os = "macos");
+        for (resource, limit) in [(MEMORY, 1 << 32), (FILE_SIZE, 1 << 25)]
+            .into_iter()
+            .skip(is_mac.into())
+        {
+            // Somebody else can have set lower ones, which nobody may raise.
+            let mut limits = [0; 2];
+            assert_eq!(getrlimit(resource, &mut limits), 0);
+            limits[0] = limits[1].min(limit);
+            assert_eq!(setrlimit(resource, &limits), 0);
         }
     }
     let next = AtomicU64::new(from);

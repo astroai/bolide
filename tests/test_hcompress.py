@@ -67,14 +67,14 @@ def expected(batch):
     return out
 
 
-def test_pixels(decode):
+def test_pixels(survey_images, decode):
     for label, batch in probes.hcompress_boxes(np.random.default_rng(1), probes.ENOUGH["hcompress_boxes"]):
         is_damaged, out = decode(batch)
         assert not any(is_damaged), label
         np.testing.assert_array_equal(out, expected(batch), label)
 
 
-def test_damage(decode, reference, request):
+def test_damage(survey_images, decode, reference, request):
     """The core also takes tiles that are too large for the engines."""
     is_core = "the core" in request.node.name
     for label, batch in probes.damaged_boxes(np.random.default_rng(2), 400):
@@ -100,7 +100,7 @@ def test_the_largest_tile(decode, request, shape):
     assert is_damaged == [True] or len(set(out.tolist())) == 1 and GUARD not in out
 
 
-def test_the_planted_engine_is_wrong_only_at_the_edges_of_smoothed_boxes(tmp_path):
+def test_the_planted_engine_is_wrong_only_at_the_edges_of_smoothed_boxes(survey_images, tmp_path):
     decode, wrong = kernel(ROOT / "planted/forgets-the-neighbours/engine.toml", tmp_path), 0
     for label, batch in probes.hcompress_boxes(np.random.default_rng(3), probes.ENOUGH["hcompress_boxes"]):
         differ = np.flatnonzero(decode(batch)[1] != expected(batch))

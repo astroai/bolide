@@ -22,14 +22,7 @@ from bolide.batches import PADDING, same_bits
 
 ROOT = Path(__file__).resolve().parents[1]
 GENERATORS = tuple(probes.ENOUGH)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def corpus_is_here():
-    try:
-        probes._survey_images()
-    except FileNotFoundError as missing:
-        pytest.skip(str(missing))
+pytestmark = pytest.mark.usefixtures("survey_images")
 
 
 def draw(name, seed, n=None, folder=None):

@@ -4,6 +4,7 @@ import bz2
 import gzip
 import io
 import lzma
+import os
 import re
 import subprocess
 import sys
@@ -312,7 +313,10 @@ def test_a_file_that_does_not_fit_into_memory_is_an_error(tmp_path):
             for _ in range(1024 if name == "gzip" else 500):
                 file.write(packer.compress(mega))
             file.write(packer.flush())
-    done = subprocess.run([sys.executable, "-c", TIGHT, *paths], capture_output=True, text=True, timeout=100)
+    # Otherwise the C library takes 128 MB of addresses for each thread, and then there are none for anything else.
+    environment = os.environ | {"MALLOC_ARENA_MAX": "1"}
+    program = [sys.executable, "-c", TIGHT, *paths]
+    done = subprocess.run(program, capture_output=True, text=True, timeout=100, env=environment)
     text = "there is no memory for what {0} has packed in this file"
     assert done.stdout.splitlines() == [f"{path}: {text.format(path.name)}" for path in paths], done.stderr
 

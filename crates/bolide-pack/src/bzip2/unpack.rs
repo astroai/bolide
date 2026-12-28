@@ -198,7 +198,10 @@ fn read_block(bits: &mut Bits, size: usize, block: &mut Vec<u32>) -> Option<usiz
     if is_mixed || n == 0 || !(2..=6).contains(&n_codes) {
         return None;
     }
-    let (mut recent, mut choices) = ([0, 1, 2, 3, 4, 5], Vec::with_capacity(n_choices as usize));
+    let (mut recent, mut choices, mut codes) = ([0, 1, 2, 3, 4, 5], Vec::new(), Vec::new());
+    // Somebody who has no memory gets no answer, here and below, and goes on.
+    choices.try_reserve_exact(n_choices as usize).ok()?;
+    codes.try_reserve_exact(n_codes).ok()?;
     for _ in 0..n_choices {
         bits.fill();
         let i = bits.word.leading_ones() as usize;
@@ -206,7 +209,6 @@ fn read_block(bits: &mut Bits, size: usize, block: &mut Vec<u32>) -> Option<usiz
         choices.push(recent[0]);
         bits.skip(i + 1)?;
     }
-    let mut codes = Vec::with_capacity(n_codes);
     for _ in 0..n_codes {
         let (mut lengths, mut length) = ([0; MOST_SYMBOLS], bits.take(5)?);
         for of_symbol in &mut lengths[..n + 2] {
@@ -230,7 +232,6 @@ fn read_block(bits: &mut Bits, size: usize, block: &mut Vec<u32>) -> Option<usiz
     block.clear();
     'block: {
         for choice in choices {
-            // Somebody who has no memory gets no answer, and goes on.
             block.try_reserve(IN_A_ROW).ok()?;
             for _ in 0..IN_A_ROW {
                 let symbol = codes[choice].symbol(bits)?;
