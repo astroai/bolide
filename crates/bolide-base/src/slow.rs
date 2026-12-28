@@ -426,10 +426,12 @@ pub struct Together<F: FnMut(Range<u64>)> {
 }
 
 impl<F: FnMut(Range<u64>)> Together<F> {
+    /// `work` gets each range that is complete.
     pub fn new(work: F) -> Self {
         Together { range: 0..0, work }
     }
 
+    /// The next range. It must not begin before the last one did.
     pub fn add(&mut self, range: Range<u64>) {
         if range.start >= self.range.start && range.start <= self.range.end.saturating_add(GAP) {
             if self.range.is_empty() {

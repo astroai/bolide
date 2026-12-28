@@ -1,4 +1,15 @@
 //! `bolide._native`: arrays, threads, FITS files and work on images for Python.
+//!
+//! torchfits 2.0 calls this module, and it changes when torchfits needs something else. `python/bolide/_native.pyi` has
+//! all of its functions, most of which are in the modules `python` of the other crates. For cutouts from images, there is
+//! `bolide.open`, which does not change like that.
+//!
+//! ```python
+//! from bolide import _native
+//!
+//! with _native.FitsFile("image.fits") as file:
+//!     print(file.num_hdus(), file.header_values(0)["BITPIX"])
+//! ```
 
 use std::path::PathBuf;
 

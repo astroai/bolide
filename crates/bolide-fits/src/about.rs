@@ -67,6 +67,7 @@ pub fn is_packed(hdu: &Hdu) -> bool {
             .is_some_and(|value| raw::logical(&value).unwrap_or(false))
 }
 
+/// How many rows a table has. A compressed one has those of the table that it holds.
 pub fn rows(hdu: &Hdu, reader: &str) -> Result<i64> {
     let stored = table(hdu, reader)?.rows;
     if !is_packed(hdu) {
@@ -106,10 +107,13 @@ pub fn first_with_data(fits: &Fits) -> Result<Option<i64>> {
 
 /// The names of the columns, and their formats.
 pub struct Columns {
+    /// What users call them, from the first column on.
     pub names: Vec<String>,
+    /// TFORM of each of them, or ZFORM if the table is compressed.
     pub formats: Vec<String>,
 }
 
+/// The columns of a table as a user knows them. `reader` is who asks, for the message.
 pub fn columns<'a>(hdu: &'a Hdu, reader: &str) -> Result<&'a Columns> {
     Ok(table(hdu, reader)?.names.get_or_init(|| find_columns(hdu)))
 }
@@ -195,12 +199,16 @@ pub struct Scale {
     pub changes: bool,
     /// Whether everything that the header says could be read.
     pub is_sound: bool,
+    /// What the integers of an image are multiplied with. For an image of floats it is 1 here, whatever the header
+    /// says.
     pub scale: f64,
+    /// What is added to them after that, or 0.
     pub zero: f64,
     /// Whether BLANK marks missing pixels.
     pub has_blank: bool,
 }
 
+/// How the integers of this image become its values.
 pub fn scale(hdu: &Hdu) -> Scale {
     let mut out = Scale {
         changes: false,

@@ -75,10 +75,13 @@ pub enum Values {
 /// A table and the place where its bytes come from.
 #[derive(Clone, Copy)]
 pub struct Reader<'a> {
+    /// What the header says about it.
     pub table: &'a Table,
+    /// Where the bytes come from.
     pub source: &'a dyn Source,
     /// The same as a file, if it is one, because parts of that can be mapped.
     pub file: Option<&'a File>,
+    /// How many threads may work on a request.
     pub threads: usize,
 }
 
@@ -91,6 +94,7 @@ pub(super) struct Run {
 }
 
 impl Choice<'_> {
+    /// How many rows these are.
     pub fn len(&self) -> usize {
         match self {
             Choice::Span(start, end) => end.saturating_sub(*start),
@@ -98,10 +102,12 @@ impl Choice<'_> {
         }
     }
 
+    /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// The number in the table of the row that comes out as number `at`.
     pub fn row(&self, at: usize) -> usize {
         match self {
             Choice::Span(start, _) => start + at,

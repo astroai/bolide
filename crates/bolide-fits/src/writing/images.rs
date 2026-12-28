@@ -17,12 +17,14 @@ use crate::checksums::Sum;
 /// How an image is compressed.
 #[derive(Clone, Debug)]
 pub struct Compression {
+    /// How the numbers of a tile become fewer bytes.
     pub codec: Codec,
     /// The sides of a tile, in the order of the axes of a tensor. Without them, a tile is a row, or 16 rows for
     /// HCOMPRESS_1.
     pub tile: Option<Vec<usize>>,
     /// Steps per standard deviation of the noise that floats keep, or 0 to keep all of them.
     pub level: Option<f32>,
+    /// How floats are rounded, if `level` rounds them.
     pub dithering: Dithering,
     /// ZDITHER0, or 0 for another one every time.
     pub seed: i32,
@@ -316,6 +318,7 @@ impl Stream {
         })
     }
 
+    /// The rows of a tile. Every block for [`Stream::write`] but the last one has a multiple of them.
     pub fn tile_rows(&self) -> usize {
         self.tile_rows
     }
@@ -351,6 +354,7 @@ impl Stream {
         Ok(())
     }
 
+    /// Put everything in order and hand it to the system.
     pub fn finish(self) -> Result<()> {
         let (rows, missing) = (self.shape[0], self.shape[0] - self.done);
         if missing > 0 {

@@ -10,6 +10,19 @@
 //! - [`wide`] lets work use the instructions that only some processors have.
 //!
 //! What is unpacked is untrusted. Damage gives an error, and nobody gets more bytes than they ask for.
+//!
+//! ```
+//! use bolide_pack::deflate::{Packer, Wrapper, unpack};
+//!
+//! let bytes = [7; 1000];
+//! let mut room = [0; 2000];
+//! let size = Packer::default().pack(&bytes, Wrapper::Gzip, &mut room).expect("there is room");
+//! let mut out = [0; 1000];
+//! assert_eq!(unpack(&room[..size], Wrapper::Gzip, &mut out), Ok((size, 1000)));
+//! assert_eq!(out, bytes);
+//! ```
+//!
+//! `README.md` has more of them: many blocks at once, and a loop for wide registers.
 #![deny(unsafe_code)]
 
 pub mod bzip2;
@@ -18,3 +31,7 @@ pub mod deflate;
 mod huffman;
 #[allow(unsafe_code)]
 pub mod wide;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

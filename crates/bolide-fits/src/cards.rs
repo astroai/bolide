@@ -17,24 +17,33 @@ const TEXT: [&str; 20] = [
     "CUNIT3", "CUNIT4", "OBJECT", "TELESCOP", "INSTRUME", "OBSERVER", "DATE-OBS", "DATE", "ORIGIN",
 ];
 
+/// The value of a keyword, by how the card writes it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value<'a> {
     /// The card has a keyword, but nothing after its `=`.
     Nothing,
+    /// `T` or `F`.
     Logical(bool),
+    /// Digits without a point, such as `-3`.
     Integer(i64),
     /// An integer with more than 64 bits.
     Large(Cow<'a, str>),
+    /// With a point or an exponent, such as `1.5` or `1E3`.
     Real(f64),
+    /// Two numbers between parentheses.
     Complex(f64, f64),
+    /// What stands between two apostrophes, without the blanks at its end.
     Text(Cow<'a, str>),
 }
 
 /// A keyword as Python shows it. A long string is one, also when it takes several cards.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry<'a> {
+    /// Its name, such as `NAXIS1`.
     pub key: &'a str,
+    /// What stands behind the `=`.
     pub value: Value<'a>,
+    /// What stands behind the `/`. It is empty for `COMMENT` and `HISTORY`, whose text is the value.
     pub comment: Cow<'a, str>,
 }
 
@@ -139,6 +148,7 @@ enum Kind {
 /// A card with a name, and those that go on with its string.
 #[derive(Clone, Copy, Debug)]
 pub struct Raw<'a> {
+    /// The name of the keyword.
     pub key: &'a str,
     kind: Kind,
     card: &'a str,

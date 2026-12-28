@@ -25,12 +25,15 @@ const LEAST_GZIP: usize = 20;
 
 /// What the header of the compressed table says.
 pub struct Summary {
+    /// How many tiles there are.
     pub tiles: usize,
     /// The rows of a tile.
     pub rows: usize,
+    /// The bytes of the heap, which holds all blocks.
     pub heap: u64,
     /// The bytes of the longest block of each column.
     pub longest: Vec<usize>,
+    /// ZCTYPn, the codec of each column.
     pub codecs: Vec<&'static str>,
 }
 

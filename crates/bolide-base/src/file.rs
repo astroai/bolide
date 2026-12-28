@@ -37,14 +37,20 @@ const TRIES: usize = 10;
 /// tells the time, and unless somebody has changed the file in one of the two ways that [`steady`] cannot see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version {
+    /// The file system that has the file.
     pub device: u64,
+    /// The number of the file there.
     pub inode: u64,
+    /// Its size in bytes.
     pub size: u64,
+    /// When somebody has written to it last, in nanoseconds since 1970. A program can set this time.
     pub modified_ns: i64,
+    /// When anything about it has changed last, in nanoseconds since 1970. Only the system sets this time.
     pub changed_ns: i64,
 }
 
 impl Version {
+    /// The version that the system describes with this.
     pub fn of(about: &Metadata) -> Version {
         let ns = |seconds: i64, rest: i64| seconds.wrapping_mul(1_000_000_000).wrapping_add(rest);
         Version {
@@ -193,6 +199,7 @@ fn open_with_care(path: &Path) -> io::Result<(About, std::fs::File)> {
 
 /// Where the bytes of a file come from: a disk, memory, or a server that sends parts of a file.
 pub trait Source: Send + Sync {
+    /// How many bytes there are.
     fn size(&self) -> u64;
 
     /// Fill `out` with the bytes from `at` on. It is an error if there are fewer.
@@ -288,6 +295,7 @@ pub struct Look<'a> {
 }
 
 impl File {
+    /// Open a file for this caller alone. [`files::open`] keeps it open for the next one.
     pub fn open(path: impl Into<PathBuf>) -> Result<File> {
         File::open_with(path.into(), &[], 0, |_| Vec::new()).map(|(file, _)| file)
     }
@@ -370,10 +378,12 @@ impl File {
         }
     }
 
+    /// The path under which it was opened.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// The file of the standard library, for what this one does not have.
     pub fn file(&self) -> &Arc<std::fs::File> {
         &self.file
     }

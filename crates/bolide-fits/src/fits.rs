@@ -72,12 +72,16 @@ pub enum Needs<'a> {
 
 /// What a name can lack, in the order in which CFITSIO tries it.
 const ENDINGS: [&str; 7] = [".gz", ".bz2", ".Z", ".z", ".zip", "-z", "-gz"];
+/// What an HDU holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// An image, or a header with nothing behind it.
     Image,
     /// An image that a table holds in compressed tiles.
     CompressedImage,
+    /// A table whose rows are text, which is `XTENSION= 'TABLE'`.
     AsciiTable,
+    /// A table whose rows are bytes, which is `XTENSION= 'BINTABLE'`.
     BinaryTable,
 }
 
@@ -87,23 +91,29 @@ pub struct Hdu {
     pub index: usize,
     /// The first byte of the header.
     pub start: u64,
+    /// What it holds.
     pub kind: Kind,
     /// Where the data begin, and where the next HDU does.
     pub data: Range<u64>,
+    /// The cards.
     pub header: Header,
     /// The type and the size of an image, also of a compressed one, in the order of NAXISn.
     pub bitpix: i32,
+    /// NAXIS1, NAXIS2 and so on. The pixels of one row lie side by side along the first one.
     pub axes: Vec<i64>,
+    /// The rows of a table.
     pub rows: i64,
     /// Bytes of a row.
     pub row: i64,
     /// Where the heap begins in the data, and its size.
     pub heap: i64,
+    /// How many bytes the heap has.
     pub heap_size: i64,
     /// Those of a table. An image has two: its parameters and its pixels.
     pub columns: Vec<Column>,
     /// The scale of a compressed image.
     pub scale: f64,
+    /// What to add when the pixels of a compressed image have been multiplied with `scale`.
     pub zero: f64,
     /// What users call the columns, once somebody has asked.
     pub(crate) names: Once<Columns>,
@@ -113,7 +123,9 @@ pub struct Hdu {
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "python", derive(pyo3::FromPyObject))]
 pub enum Which {
+    /// Its number, counted from 0.
     Number(i64),
+    /// Its EXTNAME or HDUNAME, in letters of any size.
     Name(String),
 }
 
@@ -488,6 +500,7 @@ impl Fits {
         }
     }
 
+    /// A file of which somebody has all bytes already.
     pub fn in_memory(bytes: Vec<u8>) -> Fits {
         Fits {
             source: Arc::new(Bytes(Arc::new(bytes))),
@@ -1042,6 +1055,7 @@ enum State {
 }
 
 impl Held {
+    /// Keep this file. `name` is where [`Held::now`] looks for it in a child process.
     pub fn new(fits: Fits, name: &str) -> Held {
         Held {
             name: name.to_owned(),
@@ -1118,6 +1132,7 @@ impl Held {
         })
     }
 
+    /// Let go of the file. What others got from [`Held::now`] still works.
     pub fn close(&self) {
         let old = std::mem::replace(&mut *self.state.lock(), State::Closed);
         if let State::Open(_, owner) = &old
@@ -1127,6 +1142,7 @@ impl Held {
         }
     }
 
+    /// Whether somebody has closed it.
     pub fn is_closed(&self) -> bool {
         matches!(*self.state.lock(), State::Closed)
     }
@@ -1150,6 +1166,7 @@ impl Hash for Hdu {
 }
 
 impl Hdu {
+    /// Whether it holds an image, compressed or not, also one without pixels.
     pub fn is_image(&self) -> bool {
         matches!(self.kind, Kind::Image | Kind::CompressedImage)
     }
@@ -1166,10 +1183,14 @@ impl Hdu {
             .map(|(value, _)| value)
     }
 
+    /// The value of the first card with this name as text, without the quotes of a string. None if there is no such
+    /// card, or if it has no value.
     pub fn string(&self, name: &[u8]) -> Option<Vec<u8>> {
         cards::string(&self.value(name)?).ok()
     }
 
+    /// The value of the first card with this name as an integer, whatever it is written as. None if there is no such
+    /// card, or if its value is no number.
     pub fn integer(&self, name: &[u8]) -> Option<i64> {
         cards::integer(&self.value(name)?).ok()
     }

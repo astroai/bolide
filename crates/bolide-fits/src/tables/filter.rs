@@ -28,12 +28,16 @@ const ROWS: usize = 32 << 10;
 #[derive(Clone, Debug)]
 pub struct Test(pub Vec<Step>);
 
+/// One step of a [`Test`]. It asks something about a value, or joins the answers of the steps before it.
 #[derive(Clone, Debug)]
 pub enum Step {
+    /// Yes if the last two answers are yes.
     And,
+    /// Yes if one of the last two answers is yes.
     Or,
     /// No for all rows in which a value that the part compares is missing.
     Not,
+    /// Whether the value of the column with this name compares like this with a constant.
     Compare(String, Op, Literal),
     /// Whether the value is one of these, or with `true` none of them.
     OneOf(String, Vec<Literal>, bool),
@@ -43,6 +47,7 @@ pub enum Step {
     IsMissing(String, bool),
 }
 
+/// How a value compares with a [`Literal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Equal,
@@ -53,12 +58,16 @@ pub enum Op {
     GreaterOrEqual,
 }
 
+/// A constant that somebody compares with a column.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Literal {
+    /// No value. Nothing is equal to it, and everything is different from it.
     Null,
+    /// For a column of truth values.
     Bool(bool),
     /// One that is larger than any column can hold can be cut to the largest number of this type.
     Integer(i128),
+    /// For a column of numbers of any type.
     Real(f64),
     /// In UTF-8. If the [`Terms`] have no encoding, it has to have the bytes of the column.
     Text(Vec<u8>),
@@ -252,16 +261,20 @@ fn tell_columns(nodes: &mut [Node]) -> Option<()> {
 
 /// A column in memory, with a value for each row, or as many bytes of a text.
 pub struct InMemory<'a> {
+    /// What the test calls it.
     pub name: String,
+    /// The type of its numbers.
     pub dtype: DType,
     /// How many bytes a text has.
     pub text: Option<usize>,
     /// The number that stands for a missing value.
     pub missing: Option<i128>,
+    /// The values of all rows, one behind the other.
     pub bytes: &'a [u8],
 }
 
 impl Plan {
+    /// Find the columns that the test names, and turn its constants into numbers of their types.
     pub fn new(table: &Table, test: &Test, terms: Terms) -> Result<Plan> {
         let mut indexes = Vec::new();
         let tested = |name: &str| {

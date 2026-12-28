@@ -22,6 +22,7 @@ pub enum Error {
     Internal(String),
 }
 
+/// What a function of this crate gives, and most of those that stand on it.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
@@ -36,6 +37,7 @@ impl Error {
         }
     }
 
+    /// What went wrong, without its kind.
     pub fn text(&self) -> &str {
         match self {
             Error::Argument(text)

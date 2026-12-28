@@ -210,6 +210,7 @@ fn capsules(py: Python<'_>, column: Column) -> PyResult<(Bound<'_, PyCapsule>, B
 pub struct Batch(Mutex<Option<Column>>);
 
 impl Batch {
+    /// Rows are a column whose type is made of the columns of a table.
     pub fn new(rows: Column) -> Batch {
         Batch(Mutex::new(Some(rows)))
     }
@@ -291,6 +292,7 @@ pub struct LentRows<'py> {
 }
 
 impl<'py> LentRows<'py> {
+    /// The rows of any object with the method `__arrow_c_array__`. Without one, it is a `TypeError`.
     pub fn of(object: &Bound<'py, PyAny>) -> PyResult<LentRows<'py>> {
         let Some(ask) = object.getattr_opt(intern!(object.py(), "__arrow_c_array__"))? else {
             let text = format!("{} has no rows for Arrow", object.get_type().name()?);

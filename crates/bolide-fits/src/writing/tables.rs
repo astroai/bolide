@@ -15,8 +15,11 @@ use crate::checksums::Sum;
 
 /// A column of a new table.
 pub struct New<'a> {
+    /// TTYPE.
     pub name: String,
+    /// Its values.
     pub payload: Payload<'a>,
+    /// What the caller says about it.
     pub schema: Schema,
 }
 
@@ -28,9 +31,13 @@ pub struct New<'a> {
 pub struct Schema {
     /// TFORM.
     pub format: Option<String>,
+    /// TUNIT, or nothing.
     pub unit: String,
+    /// What marks a missing value.
     pub null: Option<Null>,
+    /// TSCAL.
     pub scale: Option<f64>,
+    /// TZERO.
     pub zero: Option<f64>,
     /// TDIM.
     pub dim: String,
@@ -39,20 +46,25 @@ pub struct Schema {
 /// TNULL, which is a text in an ASCII table.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Null {
+    /// The number in a binary table.
     Number(i64),
+    /// The text in an ASCII table.
     Text(String),
 }
 
 /// A format of a binary table in its parts, such as `3PJ(5)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Format {
+    /// How many values a row has.
     pub repeat: usize,
+    /// Whether the row says only where the values are, which is `P` or `Q`.
     pub is_array: bool,
     /// The letter of the type, in capitals.
     pub letter: u8,
 }
 
 impl Format {
+    /// The parts of a format that somebody has written, in letters of any size.
     pub fn new(text: &str) -> Result<Format> {
         let text = text.trim().to_ascii_uppercase();
         let digits = text.bytes().take_while(u8::is_ascii_digit).count();

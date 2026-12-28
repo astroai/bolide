@@ -18,31 +18,40 @@ use crate::fits::{Hdu, Kind};
 
 /// The table in an HDU.
 pub struct Table {
+    /// How many there are.
     pub rows: usize,
     /// Bytes from one row to the next.
     pub row: usize,
     /// Where the rows are in the file, and where the heap is, which holds the arrays of variable length.
     pub data: Range<u64>,
+    /// The heap, which is empty for most tables.
     pub heap: Range<u64>,
     /// Reads of the rows that go past the page cache.
     pub direct: Direct,
     /// Whether the rows are text.
     pub is_text: bool,
+    /// The columns, in the order of the file.
     pub columns: Vec<Column>,
     /// How the file has it, if it is compressed. Then there are no rows and no heap in the file.
     pub packed: Option<Packed>,
 }
 
+/// What the header says about a column.
 #[derive(Clone, Debug)]
 pub struct Column {
+    /// What users call it. See [`about::columns`].
     pub name: String,
     /// The bytes that it has in each row.
     pub cell: Range<usize>,
     /// How many values a row has. An array of variable length counts as one.
     pub repeat: usize,
+    /// What one value is.
     pub element: Element,
+    /// How a row has its values.
     pub form: Form,
+    /// What the numbers mean.
     pub meaning: Meaning,
+    /// What marks a missing value.
     pub null: Null,
     /// Why nobody can say what its numbers mean.
     pub trouble: Option<String>,
@@ -51,25 +60,30 @@ pub struct Column {
 /// What one value is in the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Element {
+    /// Eight of them make a byte, the first one in its highest bit.
     Bit,
     /// `T` or `F`.
     Logical,
     /// One byte of a string.
     Character,
+    /// A number of this type, with its highest byte first.
     Number(DType),
 }
 
 /// How a row has its values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
+    /// As bytes in the row itself.
     Binary,
     /// They are in the heap. The row says how many they are, and where, as two numbers of 8 bytes, or else 4. If the
     /// cell has no bytes, there are no values.
     Array {
+        /// Whether the two numbers have 8 bytes each.
         is_long: bool,
     },
     /// As text. If a number has no decimal point, it belongs in front of so many digits.
     Text {
+        /// What the format says behind the point, such as 2 for `F8.2`.
         decimals: i32,
     },
 }
@@ -77,11 +91,15 @@ pub enum Form {
 /// What the numbers in the file mean.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Meaning {
+    /// What they are.
     Themselves,
     /// The same bits, but for the first one, are a number of this type.
     Shifted(DType),
+    /// `number * scale + zero`.
     Scaled {
+        /// TSCAL.
         scale: f64,
+        /// TZERO.
         zero: f64,
     },
 }
@@ -89,6 +107,7 @@ pub enum Meaning {
 /// What marks a missing value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Null {
+    /// Nothing. A float can still be NaN.
     None,
     /// This number, as it is in the file.
     Number(i64),
@@ -99,7 +118,9 @@ pub enum Null {
 /// What a missing value has become in the array that somebody gets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Missing {
+    /// This number of an array of integers.
     Integer(i128),
+    /// NaN in an array of floats.
     NaN,
 }
 
@@ -338,6 +359,7 @@ impl Table {
         Ok(found)
     }
 
+    /// The number of the column with this name. If there is none, the error lists those that the table has.
     pub fn index(&self, name: &str) -> Result<usize> {
         let found = self.columns.iter().position(|column| column.name == name);
         found.ok_or_else(|| {

@@ -15,25 +15,35 @@ use crate::tables::copy_cells;
 
 /// What comes next in a new file.
 pub enum Piece {
+    /// These bytes.
     Bytes(Vec<u8>),
     /// What a FITS file has in this range, or from here to its end.
     Part {
+        /// The file that has them.
         path: String,
+        /// The first byte.
         from: u64,
+        /// The one before which they end, or None for the end of the file.
         to: Option<u64>,
     },
     /// Rows of a new table, whose cells come from the same rows of others.
     Rows {
+        /// How many rows there are.
         count: usize,
+        /// The tables with the cells.
         tables: Vec<Rows>,
+        /// The cells of a new row, in this order.
         cells: Vec<Cells>,
     },
 }
 
 /// The rows of a table: where the first one is, and the bytes of each.
 pub struct Rows {
+    /// The file that has them.
     pub path: String,
+    /// Where the first row begins.
     pub from: u64,
+    /// The bytes of a row.
     pub size: usize,
 }
 
@@ -41,7 +51,9 @@ pub struct Rows {
 pub struct Cells {
     /// Which of the tables.
     pub table: usize,
+    /// Where they begin in a row.
     pub start: usize,
+    /// How many bytes these are.
     pub size: usize,
 }
 
@@ -53,9 +65,11 @@ const NEAR: usize = 16 << 10;
 /// Where an HDU is in its file, and its header.
 #[derive(Hash)]
 pub struct Place {
+    /// Where its header begins.
     pub start: u64,
     /// Where its data begin, and where the next HDU does.
     pub data: Range<u64>,
+    /// The bytes of its header, up to where the data begin.
     pub header: Vec<u8>,
 }
 

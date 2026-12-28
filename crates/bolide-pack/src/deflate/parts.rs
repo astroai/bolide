@@ -138,6 +138,7 @@ impl<'a> Parts<'a> {
         unsafe { slice::from_raw_parts_mut(self.room.start.cast(), self.room.size) }
     }
 
+    /// How many parts there are.
     pub fn count(&self) -> usize {
         self.starts.len()
     }

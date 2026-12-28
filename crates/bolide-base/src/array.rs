@@ -36,6 +36,7 @@ pub enum DType {
 }
 
 impl DType {
+    /// All of them.
     pub const ALL: [DType; 15] = [
         DType::Bool,
         DType::UInt8,
@@ -75,6 +76,7 @@ impl DType {
         }
     }
 
+    /// The type with this [name](DType::name).
     pub fn named(name: &str) -> Option<DType> {
         DType::ALL.into_iter().find(|dtype| dtype.name() == name)
     }
@@ -104,6 +106,7 @@ impl DType {
 /// # Safety
 /// Any bytes have to be a valid value of it. Its alignment must not be more than [`ALIGNED`].
 pub unsafe trait Element: Copy + Send + Sync + 'static {
+    /// The type that a library knows it by.
     const DTYPE: DType;
 }
 
@@ -227,6 +230,8 @@ impl Array {
         })
     }
 
+    /// An array of zeros. It takes longer than [`Array::new`], whose numbers can be anything until somebody writes
+    /// them.
     pub fn zeros(dtype: DType, shape: &[usize]) -> Result<Array> {
         let mut array = Array::new(dtype, shape)?;
         array.bytes_mut().fill(0);
@@ -307,14 +312,17 @@ impl Array {
         Ok(copy)
     }
 
+    /// The type of its numbers.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
 
+    /// Its sides. The numbers along the last one lie side by side in memory.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
+    /// Whether libraries should not let anybody write to it.
     pub fn is_read_only(&self) -> bool {
         self.is_read_only
     }
@@ -383,6 +391,7 @@ impl Array {
         Ok(self)
     }
 
+    /// The bytes of all numbers, in the order of this machine.
     pub fn bytes(&self) -> &[u8] {
         self.memory.bytes()
     }

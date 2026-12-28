@@ -2,6 +2,19 @@
 //!
 //! `README.md` says what they have in common and where they differ. The modules here are safe Rust, and [`c`] is the
 //! way in from C, with one function for each name in `include/fitsio.h`.
+//!
+//! They are for crates that need the rules of CFITSIO, for example for a card of a header. To read and write files in
+//! Rust, use `bolide-fits`, which stands on them.
+//!
+//! ```
+//! use bolide_compat::cards;
+//!
+//! let card = cards::make(b"EXPTIME", &cards::exactly(90.5)?, b"in seconds")?;
+//! assert_eq!(card, b"EXPTIME =                 90.5 / in seconds");
+//! let (value, comment) = cards::parse(&card)?;
+//! assert_eq!((cards::real(&value)?, comment), (90.5, &b"in seconds"[..]));
+//! # Ok::<_, bolide_compat::Fail>(())
+//! ```
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]

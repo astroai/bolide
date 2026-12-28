@@ -17,6 +17,7 @@ pub fn stated(text: &[u8]) -> Option<u32> {
 
 /// Some bytes of a file that others replace, and those behind them that move because of that.
 pub struct Moves {
+    /// The bytes that go.
     pub old: Range<u64>,
     /// How many bytes come in their place.
     pub new: u64,
@@ -26,8 +27,11 @@ pub struct Moves {
 
 /// Which part of an HDU a change is about.
 pub enum What {
+    /// Its header alone.
     Header,
+    /// Its data, of which some bytes are replaced and others move.
     Rows(Moves),
+    /// Nobody knows what.
     Anything,
 }
 

@@ -15,7 +15,9 @@ const MOST: usize = i32::MAX as usize;
 /// What the bytes of a text mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
+    /// Bytes below 128, which mean the same in the two others.
     Ascii,
+    /// UTF-8, which Arrow wants.
     Utf8,
     /// ISO 8859-1, in which every byte is a character.
     Latin1,

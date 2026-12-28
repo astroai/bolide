@@ -150,6 +150,7 @@ impl Block {
         })
     }
 
+    /// Where the numbers are in this process.
     pub fn numbers(&self) -> NonNull<[u8]> {
         self.map.numbers()
     }
@@ -502,6 +503,7 @@ impl Token {
 }
 
 impl Loan {
+    /// Where the numbers are in this process.
     pub fn numbers(&self) -> NonNull<[u8]> {
         self.map.numbers()
     }

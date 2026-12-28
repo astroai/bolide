@@ -84,6 +84,7 @@ where
         self.0.count.load(Relaxed) == 0
     }
 
+    /// What was kept under this key. It counts as used then, and stays for longer.
     pub fn get(&self, key: K) -> Option<V> {
         if self.is_empty() {
             return None;

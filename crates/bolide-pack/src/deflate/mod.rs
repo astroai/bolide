@@ -74,8 +74,11 @@ const fn with_extra_bits<const N: usize>(mut table: [(u16, u8); N], first: u16, 
 /// What is around the DEFLATE stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrapper {
+    /// Nothing, so nobody notices when some bits are wrong.
     None,
+    /// Two bytes before it, and a checksum behind it.
     Zlib,
+    /// A header with more in it, and a checksum and the size behind it.
     Gzip,
 }
 

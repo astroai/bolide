@@ -80,6 +80,7 @@ pub fn parts(image: &Image, most: usize) -> Result<Vec<(Vec<i64>, Vec<usize>)>> 
     })
 }
 
+/// Read one of these [`parts`] into `out`, which has room for it and for nothing else.
 pub fn read_part(image: &Image, is_raw: bool, (start, shape): &(Vec<i64>, Vec<usize>), out: &mut [u8]) -> Result<()> {
     let (to, threads) = (type_of(image, is_raw), pool::available());
     let done = image.read_with(to, is_raw, start, shape, threads, false, out);
@@ -117,6 +118,7 @@ pub fn read_window(image: &Image, [x, y, right, bottom]: [i64; 4]) -> Result<Arr
 
 /// Parts of the same size, at any places of an image. Of an image with more than two axes, each has all planes.
 pub struct Cutouts {
+    /// The image that they are from.
     pub image: Arc<Image>,
     starts: Vec<i64>,
     /// The number of cutouts, and the size of each.
@@ -138,6 +140,7 @@ impl Cutouts {
         types.into_iter().find(|&to| dtype(to) == output)
     }
 
+    /// All of them, with numbers of the type [`Cutouts::values`].
     pub fn read(&self, threads: usize) -> Result<Array> {
         let to = self.values();
         let mut array = Array::new(dtype(to), &self.shape)?;
@@ -145,6 +148,7 @@ impl Cutouts {
         Ok(array)
     }
 
+    /// The same into memory of the caller, which has room for all of them and for nothing else.
     pub fn read_into(&self, to: Type, out: &mut [u8], threads: usize) -> Result<()> {
         self.read_some(0..self.shape[0], to, out, threads)
     }

@@ -275,10 +275,12 @@ impl View {
         })
     }
 
+    /// The type of the numbers.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
 
+    /// The sides of the tensor.
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
@@ -294,6 +296,7 @@ impl View {
         self.is_swapped
     }
 
+    /// Whether nobody may write to it, or whether it is a copy that nobody would see.
     pub fn is_read_only(&self) -> bool {
         self.is_read_only
     }
@@ -356,6 +359,7 @@ impl View {
         Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) })
     }
 
+    /// The same to write to. It is also an error if the tensor is read-only.
     pub fn numbers_mut<T: Element>(&mut self) -> Result<&mut [T]> {
         self.check_type::<T>()?;
         let bytes = self.bytes_mut()?;

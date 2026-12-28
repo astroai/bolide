@@ -83,8 +83,11 @@ fn find_types_of_python(py: Python<'_>) -> PyResult<()> {
 pub enum Library {
     /// None: an `Array`, which any library can take over later.
     Nobody,
+    /// Tensors of the module `torch`.
     PyTorch,
+    /// Arrays of the module `jax`, on its device for the CPU.
     Jax,
+    /// Arrays of the module `numpy`.
     NumPy,
 }
 
@@ -110,6 +113,7 @@ impl Library {
 }
 
 impl Library {
+    /// The name of its module.
     pub fn name(self) -> Option<&'static str> {
         match self {
             Library::Nobody => None,

@@ -18,6 +18,7 @@ use crate::{Fits, Needs, Which, names};
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "python", derive(pyo3::FromPyObject))]
 pub enum Hdus {
+    /// The array has no axis for the HDUs.
     One(Which),
     /// These have an axis of their own, behind the one for the files.
     Several(Vec<Which>),
@@ -88,20 +89,24 @@ impl<'a> Stack<'a> {
         })
     }
 
+    /// The type of the array.
     pub fn dtype(&self) -> DType {
         dtype(self.to)
     }
 
+    /// The sides of the array, the number of files first.
     pub fn shape(&self) -> Vec<usize> {
         [&[self.names.len()][..], &self.hdus.shape(&self.sides)].concat()
     }
 
+    /// Read all of them.
     pub fn read(&self) -> Result<Array> {
         let mut array = Array::new(self.dtype(), &self.shape())?;
         self.read_into(array.bytes_mut())?;
         Ok(array)
     }
 
+    /// The same into memory of the caller.
     pub fn read_into(&self, out: &mut [u8]) -> Result<()> {
         let is_long = stores::pays(out);
         let which = images_of(self.names, self.hdus);
@@ -174,10 +179,12 @@ impl<'a> Padded<'a> {
         })
     }
 
+    /// The type of the array.
     pub fn dtype(&self) -> DType {
         dtype(self.to)
     }
 
+    /// The sides of the array, the number of files first.
     pub fn shape(&self) -> Vec<usize> {
         [&[self.names.len()][..], &self.hdus.shape(&self.room)].concat()
     }
@@ -188,6 +195,7 @@ impl<'a> Padded<'a> {
         of_files.map(|images| self.hdus.shape(&images[0]))
     }
 
+    /// Read all of them into memory of the caller.
     pub fn read_into(&self, out: &mut [u8]) -> Result<()> {
         let is_long = stores::pays(out);
         let which = images_of(self.names, self.hdus);

@@ -115,6 +115,7 @@ unsafe impl<T: Send> Sync for Lock<T> {}
 pub struct Locked<'a, T>(&'a Lock<T>, PhantomData<&'a mut T>);
 
 impl<T: Default> Lock<T> {
+    /// An open lock around this value.
     pub const fn new(value: T) -> Lock<T> {
         Lock {
             owner: AtomicU32::new(0),
@@ -122,6 +123,7 @@ impl<T: Default> Lock<T> {
         }
     }
 
+    /// Wait until no other thread has the value, and get it.
     pub fn lock(&self) -> Locked<'_, T> {
         let us = counted();
         for look in 1.. {
@@ -210,6 +212,7 @@ pub struct Once<T> {
 unsafe impl<T: Send + Sync> Sync for Once<T> {}
 
 impl<T> Once<T> {
+    /// One with nothing in it yet.
     pub const fn new() -> Once<T> {
         Once {
             is_there: AtomicBool::new(false),
@@ -218,6 +221,7 @@ impl<T> Once<T> {
         }
     }
 
+    /// The value, if it is there.
     #[inline]
     pub fn get(&self) -> Option<&T> {
         // SAFETY: it is there, and from then on nobody writes to it any more.
@@ -289,6 +293,7 @@ pub struct Latest<T> {
 }
 
 impl<T> Latest<T> {
+    /// With this one to begin with.
     pub fn new(first: Arc<T>) -> Latest<T> {
         Latest {
             turn: Lock::new(()),
@@ -297,6 +302,7 @@ impl<T> Latest<T> {
         }
     }
 
+    /// The one that is there now. It stays as it is for whoever has it, also when another one takes its place.
     pub fn get(&self) -> Arc<T> {
         let _turn = self.turn.lock();
         let now = self.now.load(Ordering::Acquire);

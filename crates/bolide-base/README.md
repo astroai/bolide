@@ -78,4 +78,7 @@ The module itself has to say `#[pymodule(gil_used = true)]`. What `python` has f
 are, and uses them, while no other code of Python can run. Without the attribute, PyO3 tells a Python without the global
 lock that the module needs none, and then another thread could change a tensor or free it in between.
 
-`examples/handoff.rs` is a small module like that, and `tests/test_base.py` tries it with each library.
+`examples/handoff.rs` is a small module like that, and `tests/test_base.py` tries it with each library. It leaves out
+that another program can write to the file meanwhile.
+[A reader for your format](../../docs/a-reader-for-your-format.md) goes through a whole one step by step, and says what
+`steady` does about that.

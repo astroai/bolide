@@ -274,10 +274,12 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// The part of the file that was wanted.
     pub fn range(&self) -> &Range<u64> {
         &self.range
     }
 
+    /// The bytes of this part.
     pub fn bytes(&self) -> &[u8] {
         &self.and_more()[..self.size()]
     }

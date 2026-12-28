@@ -7,43 +7,55 @@ use crate::{Array, DType, Error, Result};
 /// A column, or the fields of one that has a type made of others.
 #[derive(Hash)]
 pub struct Column {
+    /// What the column is called.
     pub name: String,
     /// The type, as the C data interface of Arrow writes it.
     pub format: String,
     /// What else there is to know about it.
     pub notes: Vec<(String, String)>,
+    /// How many values it has, with those that are missing.
     pub length: usize,
     /// How many values are missing.
     pub missing: usize,
     /// First the bits that say which values are there, if any is missing. What follows depends on the type.
     pub buffers: Vec<Option<Array>>,
+    /// The fields of a type that is made of others, or the values of a column of lists.
     pub children: Vec<Column>,
 }
 
 /// A column in memory that belongs to somebody else.
 pub struct Lent<'a> {
+    /// What the column is called.
     pub name: &'a str,
     /// Its first value has this number in the buffers.
     pub first: usize,
+    /// How many values it has, with those that are missing.
     pub length: usize,
     /// One bit for each value, which says whether it is there, or None if all are.
     pub valid: Option<&'a [u8]>,
+    /// The values themselves.
     pub values: Values<'a>,
 }
 
+/// Values in memory that belongs to somebody else, by how they lie there.
 pub enum Values<'a> {
     /// The bytes of numbers. `Bool` has one bit for each.
     Numbers(DType, &'a [u8]),
+    /// Texts, or any other bytes of different lengths.
     Texts(Texts<'a>),
     /// Lists of `size` values each. List `i` begins with number `i * size` of them, counted from the first one that the
     /// column of all values has.
     Fixed {
+        /// How many values a list has.
         size: usize,
+        /// The values of all lists, one list behind the other.
         items: Box<Lent<'a>>,
     },
     /// Lists that have any number of values.
     Lists {
+        /// Where each list begins in `items`.
         starts: Starts<'a>,
+        /// The values of all lists, one list behind the other.
         items: Box<Lent<'a>>,
     },
     /// Anything else, such as times.
@@ -58,6 +70,7 @@ impl Lent<'_> {
     }
 }
 
+/// Bit `i` of a row of them, as Arrow counts: from the lowest one of each byte on.
 #[inline]
 pub fn bit(bits: &[u8], i: usize) -> bool {
     bits[i / 8] >> (i % 8) & 1 == 1
@@ -65,8 +78,11 @@ pub fn bit(bits: &[u8], i: usize) -> bool {
 
 /// Texts one behind the other. If the type says that they are UTF-8, they are. Others can be any bytes.
 pub struct Texts<'a> {
+    /// Where each text begins in `bytes`.
     pub starts: Starts<'a>,
+    /// All texts, one behind the other.
     pub bytes: &'a [u8],
+    /// Whether the type of the column says that they are UTF-8.
     pub is_utf8: bool,
 }
 
@@ -85,11 +101,14 @@ impl<'a> Texts<'a> {
 /// Where texts or lists begin in what they consist of. Each of them ends where the next one begins.
 #[derive(Clone, Copy)]
 pub enum Starts<'a> {
+    /// As numbers of 4 bytes.
     Short(&'a [u8]),
+    /// As numbers of 8 bytes.
     Long(&'a [u8]),
 }
 
 impl Starts<'_> {
+    /// Where the text or the list `i` begins. None behind the last one.
     pub fn get(&self, i: usize) -> Option<usize> {
         match self {
             Starts::Short(bytes) => usize::try_from(i32::from_ne_bytes(*bytes.as_chunks().0.get(i)?)).ok(),

@@ -23,6 +23,7 @@ pub enum Payload<'a> {
     Numbers(&'a dyn Numbers),
     /// Truth values, and which of them are missing.
     Logicals(&'a dyn Numbers, &'a dyn Numbers),
+    /// A text for each row.
     Texts(Texts<'a>),
     /// Arrays of different lengths.
     Arrays(Lists<'a>),
@@ -52,11 +53,14 @@ impl Payload<'_> {
 /// An array of variable length. Its numbers lie side by side, in the order of bytes of this machine.
 #[derive(Clone)]
 pub struct Row<'a> {
+    /// The type of its numbers.
     pub dtype: DType,
+    /// The numbers themselves.
     pub bytes: Cow<'a, [u8]>,
 }
 
 impl Row<'_> {
+    /// How many numbers it has.
     pub fn count(&self) -> usize {
         self.bytes.len() / self.dtype.size()
     }
@@ -64,12 +68,14 @@ impl Row<'_> {
 
 /// An array of variable length for each row.
 pub enum Lists<'a> {
+    /// Every row has memory of its own.
     Each(Vec<Row<'a>>),
     /// The numbers of all rows one after the other, where those of each row begin, and where the last ones end.
     Joined(Row<'a>, &'a [usize]),
 }
 
 impl<'a> Lists<'a> {
+    /// How many rows there are.
     pub fn rows(&self) -> usize {
         match self {
             Lists::Each(rows) => rows.len(),
@@ -85,6 +91,7 @@ impl<'a> Lists<'a> {
         }
     }
 
+    /// How many numbers each row has.
     pub fn counts(&self) -> impl Iterator<Item = usize> {
         (0..self.rows()).map(|row| self.count(row))
     }

@@ -23,6 +23,7 @@ pub struct Job<'a, T> {
 
 /// Where [`Unpacker::unpack_each`](super::Unpacker::unpack_each) gets its jobs, and where they go when they are done.
 pub trait Jobs<'a> {
+    /// Tells its jobs apart, for example the number of a block.
     type Label;
 
     /// The next one, or None when there are no more, also if it is asked again. No more than [`AT_ONCE`] jobs are out

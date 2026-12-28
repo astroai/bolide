@@ -372,6 +372,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    /// So many bytes, whatever they hold. It is an error if there is no memory for them.
     pub fn new(size: usize) -> Result<Buffer> {
         let most = SMALL_BUFFER.max(size.saturating_mul(TOO_LARGE));
         let mut spare = BUFFERS.lock();

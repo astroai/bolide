@@ -16,6 +16,23 @@
 //! [`Map::prepare`] looks whether ours is still the first one, once in some milliseconds. Two modules of a process can each
 //! have a copy of this library, and then the two take turns in being the first one. Each gives the other one what is not
 //! about its own maps, and what is about none of them still gets to the handler that was there before both.
+//!
+//! ```
+//! use std::{fs::File, sync::Arc};
+//!
+//! use bolide_map::Map;
+//!
+//! let path = std::env::temp_dir().join(format!("map-{}", std::process::id()));
+//! std::fs::write(&path, [1, 2, 3, 4])?;
+//! let file = Arc::new(File::open(&path)?);
+//! // SAFETY: nobody else writes to this file.
+//! let map = unsafe { Map::new(file, 1..4) }?;
+//! let sum: u8 = map.bytes().iter().sum();
+//! assert!(map.is_whole()); // so all of these bytes were in the file
+//! assert_eq!(sum, 9);
+//! # std::fs::remove_file(path)?;
+//! # Ok::<_, std::io::Error>(())
+//! ```
 
 mod signal;
 

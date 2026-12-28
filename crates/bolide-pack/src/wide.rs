@@ -2,6 +2,7 @@
 
 /// Work for [`with_wide_vectors`].
 pub trait Work {
+    /// What comes out of it.
     type Result;
     /// This has to be `#[inline(always)]`, and so do the functions that it calls. The compiler can use other
     /// instructions only in code that it copies into the function that has them.

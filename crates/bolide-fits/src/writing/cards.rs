@@ -22,8 +22,11 @@ const LONGEST_NAME_OF_MORE: usize = 58;
 /// A keyword that is about to be written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
+    /// Its name, such as `EXPTIME`.
     pub key: String,
+    /// What stands behind the `=`.
     pub value: Value<'static>,
+    /// What stands behind the `/`.
     pub comment: String,
 }
 

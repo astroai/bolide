@@ -13,6 +13,31 @@
 //! programs write to their files.
 //!
 //! Files and indexes are untrusted, so everything except [`kernels`] and `c_api` is safe Rust.
+//!
+//! For everything else that is in a FITS file, use the crate `bolide-fits`, which stands on this one. This reads two boxes
+//! of 64 x 64 pixels:
+//!
+//! ```no_run
+//! use bolide::disk::{Keep, Reading};
+//! use bolide::image::{Image, Options};
+//! use bolide::numbers::Type;
+//!
+//! let options = Options {
+//!     hdu: None, // the first one with pixels
+//!     header: None,
+//!     index: None,
+//!     cell_px: None,
+//!     keep: Keep::Copied,
+//!     reading: Reading::default(),
+//! };
+//! let image = Image::open("stk-r.fits".as_ref(), &options)?;
+//! assert_eq!(image.layout().grid.shape.len(), 2); // a box has a number for each axis
+//! let starts = [3000, 2000, 10, 4500]; // the row and the column of the lowest pixel of the first box, and of the second
+//! let mut pixels = vec![0u8; 2 * 64 * 64 * size_of::<f32>()];
+//! image.read(Type::F32, false, &starts, &[64, 64], 1, &mut pixels)?;
+//! let first = f32::from_ne_bytes(*pixels.first_chunk().unwrap());
+//! # Ok::<_, bolide::Error>(())
+//! ```
 #![deny(unsafe_code)]
 
 pub mod bands;

@@ -1,13 +1,14 @@
 # The crates, and how to build a reader on them
 
 bolide began as a reader of cutouts. It is also the foundation of three libraries, and what they share is in crates that
-know nothing about astronomy:
+know nothing about astronomy. [A reader for your format](a-reader-for-your-format.md) builds a small one step by step,
+and this page has what a large one needs to know.
 
 | Crate | What it is for | Stands on |
 | --- | --- | --- |
 | [`bolide-map`](../crates/bolide-map/src/lib.rs) | files in memory without a copy, and an error instead of a crash when somebody cuts them off | |
 | [`bolide-base`](../crates/bolide-base/README.md) | arrays for PyTorch, JAX and NumPy, open files, threads, memory, batches for other processes and GPUs, errors | `bolide-map` |
-| [`bolide-pack`](../crates/bolide-pack/src/lib.rs) | DEFLATE and BZIP2 for blocks of numbers, and loops for wide registers | |
+| [`bolide-pack`](../crates/bolide-pack/README.md) | DEFLATE and BZIP2 for blocks of numbers, and loops for wide registers | |
 | [`bolide`](interfaces.md), in `src/` | pixels of FITS images: which bytes to read, which cells to decode, and the encoders | all above |
 | [`bolide-compat`](../compat/README.md), in `compat/` | what the header of a FITS file means, and how to write one. It follows CFITSIO to the bit | `bolide` |
 | [`bolide-fits`](../crates/bolide-fits/src/lib.rs) | FITS files as a whole: headers, images, tables, checksums, writing and changing | all above |
@@ -100,7 +101,7 @@ No answer may mix two versions of a file. `steady(|| ..)` runs the work again if
 nothing changes, or until the same comes out often enough. After two seconds it is an error.
 
 - Everything from the opening of the file to the last look at it belongs into the closure. The last thing that it does
-  is `file.check()`.
+  is `file.check()`, also after an error, because half of a new version often looks like a damaged file.
 - `check()` is Ok after a change, too. It leaves a note for `steady`, and nobody else reads it. Outside of `steady`, ask
   `file.is_unchanged()` instead, or work in `steady::once`, which gives None after a change.
 - Who fills memory of somebody else returns `steady::filled(out)`, so that two tries can be compared.

@@ -4,8 +4,10 @@ use crate::DType;
 
 /// Numbers in memory, with or without gaps between them.
 pub trait Numbers: Send + Sync {
+    /// Their type.
     fn dtype(&self) -> DType;
 
+    /// The sides of the array that they make, the one of neighbours last.
     fn shape(&self) -> &[usize];
 
     /// Whether the bytes of each number are in the order that this machine does not have.
@@ -26,8 +28,11 @@ pub trait Numbers: Send + Sync {
 /// Numbers side by side, whose bytes are in the order of this machine.
 #[derive(Clone, Copy, Debug)]
 pub struct Plain<'a> {
+    /// The bytes of all of them.
     pub bytes: &'a [u8],
+    /// Their type.
     pub dtype: DType,
+    /// The sides of the array that they make, the one of neighbours last.
     pub shape: &'a [usize],
 }
 

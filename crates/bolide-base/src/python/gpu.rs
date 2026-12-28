@@ -216,6 +216,7 @@ impl<'py> Gpu<'py> {
         }))
     }
 
+    /// The proof that this thread is attached to Python.
     pub fn py(&self) -> Python<'py> {
         self.device.py()
     }

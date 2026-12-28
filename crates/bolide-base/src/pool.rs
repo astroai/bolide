@@ -290,6 +290,7 @@ pub fn set_limit(threads: usize) {
     LIMIT.store(threads, Ordering::Relaxed);
 }
 
+/// What [`set_limit`] has said, or 0.
 pub fn limit() -> usize {
     LIMIT.load(Ordering::Relaxed)
 }

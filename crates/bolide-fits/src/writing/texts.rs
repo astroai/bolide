@@ -18,6 +18,7 @@ pub enum Texts<'a> {
 }
 
 impl Texts<'_> {
+    /// How many texts there are.
     pub fn count(&self) -> usize {
         match self {
             Texts::Fixed { size: 0, .. } => 0,

@@ -3,6 +3,26 @@
 //!
 //! Several threads make the lines while one writes those that are ready, because a file takes the bytes of one thread at
 //! a time.
+//!
+//! ```
+//! use std::error::Error;
+//!
+//! use bolide_base::DType;
+//! use bolide_base::arrow::{Lent, Values};
+//! use bolide_text::{csv, write_rows};
+//!
+//! let numbers = [1.5f32, 2.5].map(f32::to_ne_bytes);
+//! let values = Values::Numbers(DType::Float32, numbers.as_flattened());
+//! let columns = [Lent { name: "flux", first: 0, length: 2, valid: None, values }];
+//!
+//! let mut file = csv::names(&columns, b',');
+//! let threads = 4;
+//! let done: Result<(), Box<dyn Error + Send + Sync>> =
+//!     write_rows(&mut file, 2, columns.len(), threads, |line, row| csv::put_row(line, &columns, row, b','));
+//! done?;
+//! assert_eq!(String::from_utf8_lossy(&file), "\"flux\"\n1.5\n2.5\n");
+//! # Ok::<_, Box<dyn Error + Send + Sync>>(())
+//! ```
 #![forbid(unsafe_code)]
 
 use std::io::{self, Write};

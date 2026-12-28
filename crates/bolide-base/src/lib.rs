@@ -15,6 +15,33 @@
 //!
 //! With the feature `python` there is `python`, which hands arrays to other libraries and takes theirs. A crate for a
 //! format has a function `register()` that adds its functions to a module, and so can go into any wheel.
+//!
+//! This is a reader for files that hold nothing but numbers. Several threads read them, and if another program writes to
+//! the file meanwhile, they do it again:
+//!
+//! ```
+//! use bolide_base::{Array, DType, Result, Source, files, pool, steady::steady};
+//!
+//! fn read(path: &str) -> Result<Array> {
+//!     steady(|| {
+//!         let file = files::open(path)?;
+//!         let mut array = Array::new(DType::Int16, &[file.size() as usize / 2])?;
+//!         let parts = array.bytes_mut().chunks_mut(1 << 20).enumerate().collect();
+//!         let done = pool::run_each(parts, pool::available(), |(i, part)| file.read_at(part, (i as u64) << 20));
+//!         file.check()?; // comes last, and also after an error
+//!         done.map(|()| array)
+//!     })
+//! }
+//!
+//! # let path = std::env::temp_dir().join(format!("numbers-{}", std::process::id()));
+//! # let path = path.to_str().unwrap();
+//! std::fs::write(path, [1i16, 2, 3].map(i16::to_ne_bytes).as_flattened()).unwrap();
+//! assert_eq!(read(path)?.numbers::<i16>(), [1, 2, 3]);
+//! # std::fs::remove_file(path).unwrap();
+//! # Ok::<_, bolide_base::Error>(())
+//! ```
+//!
+//! `docs/a-reader-for-your-format.md` in the repository goes on from here to a module for Python.
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]

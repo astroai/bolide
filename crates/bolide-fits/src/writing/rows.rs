@@ -32,21 +32,27 @@ const NEAR: usize = 24 << 10;
 
 /// Values for some columns of some rows.
 pub struct Batch<'a> {
+    /// The values of each column, under its name.
     pub columns: Vec<(String, Payload<'a>)>,
+    /// How many rows they are for.
     pub rows: usize,
+    /// The columns whose values are what the file has.
     pub stored: Stored,
 }
 
 /// The columns whose values are what the file has, whatever TSCAL and TZERO say.
 #[derive(Clone, Debug)]
 pub enum Stored {
+    /// All of them.
     All,
+    /// The ones with these names.
     Those(Vec<String>),
 }
 
 /// How a change is made.
 #[derive(Clone, Copy, Debug)]
 pub struct Way {
+    /// How many threads may work on it.
     pub threads: usize,
     /// The heap can have so many bytes before its descriptors get 16 bytes.
     pub most_heap: u64,
@@ -776,6 +782,7 @@ pub struct Stream {
 const STREAM: &str = "write_rows";
 
 impl Stream {
+    /// Open the table in this HDU, to add rows behind those that it has.
     pub fn open(at: At<'_>) -> Result<Stream> {
         let (mut file, rows) = table(at)?;
         let moves = moves(&file, rows, 0, 0);
@@ -793,11 +800,12 @@ impl Stream {
         self.rows
     }
 
+    /// The bytes of a row in the file.
     pub fn row_bytes(&self) -> usize {
         self.file.layout.rowlength.max(0) as usize
     }
 
-    /// Add rows.
+    /// Add rows at the end.
     pub fn append(&mut self, batch: Batch<'_>, way: Way) -> Result<()> {
         let rows = self.next(batch.rows)?;
         let Some(plan) = plan(&mut self.file, batch, rows, way, STREAM)? else {

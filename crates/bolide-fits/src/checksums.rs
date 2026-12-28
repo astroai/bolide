@@ -25,6 +25,7 @@ impl Sum {
         self.0.fetch_add(part.into(), Relaxed);
     }
 
+    /// The sum of all parts that have been added.
     pub fn get(&self) -> u32 {
         fold(self.0.load(Relaxed))
     }
@@ -37,6 +38,7 @@ fn fold(mut sum: u64) -> u32 {
     sum as u32
 }
 
+/// The sum of two parts.
 pub fn add(a: u32, b: u32) -> u32 {
     fold(u64::from(a) + u64::from(b))
 }
@@ -79,7 +81,9 @@ pub fn sum(
 pub enum Answer {
     /// The header has none.
     Unknown,
+    /// Both sums are those of the bytes.
     Right,
+    /// The bytes are others than those from which somebody has made the sum.
     Wrong,
 }
 
