@@ -48,6 +48,23 @@ def test_an_hdu_has_a_name_and_a_version(path):
             assert image.hdu == number and image.read(raw=True).flat[0] == number + 1, hdu
 
 
+def test_info_and_open_agree_about_names_and_versions(tmp_path):
+    """Two quotes on a card are one in the name, and a version can have a decimal point."""
+    cards = "BITPIX  = 8", "NAXIS   = 1", "NAXIS1  = 1", "PCOUNT  = 0", "GCOUNT  = 1"
+    names = "O''Brien", "O", "it''s''", "''", "''''q''", "a'' / b"
+    data, expected = b"", []
+    for number, name in enumerate(names):
+        first = "XTENSION= 'IMAGE   '" if number else "SIMPLE  = T"
+        header = [first, *cards, f"EXTNAME = '{name}' / a name", f"EXTVER  = {number}.", "END"]
+        data += "".join(card.ljust(80) for card in header).ljust(2880).encode() + bytes([number]).ljust(2880, b"\0")
+        expected.append((name.replace("''", "'"), number))
+    assert [(hdu.name, hdu.version) for hdu in bolide.info(data)] == expected
+    for number, (name, version) in enumerate(expected):
+        assert open_image(data, hdu=name).read() == open_image(data, hdu=(name, version)).read() == number
+    with pytest.raises(OSError, match='no image "it\'s"\\. The HDUs are 0 "O\'Brien" of version 0: .*, 3 "\'" of ver'):
+        open_image(data, hdu="it's")
+
+
 def test_a_name_without_an_image_is_an_error_that_lists_all(path):
     listed = (
         '. The HDUs are 0 "SCI" of version 1: an image of 10 x 12, 1 "mask": a table, 2 "Mask": an image of 10 x 12, '

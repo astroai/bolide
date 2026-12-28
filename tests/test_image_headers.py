@@ -29,13 +29,16 @@ CARDS = [
     ("HIERARCH ESO TEL NAME", "UT4"),
     ("TELESCOP", "a word that begins with a T"),
     ("ZEROPT", 25.5, "and one with a Z"),
+    ("TUNIT", "K", "of no column, because it has no number"),
+    ("TNULL0", 5),
 ]
 
 
 def seen(header):
     """All that a header says, whatever the order of its cards is."""
     lists = [[str(value) for value in header.get(name, [])] for name in ("COMMENT", "HISTORY")]
-    names = {name for name in header if name not in ("COMMENT", "HISTORY", "")}
+    names = [name for name in header if name not in ("COMMENT", "HISTORY", "")]
+    assert len(names) == len({*names})
     return lists, {name: (header[name], header.comments[name]) for name in names}
 
 

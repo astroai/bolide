@@ -452,6 +452,9 @@ impl Layout {
                 _ => {}
             }
         }
+        if start > 0 && count == first {
+            return Err(file_error!("there is no FITS header at byte {start}"));
+        }
         let wanted = wanted.map_or("an image".to_owned(), |wanted| format!("HDU {wanted}"));
         let listed = listed(disk);
         Err(file_error!(
@@ -624,11 +627,6 @@ impl Layout {
     fn is_inside(&self, start: &[i64], shape: &[usize]) -> bool {
         let mut sides = start.iter().zip(self.grid.shape.iter().zip(shape));
         sides.all(|(&at, (&most, &side))| (0..=(most - side) as i64).contains(&at))
-    }
-
-    /// Whether the image has all pixels of a box.
-    pub fn has(&self, start: &[i64], shape: &[usize]) -> bool {
-        self.fits(shape) && start.len() == shape.len() && self.is_inside(start, shape)
     }
 
     /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.

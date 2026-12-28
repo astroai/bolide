@@ -90,6 +90,15 @@ def test_pytorch_is_the_default(path):
     assert isinstance(bolide.open(path).read(), torch.Tensor)
 
 
+def test_pixels_are_on_the_cpu_whatever_the_default_device_is(path):
+    """On a GPU, the address of a new tensor would lead nowhere. The device "meta" is there without one."""
+    torch, image = pytest.importorskip("torch"), bolide.open(path)
+    with torch.device("meta"):
+        for found in image.cutouts([(3, 20)], 10, 7), bolide.cutouts([image], [0], [(3, 20)], 10, 7):
+            assert found.device.type == "cpu" and found.tolist() == [pixels(3, 20, 10, 7)]
+        assert image.read().tolist() == pixels()
+
+
 def test_any_library_takes_the_memory_over(library, path):
     numbers = bolide.open(path, framework=None).cutouts([(3, 20)], 10, 7)
     assert (type(numbers), numbers.shape, numbers.dtype) == (Numbers, (1, 10, 7), "float32")

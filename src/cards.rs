@@ -9,11 +9,13 @@ use crate::Result;
 use crate::fits::{CARD, Card, Header, Numbered, value};
 
 /// The cards that a table has for itself, and what the compression adds to them.
-const OF_TABLE: [&str; 21] = [
-    "SIMPLE", "XTENSION", "BITPIX", "PCOUNT", "GCOUNT", "GROUPS", "EXTEND", "TFIELDS", "THEAP", "CHECKSUM", "DATASUM",
-    "ZSIMPLE", "ZTENSION", "ZBITPIX", "ZPCOUNT", "ZGCOUNT", "ZIMAGE", "ZCMPTYPE", "ZMASKCMP", "ZQUANTIZ", "ZDITHER0",
+const OF_TABLE: [&str; 23] = [
+    "SIMPLE", "XTENSION", "BITPIX", "NAXIS", "PCOUNT", "GCOUNT", "GROUPS", "EXTEND", "TFIELDS", "THEAP", "CHECKSUM",
+    "DATASUM", "ZSIMPLE", "ZTENSION", "ZBITPIX", "ZNAXIS", "ZPCOUNT", "ZGCOUNT", "ZIMAGE", "ZCMPTYPE", "ZMASKCMP",
+    "ZQUANTIZ", "ZDITHER0",
 ];
-/// The same for those with a number behind their name.
+/// The same for those with a number behind their name. Without one, they are about no axis, column or parameter, and so
+/// they are cards of the image.
 const NUMBERED: [&str; 20] = [
     "NAXIS", "TTYPE", "TFORM", "TUNIT", "TNULL", "TSCAL", "TZERO", "TDISP", "TBCOL", "TDIM", "TCTYP", "TCUNI", "TCRPX",
     "TCRVL", "TCDLT", "TRPOS", "ZNAXIS", "ZTILE", "ZNAME", "ZVAL",
@@ -73,8 +75,9 @@ fn of_compressed(header: &Header) -> Result<Vec<Card>> {
         // Such a card goes on with the text of the one before it.
         if name != "CONTINUE" {
             let is_generic = name == "EXTNAME" && value(one, name) == Some("'COMPRESSED_IMAGE'");
-            let word = name.trim_end_matches(|c: char| c.is_ascii_digit());
-            let is_of_table = OF_TABLE.contains(&name) || NUMBERED.contains(&word);
+            let (word, number) = name.split_at(name.trim_end_matches(|c: char| c.is_ascii_digit()).len());
+            let is_of_column = NUMBERED.contains(&word) && number.starts_with(|c| c != '0');
+            let is_of_table = OF_TABLE.contains(&name) || is_of_column;
             is_dropped = is_generic || is_of_table || matches!(name, "ZBLANK" | "ZSCALE" | "ZZERO");
         }
         if let Some((_, to)) = RENAMED.iter().find(|(from, _)| *from == name) {

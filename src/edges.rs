@@ -4,11 +4,11 @@
 //! Most boxes of a request are inside, and all of them stay one request. Those that are not are moved until they are,
 //! and once everything is read, their pixels go where they belong.
 
-use bolide_base::slow;
+use bolide_base::stores;
 
 use crate::image::Image;
 use crate::numbers::Type;
-use crate::outputs::Outputs;
+use crate::outputs::{Outputs, output_of_each};
 use crate::{Error, Result};
 
 impl Image {
@@ -24,44 +24,23 @@ impl Image {
         fill: &[u8],
         out: &mut [u8],
     ) -> Result<()> {
-        let layout = self.layout();
-        let image = &layout.grid.shape;
-        if shape.len() != image.len() || shape.contains(&0) || layout.check_boxes(starts, shape).is_ok() {
+        let (layout, axes) = (self.layout(), shape.len());
+        layout.check_axes(shape)?;
+        if layout.check_boxes(starts, shape).is_ok() {
             return self.read(to, is_raw, starts, shape, threads, out);
         }
         layout.check_type(to, is_raw)?;
-        let n = starts.len() / shape.len();
-        // The image has no such sides, so nobody knows yet whether a number can hold their product.
-        let room = shape
-            .iter()
-            .try_fold(n * to.size(), |room, &side| room.checked_mul(side));
-        if (starts.len(), Some(out.len()), fill.len()) != (n * shape.len(), room, to.size()) {
-            let text = "the boxes, the output or the number for pixels outside do not have the size that they need";
+        if !starts.len().is_multiple_of(axes) || fill.len() != to.size() {
+            let text = "the boxes or the number for pixels outside do not have the size that they need";
             return Err(Error::Argument(text.to_owned()));
         }
-        let boxes = Boxes::new(starts, shape, image);
-        let Some(moved) = boxes.moved() else {
-            repeat(fill, out);
-            return self.look_at_file();
-        };
-        let read = n * boxes.part.iter().product::<usize>() * to.size();
-        match self.read(to, is_raw, &moved, &boxes.part, threads, &mut out[..read]) {
-            // A box that was moved can meet damage where it wants no pixels. Alone, it reads only what it wants.
-            Err(Error::File(_)) if n > 1 => {
-                let mut each = starts.chunks(shape.len()).zip(out.chunks_mut(out.len() / n));
-                each.try_for_each(|(start, out)| self.read_filled(to, is_raw, start, shape, threads, fill, out))
-            }
-            done => {
-                done?;
-                boxes.spread(&moved, fill, out);
-                Ok(())
-            }
-        }
+        let is_long = stores::pays(out);
+        let mut outs = output_of_each(starts.len() / axes, shape, to.size(), out)?;
+        self.read_apart_filled(to, is_raw, starts, shape, threads, fill, is_long, &mut outs)
     }
-}
 
-impl Image {
-    /// The same for boxes whose pixels go to different places. Each of them has an output of its size.
+    /// The same for boxes whose pixels go to different places. The image has as many axes, and numbers of this type, and
+    /// each box has an output of its size.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_apart_filled(
         &self,
@@ -74,22 +53,32 @@ impl Image {
         is_long: bool,
         outs: &mut [&mut [u8]],
     ) -> Result<()> {
-        let layout = self.layout();
-        let (mut inside, mut to_inside, mut others) = (Vec::with_capacity(starts.len()), Vec::new(), Vec::new());
-        for (start, out) in starts.chunks(shape.len()).zip(outs) {
-            if layout.has(start, shape) {
-                inside.extend_from_slice(start);
-                to_inside.push(&mut **out);
-            } else {
-                others.push((start, &mut **out));
+        if shape.contains(&0) {
+            self.layout().check_boxes(starts, shape)?;
+        }
+        let boxes = Boxes::new(starts, shape, &self.layout().grid.shape);
+        let Some(moved) = boxes.moved() else {
+            outs.iter_mut().for_each(|out| repeat(fill, out));
+            return self.look_at_file();
+        };
+        // Each part goes to the begin of the output of its box, which takes at least as much room.
+        let bytes = boxes.part.iter().product::<usize>() * to.size();
+        let mut parts: Vec<&mut [u8]> = outs.iter_mut().map(|out| &mut out[..bytes]).collect();
+        let parts = Outputs::apart(&mut parts);
+        match self.read_to(to, is_raw, &moved, &boxes.part, threads, is_long, parts) {
+            // A box that was moved can meet damage where it wants no pixels. Alone, it reads only what it wants.
+            Err(Error::File(_)) if outs.len() > 1 => {
+                let mut each = starts.chunks(shape.len()).zip(outs.chunks_mut(1));
+                each.try_for_each(|(start, out)| {
+                    self.read_apart_filled(to, is_raw, start, shape, threads, fill, is_long, out)
+                })
+            }
+            done => {
+                done?;
+                boxes.spread(&moved, fill, outs);
+                Ok(())
             }
         }
-        let outs = Outputs::apart(&mut to_inside);
-        self.read_to(to, is_raw, &inside, shape, threads, is_long, outs)?;
-        // They are few, so each of them is a request of its own.
-        slow::run_each(others, 1, |(start, out)| {
-            self.read_filled(to, is_raw, start, shape, threads, fill, out)
-        })
     }
 }
 
@@ -118,7 +107,7 @@ impl<'a> Boxes<'a> {
         }
     }
 
-    fn each<'s>(&self, starts: &'s [i64]) -> impl DoubleEndedIterator<Item = &'s [i64]> + ExactSizeIterator + use<'s> {
+    fn each<'s>(&self, starts: &'s [i64]) -> impl Iterator<Item = &'s [i64]> + use<'s> {
         starts.chunks(self.shape.len())
     }
 
@@ -147,18 +136,16 @@ impl<'a> Boxes<'a> {
         Some(moved)
     }
 
-    /// The parts follow each other at the begin of `out`. Give each box its own pixels, and the number to all others. A
-    /// box takes at least as much room as its part, so the last one goes first.
-    fn spread(&self, moved: &[i64], fill: &[u8], out: &mut [u8]) {
-        let [part_size, box_size] = [&self.part, self.shape].map(|sides| sides.iter().product::<usize>() * fill.len());
+    /// Give each box its own pixels, and the number to all others. Its part is at the begin of its output.
+    fn spread(&self, moved: &[i64], fill: &[u8], outs: &mut [&mut [u8]]) {
+        let bytes = self.part.iter().product::<usize>() * fill.len();
         let mut part = Vec::new();
-        for (i, (start, moved)) in self.each(self.starts).zip(self.each(moved)).enumerate().rev() {
+        for ((start, moved), out) in self.each(self.starts).zip(self.each(moved)).zip(outs) {
             if start == moved && self.part == self.shape {
                 continue;
             }
             part.clear();
-            part.extend_from_slice(&out[i * part_size..][..part_size]);
-            let out = &mut out[i * box_size..][..box_size];
+            part.extend_from_slice(&out[..bytes]);
             repeat(fill, out);
             if self.touches(start) {
                 copy(&self.shared(start, moved), &part, out);
