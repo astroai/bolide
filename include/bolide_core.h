@@ -164,6 +164,14 @@ int32_t bl_read(const bl_image *image, int32_t type, int32_t raw, const int64_t 
 int32_t bl_read_filled(const bl_image *image, int32_t type, int32_t raw, const int64_t *starts, int64_t n,
                        const int64_t *shape, int32_t threads, const void *fill, void *out);
 
+/* The same for boxes from many images: box i is from images[which[i]]. The boxes of an image are read together, in
+ * whatever order they are, and the threads share the images. All of these images have as many axes, and those that no
+ * box needs can be NULL. Without a number for the pixels outside, `fill` is NULL, and every box must lie inside its
+ * image. An error says which image it is about. */
+int32_t bl_read_many(const bl_image *const *images, int64_t n_images, const int64_t *which, int32_t type, int32_t raw,
+                     const int64_t *starts, int64_t n, const int64_t *shape, int32_t threads, const void *fill,
+                     void *out);
+
 typedef struct {
     int64_t bytes;    /* compressed bytes that are read */
     int64_t requests; /* ranges of the file in which they are */

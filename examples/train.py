@@ -51,16 +51,14 @@ class Stamps(Dataset):
     def __getitems__(self, numbers):
         """A whole batch at once, for which the DataLoader asks if a Dataset has this method."""
         numbers = torch.tensor(numbers)
-        pixels = torch.empty(len(numbers), SIZE, SIZE)
-        is_good = torch.empty(len(numbers), SIZE, SIZE, dtype=torch.bool)
-        for image in self.image[numbers].unique().tolist():  # one call for all objects of an image
-            here = self.image[numbers] == image
-            corners = self.corners[numbers[here]]
-            path, mask_path = self.files[image]
-            pixels[here] = opened(path, self.hdu).cutouts(corners, SIZE, SIZE, fill=math.nan)
-            mask = opened(mask_path, self.mask_hdu)
-            # In the type of the mask, so that no bit gets lost. Outside of the image, all pixels are bad.
-            is_good[here] = mask.cutouts(corners, SIZE, SIZE, dtype=mask.dtype, fill=1) == 0
+        corners = self.corners[numbers]
+        images, which = self.image[numbers].unique(return_inverse=True)  # only those of this batch have to be open
+        files = [self.files[image] for image in images.tolist()]
+        images = [opened(path, self.hdu) for path, _ in files]
+        masks = [opened(mask_path, self.mask_hdu) for _, mask_path in files]
+        pixels = bolide.cutouts(images, which, corners, SIZE, SIZE, fill=math.nan)
+        # Outside of the image, all pixels are bad.
+        is_good = bolide.cutouts(masks, which, corners, SIZE, SIZE, fill=1) == 0
         is_good &= pixels.isfinite()
         return torch.stack((normalized(pixels, is_good), is_good.float()), dim=1), self.labels[numbers]
 

@@ -169,6 +169,33 @@ Take a function of another shared library to decode or to convert pixels, for wh
 - **`path`**: the shared library
 - **`symbol`**: the name of the function in it
 
+## `bolide.cutouts`
+
+```python
+bolide.cutouts(
+    images: Sequence[Image],
+    which: Any,
+    corners: Any,
+    height: SupportsIndex,
+    width: SupportsIndex,
+    out: Any = None,
+    threads: SupportsIndex | None = None,
+    dtype: Any = None,
+    fill: float | None = None,
+) -> Any
+```
+
+Read cutouts from many images as [n, height, width], in the order of `corners`. Missing pixels are NaN.
+
+The cutouts of an image are read together, in whatever order they are, and `threads` share the images. All other
+arguments are those of `Image.cutouts`.
+
+- **`images`**: open images of any height and width. If they have more axes, those are the same for all.
+- **`which`**: integers [n], the number of the image in this list for each cutout, counted from 0, in a list or in a
+  tensor of any library.
+- **`out`**: a tensor for the result. None makes one of the framework of the first image.
+- **`dtype`**: None takes the type that `Image.cutouts` has for these images. If it is not the same for all, say which.
+
 ## `bolide.info`
 
 ```python

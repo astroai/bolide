@@ -178,4 +178,6 @@ def test_damage_makes_info_fail_with_the_name_of_the_file(tmp_path):
 def test_the_package_knows_its_version():
     project = Path(__file__).parents[1] / "pyproject.toml"
     assert bolide.__version__ == tomllib.loads(project.read_text())["project"]["version"]
-    assert {"Image", "__version__", "info", "open"} <= {*dir(bolide)} and "info" in sys.modules["bolide"].__all__
+    assert {"Image", "__version__", "cutouts", "info", "open"} <= {*dir(bolide)} and "info" in sys.modules[
+        "bolide"
+    ].__all__

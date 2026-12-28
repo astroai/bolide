@@ -24,7 +24,8 @@ use crate::hdus::Name;
 use crate::held::Held;
 use crate::image::{Cost, Image, Options};
 use crate::kernels::{HcompressBoxes, Kernels, RiceCells, ToFloat32};
-use crate::layout::{Layout, MOST_AXES};
+use crate::layout::{Layout, MOST_AXES, OUTSIDE};
+use crate::many::{Boxes, no_image};
 use crate::numbers::{DO_NOT_FIT, Type};
 use crate::rice::State;
 use crate::{Error, Result, file_error};
@@ -111,6 +112,23 @@ fn size(name: &str, value: i64) -> Result<usize> {
 unsafe fn path<'a>(text: *const c_char) -> Option<&'a Path> {
     // SAFETY: the caller says so.
     (!text.is_null()).then(|| Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(text) }.to_bytes())))
+}
+
+/// So many things of the caller.
+///
+/// # Safety
+/// `first` points to `n` of them, which stay as they are for as long as the result is in use.
+unsafe fn list<'a, T>(first: *const T, name: &str, n: i64, what: &str) -> Result<&'a [T]> {
+    let n = size(name, n)?;
+    if n == 0 {
+        return Ok(&[]);
+    }
+    given(NonNull::new(first.cast_mut()), what)?;
+    if n > isize::MAX as usize / size_of::<T>() {
+        return Err(Error::Argument(format!("no memory could hold {name} = {n}")));
+    }
+    // SAFETY: the caller says so, and no array is larger than this.
+    Ok(unsafe { slice::from_raw_parts(first, n) })
 }
 
 /// The boxes of a request: where they start, and their shape.
@@ -364,11 +382,52 @@ fn describe(image: &Image) -> About {
     }
 }
 
+/// Memory of the caller that belongs to a request: the number for pixels outside of the image, if there is one, and the
+/// room for all pixels.
+///
+/// # Safety
+/// `fill` points to a number of this type, and `out` to room for so many boxes, which nobody else uses.
+unsafe fn numbers<'a>(
+    to: Type,
+    n: i64,
+    shape: &[usize],
+    fill: Option<NonNull<u8>>,
+    out: *mut c_void,
+) -> Result<(Option<&'a [u8]>, &'a mut [u8])> {
+    let bytes = shape
+        .iter()
+        .try_fold(n as usize * to.size(), |size, &side| size.checked_mul(side))
+        .and_then(|bytes| i64::try_from(bytes).ok());
+    let bytes = bytes.ok_or_else(|| Error::Argument("no memory could hold the output".to_string()))?;
+    // SAFETY: the caller says so, and no array is larger than this.
+    let out = unsafe { room(out.cast(), bytes) }?;
+    // SAFETY: as above.
+    let fill = fill.map(|fill| unsafe { slice::from_raw_parts(fill.as_ptr(), to.size()) });
+    Ok((fill, out))
+}
+
+fn type_of(number: i32) -> Result<Type> {
+    let to = Type::ALL.into_iter().find(|&known| known as i32 == number);
+    to.ok_or_else(|| Error::Argument("there is no such type".to_string()))
+}
+
+/// The same error with what the caller can do about it.
+fn with_advice(error: Error, is_raw: bool) -> Error {
+    match error {
+        Error::Argument(text) if OUTSIDE.iter().any(|&outside| text.contains(outside)) => {
+            Error::Argument(format!("{text}. With a number for the pixels outside (`fill`), it may"))
+        }
+        Error::File(text) if !is_raw && text.contains(DO_NOT_FIT) => {
+            Error::File(format!("{text}. dtype=\"float32\" reads them"))
+        }
+        error => error,
+    }
+}
+
 /// Read boxes, and give the pixels outside of the image a number if there is one.
 ///
 /// # Safety
-/// `starts` and `shape` are as for `boxes`, `fill` points to a number of this type, and `out` to room for all pixels
-/// that nobody else uses.
+/// `starts` and `shape` are as for `boxes`, and `fill` and `out` as for `numbers`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn read(
     image: Option<&Held>,
@@ -381,23 +440,15 @@ unsafe fn read(
     fill: Option<NonNull<u8>>,
     out: *mut c_void,
 ) -> Result<()> {
-    let to = Type::ALL.into_iter().find(|&known| known as i32 == to);
-    let to = to.ok_or_else(|| Error::Argument("there is no such type".to_string()))?;
+    let to = type_of(to)?;
     let (threads, image) = (size("threads", threads.into())?, given(image, "the image")?);
     let last = image.last();
     let layout = last.layout();
     layout.check_type(to, is_raw)?;
     // SAFETY: the caller says so.
     let (starts, shape) = unsafe { boxes(layout, starts, n, shape) }?;
-    let bytes = shape
-        .iter()
-        .try_fold(n as usize * to.size(), |size, &side| size.checked_mul(side))
-        .and_then(|bytes| i64::try_from(bytes).ok());
-    let bytes = bytes.ok_or_else(|| Error::Argument("no memory could hold the output".to_string()))?;
-    // SAFETY: the caller says so, and no array is larger than this.
-    let out = unsafe { room(out.cast(), bytes) }?;
     // SAFETY: as above.
-    let fill = fill.map(|fill| unsafe { slice::from_raw_parts(fill.as_ptr(), to.size()) });
+    let (fill, out) = unsafe { numbers(to, n, &shape, fill, out) }?;
     let read = |image: &Image| {
         match fill {
             Some(fill) => image.read_filled(to, is_raw, starts, &shape, threads, fill, out),
@@ -406,15 +457,7 @@ unsafe fn read(
         Ok(steady::filled(out))
     };
     let done = image.with(read).map(drop);
-    done.map_err(|error| match error {
-        Error::Argument(text) if !shape.contains(&0) && layout.check_boxes(starts, &shape).is_err() => {
-            Error::Argument(format!("{text}. With a number for the pixels outside (`fill`), it may"))
-        }
-        Error::File(text) if !is_raw && text.contains(DO_NOT_FIT) => {
-            Error::File(format!("{text}. dtype=\"float32\" reads them"))
-        }
-        error => error,
-    })
+    done.map_err(|error| with_advice(error, is_raw))
 }
 
 /// # Safety
@@ -452,6 +495,55 @@ pub unsafe extern "C" fn bl_read_filled(
         let fill = given(NonNull::new(fill.cast_mut().cast()), "the number for pixels outside")?;
         // SAFETY: the caller says so.
         unsafe { read(image, to, is_raw != 0, starts, n, shape, threads, Some(fill), out) }
+    })
+}
+
+/// # Safety
+/// `images` points to so many of them or NULL, and `which` to `n` numbers. `starts` and `shape` are as for `boxes`,
+/// `fill` is NULL or as for `numbers`, and so is `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bl_read_many(
+    images: *const Option<&Held>,
+    n_images: i64,
+    which: *const i64,
+    to: i32,
+    is_raw: i32,
+    starts: *const i64,
+    n: i64,
+    shape: *const i64,
+    threads: i32,
+    fill: *const c_void,
+    out: *mut c_void,
+) -> i32 {
+    run(|| {
+        // SAFETY: the caller says so.
+        let images = unsafe { list(images, "n_images", n_images, "the list of images") }?;
+        // SAFETY: as above.
+        let which = unsafe { list(which, "n", n, "the image of each box") }?;
+        let number = |&image: &i64| {
+            let known = usize::try_from(image).ok().filter(|&image| image < images.len());
+            known.ok_or_else(|| no_image(image, images.len()))
+        };
+        let which: Vec<usize> = which.iter().map(number).collect::<Result<_>>()?;
+        let (to, threads) = (type_of(to)?, size("threads", threads.into())?);
+        let Some(&first) = which.first() else { return Ok(()) };
+        let image = |number: usize| given(images[number], &format!("image {number}"));
+        let last = image(first)?.last();
+        // SAFETY: as above. All images that count have as many axes as the first one, or it is an error.
+        let (starts, shape) = unsafe { boxes(last.layout(), starts, n, shape) }?;
+        // SAFETY: as above.
+        let (fill, out) = unsafe { numbers(to, n, &shape, NonNull::new(fill.cast_mut().cast()), out) }?;
+        let wanted = Boxes {
+            which: &which,
+            to,
+            is_raw: is_raw != 0,
+            starts,
+            shape: &shape,
+            threads,
+            fill,
+        };
+        let done = wanted.read(image, out);
+        done.map_err(|error| with_advice(error, wanted.is_raw))
     })
 }
 
@@ -564,13 +656,8 @@ pub unsafe extern "C" fn bl_read_tile(image: Option<&Held>, tile: i64, stream: *
 /// # Safety
 /// `bytes` points to `n` of them, which nobody changes as long as the result is in use.
 unsafe fn block<'a>(bytes: *const u8, n: i64) -> Result<&'a [u8]> {
-    let n = size("the number of bytes", n)?;
-    if n == 0 {
-        return Ok(&[]);
-    }
-    given(NonNull::new(bytes.cast_mut()), "the input")?;
     // SAFETY: the caller says so.
-    Ok(unsafe { slice::from_raw_parts(bytes, n) })
+    unsafe { list(bytes, "the number of bytes", n, "the input") }
 }
 
 /// Memory of the caller to write to.

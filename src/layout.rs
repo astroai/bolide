@@ -47,6 +47,8 @@ pub const UNREAD: [(i32, &str); 3] = [
     (UNREAD_ZERO, "BZERO"),
     (UNREAD_BLANK, "BLANK"),
 ];
+/// What errors say about boxes with pixels that the image does not have.
+pub(crate) const OUTSIDE: [&str; 2] = ["reaches out of", "do not fit into"];
 /// The values of ZCMPTYPE.
 const CODECS: [&CStr; 7] = [
     c"RICE_1",
@@ -607,32 +609,71 @@ impl Layout {
         Err(Error::Argument(text))
     }
 
-    /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.
-    pub fn check_boxes(&self, starts: &[i64], shape: &[usize]) -> Result<()> {
+    /// Whether the image is large enough for boxes of this shape.
+    fn fits(&self, shape: &[usize]) -> bool {
         let image = &self.grid.shape;
         let fits = |(&side, &most): (&usize, &usize)| side <= most && (side > 0 || most == 0);
-        if shape.len() != image.len() || !shape.iter().zip(image).all(fits) {
-            let text = format!(
-                "boxes of {} pixels do not fit into an image of {}",
-                by(shape),
-                by(image)
-            );
-            return Err(Error::Argument(text));
+        shape.len() == image.len() && shape.iter().zip(image).all(fits)
+    }
+
+    /// Whether a box lies inside of an image that is large enough for it.
+    fn is_inside(&self, start: &[i64], shape: &[usize]) -> bool {
+        let mut sides = start.iter().zip(self.grid.shape.iter().zip(shape));
+        sides.all(|(&at, (&most, &side))| (0..=(most - side) as i64).contains(&at))
+    }
+
+    /// Whether the image has all pixels of a box.
+    pub fn has(&self, start: &[i64], shape: &[usize]) -> bool {
+        self.fits(shape) && start.len() == shape.len() && self.is_inside(start, shape)
+    }
+
+    /// Whether these boxes lie inside of the image. Only an image without pixels has boxes without any.
+    pub fn check_boxes(&self, starts: &[i64], shape: &[usize]) -> Result<()> {
+        self.check_sides(shape)?;
+        let mut each = starts.chunks(shape.len()).enumerate();
+        each.try_for_each(|(i, start)| self.check_box(i, start, shape))
+    }
+
+    /// Whether boxes of this shape have as many axes as the image.
+    pub(crate) fn check_axes(&self, shape: &[usize]) -> Result<()> {
+        if shape.len() == self.grid.shape.len() {
+            return Ok(());
         }
-        for (i, start) in starts.chunks(shape.len()).enumerate() {
-            let mut sides = start.iter().zip(image.iter().zip(shape));
-            if start.len() < shape.len() || !sides.all(|(&at, (&most, &side))| (0..=(most - side) as i64).contains(&at))
-            {
-                let at: Vec<String> = start.iter().map(i64::to_string).collect();
-                return Err(Error::Argument(format!(
-                    "box {i} at ({}) with {} pixels reaches out of the image of {}",
-                    at.join(", "),
-                    by(shape),
-                    by(image)
-                )));
-            }
+        let (shape, image) = (by(shape), by(&self.grid.shape));
+        let text = format!("boxes of {shape} pixels do not have as many axes as an image of {image}");
+        Err(Error::Argument(text))
+    }
+
+    fn check_sides(&self, shape: &[usize]) -> Result<()> {
+        self.check_axes(shape)?;
+        if self.fits(shape) {
+            return Ok(());
         }
-        Ok(())
+        let (what, image) = (by(shape), by(&self.grid.shape));
+        let are_empty = shape
+            .iter()
+            .zip(&self.grid.shape)
+            .any(|(&side, &most)| side == 0 && most > 0);
+        Err(Error::Argument(match are_empty {
+            true => format!("boxes of {what} pixels have none"),
+            false => format!("boxes of {what} pixels {} an image of {image}", OUTSIDE[1]),
+        }))
+    }
+
+    /// The same for box `i` of a request.
+    pub(crate) fn check_box(&self, i: usize, start: &[i64], shape: &[usize]) -> Result<()> {
+        if self.has(start, shape) {
+            return Ok(());
+        }
+        self.check_sides(shape)?;
+        let at: Vec<String> = start.iter().map(i64::to_string).collect();
+        Err(Error::Argument(format!(
+            "box {i} at ({}) with {} pixels {} the image of {}",
+            at.join(", "),
+            by(shape),
+            OUTSIDE[0],
+            by(&self.grid.shape)
+        )))
     }
 
     /// Where the file has what these boxes need, in its order. Compressed tiles count as a whole. Ranges that are closer than

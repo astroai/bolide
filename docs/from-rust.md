@@ -103,6 +103,9 @@ fn two_cutouts(path: &str) -> Result<Array> {
 }
 ```
 
+For many images that stay open, there is `Image::read_many` in the crate `bolide`: box `i` is from the image
+`images[which[i]]`, and its corners are rows and columns. The first page of that crate shows how to open them.
+
 **Threads.** One pool serves the whole process, and no call gets more threads than there are cores that it may use. So
 4, or `bolide_base::pool::available()`, is fine also if several threads of your program read at the same time.
 

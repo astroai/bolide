@@ -76,5 +76,8 @@ bolide reads in the order of the file, whatever the order of the corners is. The
 for each cutout, 1.6 GB for 100,000 of 64 x 64 pixels. If this is too much, take some thousand at a time, sorted by
 their rows.
 
+If the images can stay open, `bolide.cutouts(images, which, corners, SIZE, SIZE, fill=math.nan)` reads from many of them
+with one call: cutout `i` comes from the image `images[which[i]]`. [The page about training](training.md) uses it.
+
 `threads=4` shares the work among four threads. If the images are on a network, or their tiles are large, read about
 [storage and the index](storage-and-index.md).
