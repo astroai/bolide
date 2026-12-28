@@ -77,7 +77,7 @@ pub unsafe extern "C" fn bolide_ffprec(handle: *mut Handle, card: *const c_char,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bolide_ffdkey(handle: *mut Handle, name: *const c_char, status: Out<c_int>) -> c_int {
     // SAFETY: the caller says so.
-    unsafe { with(handle, status, |file| file.delete(take(name))) }
+    unsafe { with(handle, status, |file| file.remove_key(take(name))) }
 }
 
 /// # Safety

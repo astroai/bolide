@@ -231,7 +231,7 @@ impl File {
     }
 
     /// Remove the next keyword with this name, and all cards that go on with its value (`ffdkey`).
-    pub(crate) fn remove_key(&mut self, name: &[u8]) -> Done {
+    pub fn remove_key(&mut self, name: &[u8]) -> Done {
         let value = self.header.value(name).inspect_err(|_| {
             push_line([b"Could not find the ", name, b" keyword to delete (ffdkey)"].concat());
         })?;

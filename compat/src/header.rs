@@ -295,11 +295,6 @@ impl File {
         Ok(())
     }
 
-    /// Remove the next card with this name, and the ones that continue its value (`ffdkey`).
-    pub fn delete(&mut self, name: &[u8]) -> Done {
-        self.remove_key(name)
-    }
-
     /// Take cards from the file that were changed there without the functions here.
     pub(crate) fn refresh_cards(&mut self, at: u64, length: usize) -> Done {
         let start = self.start() as u64;
