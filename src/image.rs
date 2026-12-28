@@ -12,7 +12,9 @@ use bolide_base::memory::populate;
 use bolide_base::{Array, DType, pool, recent, stores};
 
 use crate::bands::Bands;
+use crate::cards;
 use crate::disk::{Bytes, Disk, First, Keep, Numbers, Reading, Store, in_parallel, merge, middle_of};
+use crate::fits::Header;
 use crate::index::{Index, LONG_TILE, Saved, Visit, WHOLE_INDEX, damaged_group};
 use crate::kernels::{ALIGNMENT, Cell, Kernels, prefetch};
 use crate::layout::{Coding, Layout, Rules};
@@ -502,6 +504,16 @@ impl Image {
             let done = self.read_plain(&request, starts, shape, threads, outs);
             self.store.check().and(done)
         }
+    }
+
+    /// The header of the image as it is in the file now: cards of 80 characters with nothing between them, and END as
+    /// the last one. For a compressed image, it is the header that the image had before, and not that of the table that
+    /// holds its tiles.
+    pub fn header(&self) -> Result<String> {
+        let header = Header::read(self.disk(), self.layout.head.start)?;
+        let text = cards::text(&header, self.layout.is_compressed)?;
+        self.look_at_file()?;
+        Ok(text)
     }
 
     /// How many threads have enough to do with so many boxes of so many pixels each.

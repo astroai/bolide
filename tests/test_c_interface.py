@@ -178,6 +178,11 @@ def test_null_is_an_error_and_no_crash(run, path):
     CHECK(bl_read_many(images, 2, &first, BL_F32, 0, NULL, 1, shape, 1, NULL, out), BL_ARGUMENT, "the start of the");
     CHECK(bl_read_many(images, 2, &first, BL_F32, 0, start, 1, NULL, 1, NULL, out), BL_ARGUMENT, "the shape of the");
     CHECK(bl_read_many(images, 2, &first, BL_F32, 0, start, 1, shape, 1, NULL, NULL), BL_ARGUMENT, "the output");
+    const char *header;
+    CHECK(bl_header(NULL, &header), BL_ARGUMENT, "the image is NULL");
+    CHECK(bl_header(image, NULL), BL_ARGUMENT, "the place for the header is NULL");
+    CHECK(bl_header(image, &header), BL_OK, "");
+    CHECK(strncmp(header, "XTENSION= ", 10), 0, "");
     CHECK(bl_explain(image, start, 1, shape, NULL), BL_ARGUMENT, "the place for the cost is NULL");
     CHECK(bl_describe_tile(image, 0, NULL), BL_ARGUMENT, "the place for the description is NULL");
     CHECK(bl_read_tile(image, 0, NULL), BL_ARGUMENT, "the output is NULL");

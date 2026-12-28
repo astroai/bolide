@@ -37,6 +37,7 @@ pub mod bands;
 pub mod blocks;
 #[allow(unsafe_code)]
 mod c_api;
+mod cards;
 pub mod disk;
 pub mod dither;
 mod edges;

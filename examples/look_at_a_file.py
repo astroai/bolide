@@ -25,7 +25,7 @@ def look(path, hdu=None):
         print(f"\nHDU {image.hdu} is an image of shape {image.shape} and type {image.dtype.__name__}.")
         print(f"The file has it as {image.stored.__name__}, {image.compression or 'not compressed'}.")
 
-        header = fits.getheader(path, image.hdu)
+        header = fits.Header.fromstring(image.header)
         for name in "OBJECT", "FILTER", "BUNIT", "EXPTIME", "CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2":
             if name in header:
                 print(f"{name:8} {header[name]}")

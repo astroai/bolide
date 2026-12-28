@@ -37,6 +37,8 @@ const INTERNAL: i32 = 3;
 
 thread_local! {
     static ERROR: RefCell<CString> = RefCell::default();
+    /// The last header that somebody has asked for.
+    static HEADER: RefCell<CString> = RefCell::default();
 }
 
 /// `bl_options`
@@ -303,6 +305,17 @@ pub extern "C" fn bl_descriptor(image: Option<&Held>) -> RawFd {
 #[unsafe(no_mangle)]
 pub extern "C" fn bl_warning(image: Option<&Held>) -> *const c_char {
     image.and_then(Held::warning).map_or(ptr::null(), CStr::as_ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bl_header(image: Option<&Held>, text: Option<&mut MaybeUninit<*const c_char>>) -> i32 {
+    run(|| {
+        let text = given(text, "the place for the header")?;
+        let header = given(image, "the image")?.with(Image::header)?;
+        HEADER.set(CString::new(header).expect("a header has no zeros"));
+        text.write(HEADER.with_borrow(|header| header.as_ptr()));
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]

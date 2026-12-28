@@ -95,6 +95,12 @@ void bl_close(bl_image *image);
  * missing, or cards do not count (`unread` in bl_about). The text is valid until the image is closed. */
 const char *bl_warning(const bl_image *image);
 
+/* The header of the image as it is in the file now, for readers of headers such as wcslib: cards of 80 characters with
+ * nothing between them, and END as the last one. Characters that are not ASCII are `?`. For a compressed image, it is
+ * the header that the image had before, and not that of the table which holds its tiles. The text is valid until this
+ * thread asks for a header again. */
+int32_t bl_header(const bl_image *image, const char **text);
+
 /* The descriptor through which the image is read, to ask the system about the file. It is -1 for bytes in memory, for a
  * file that was unpacked, and for NULL. */
 int bl_descriptor(const bl_image *image);

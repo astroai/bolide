@@ -1,7 +1,8 @@
 # From a catalogue to cutouts
 
 You have a table with positions on the sky, and images. This page makes a cutout around each position. The images are
-those of [the first steps](first-steps.md). Astropy knows where on the sky a pixel is, and bolide reads the pixels.
+those of [the first steps](first-steps.md). bolide reads the header and the pixels, and Astropy knows from the header
+where on the sky a pixel is.
 
 ```python
 import math
@@ -9,7 +10,6 @@ import math
 import bolide
 import numpy as np
 from astropy.coordinates import SkyCoord
-from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
 
@@ -19,7 +19,7 @@ table = Table.read("made-up-sky/catalogue.csv")
 sky = SkyCoord(table["ra"], table["dec"], unit="deg")
 
 with bolide.open(path, hdu="SCI") as image:
-    wcs = WCS(fits.getheader(path, image.hdu))
+    wcs = WCS(image.header)
     rows, columns = wcs.world_to_array_index(sky)
     height, width = image.shape
     is_inside = (rows >= 0) & (rows < height) & (columns >= 0) & (columns < width)

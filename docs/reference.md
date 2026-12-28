@@ -61,6 +61,8 @@ Its files stay open as long as it exists, or until `close`, or to the end of a `
 - **`compression`**: the codec of its tiles, as ZCMPTYPE calls it, such as "RICE_1", or None
 - **`bytepix`**, **`block`**: with RICE_1, the bytes of a number before it was packed, and how many numbers make a block
 - **`cell_px`**: with RICE_1, the pixels between two places in a tile where the index lets a decoder begin
+- **`header`**: the header as text, for `astropy.io.fits.Header.fromstring` and `astropy.wcs.WCS`. For a compressed
+  image, it is the one that the image had before, as `astropy.io.fits.getheader` returns it
 
 ### `image.close`
 

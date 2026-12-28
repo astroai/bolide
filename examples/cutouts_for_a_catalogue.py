@@ -35,7 +35,7 @@ def choose(images, hdu, sky):
     for number, path in enumerate(images):
         with bolide.open(path, hdu=hdu, framework="numpy") as image:
             height, width = image.shape[-2:]
-        x, y = WCS(fits.getheader(path, image.hdu)).celestial.world_to_pixel(sky)
+            x, y = WCS(image.header).celestial.world_to_pixel(sky)
         to_edge = np.min([y, x, height - 1 - y, width - 1 - x], axis=0)
         is_better = to_edge > depth  # also False for NaN, which stands for positions on the other side of the sky
         chosen[is_better], depth[is_better] = number, to_edge[is_better]

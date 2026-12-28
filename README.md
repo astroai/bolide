@@ -82,15 +82,15 @@ to 21.2), and 6.0 times as fast as torchfits 1.4.1 (5.2 to 6.4). torchfits 2.0 w
 
 ## When to use something else
 
-- **To write files, or to read tables and headers:** torchfits 2.0, which has them as tensors, also on a GPU, or
+- **To write files, or to read tables:** torchfits 2.0, which has them as tensors, also on a GPU, or
   astropy. torchfits 2.0 is Python on top of this package: everything that it does with files is in the
   [crates](docs/crates.md) of this repository.
 - **To read another format:** torchhdf5 for HDF5, and torchvisibility for radio visibilities. They use the same crates
   for arrays, threads, files and codecs, and so can a reader of your own.
 
 bolide reads images with up to 9 axes, and compressed ones with up to 6, from tiles that are packed with RICE_1,
-GZIP_1, GZIP_2, BZIP2_1, HCOMPRESS_1 or PLIO_1, or not at all (NOCOMPRESS). A file that gzip has packed as a whole
-(`.fits.gz`) has to be unpacked first, and `open` takes the bytes. A URL has to be downloaded.
+GZIP_1, GZIP_2, BZIP2_1, HCOMPRESS_1 or PLIO_1, or not at all (NOCOMPRESS). It also opens files that gzip or bzip2 has
+packed as a whole (`.fits.gz`), and then keeps all of them in memory. A URL has to be downloaded.
 
 ## How it stays correct
 

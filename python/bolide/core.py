@@ -142,6 +142,8 @@ class Image:
     compression: the codec of its tiles, as ZCMPTYPE calls it, such as "RICE_1", or None
     bytepix, block: with RICE_1, the bytes of a number before it was packed, and how many numbers make a block
     cell_px: with RICE_1, the pixels between two places in a tile where the index lets a decoder begin
+    header: the header as text, for `astropy.io.fits.Header.fromstring` and `astropy.wcs.WCS`. For a compressed image,
+        it is the one that the image had before, as `astropy.io.fits.getheader` returns it
     """
 
     hdu: int
@@ -258,6 +260,12 @@ class Image:
     @property
     def stored(self) -> Any:
         return getattr(self._framework, self._stored) if self._framework else self._stored
+
+    @property
+    def header(self) -> str:
+        text = C.c_char_p()
+        self._lib.bl_header(self._handle, C.byref(text))
+        return text.value.decode()
 
     def read(
         self,
@@ -567,6 +575,7 @@ def library():
         (lib.bl_read, image, int_, int_, array, long, C.POINTER(long), int_, array),
         (lib.bl_read_filled, image, int_, int_, array, long, C.POINTER(long), int_, C.c_char_p, array),
         (lib.bl_read_many, array, long, array, int_, int_, array, long, C.POINTER(long), int_, C.c_char_p, array),
+        (lib.bl_header, image, C.POINTER(C.c_char_p)),
         (lib.bl_explain, image, array, long, C.POINTER(long), C.POINTER(Cost)),
         *((getattr(lib, f"bl_use_{operation}"), image, C.c_void_p) for operation in KERNELS),
         (lib.bl_describe_tile, image, long, C.POINTER(Tile)),

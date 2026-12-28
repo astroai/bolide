@@ -12,7 +12,8 @@ use crate::numbers::Kind;
 use crate::{Result, file_error};
 
 const BLOCK: u64 = 2880;
-const CARD: usize = 80;
+pub(crate) const CARD: usize = 80;
+pub(crate) type Card = [u8; CARD];
 const CARDS: usize = BLOCK as usize / CARD;
 /// The highest number that a keyword such as NAXIS or TFIELDS can have.
 const MOST: u64 = 999;
@@ -71,7 +72,7 @@ impl Header {
     }
 
     /// The cards before END.
-    fn cards(&self) -> &[[u8; CARD]] {
+    pub(crate) fn cards(&self) -> &[Card] {
         &self.bytes.as_chunks().0[..self.names.len()]
     }
 
@@ -233,7 +234,7 @@ impl Header {
 }
 
 /// Whether the first card of a header says that this is one of a table.
-fn is_table(card: &[u8; CARD]) -> bool {
+fn is_table(card: &Card) -> bool {
     let name = value(card, "XTENSION").map(|text| text.trim_matches(['\'', ' ']));
     name.is_some_and(|name| ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name))
 }
@@ -262,7 +263,7 @@ fn name_of(word: u64) -> u64 {
 
 /// Take the names of the cards in a block, see [`name_of`], and find out which one is END.
 struct Names<'a> {
-    cards: &'a [[u8; CARD]],
+    cards: &'a [Card],
     names: &'a mut [u64; CARDS],
 }
 
@@ -330,7 +331,7 @@ impl Deref for Numbered {
 
 /// What a card with this name says: a number or a word without the comment, or text with its quotes. None when the card
 /// has another name. A `=` belongs into the ninth column, but like CFITSIO, this takes the first one wherever it is.
-fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
+pub(crate) fn value<'a>(card: &'a Card, name: &str) -> Option<&'a str> {
     let rest = card.strip_prefix(name.as_bytes())?;
     if !rest.starts_with(b" ") && !rest.starts_with(b"=") {
         return None;
