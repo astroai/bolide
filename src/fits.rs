@@ -39,13 +39,14 @@ impl Header {
     pub fn read(disk: &Disk, start: u64) -> Result<Header> {
         let first: &[u8] = if start == 0 { b"SIMPLE  =" } else { b"XTENSION" };
         let (mut names, mut size) = (Vec::new(), 0);
+        // What is shorter than any header still shows what it is, such as a small file that gzip has packed.
+        if (1..BLOCK).contains(&disk.size.saturating_sub(start)) {
+            check_start(&disk.read(start..disk.size)?, first, start)?;
+        }
         loop {
             let bytes = disk.read(start..start + size + BLOCK)?.with_the_rest();
-            if size == 0 && !bytes.starts_with(first) {
-                if bytes.starts_with(b"\x1f\x8b") {
-                    return Err(file_error!("gzip has packed the whole file, so unpack it first"));
-                }
-                return Err(file_error!("there is no FITS header at byte {start}"));
+            if size == 0 {
+                check_start(&bytes, first, start)?;
             }
             let (blocks, _) = bytes[size as usize..].as_chunks::<{ BLOCK as usize }>();
             names.reserve(blocks.len().min(FIRST_BLOCKS) * CARDS);
@@ -233,6 +234,19 @@ impl Header {
         }
         Ok(columns)
     }
+}
+
+/// Whether a header begins here, and if not, what a user can do about it.
+fn check_start(bytes: &[u8], first: &[u8], start: u64) -> Result<()> {
+    const PACKERS: [(&[u8], &str); 3] = [(b"\x1f\x8b", "gzip"), (b"BZh", "bzip2"), (b"\x1f\x9d", "compress")];
+    if bytes.starts_with(first) {
+        return Ok(());
+    }
+    let packer = PACKERS.iter().find(|(magic, _)| start == 0 && bytes.starts_with(magic));
+    Err(packer.map_or_else(
+        || file_error!("there is no FITS header at byte {start}"),
+        |(_, packer)| file_error!("{packer} has packed the whole file, so unpack it first"),
+    ))
 }
 
 /// Whether the first card of a header says that this is one of a table.
@@ -477,5 +491,29 @@ mod tests {
         assert_eq!(error(bytes.clone()), "the header at byte 0 has no END");
         bytes.truncate(100_000);
         assert_eq!(error(bytes), "the file ends at byte 100000, before byte 100800");
+    }
+
+    #[test]
+    fn a_short_file_shows_what_it_is() {
+        let error = |bytes: &[u8]| {
+            let disk = Disk::from_memory(Arc::new(bytes.to_vec()));
+            Header::read(&disk, 0).err().unwrap().to_string()
+        };
+        for size in [20, 2879, 2880, 9000] {
+            for (start, packer) in [
+                (&b"\x1f\x8b\x08"[..], "gzip"),
+                (b"BZh9", "bzip2"),
+                (b"\x1f\x9d\x90", "compress"),
+            ] {
+                let bytes = [start, &vec![7; size - start.len()]].concat();
+                assert_eq!(
+                    error(&bytes),
+                    format!("{packer} has packed the whole file, so unpack it first")
+                );
+            }
+            assert_eq!(error(&vec![b'<'; size]), "there is no FITS header at byte 0");
+        }
+        assert_eq!(error(b"SIMPLE  ="), "the file ends at byte 9, before byte 2880");
+        assert_eq!(error(b""), "the file ends at byte 0, before byte 2880");
     }
 }

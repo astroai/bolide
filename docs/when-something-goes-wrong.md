@@ -15,11 +15,10 @@ download the file first. It also takes no brackets as in `image.fits[1]`: say `h
 place of a download: `head -c 300 FILE` shows it.
 
 **`gzip has packed the whole file, so unpack it first`** Do it once with `gunzip`, or each time in memory:
-`bolide.open(gzip.open(path).read())`.
+`bolide.open(gzip.open(path).read())`. The same goes for files that `bzip2` or `compress` has packed.
 
 **`the file ends at byte …, in the middle of the image`**, **`the file ends at byte …, before byte …`** The file is not
-complete. Download it again, or wait until the program that writes it is done. If it ends before byte 2880, it may be
-something else, such as a short web page with a message.
+complete. Download it again, or wait until the program that writes it is done.
 
 **`the file ends after … HDUs, without an image`** There are only tables in it, or images without pixels. The error
 lists what there is. For tables, use astropy or torchfits.
