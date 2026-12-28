@@ -70,8 +70,9 @@ pub use file::FarFile;
 
 /// Parts of a file that lie closer together than this come as one, because that costs less than another question.
 const GAP: u64 = 1 << 16;
-/// No question that is made of several is about more bytes.
-const LONG: u64 = 1 << 24;
+/// No question that is made of several is about more bytes. A longer piece of one file comes with several questions at the
+/// same time, because one connection brings only so many bytes in a second.
+const LONG: u64 = 1 << 23;
 
 /// Somebody who can get the files of a folder that is far away, or a single file. They are named by their paths in it,
 /// with `/` between the parts. The path of a single file is empty.
@@ -503,7 +504,7 @@ mod tests {
     fn one_question_is_not_about_too_much() {
         let far = Far::new(Server::new(0));
         let parts: Vec<_> = (0..100).map(|i| between(i << 20, (i + 1) << 20)).collect();
-        assert_eq!(together(&parts, (0..100).collect()).len(), 7, "16 MB each");
+        assert_eq!(together(&parts, (0..100).collect()).len(), 13, "8 MB each");
         // One that is longer goes alone.
         let long = [between(0, 1 << 30), between(1 << 30, (1 << 30) + 5)];
         assert_eq!(together(&long, vec![0, 1]).len(), 2);

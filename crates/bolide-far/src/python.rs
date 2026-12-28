@@ -108,6 +108,15 @@ thread_local! {
     static INTERRUPT: RefCell<Option<PyErr>> = const { RefCell::new(None) };
 }
 
+/// After Ctrl-C, this thread asks for nothing any more and waits for nothing, until [`away`] ends. So it makes no
+/// difference if a reader ignores an error, as it may if it only asks ahead of time.
+fn go_on() -> Result<()> {
+    match INTERRUPT.with_borrow(Option::is_some) {
+        true => Err(Error::File("KeyboardInterrupt".into())),
+        false => Ok(()),
+    }
+}
+
 /// Do something without Python, while other threads of Python run. Whatever reads from a [`Given::Store`] has to be
 /// done like that: if somebody presses Ctrl-C while it waits, the error is a `KeyboardInterrupt`.
 pub fn away<T: Send>(py: Python<'_>, work: impl FnOnce() -> Result<T> + Send) -> PyResult<T> {
@@ -130,6 +139,7 @@ struct PyAnswer {
 
 impl Store for PyStore {
     fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
+        go_on()?;
         let number = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         let parts = wanted.iter().map(|wanted| {
             let (start, end) = match wanted.part {
@@ -156,6 +166,7 @@ impl Store for PyStore {
     }
 
     fn size(&self) -> Result<u64> {
+        go_on()?;
         Python::attach(|py| {
             let size = self.0.bind(py).call_method0(intern!(py, "size"));
             let size: Option<u64> = size
@@ -166,6 +177,7 @@ impl Store for PyStore {
     }
 
     fn folders(&self, path: &str) -> Result<Vec<String>> {
+        go_on()?;
         Python::attach(|py| {
             let names = self.0.bind(py).call_method1(intern!(py, "folders"), (path,));
             names
@@ -177,6 +189,7 @@ impl Store for PyStore {
 
 impl Answer for PyAnswer {
     fn wait(mut self: Box<Self>) -> Result<Option<Shared>> {
+        go_on()?;
         let Some(future) = self.future.take() else {
             return Err(Error::Internal("nobody has asked for this".into()));
         };

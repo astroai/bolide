@@ -78,6 +78,17 @@ impl File {
         })
     }
 
+    /// These ranges one after the other, but say before that all of them are needed.
+    fn read_soon<'py>(&self, py: Python<'py>, ranges: Vec<(u64, u64)>) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let found = away(py, || {
+            let ranges = as_ranges(ranges);
+            self.source.begin(&ranges);
+            let read = |range| self.source.read_range(range);
+            ranges.into_iter().map(read).collect::<Result<Vec<_>>>()
+        })?;
+        Ok(found.iter().map(|bytes| PyBytes::new(py, bytes)).collect())
+    }
+
     /// All ranges at the same time.
     fn read_many<'py>(&self, py: Python<'py>, ranges: Vec<(u64, u64)>) -> PyResult<Vec<Bound<'py, PyBytes>>> {
         let far = self

@@ -173,6 +173,26 @@ def test_what_went_wrong_is_asked_for_again(far, server):
     assert file.read(0, 70_000) == BYTES[:70_000]
 
 
+def test_after_a_key_nobody_asks_for_more(far):
+    """A reader that only asks ahead of time ignores what goes wrong then, and would go on to the end of the file."""
+
+    class Interrupted:
+        size, asked = 1_000_000, 0
+
+        def read_many(self, ranges):
+            self.asked += 1
+            if self.asked == 1:
+                raise KeyboardInterrupt
+            return [bytes(end - start) for start, end in ranges]
+
+    source = Interrupted()
+    file = far.File(source)
+    with pytest.raises(KeyboardInterrupt):
+        file.read_soon([(0, 10), (500_000, 500_010)])
+    assert source.asked == 1
+    assert file.read_soon([(0, 10), (500_000, 500_010)]) == [bytes(10)] * 2
+
+
 def test_a_busy_server_behind_a_file_system_without_async(far):
     system = Plain()
     file = far.File(Source(system, "x"))

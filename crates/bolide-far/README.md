@@ -12,6 +12,9 @@ late. This crate does the rest:
 - An answer of another length than the question is an error. Some servers do not know parts of files and send the whole
   file, whose bytes at the same places are others.
 - A server that is busy gets the same question again, up to three times.
+- A piece of more than 8 MB comes in parts at the same time, because one connection brings only so many bytes in a
+  second. From a server with 40 milliseconds for each round trip and 100 MB in a second, 512 MB take 1.3 seconds like
+  that, and more than 5 with one question.
 - What has gone wrong is no answer for the next one who asks.
 
 ## A file, or many
@@ -56,7 +59,8 @@ fn first(source: &dyn Source, count: usize) -> Result<Vec<u8>> {
 }
 ```
 
-`away` lets other threads of Python run meanwhile, and makes a `KeyboardInterrupt` of Ctrl-C while somebody waits.
+`away` lets other threads of Python run meanwhile, and makes a `KeyboardInterrupt` of Ctrl-C while somebody waits. After
+that, the thread asks for nothing any more, also if a reader ignores that something went wrong ahead of time.
 `fsspec` and what it needs for an address have to be installed for addresses only.
 
 A child process that comes from a `fork`, such as a worker of a `DataLoader`, opens connections of its own, and leaves

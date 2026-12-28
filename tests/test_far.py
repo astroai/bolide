@@ -399,9 +399,12 @@ def test_damaged_answers(far, server):
             return None
         return 206, body[: rng.randrange(len(body))] if rng.random() < 0.5 else body + b"more"
 
-    file = far.File(server / "numbers")
-    server.change, results = change, collections.Counter()
-    for _ in range(200):
+    results = collections.Counter()
+    for i in range(200):
+        if i % 5 == 0:  # What has come stays, and nobody asks for it again.
+            server.change = lambda path, times, body: None
+            file = far.File(server / "numbers")
+            server.change = change
         start = rng.randrange(299_000)
         end = rng.randrange(start, 300_000)
         try:
