@@ -68,7 +68,7 @@ crash, or read memory that is not its own.
 | rows written behind the end, then `ffirow`, then more rows behind the end | leaves the last ones out of NAXIS2 | counts all of them |
 | blocks behind the last HDU that are no HDU, such as one from `ffiblk`, when rows need more room | moves them if that is one block, and writes over them if it is more | always moves them |
 | a gap between the rows and the heap, as THEAP can leave it | counts it on top of PCOUNT, although the standard counts it in PCOUNT. So it does not find the HDUs behind, and writes over them | the next HDU is where one begins, first of all where the standard says. The gap goes away before rows move or the heap gets longer. Then both mean the same |
-| a column goes away whose unit is a text of several cards | leaves the cards CONTINUE, which then belong to the text of the card before | removes them, too |
+| a column goes away whose unit, or another text of it, has several cards | leaves the cards CONTINUE, which then belong to the text of the card before | removes them, too |
 | a table that gets more than one new block | goes to all HDUs behind on the way, and closes the table for that. So `maxhdu`, the length of the longest array in TFORM and the end that `ffghadll` gives are up to date | they are when the table is closed or left |
 | rows that have to move before anybody has written them, as in a new table | 107 or 108, because they are not in the file yet | works. They are 0 |
 | a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
