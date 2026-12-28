@@ -33,14 +33,19 @@ pub enum Kind {
 impl Kind {
     /// The type that BITPIX or ZBITPIX names.
     pub fn of_header(header: &Header, keyword: &str) -> Result<Kind> {
-        Ok(match header.integer(keyword)? {
-            Some(8) => Kind::U8,
-            Some(16) => Kind::I16,
-            Some(32) => Kind::I32,
-            Some(64) => Kind::I64,
-            Some(-32) => Kind::F32,
-            Some(-64) => Kind::F64,
-            other => return Err(file_error!("{keyword} = {} is not a type", other.unwrap_or_default())),
+        Kind::of_bitpix(header.integer(keyword)?.unwrap_or_default(), keyword)
+    }
+
+    /// The type that this number stands for, which comes from a card with this keyword.
+    pub fn of_bitpix(number: i64, keyword: &str) -> Result<Kind> {
+        Ok(match number {
+            8 => Kind::U8,
+            16 => Kind::I16,
+            32 => Kind::I32,
+            64 => Kind::I64,
+            -32 => Kind::F32,
+            -64 => Kind::F64,
+            _ => return Err(file_error!("{keyword} = {number} is not a type")),
         })
     }
 

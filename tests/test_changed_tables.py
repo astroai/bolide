@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
+import bolide
 from bolide import _native
 
 # How many random tables there are of each kind.
@@ -221,6 +222,8 @@ def test_random_changes(tmp_path, kind):
         if is_followed:
             _native.write_file(str(path), [{"data": pixels, "header": {}}], at_end=True)
             assert np.array_equal(_native.read_image(str(path), 2), pixels), (seed, gap)
+            with bolide.open(path, hdu=2) as image:
+                assert np.array_equal(image.cutouts([[0, 0]], *pixels.shape)[0], pixels), (seed, gap)
         done = [gap]
         for step in range(8):
             # Astropy finds nothing behind a gap that is not counted. The change of rows closes it.

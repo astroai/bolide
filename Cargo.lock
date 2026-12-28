@@ -24,6 +24,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bolide-checks"
+version = "0.1.0"
+dependencies = [
+ "bolide",
+ "bolide-base",
+ "bolide-compat",
+ "bolide-fits",
+ "bolide-pack",
+ "bolide-text",
+ "bzip2",
+ "flate2",
+]
+
+[[package]]
 name = "bolide-compat"
 version = "0.1.0"
 dependencies = [

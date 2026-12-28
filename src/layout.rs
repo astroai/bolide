@@ -707,7 +707,7 @@ fn check_end(disk: &Disk, grid: &Grid, end: u64) -> Result<()> {
 
 /// The axes of the image in an HDU, the fastest one last, or None if there is no image.
 pub(crate) fn shape_of(hdu: &Hdu) -> Result<Option<Vec<usize>>> {
-    let (name, most) = match (hdu.is_image(), hdu.header.is_table) {
+    let (name, most) = match (hdu.header.is_image(), hdu.header.is_table) {
         (false, _) => return Ok(None),
         (true, false) => ("NAXIS", MOST_AXES),
         (true, true) => ("ZNAXIS", MOST_COMPRESSED_AXES),

@@ -37,7 +37,8 @@ bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features
   types.
 - No C or C++ library for a format, except to compare with it in tests.
 - What is in a file is untrusted. It may lead to an error, and never to a panic, a crash, an endless loop, a wrong
-  number, or memory that the size of the file does not explain. Every reader has a test that damages files.
+  number, or memory that the size of the file does not explain. Every reader has a test that damages files, and a target
+  in [`fuzz`](../fuzz/README.md), where libFuzzer looks for bytes that break it.
 - Numbers never change silently. JAX makes int32 of int64 without a word, unless `jax_enable_x64` is on, so
   `bolide-base` raises an error. A number that a column or an image cannot hold is an error that says where it is. Only
   digits behind the last one that fits go without a word, and the ends of texts that are too long for their column, as

@@ -18,6 +18,8 @@ const CARDS: usize = BLOCK as usize / CARD;
 const MOST: u64 = 999;
 /// The search for END gives up after so many cards. A damaged file can have none, and any size.
 const MOST_CARDS: usize = 1 << 20;
+/// Stands for a value that nobody can read.
+const UNKNOWN: &str = "?";
 /// A header begins with room for the names of so many blocks.
 const FIRST_BLOCKS: usize = 16;
 /// So many names are compared in one go.
@@ -37,7 +39,7 @@ pub struct Header {
 
 impl Header {
     pub fn read(disk: &Disk, start: u64) -> Result<Header> {
-        let first: &[u8] = if start == 0 { b"SIMPLE  =" } else { b"XTENSION" };
+        let first = if start == 0 { b"SIMPLE  " } else { b"XTENSION" };
         let (mut names, mut size) = (Vec::new(), 0);
         loop {
             let bytes = disk.read(start..start + size + BLOCK)?.with_the_rest();
@@ -79,21 +81,23 @@ impl Header {
     }
 
     /// Every header begins with the same keywords. Like CFITSIO, this refuses the ones where a keyword is missing or
-    /// elsewhere, or where its number is no plain integer.
+    /// elsewhere, or where its number is no plain integer. A card without a number says 0.
     fn check(&self) -> Result<()> {
         let first = |name| self.cards().first().and_then(|card| value(card, name));
         let is_simple = first("SIMPLE").is_some_and(|value| value.starts_with(['T', 'F']));
-        if !is_simple && first("XTENSION").is_none_or(str::is_empty) {
+        if !is_simple && first("XTENSION").is_none_or(|value| value.is_empty() || value == UNKNOWN) {
             return Err(file_error!("the first card of a header has no value"));
         }
         let expect = |place: usize, name: &str, allowed: RangeInclusive<i64>| {
             let value = self.cards().get(place).and_then(|card| value(card, name));
-            let number = value.and_then(|value| value.parse().ok());
+            let number = value.and_then(|value| if value.is_empty() { Some(0) } else { whole(value) });
             let number = number.filter(|number| allowed.contains(number));
             number.ok_or_else(|| file_error!("card {} should be {name} with a number that fits", place + 1))
         };
         let is_table = self.is_table;
-        expect(1, "BITPIX", if is_table { 8..=8 } else { -64..=64 })?;
+        let bitpix = expect(1, "BITPIX", if is_table { 8..=8 } else { -64..=64 })?;
+        // As for CFITSIO, nothing follows an image whose type nobody knows, also if it has no pixels.
+        Kind::of_bitpix(bitpix, "BITPIX")?;
         let axes = expect(2, "NAXIS", if is_table { 2..=2 } else { 0..=MOST as i64 })? as usize;
         for axis in 1..=axes {
             expect(2 + axis, &Numbered::new("NAXIS", axis), 0..=i64::MAX)?;
@@ -124,6 +128,12 @@ impl Header {
         self.values(name).next().is_some_and(|value| value.starts_with('T'))
     }
 
+    /// Whether this is an image, maybe without any pixels. A compressed one is a table that says so. As for CFITSIO, one of
+    /// the cards with this name is enough.
+    pub fn is_image(&self) -> bool {
+        !self.is_table || self.values("ZIMAGE").any(|value| value.starts_with('T'))
+    }
+
     /// The value of a keyword as text, or None when it is absent or empty. When it is there twice, the first one counts.
     pub fn text(&self, name: &str) -> Option<&str> {
         let value = self.values(name).next()?;
@@ -142,7 +152,7 @@ impl Header {
 
     /// The first integer with this name. Neither a decimal point nor quotes are allowed.
     pub fn first_integer(&self, name: &str) -> Option<i64> {
-        self.values(name).next()?.parse().ok()
+        whole(self.values(name).next()?)
     }
 
     pub fn integer(&self, name: &str) -> Result<Option<i64>> {
@@ -171,9 +181,7 @@ impl Header {
     pub fn count(&self, name: &str, default: i64) -> Result<i64> {
         let read = |count: &str| match count {
             "" => Ok(0),
-            _ => count
-                .parse()
-                .map_err(|_| file_error!("{name} = {count} is not a count")),
+            _ => whole(count).ok_or_else(|| file_error!("{name} = {count} is not a count")),
         };
         // Those of a table have their places.
         let counts = self.values(name).take(if self.is_table { 1 } else { usize::MAX });
@@ -181,11 +189,14 @@ impl Header {
     }
 
     /// Bytes from the end of this header to the start of the next one.
-    pub fn data_size(&self) -> Result<u64> {
-        let axes = self.size("NAXIS", None)?.min(MOST);
+    ///
+    /// THEAP can leave a gap between the rows of a table and its heap. The FITS standard counts it in PCOUNT, but CFITSIO
+    /// does not, also when it packs a table that has a THEAP. The second number is for such a table.
+    pub fn data_sizes(&self) -> Result<[u64; 2]> {
+        let axes = self.size("NAXIS", Some(0))?.min(MOST);
         let mut size = Some(i64::from(axes > 0));
         for axis in 1..=axes {
-            let length = self.size(&Numbered::new("NAXIS", axis as usize), None)?;
+            let length = self.size(&Numbered::new("NAXIS", axis as usize), Some(0))?;
             // Random groups say with a first axis of 0 what they are. It does not count.
             if axis > 1 || length > 0 || !self.is_true("GROUPS") {
                 size = size.and_then(|size| size.checked_mul(length.try_into().ok()?));
@@ -193,10 +204,22 @@ impl Header {
         }
         let (parameters, groups) = (self.count("PCOUNT", 0)?, self.count("GCOUNT", 1)?);
         let bytes = self.integer("BITPIX")?.unwrap_or(8).abs() / 8;
-        size.and_then(|size| size.checked_add(parameters)?.checked_mul(groups)?.checked_mul(bytes))
+        let whole = |gap: i64| {
+            let all = size?.checked_add(parameters)?.checked_add(gap)?;
             // As for CFITSIO, nothing is there a negative number of times.
-            .and_then(|size| (size.max(0) as u64).checked_next_multiple_of(BLOCK))
-            .ok_or_else(|| file_error!("an HDU claims to be larger than any file"))
+            let bytes = all.checked_mul(groups)?.checked_mul(bytes)?.max(0) as u64;
+            bytes.checked_next_multiple_of(BLOCK)
+        };
+        let usual = whole(0).ok_or_else(|| file_error!("an HDU claims to be larger than any file"))?;
+        let heap = if self.is_table {
+            self.first_integer("THEAP")
+        } else {
+            None
+        };
+        let gap = heap
+            .zip(size)
+            .map_or(0, |(heap, rows)| heap.saturating_sub(rows).max(0));
+        Ok([usual, whole(gap).unwrap_or(usual)])
     }
 
     /// The columns of a binary table by their names, in capitals.
@@ -235,10 +258,14 @@ impl Header {
     }
 }
 
-/// Whether the first card of a header says that this is one of a table.
+/// Whether the first card of a header says that this is one of a table. The name can be without quotes, but a quote only
+/// at its end belongs to the name.
 fn is_table(card: &[u8; CARD]) -> bool {
-    let name = value(card, "XTENSION").map(|text| text.trim_matches(['\'', ' ']));
-    name.is_some_and(|name| ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name))
+    let text = value(card, "XTENSION").unwrap_or_default();
+    let name = text
+        .strip_prefix('\'')
+        .map_or(text, |text| text.strip_suffix('\'').unwrap_or(text));
+    ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name.trim_matches(' '))
 }
 
 /// The first 8 bytes as a number. There can be fewer, and it has zeros for the others.
@@ -332,22 +359,40 @@ impl Deref for Numbered {
 }
 
 /// What a card with this name says: a number or a word without the comment, or text with its quotes. None when the card
-/// has another name. A `=` belongs into the ninth column, but like CFITSIO, this takes the first one wherever it is.
+/// has another name. A `=` belongs into the ninth column, but if none is there, this takes the first one like CFITSIO,
+/// wherever it is. And like there, a card ends at a zero byte.
 fn value<'a>(card: &'a [u8; CARD], name: &str) -> Option<&'a str> {
-    let rest = card.strip_prefix(name.as_bytes())?;
-    if !rest.starts_with(b" ") && !rest.starts_with(b"=") {
+    let text = card.split(|&byte| byte == 0).next().unwrap_or_default();
+    let rest = text.strip_prefix(name.as_bytes())?;
+    if !matches!(rest.first(), Some(b' ' | b'=') | None) {
         return None;
     }
-    let equals = rest.iter().position(|&byte| byte == b'=');
-    let field = equals
-        .map_or(&rest[..0], |equals| &rest[equals + 1..])
-        .trim_ascii_start();
-    let end = match field.strip_prefix(b"'") {
-        Some(text) => text.iter().position(|&byte| byte == b'\'').map(|end| end + 2),
-        None => field.iter().position(|byte| b" /".contains(byte)),
+    let equals = match text.get(8..) {
+        None | Some([]) => None,
+        Some([b'=', b' ', ..]) => Some(8),
+        Some(_) => text.iter().position(|&byte| byte == b'='),
+    };
+    let field = equals.map_or(&[][..], |equals| &text[equals + 1..]);
+    let field = &field[field.iter().take_while(|&&byte| byte == b' ').count()..];
+    let end = match field.first() {
+        Some(b'\'') => field[1..].iter().position(|&byte| byte == b'\'').map(|end| end + 2),
+        // A complex number, whose end has to be there.
+        Some(b'(') => match field.iter().position(|&byte| byte == b')') {
+            Some(end) => Some(end + 1),
+            None => return Some(UNKNOWN),
+        },
+        _ => field.iter().position(|byte| b" /".contains(byte)),
     };
     // A value holds nothing but ASCII. Whatever this is instead, it is none that anybody knows.
-    Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or("?"))
+    Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or(UNKNOWN))
+}
+
+/// An integer of a card. As in C, there can be tabs and the like in front of it.
+fn whole(value: &str) -> Option<i64> {
+    value
+        .trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'))
+        .parse()
+        .ok()
 }
 
 /// A number on a card of a compressed image, as CFITSIO reads it: `T` is 1, `F` is 0, and text can hold a number.
@@ -461,6 +506,121 @@ mod tests {
     fn a_keyword_has_its_number() {
         for number in [1, 9, 10, 99, 100, 101, 999] {
             assert_eq!(*Numbered::new("ZNAXIS", number), format!("ZNAXIS{number}"));
+        }
+    }
+
+    /// What a header with these cards says about the bytes behind it.
+    fn data_size(cards: &str) -> Result<u64> {
+        let cards: Vec<String> = cards.split('|').map(str::to_owned).collect();
+        Ok(Header::read(&disk(&cards), 0)?.data_sizes()?[0])
+    }
+
+    #[test]
+    fn an_image_has_a_type_that_exists() {
+        for (bitpix, is_right) in [
+            (8, true),
+            (-64, true),
+            (0, false),
+            (-8, false),
+            (24, false),
+            (64, true),
+            (65, false),
+        ] {
+            // Also if it has no pixels.
+            for axes in ["0", "1|NAXIS1  = 10"] {
+                let size = data_size(&format!("SIMPLE  = T|BITPIX  = {bitpix}|NAXIS   = {axes}"));
+                assert_eq!(size.is_ok(), is_right, "{bitpix}: {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_ends_at_a_zero_byte() {
+        let card = |text: &str| <[u8; CARD]>::try_from(format!("{text:80}").as_bytes()).unwrap();
+        for (text, expected) in [
+            ("NAXIS   = 2\x001 / axes", Some("2")),
+            ("NAXIS   = \x00 21", Some("")),
+            ("NAXIS\x00  = 2", Some("")),
+            ("NAXIS 'a\x00' = 2", Some("")),
+            ("NAXIS   = 'two\x00three'", Some("'two")),
+            ("NAXIS   = 'two'\x00", Some("'two'")),
+            ("NAXI\x00   = 2", None),
+            ("NAXIS  == 2", Some("2")),
+            ("NAXIS =3= 2", Some("2")),
+            // CFITSIO looks for nothing on a card without a ninth character.
+            ("NAXIS=2\x00", Some("")),
+            ("NAXIS=2  \x00", Some("2")),
+        ] {
+            assert_eq!(value(&card(text), "NAXIS"), expected, "{text:?}");
+        }
+        // Then there is no number, which is 0 for CFITSIO.
+        assert_eq!(data_size("SIMPLE  = T|BITPIX  = 8|NAXIS   = \x002|NAXIS1  = 9"), Ok(0));
+        assert_eq!(
+            data_size("SIMPLE  = T|BITPIX  = 8|NAXIS   = 1|NAXIS1  = 9\x009"),
+            Ok(BLOCK)
+        );
+        assert!(data_size("SIMPLE  = T|BITPIX  = \x008|NAXIS   = 0").is_err());
+        assert!(data_size("SIMPLE  = T|BITPIX\0X= 8|NAXIS   = 0|BITPIX  = 8").is_err());
+    }
+
+    #[test]
+    fn a_value_begins_behind_blanks() {
+        let sized = |simple: &str, side: &str| data_size(&format!("{simple}|BITPIX  = 8|NAXIS   = 1|NAXIS1  ={side}"));
+        // The `=` can be anywhere behind the name, and tabs can stand in front of a number, but not in front of a letter.
+        for simple in ["SIMPLE  = T", "SIMPLE  ;=    T", "SIMPLE   =F"] {
+            assert_eq!(sized(simple, " 9"), Ok(BLOCK), "{simple}");
+        }
+        for simple in [
+            "SIMPLE  =\t T",
+            "SIMPLE  = \x0cT",
+            "SIMPLE  = 'T'",
+            "SIMPLE T",
+            "SIMPLE= T",
+            "SIMPLE1 = T",
+            "SIMPLX  = T",
+        ] {
+            assert!(sized(simple, " 9").is_err(), "{simple}");
+        }
+        assert_eq!(sized("SIMPLE  = T", " \t9"), Ok(BLOCK));
+        assert!(sized("SIMPLE  = T", " (9").is_err());
+        // Nobody knows what an extension is whose kind has no end.
+        for (kind, is_known) in [("'IMAGE'", true), ("(IMAGE)", true), ("(IMAGE'", false), ("", false)] {
+            let cards = format!("XTENSION= {kind}|BITPIX  = 8|NAXIS   = 0");
+            let mut all = vec![String::new(); CARDS];
+            all.extend(cards.split('|').map(str::to_owned));
+            assert_eq!(Header::read(&disk(&all), BLOCK).is_ok(), is_known, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_table_says_that_it_is_one() {
+        let names = [
+            ("' TABLE  '", true),
+            ("BINTABLE", true),
+            ("TABLE'", false),
+            ("'TABLES'", false),
+        ];
+        for (name, expected) in names {
+            let card = format!("XTENSION= {name:70}");
+            assert_eq!(
+                is_table(card.as_bytes().as_chunks().0.first().unwrap()),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_card_is_enough_for_a_compressed_image() {
+        for (cards, is_image) in [("F|ZIMAGE  = T", true), ("T|ZIMAGE  = F", true), ("F", false)] {
+            let cards = format!(
+                "XTENSION= 'BINTABLE'|BITPIX  = 8|NAXIS   = 2|NAXIS1  = 8|NAXIS2  = 0|PCOUNT  = 0|\
+                                 GCOUNT  = 1|TFIELDS = 0|ZIMAGE  = {cards}"
+            );
+            // This one is not the first header of the file.
+            let mut all = vec![String::new(); CARDS];
+            all.extend(cards.split('|').map(str::to_owned));
+            assert_eq!(Header::read(&disk(&all), BLOCK).unwrap().is_image(), is_image);
         }
     }
 

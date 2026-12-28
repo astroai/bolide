@@ -131,6 +131,37 @@ fn quantized_floats_are_half_a_step_away_at_most() {
     }
 }
 
+/// With steps between them, the largest numbers would come back as infinite ones, or as none.
+#[test]
+fn floats_close_to_the_largest_one_stay_as_they_are() {
+    fn check(pixels: &[f64], is_quantized: bool) {
+        let single: Vec<f32> = pixels
+            .iter()
+            .map(|&pixel| (pixel / f64::MAX * f64::from(f32::MAX)) as f32)
+            .collect();
+        for exact_zero in [None, Some(false), Some(true)] {
+            let dither = exact_zero.map(|exact_zero| Dither { first: 0, exact_zero });
+            let settings = Settings {
+                codec: Codec::Rice,
+                quantize: Some(Quantize { level: 4.0, dither }),
+            };
+            let shape = [pixels.len()];
+            for pixels in [Pixels::F64(pixels), Pixels::F32(&single)] {
+                let column = tile(&settings, pixels, &shape, 0).unwrap().column;
+                assert_eq!(column == Column::Compressed, is_quantized, "{exact_zero:?}");
+            }
+        }
+    }
+    let pixels = |largest: f64| {
+        (0..60)
+            .map(|i| f64::from(i * i * 7 % 61) / 60.0 * largest)
+            .collect::<Vec<_>>()
+    };
+    check(&pixels(1e300), true);
+    check(&pixels(1.79e308), false);
+    check(&pixels(-1.79e308), false);
+}
+
 #[test]
 fn wrong_arguments_and_failed_writes_are_errors() {
     let (pixels, settings) = (

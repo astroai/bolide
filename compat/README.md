@@ -62,6 +62,7 @@ crash, or read memory that is not its own.
 | pixels of a compressed image | can change parts of tiles, for which it unpacks them and packs them again | they come once, right after the image was created: all at once, or whole rows of tiles, one band behind the other |
 | an image that its codec cannot compress | fails when the pixels come | fails when it is created, before anything is written |
 | `fits_set_compression_type(NOCOMPRESS)` | writes tiles that are not compressed, for tests of its own | writes a plain image |
+| floats close to the largest ones of their type, when they are quantized | come back as infinite ones, or as none, with all others of their tile | their tile is packed as it is |
 | tiles with GZIP or BZIP2 | are packed by zlib and libbzip2 | are packed by other encoders. They have other bytes, and unpack to the same numbers |
 | **Tables** | | |
 | rows written behind the end, then `ffirow`, then more rows behind the end | leaves the last ones out of NAXIS2 | counts all of them |

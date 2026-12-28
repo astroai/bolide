@@ -55,9 +55,19 @@ impl Skim {
     }
 }
 
+/// The first 6 letters of a card as a number, which is quicker to compare than bytes. It goes through every card.
+const fn first_six(card: &[u8]) -> u64 {
+    match card.first_chunk() {
+        Some(word) => u64::from_le_bytes(*word) & 0xffff_ffff_ffff,
+        None => 0,
+    }
+}
+
 /// The size of the HDU that begins with these bytes, if they have the whole header of an image extension, and nothing in
 /// it is unusual.
 fn image(bytes: &[u8]) -> Option<u64> {
+    const PCOUNT: u64 = first_six(b"PCOUNT  ");
+    const GCOUNT: u64 = first_six(b"GCOUNT  ");
     let cards: &[Card] = bytes.as_chunks::<CARD>().0;
     let ends = |rest: &[u8]| {
         let first = rest.iter().find(|&&c| c != b' ');
@@ -107,9 +117,10 @@ fn image(bytes: &[u8]) -> Option<u64> {
                 .then(|| header.checked_add(size.checked_next_multiple_of(BLOCK)?))
                 .flatten();
         }
-        let is_usual = match &card[..8] {
-            b"PCOUNT  " => number(index, b"PCOUNT  ") == Some(0),
-            b"GCOUNT  " => number(index, b"GCOUNT  ") == Some(1),
+        // A name can also end at a blank, and whatever stands there before the value is unusual.
+        let is_usual = match first_six(card) {
+            PCOUNT => number(index, b"PCOUNT  ") == Some(0),
+            GCOUNT => number(index, b"GCOUNT  ") == Some(1),
             // This looks at all of them at once, which `all` would not do.
             _ => card.iter().fold(true, |good, c| good & (b' '..=b'~').contains(c)) && !card.starts_with(b"END"),
         };

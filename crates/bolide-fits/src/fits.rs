@@ -1388,6 +1388,28 @@ mod tests {
     }
 
     #[test]
+    fn the_count_has_only_hdus_that_somebody_can_read() {
+        let bytes = file(&["", "ONE", "TWO", "THREE"]);
+        let at = bytes.windows(13).position(|some| some == b"EXTNAME = 'ON").unwrap();
+        for (card, count) in [
+            ("GCOUNT  =                    1", 4),
+            ("GCOUNTS = 1.5", 4),
+            ("GCOUNT  = 1.5", 1),
+            ("GCOUNT ESO = 1.5", 1),
+            ("PCOUNT= 'a'", 1),
+        ] {
+            let mut bytes = bytes.clone();
+            bytes[at..at + 80].copy_from_slice(format!("{card:80}").as_bytes());
+            let fits = Fits::in_memory(bytes.clone());
+            assert_eq!((0..).map_while(|i| fits.hdu_if_there(i).ok()?).count(), count, "{card}");
+            assert!(
+                Fits::in_memory(bytes).count().is_ok_and(|found| found == count) == (count > 1),
+                "{card}"
+            );
+        }
+    }
+
+    #[test]
     fn nobody_looks_behind_the_first_image_with_pixels() {
         let bytes = file(&["", "ONE", "TWO", "THREE"]);
         let from = Arc::new(AtomicU64::new(3 * BLOCK));
