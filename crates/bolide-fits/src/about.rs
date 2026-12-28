@@ -209,9 +209,6 @@ pub fn scale(hdu: &Hdu) -> Scale {
         zero: 0.0,
         has_blank: false,
     };
-    if hdu.bitpix < 0 {
-        return out;
-    }
     // Pixels are read with the scale that was found when the header was understood. That took a card that is no number
     // for 1 or 0, and an empty one for 0.
     let pixels = if hdu.kind == Kind::Image {
@@ -220,8 +217,10 @@ pub fn scale(hdu: &Hdu) -> Scale {
         None
     };
     (out.scale, out.zero) = pixels.map_or((hdu.scale, hdu.zero), |pixels| (pixels.tscale, pixels.tzero));
-    // Only an integer marks missing pixels. For a plain image the last card counts, and for a compressed one the first.
+    // Only an integer marks missing pixels, and only among integers. For a plain image the last card counts, and for a
+    // compressed one the first.
     out.has_blank = match pixels {
+        _ if hdu.bitpix < 0 => false,
         Some(pixels) => {
             pixels.tnull != bolide_compat::structure::NULL_UNDEFINED && (pixels.tnull != 0 || last_blank_has_value(hdu))
         }
