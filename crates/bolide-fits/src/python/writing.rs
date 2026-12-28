@@ -574,8 +574,8 @@ fn finish(py: Python<'_>, mut file: Edit, path: &str, lasts: bool, what: &str) -
 
 /// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the new
 /// one is complete. Without it, nothing may be there. If the file `lasts`, it survives a power failure. With `at_end`, the
-/// HDUs come behind those of a file that exists, whose bytes stay as they are. After an error, nothing is left of what
-/// is new.
+/// HDUs come behind those of a file that exists, whose bytes stay as they are, and which has to end where its last HDU does.
+/// After an error, nothing is left of what is new.
 ///
 /// Each has the pixels of an image in `data`, or what its method `to_tensor()` returns, or the columns of a table in
 /// `_raw_data`, with `_schema` and `_logical_nulls`. `header` has its keywords, and `_cards` more of them with their

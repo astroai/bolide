@@ -834,6 +834,13 @@ impl Stream {
 
     /// Add rows at the end.
     pub fn append(&mut self, batch: Batch<'_>, way: Way) -> Result<()> {
+        let done = self.append_columns(batch, way);
+        // Others can read the file until the next rows come.
+        self.file.rest();
+        done
+    }
+
+    fn append_columns(&mut self, batch: Batch<'_>, way: Way) -> Result<()> {
         let rows = self.next(batch.rows)?;
         let Some(plan) = plan(&mut self.file, batch, rows, way, STREAM)? else {
             return Err(Error::Internal("the descriptors of this table are too short".into()));
@@ -845,9 +852,16 @@ impl Stream {
 
     /// The same for rows as their bytes.
     pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
+        let done = if bytes.is_empty() {
+            Ok(())
+        } else {
+            self.append_whole(bytes)
+        };
+        self.file.rest();
+        done
+    }
+
+    fn append_whole(&mut self, bytes: &[u8]) -> Result<()> {
         let cannot = |fail| failed("Failed to write rows of a FITS table", fail);
         let rows = self.next(bytes.len() / self.row_bytes())?;
         let (heap, is_behind_all) = (
@@ -909,6 +923,8 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.complete();
+        if self.file.is_ours() {
+            let _ = self.complete();
+        }
     }
 }

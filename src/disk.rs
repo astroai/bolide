@@ -24,7 +24,7 @@ use bolide_base::lock::{Lock, Once};
 use bolide_base::lost::{self, Since};
 use bolide_base::memory::{ALIGNED, Buffer};
 use bolide_base::steady::{print, steady_by};
-use bolide_base::{pool, steady};
+use bolide_base::{changing, pool, steady};
 use bolide_map::Map;
 
 use crate::kernels::PADDING;
@@ -368,6 +368,9 @@ impl Disk {
             return Err(file_error!("not a file"));
         }
         let at_rest = steady::version_at_rest(&file);
+        if at_rest.is_none() && changing::is_under_way(&file) {
+            return Err(file_error!("{}", changing::UNDER_WAY));
+        }
         let version = at_rest.unwrap_or_else(|| Version::of(&about));
         Ok(Disk {
             is_young: at_rest.is_none(),

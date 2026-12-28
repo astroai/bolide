@@ -218,14 +218,16 @@ impl Reader<'_> {
         let size = places
             .iter()
             .fold(0, |size: usize, place| size.saturating_add(place.len()));
-        left.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(size))
-            .map_err(|_| {
-                Error::File(format!(
-                    "Invalid VLA geometry for column {}: many rows have their arrays at the same place, and together they \
-                     are far longer than a heap with {heap} bytes",
-                    column.name
-                ))
-            })?;
+        // The newest Rust calls it `try_update`, which older ones do not know.
+        #[allow(deprecated)]
+        let is_enough = left.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(size));
+        is_enough.map_err(|_| {
+            Error::File(format!(
+                "Invalid VLA geometry for column {}: many rows have their arrays at the same place, and together they \
+                 are far longer than a heap with {heap} bytes",
+                column.name
+            ))
+        })?;
         let mut arrays = Vec::new();
         self.each_array(&mut places, |bytes, place| {
             let start = arrays.len();

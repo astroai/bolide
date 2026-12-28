@@ -113,6 +113,9 @@ nothing changes, or until the same comes out often enough. After two seconds it 
 - What threads of the pool notice counts for whoever waits for them. Threads that you start yourself tell nobody.
 - The time of a file says when a write began, and not when it ended. So `File::open` waits for a write that is under
   way, if the file has changed in the last ten seconds.
+- A change can take many writes, and between two of them the file is neither the old one nor the new one. For that, its
+  times say nothing at all. So whoever changes a file says when that begins and when it ends, and `File::open` waits for
+  the end. After ten seconds, that is an error. The next part is about those who write.
 - Bytes of a mapped file can change between two looks. Turn them into numbers first, and check these.
 
 Two kinds of writes do not always change the time of a file, and nobody can notice them: those to memory to which a
@@ -133,17 +136,30 @@ So the file has its old bytes and its old length after an error. The exception i
 byte has changed. Then the error says that the file is damaged, and where.
 
 A program that is stopped does no harm while it adds rows behind the last ones of a file. Where old bytes have to move,
-such as those of the rows behind a new one, it leaves a damaged file. In the same time, whoever reads the file between
-two writes can get a part of both versions, without an error. When only rows come behind the last ones, that is no more
-than a header with the new checksums and the old number of rows. Whoever cannot risk that makes the change in a copy,
-which then takes the place of the file. The functions of `bolide._native` that change rows, columns and headers do that
-with `atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and ZFS,
-where a full disk can refuse new bytes in the place of old ones.
+such as those of the rows behind a new one, it leaves a damaged file. Whoever cannot risk that makes the change in a
+copy, which then takes the place of the file. The functions of `bolide._native` that change rows, columns and headers do
+that with `atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and
+ZFS, where a full disk can refuse new bytes in the place of old ones.
 
 `changing::open` gives a file to one change at a time, also among several programs. The others wait, and it is an error
 if that takes too long. Look at the file again once you have it, because the one before may have changed it. All of this
-rests on `flock`, so programs that do not ask for that lock, such as CFITSIO, change the file whenever they want to. Who
-only reads never waits, and neither does anybody where a file system has no locks.
+rests on `flock`, so programs that do not ask for that lock, such as CFITSIO, change the file whenever they want to.
+
+**Tell the readers.** `changing::begin(&file)` comes before the first write, and `changing::end(&file)` after the last
+one, also after an error. Whoever opens the file meanwhile, in any thread or program, waits for the end. Nobody waits
+before the first write, so `begin` belongs behind everything that can take long. The mark is a lock on a byte so far
+behind that no file has it. So it stops nobody who does not ask, and it is gone when the program is, whatever has happened
+to that. The thread that has set it can open the file, and does not wait for itself. A new file that has its name from
+the beginning, from `Draft::with_its_name`, gets the mark without a word, up to `publish`.
+
+Only Linux has such locks, and only its own file systems and Ceph are asked for them. Elsewhere, or when a program writes
+without a mark, whoever reads a file between two writes can get a part of both versions, without an error. When only rows
+or HDUs come behind the last ones, that is no more than a header with the new checksums and the old number of rows.
+`atomic=True` helps in all of these cases.
+
+**HDUs that come behind others** need a file that ends where its last HDU does. In one that is cut off, the first new
+header would become the missing pixels, and behind anything else nobody would find it. `Edit::behind` refuses both.
+`splice::assemble` does not look, because its pieces can be any bytes.
 
 ## Threads
 

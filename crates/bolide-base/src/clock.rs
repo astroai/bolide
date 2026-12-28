@@ -2,12 +2,13 @@
 
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::thread::sleep;
 use std::time::Duration;
 
 use crate::mounts::{self, OfDevices, Times};
 #[cfg(any(unix, test))]
 use crate::system::FileExt;
-use crate::{Version, files, steady};
+use crate::{Version, changing, files, steady};
 
 /// How old the last change has to be. File systems count time in steps, some of them of 2 s, and a second change
 /// within one step looks like none.
@@ -29,13 +30,17 @@ const SLOW_NS: i64 = 10_000_000_000;
 const SLOW_NS_EACH: i64 = 100;
 /// How often to look at a file to which another program writes all the time.
 const LOOKS: usize = 5;
+/// Whoever makes a file begins to write within this time.
+const BEGIN: Duration = Duration::from_millis(1);
 /// To make a file takes no longer than this, and so much more for each byte.
 const NEW_NS: i128 = 50_000_000;
 const NEW_NS_EACH: i128 = 10;
 
-/// What a test adds to the time.
 #[cfg(test)]
-pub(crate) static SKEW: AtomicI64 = AtomicI64::new(0);
+thread_local! {
+    /// What a test adds to the time in its own thread.
+    pub(crate) static SKEW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
 
 /// What a clock of the system says, in ns.
 #[cfg(unix)]
@@ -70,7 +75,7 @@ pub(crate) fn now() -> Option<i64> {
     static SEEN: Seen = Seen::new();
     let time = SEEN.time(|| Some((usual_clock()?, steady_clock()?)))?;
     #[cfg(test)]
-    let time = time + SKEW.load(Ordering::Relaxed);
+    let time = time + SKEW.get();
     Some(time)
 }
 
@@ -180,25 +185,37 @@ pub(crate) fn wait_for_write(file: &File) {
     let _ = file;
 }
 
-/// Wait until nobody writes to the file, which had this version. The result is the version that it has then, and whether it is
-/// [young](is_young). If it is not, every change from now on gives it another version.
-pub(crate) fn after_write(file: &File, version: Version) -> (Version, bool) {
-    steady::lose_step(|| at_rest(file, version))
+/// Wait until nobody writes to the file, which had this version, and until nobody is [in the middle of a
+/// change](changing::begin). The result is the version that it has then, and whether it is [young](is_young). If it is not,
+/// every change from now on gives it another version. It is None if a change takes too long.
+///
+/// If a server has the file, which `is_far` away, only such changes count, and it is never young.
+pub(crate) fn after_change(file: &File, version: Version, is_far: bool) -> Option<(Version, bool)> {
+    steady::lose_step(|| at_rest(file, version, is_far))
 }
 
-fn at_rest(file: &File, mut version: Version) -> (Version, bool) {
+fn at_rest(file: &File, mut version: Version, is_far: bool) -> Option<(Version, bool)> {
+    if version.size == 0 {
+        // Somebody may have made it just now, and is about to begin.
+        sleep(BEGIN);
+    }
     for _ in 0..LOOKS {
-        wait_for_write(file);
+        if !is_far {
+            wait_for_write(file);
+        }
+        if !changing::wait_for_end(file, changing::LONGEST) {
+            return None;
+        }
         // After the look, the clock could already have gone on since a change that nobody has seen.
         let clock = clock_of_files();
         // A write that has begun since the last look could be under way again.
         match Version::now(file) {
             Ok(now) if now != version => version = now,
-            Ok(_) => return (version, is_young(&version, clock, file)),
+            Ok(_) => return Some((version, !is_far && is_young(&version, clock, file))),
             Err(_) => break,
         }
     }
-    (version, true)
+    Some((version, !is_far))
 }
 
 /// The clock from which Linux takes the times of files.
@@ -358,7 +375,7 @@ mod tests {
                 file.seek(SeekFrom::Start(position)).unwrap();
                 wait_for_write(&file);
                 let before = Version::now(&file).unwrap();
-                assert_eq!(after_write(&file, before).0, before);
+                assert_eq!(after_change(&file, before, false).unwrap().0, before);
                 assert_eq!(file.stream_position().unwrap(), position);
             }
             file.set_len(size + 500_000).unwrap();

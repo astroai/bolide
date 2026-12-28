@@ -20,7 +20,7 @@ use crate::mounts::{self, Kind};
 #[cfg(windows)]
 use crate::system;
 use crate::system::FileExt;
-use crate::{Error, Result, clock, direct, pool, steady};
+use crate::{Error, Result, changing, clock, direct, pool, steady};
 
 /// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
 const AT_ONCE: usize = 512 << 10;
@@ -104,11 +104,7 @@ impl Version {
 /// See [`steady::version_at_rest`].
 pub(crate) fn version_at_rest(file: &std::fs::File) -> Option<Version> {
     let now = clock::now();
-    let about = About::now(file).ok()?;
-    if is_far_away(about.block, about.version.device) || !clock::is_recent(&about.version, now) {
-        return Some(about.version);
-    }
-    let (version, is_young) = clock::after_write(file, about.version);
+    let (version, is_young) = About::now(file).ok()?.at_rest(file, now)?;
     (!is_young).then_some(version)
 }
 
@@ -122,6 +118,19 @@ struct About {
 }
 
 impl About {
+    /// The version of the file, and whether it is [young](File::is_young), once no change is under way that somebody could
+    /// know of. None if that takes too long. Only a file that has just changed needs a closer look. `now` is from the moment
+    /// before it was opened.
+    fn at_rest(&self, file: &std::fs::File, now: Option<i64>) -> Option<(Version, bool)> {
+        let version = self.version;
+        let is_far = is_far_away(self.block, version.device);
+        // Most servers do not tell what others do with a file, and some take long to say so.
+        if !clock::is_recent(&version, now) || is_far && mounts::kind(version.device) != Kind::Ceph {
+            return Some((version, false));
+        }
+        clock::after_change(file, version, is_far)
+    }
+
     /// This is the quickest question to the system that tells all of it.
     fn now(file: &std::fs::File) -> io::Result<About> {
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -360,7 +369,7 @@ impl File {
         let now = clock::now();
         let opened = open_at_once(&path).map_or_else(|| open_with_care(&path), Ok);
         let (about, file) = opened.map_err(|error| Error::io(&path, &error))?;
-        let mut file = File::with(file, &about, path, now);
+        let mut file = File::with(file, &about, path, now)?;
         let start = file.begin_with(first, start, more);
         file.begun = first
             .iter()
@@ -400,18 +409,18 @@ impl File {
     pub fn new(file: std::fs::File, path: impl Into<PathBuf>) -> Result<File> {
         let (path, now) = (path.into(), clock::now());
         let about = About::now(&file).map_err(|error| Error::io(&path, &error))?;
-        Ok(File::with(file, &about, path, now))
+        File::with(file, &about, path, now)
     }
 
-    fn with(file: std::fs::File, about: &About, path: PathBuf, now: Option<i64>) -> File {
+    fn with(file: std::fs::File, about: &About, path: PathBuf, now: Option<i64>) -> Result<File> {
         let is_far = is_far_away(about.block, about.version.device);
-        let (mut version, mut is_young) = (about.version, false);
         if is_far {
             read_nothing_else(&file);
-        } else if clock::is_recent(&version, now) {
-            (version, is_young) = clock::after_write(&file, version);
         }
-        File {
+        let at_rest = about.at_rest(&file, now);
+        let (version, is_young) =
+            at_rest.ok_or_else(|| Error::File(format!("{}: {}", path.display(), changing::UNDER_WAY)))?;
+        Ok(File {
             is_young,
             since: Since::now(),
             file: Arc::new(file),
@@ -423,7 +432,7 @@ impl File {
             known: Known::default(),
             map: Once::new(),
             looks: AtomicU32::new(0),
-        }
+        })
     }
 
     /// The path under which it was opened.

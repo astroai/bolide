@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::files;
+use crate::{changing, files, lock};
 
 /// How many symbolic links may lead from one to another, as in Linux.
 const MOST_LINKS: usize = 40;
@@ -17,7 +17,8 @@ const SOON: Duration = Duration::from_millis(40);
 /// So many bytes of a name are a part of the hidden one, because most systems allow no more than 255 in all.
 const MOST_OF_NAME: usize = 100;
 
-/// A file that somebody writes for `target`. Without `publish`, it is gone when this is dropped.
+/// A file that somebody writes for `target`. Without `publish`, it is gone when this is dropped, except in a child process,
+/// whose parent goes on with it.
 #[derive(Debug)]
 pub struct Draft {
     path: PathBuf,
@@ -25,6 +26,10 @@ pub struct Draft {
     replaces: bool,
     begun: Instant,
     is_published: bool,
+    /// The process that has made it.
+    process: u32,
+    /// The file, if others can find it already. Until it is complete, it has a [mark](changing::begin).
+    seen: Option<fs::File>,
 }
 
 impl Draft {
@@ -56,13 +61,7 @@ impl Draft {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 file => file?,
             };
-            let draft = Draft {
-                path,
-                target,
-                replaces,
-                begun: Instant::now(),
-                is_published: false,
-            };
+            let draft = Draft::begin(path, target, replaces, None);
             if let Some(old) = old.filter(|old| file.metadata().is_ok_and(|new| new.permissions() != *old)) {
                 file.set_permissions(old)?;
             }
@@ -70,21 +69,33 @@ impl Draft {
         }
     }
 
-    /// Create an empty file that has its name from the beginning. There may be none yet.
+    /// Create an empty file that has its name from the beginning. There may be none yet. Whoever finds it before it is
+    /// published waits for that, on a system with [such marks](changing::begin).
     pub fn with_its_name(target: &Path) -> io::Result<(Draft, fs::File)> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(target)?;
-        let draft = Draft {
-            path: target.to_owned(),
-            target: target.to_owned(),
-            replaces: false,
+        let seen = if cfg!(target_os = "linux") {
+            file.try_clone().ok()
+        } else {
+            None
+        };
+        seen.iter().for_each(changing::begin);
+        Ok((Draft::begin(target.to_owned(), target.to_owned(), false, seen), file))
+    }
+
+    fn begin(path: PathBuf, target: PathBuf, replaces: bool, seen: Option<fs::File>) -> Draft {
+        Draft {
+            path,
+            target,
+            replaces,
             begun: Instant::now(),
             is_published: false,
-        };
-        Ok((draft, file))
+            process: lock::process(),
+            seen,
+        }
     }
 
     /// Where the file is until it is published.
@@ -108,8 +119,14 @@ impl Draft {
 impl Drop for Draft {
     fn drop(&mut self) {
         if !self.is_published {
+            if self.process != lock::process() {
+                return;
+            }
+            // Somebody may have opened it already. They find nothing in it then, and not a part.
+            let _ = self.seen.as_ref().map(|file| file.set_len(0));
             let _ = fs::remove_file(&self.path);
         }
+        self.seen.iter().for_each(changing::end);
     }
 }
 
@@ -407,6 +424,63 @@ mod tests {
         Draft::with_its_name(&path).unwrap().0.publish(true).unwrap();
         assert!(Draft::with_its_name(&path).is_err());
         assert_eq!(folder.names(), ["b"]);
+    }
+
+    /// Whoever sees a new file before it is complete waits for that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nobody_reads_a_part_of_a_new_file() {
+        use crate::{File, Source};
+        let folder = Folder::new("seen");
+        let path = folder.0.join("a");
+        let pause = || std::thread::sleep(Duration::from_millis(20));
+        let read = || File::open(&path).and_then(|file| file.read_range(0..file.size()));
+        for is_good in [true, false] {
+            let (draft, mut file) = Draft::with_its_name(&path).unwrap();
+            file.write_all(b"one").unwrap();
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(read);
+                pause();
+                assert!(!reader.is_finished());
+                // Whoever writes it can look at it, and end it in another thread.
+                assert_eq!(read().unwrap(), b"one");
+                file.write_all(b" two").unwrap();
+                scope.spawn(|| {
+                    if is_good {
+                        draft.publish(false).unwrap()
+                    } else {
+                        drop(draft)
+                    }
+                });
+                assert_eq!(
+                    reader.join().unwrap().unwrap(),
+                    if is_good { &b"one two"[..] } else { b"" }
+                );
+            });
+            assert_eq!(path.exists(), is_good);
+            assert!(!is_good || fs::remove_file(&path).is_ok());
+        }
+    }
+
+    /// Its parent goes on with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_process_leaves_a_draft_where_it_is() {
+        let folder = Folder::new("child");
+        let path = folder.0.join("a");
+        for is_hidden in [true, false] {
+            let made = if is_hidden {
+                Draft::new(&path, false, ".tmp")
+            } else {
+                Draft::with_its_name(&path)
+            };
+            let mut draft = Some(made.unwrap().0);
+            assert!(lock::tests::holds_in_a_child(|| draft.take().map(drop).is_some()));
+            assert_eq!(folder.names().len(), 1);
+            draft.unwrap().publish(false).unwrap();
+            assert_eq!(folder.names(), ["a"]);
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     /// Elsewhere, letters count instead of bytes.

@@ -1121,6 +1121,11 @@ impl File {
         self.storage.settle().map_err(|error| self.unwritable(error))
     }
 
+    /// Say that the file is whole now, to those who [wait](Storage::tell_others) for that.
+    pub fn rest(&mut self) {
+        self.storage.rest();
+    }
+
     /// Give up all changes since the last [`File::flush`]. The file is as it was then, unless some of the bytes that it
     /// had were written over already. Then the result is where.
     pub fn undo(&mut self) -> Option<Range<u64>> {

@@ -68,6 +68,7 @@ struct Out<'a> {
 
 impl Drop for Out<'_> {
     fn drop(&mut self) {
+        changing::end(&self.file);
         changing::let_go(&self.file);
     }
 }
@@ -82,6 +83,7 @@ impl Out<'_> {
     /// Do something that makes the file longer. After an error, it ends where it did.
     fn grow<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         let old = self.file.metadata().map_err(|error| self.failed(&error))?.len();
+        changing::begin(&self.file);
         work().inspect_err(|_| {
             let _ = self.file.set_len(old);
         })

@@ -6,7 +6,8 @@
 //! program that is stopped while it moves old bytes to another place. A change in a copy is safe from both, see
 //! [`At::is_atomic`].
 //!
-//! Two of them never change a file at the same time, also in different programs, see [`changing::open`].
+//! Two of them never change a file at the same time, also in different programs, see [`changing::open`]. Whoever opens
+//! the file to read it waits from the first write until all of them are done, see [`changing::begin`].
 
 use std::fmt::Display;
 use std::fs;
@@ -16,6 +17,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bolide::packed;
+use bolide_base::lock::{self, Lock};
 use bolide_base::publish::Draft;
 use bolide_base::{Error, Result, Version, changing, copying, pool};
 use bolide_compat::errors::{Done, Fail};
@@ -70,7 +72,11 @@ pub struct Edit {
     /// What becomes of the checksums of the HDU, if it has some.
     sums: Option<Sums>,
     lacks_sum: bool,
+    /// Whether it adds HDUs to those of a file.
+    is_behind: bool,
     is_finished: bool,
+    /// The process that has begun it.
+    process: u32,
 }
 
 impl Deref for Edit {
@@ -163,21 +169,26 @@ impl Edit {
     /// Write to a file that was opened just now, and is empty if it is a draft. Its name should be one that
     /// [`names::refuse_programs`] accepts.
     pub fn begin(file: fs::File, draft: Option<Draft>, path: &str, begin: Instant) -> Result<Edit> {
-        let file = File::new(path.as_bytes(), storage(file, path, begin)?, true);
+        let mut storage = storage(file, path, begin)?;
+        // Nobody knows a draft, or it has told others itself.
+        if draft.is_none() {
+            storage.tell_others();
+        }
+        let file = File::new(path.as_bytes(), storage, true);
         Ok(Edit::new(file, draft, path))
     }
 
-    /// Add HDUs to a file that exists, and ends with whole blocks. What it has already does not change.
+    /// Add HDUs to a file that exists. What it has already does not change. It has to end where its last HDU does: what is
+    /// missing there would come from the first new one, and nobody would find that behind something else.
     pub fn behind(path: &str) -> Result<Edit> {
         let begin = Instant::now();
-        let file = changing::open(path.as_ref(), PATIENCE);
-        let storage = storage(file.map_err(|error| Error::io(path.as_ref(), &error))?, path, begin)?;
-        if storage.size() == 0 || storage.size() % RECORD as u64 != 0 {
-            return Err(Error::File(format!(
-                "{path}: nothing can follow a file that does not end with a whole block"
-            )));
-        }
-        Ok(Edit::new(File::behind(path.as_bytes(), storage), None, path))
+        let file = changing::open(path.as_ref(), PATIENCE).map_err(|error| Error::io(path.as_ref(), &error))?;
+        check_end(&file, path)?;
+        let mut storage = storage(file, path, begin)?;
+        storage.tell_others();
+        let mut edit = Edit::new(File::behind(path.as_bytes(), storage), None, path);
+        edit.is_behind = true;
+        Ok(edit)
     }
 
     fn new(file: File, draft: Option<Draft>, path: &str) -> Edit {
@@ -188,8 +199,16 @@ impl Edit {
             original: None,
             sums: None,
             lacks_sum: false,
+            is_behind: false,
             is_finished: false,
+            process: lock::process(),
         }
+    }
+
+    /// Whether this process has begun it. A child of that one has it as well, and leaves it alone unless it is told to go on
+    /// with it.
+    pub(super) fn is_ours(&self) -> bool {
+        self.process == lock::process()
     }
 
     /// The file on the disk, for somebody who writes to it past everything else here.
@@ -283,6 +302,9 @@ impl Edit {
     pub fn complete(&mut self, what: &str) -> Result<()> {
         self.save(what).map_err(|error| self.give_up(error))?;
         self.is_finished = true;
+        if self.is_behind {
+            *LAST.lock() = Version::now(self.disk()).ok();
+        }
         Ok(())
     }
 
@@ -333,11 +355,51 @@ impl Edit {
 
 impl Drop for Edit {
     fn drop(&mut self) {
+        if !self.is_ours() {
+            return;
+        }
         if !self.is_finished {
             self.file.undo();
         }
+        self.file.rest();
         let file = self.original.as_ref().map(|(file, _)| file);
         changing::let_go(file.unwrap_or(self.disk()));
+    }
+}
+
+/// The file that got new HDUs last, as it was then. It ends with them, and whoever adds one after the other does not have
+/// to look at all of them again each time.
+static LAST: Lock<Option<Version>> = Lock::new(None);
+
+/// Refuse a file that does not end where its last HDU does.
+fn check_end(file: &fs::File, path: &str) -> Result<()> {
+    let failed = |error: io::Error| Error::io(path.as_ref(), &error);
+    let version = Version::now(file).map_err(failed)?;
+    if *LAST.lock() == Some(version) {
+        return Ok(());
+    }
+    let refuse = |why: String| Err(Error::File(format!("{path}: no HDU can follow, because {why}")));
+    let fits = Fits::open_path(path)?;
+    if fits.source().version().is_none() {
+        return refuse("the file is compressed as a whole".into());
+    }
+    let last = fits.count()?.checked_sub(1);
+    let end = last.map_or(Ok(0), |last| {
+        let hdu = fits.hdu(last as i64, "at the end")?;
+        Ok(hdu.data.end)
+    })?;
+    let size = version.size;
+    match end {
+        0 => refuse("the file has none yet".into()),
+        _ if end > size => refuse(format!(
+            "the file is cut off: its last one ends at byte {end}, and it has {size} bytes"
+        )),
+        _ if end < size => refuse(format!(
+            "behind the last one, which ends at byte {end}, are {} bytes that are none. If nobody needs them, `truncate \
+             -s {end}` takes them away",
+            size - end
+        )),
+        _ => Ok(()),
     }
 }
 

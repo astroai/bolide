@@ -3,6 +3,7 @@
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ from bolide import _native
 fcntl = pytest.importorskip("fcntl")
 resource = pytest.importorskip("resource")
 
+OFD_GETLK = 36  # in Linux, as F_OFD_GETLK, which not every Python has
 ROWS = 300
 FORMATS = {"I": "1J", "X": "1D", "W": "40E", "T": "10A", "V": "1PI", "U": "1PD"}
 # What a file has: whether its table has arrays of different lengths, whether an HDU follows it, whether there are
@@ -60,6 +62,13 @@ def make(path, kind):
 def without_sums(content):
     """The bytes of a file without its checksums, whose cards tell the time."""
     return re.sub(rb"(CHECKSUM|DATASUM )= .{70}", b"", content)
+
+
+def is_marked(path):
+    """Whether somebody is in the middle of a change to this file, as far as they say so."""
+    lock = struct.pack("hhqqi", fcntl.F_RDLCK, os.SEEK_SET, 2**63 - 2, 1, 0)
+    with open(path, "rb") as file:
+        return struct.unpack("hhqqi", fcntl.fcntl(file, OFD_GETLK, lock))[0] != fcntl.F_UNLCK
 
 
 def read_all(path):
@@ -244,19 +253,32 @@ def test_an_image_that_is_not_complete_is_no_file(tmp_path):
 
 
 # It stands before the system. Of all calls that change a file, one fails. If it has many bytes, a half of them is
-# written, and the call after it fails. Or the program ends there.
+# written, and the call after it fails. Or the program ends there. It also counts those that come before others can know
+# that the file changes.
 HOOK = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <sys/types.h>
 #include <unistd.h>
 
-static int calls, last, kills;
-void arm(int number, int how) { calls = 0; last = number; kills = how; }
+static int calls, last, kills, secrets;
+void arm(int number, int how) { calls = secrets = 0; last = number; kills = how; }
 int count(void) { return calls; }
+int count_secrets(void) { return secrets; }
 
-static int is_last(void) { return __sync_add_and_fetch(&calls, 1) == last; }
+static int is_last(int file) {
+    /* A handle does not see its own locks, but another one of the same file does. */
+    char name[40];
+    snprintf(name, sizeof name, "/proc/self/fd/%d", file);
+    int other = open(name, O_RDONLY);
+    struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 0x7ffffffffffffffe, .l_len = 1};
+    if (other < 0 || fcntl(other, F_OFD_GETLK, &lock) || lock.l_type == F_UNLCK) __sync_add_and_fetch(&secrets, 1);
+    close(other);
+    return __sync_add_and_fetch(&calls, 1) == last;
+}
 static int fail(void) {
     if (kills) _exit(9);
     errno = EIO;
@@ -266,7 +288,7 @@ static int fail(void) {
 #define WRITE(name) \
     ssize_t name(int file, const void *bytes, size_t size, off_t at) { \
         ssize_t (*write)(int, const void *, size_t, off_t) = dlsym(RTLD_NEXT, #name); \
-        if (!is_last()) return write(file, bytes, size, at); \
+        if (!is_last(file)) return write(file, bytes, size, at); \
         size_t half = size / 2 / 4096 * 4096; \
         if (half) write(file, bytes, half, at); \
         if (!half || kills) return fail(); \
@@ -278,7 +300,7 @@ WRITE(pwrite64)
 #define TRUNCATE(name) \
     int name(int file, off_t size) { \
         int (*truncate)(int, off_t) = dlsym(RTLD_NEXT, #name); \
-        return is_last() ? fail() : truncate(file, size); \
+        return is_last(file) ? fail() : truncate(file, size); \
     }
 TRUNCATE(ftruncate)
 TRUNCATE(ftruncate64)
@@ -314,8 +336,9 @@ class Disk:
         except Exception as error:
             return str(error)
         finally:
-            self.count = self.hook.count()
+            self.count, self.secrets = self.hook.count(), self.hook.count_secrets()
             self.hook.arm(0, 0)
+            assert not is_marked(self.path)
 
     def die(self, change, number):
         """The same for a program that ends there. Tells whether it has come to this write: a copy has more writes on one
@@ -355,7 +378,7 @@ def fail_everywhere(folder, hook):
     for kind, (has_arrays, is_followed, _) in KINDS.items():
         disk = Disk(folder, hook, kind)
         for name, change in changes(kind).items():
-            assert disk.run(change) is None, (kind, name)
+            assert (disk.run(change), disk.secrets) == (None, 0), (kind, name)
             count, after, done = disk.count, disk.path.read_bytes(), read_all(disk.path)
             is_behind_all = name.startswith("append") and not has_arrays and not is_followed
             for number in range(1, count + 1):
@@ -385,6 +408,7 @@ def fail_everywhere(folder, hook):
         # Each batch of a stream is a change of its own.
         batches = [partial(stream, counts=(1, 100, 20)[:count]) for count in range(4)]
         states = [disk.run(batch) or read_all(disk.path) for batch in batches]
+        assert disk.secrets == 0, kind
         for number in range(1, disk.count + 1):
             error = disk.run(batches[-1], number)
             if not error or "is damaged" not in error:
@@ -395,26 +419,59 @@ def fail_everywhere(folder, hook):
                 assert read_all(disk.path) in states, (kind, number)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="it needs LD_PRELOAD")
-def test_a_write_that_fails_and_a_program_that_dies(tmp_path):
-    (tmp_path / "hook.c").write_text(HOOK)
-    hook = tmp_path / "hook.so"
-    subprocess.run(["cc", "-Wall", "-Werror", "-shared", "-fPIC", "-o", hook, tmp_path / "hook.c", "-ldl"], check=True)
-    (tmp_path / "files").mkdir()
-    code = "import ctypes, pathlib, sys, test_changes as tests\n"
-    code += "tests.fail_everywhere(pathlib.Path(sys.argv[1]), ctypes.CDLL(sys.argv[2]))"
-    folders = [str(Path(__file__).parent), *sys.path]
-    environment = os.environ | {"LD_PRELOAD": str(hook), "PYTHONPATH": os.pathsep.join(folders)}
-    program = [sys.executable, "-c", code, tmp_path / "files", hook]
-    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0, done.stderr
-
-
 # Changes that only add bytes to a file.
 BEHIND = {
     "one more HDU": lambda path, new: _native.write_file(path, [{"data": np.ones(9), "header": {}}], at_end=True),
     "one more piece": lambda path, new: _native.assemble_file(path, [b"END".ljust(2880)], at_end=True),
 }
+# New files that have their name from the beginning.
+NEW = {
+    "a file": lambda path: _native.write_file(path, [{"data": np.ones((300, 200)), "header": {}}]),
+    "a compressed image": lambda path: _native.write_file(
+        path, [{"data": np.ones((30, 20), "i2"), "header": {}}], algorithm="RICE_1"
+    ),
+    "a table": lambda path: _native.write_table(
+        path, columns(0, 3000, True), schema={name: {"format": form} for name, form in FORMATS.items()}
+    ),
+    "pieces": lambda path: _native.assemble_file(path, [b"END".ljust(2880), bytes(1 << 20)]),
+}
+
+
+def tell_of_everything(folder, hook):
+    """Nobody writes to a file that others can find before they can know of it, and nothing stays of the mark."""
+    for kind in KINDS:
+        disk = Disk(folder, hook, kind)
+        for name, change in BEHIND.items():
+            assert (disk.run(change), disk.count > 0, disk.secrets) == (None, True, 0), (kind, name)
+    disk.path.unlink()
+    path = folder / "b.fits"
+    for name, make_file in NEW.items():
+        hook.arm(0, 0)
+        make_file(str(path))
+        assert hook.count() > 0 == hook.count_secrets() and not is_marked(path), name
+        path.unlink()
+        for number in range(1, hook.count() + 1):
+            hook.arm(number, 0)
+            with pytest.raises((OSError, RuntimeError)):
+                make_file(str(path))
+            assert os.listdir(folder) == [], (name, number)
+    hook.arm(0, 0)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="it needs LD_PRELOAD")
+@pytest.mark.parametrize("what", ["fail_everywhere", "tell_of_everything"])
+def test_a_write_that_fails_and_a_program_that_dies(tmp_path, what):
+    (tmp_path / "hook.c").write_text(HOOK)
+    hook = tmp_path / "hook.so"
+    subprocess.run(["cc", "-Wall", "-Werror", "-shared", "-fPIC", "-o", hook, tmp_path / "hook.c", "-ldl"], check=True)
+    (tmp_path / "files").mkdir()
+    code = "import ctypes, pathlib, sys, test_changes as tests\n"
+    code += f"tests.{what}(pathlib.Path(sys.argv[1]), ctypes.CDLL(sys.argv[2]))"
+    folders = [str(Path(__file__).parent), *sys.path]
+    environment = os.environ | {"LD_PRELOAD": str(hook), "PYTHONPATH": os.pathsep.join(folders)}
+    program = [sys.executable, "-c", code, tmp_path / "files", hook]
+    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
 
 
 @pytest.mark.parametrize("is_atomic", [False, True])
@@ -492,3 +549,27 @@ def test_a_child_that_has_the_file_too_keeps_nobody_waiting(tmp_path):
         os.kill(child, signal.SIGKILL)
         os.waitpid(child, 0)
     assert fits.getdata(path, 1)["n"].tolist() == [0, 1, 2] * 3
+
+
+@pytest.mark.filterwarnings("ignore:This process:DeprecationWarning")
+def test_a_child_that_ends_leaves_the_streams_of_its_parent_alone(tmp_path):
+    """It has a copy of them, and forgets that when it ends as any program does."""
+    rows, image = str(tmp_path / "rows.fits"), str(tmp_path / "image.fits")
+    _native.write_table(rows, {"n": np.arange(3)})
+    pixels = np.arange(600, dtype="i2").reshape(20, 30)
+    streams = [_native.TableStream(rows, 1), _native.ImageStream(image, pixels.shape, "int16", "RICE_1")]
+    streams[0].write({"n": np.arange(3, 5)})
+    streams[1].write(pixels[:10], 0)
+    before = Path(rows).read_bytes(), Path(image).read_bytes()
+    child = os.fork()
+    if not child:
+        streams.clear()
+        os._exit(0)
+    assert os.waitpid(child, 0)[1] == 0
+    assert (Path(rows).read_bytes(), Path(image).read_bytes()) == before
+    streams[0].write({"n": np.arange(5, 7)})
+    streams[1].write(pixels[10:], 10)
+    for stream in streams:
+        stream.close()
+    assert fits.getdata(rows, 1)["n"].tolist() == list(range(7))
+    assert np.array_equal(fits.getdata(image), pixels)

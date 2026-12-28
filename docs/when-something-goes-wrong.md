@@ -124,11 +124,17 @@ with another shape, type or tiles, for which the old object is not right.
 
 **`another program changes the file all the time`** bolide has tried for two seconds to read one version of the file.
 
+**`another program or thread is in the middle of a change to this file`** It uses bolide as well, and has said so. bolide
+waits for the end of such a change, but not for longer than ten seconds. Rows that go into the middle of a large table
+can take that long. Try again later, or let the other program make the change with `atomic=True`. If nobody seems to
+change the file, a program has stopped in the middle of that, and still runs. Once it ends, the file can be read, and
+shows what has become of it.
+
 **The image is an old one.** Somebody has written a new file and given it the old name. An image that was open stays
 with the old file. Open it again.
 
 **The file is damaged only now and then.** Another program writes it in several steps, and between two of them it is not
-complete.
+complete. bolide knows that only of programs that use bolide too, on Linux.
 
 **Some pixels are old and some are new.** bolide sees changes in the times of the file, and two ways of writing do not
 always show there: to memory to which the file is mapped, as astropy does with `mode="update"`, and directly to the disk

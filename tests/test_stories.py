@@ -1497,16 +1497,20 @@ def read_all_the_time(path, over):
     return answers
 
 
+# Whoever changes a file leaves a mark there, and whoever opens it waits for the end of the change.
+HAS_MARKS = sys.platform == "linux"
+
+
 class Watched(Story):
-    """A story with changes that nobody sees before they are complete. They happen in a copy, or behind everything that
-    the file has. After each call, it writes down what every question should give."""
+    """A story that writes down after each call what every question should give. Without marks, it only has changes that
+    nobody sees before they are complete. They happen in a copy, or behind everything that the file has."""
 
     def __init__(self, folder, most):
         super().__init__(folder, most)
         self.states = []
 
     def how(self):
-        return {"atomic": True}
+        return {} if HAS_MARKS and self.chance(0.8) else {"atomic": True}
 
     def call(self, name, *args, **options):
         done = super().call(name, *args, **options)
@@ -1518,8 +1522,12 @@ class Watched(Story):
             self.states.append({(name, number): ask(self.path, name, number) for name in CALLS for number in range(4)})
 
     def stream(self):
-        """Batches change the file itself. Nobody sees that behind the last row, if there is no heap that has to move, and
-        if all that changes in the header is on one page, because pages are written one after the other."""
+        """Batches change the file itself. Without marks, nobody sees that behind the last row, if there is no heap that has
+        to move, and if all that changes in the header is on one page, because pages are written one after the other."""
+        if HAS_MARKS:
+            super().stream()
+            self.look()  # Without `close`, the stream has ended only now.
+            return
         last = len(self.hdus) - 1
         start, _, _, header = _native.read_places(self.path)[last]
         places = [header.find(name) for name in (b"NAXIS2  =", b"CHECKSUM=", b"DATASUM =")]
@@ -1530,13 +1538,13 @@ class Watched(Story):
             self.any_of = lambda kind: (last, hdus[last])
             super().stream()
             del self.any_of
-            self.look()  # Without `close`, the stream has ended only now.
+            self.look()
 
 
 WATCHED = (
     "append insert update delete append_plain drop rename write_cards delete_key write_sums add_hdus add_odd_table "
 )
-WATCHED += "add_column copy_hdu create stream stream"
+WATCHED += "add_column copy_hdu create stream stream" + " describe_column write_box write_box" * HAS_MARKS
 
 
 @pytest.mark.parametrize("who", ["thread", "process"])

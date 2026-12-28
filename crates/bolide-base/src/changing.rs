@@ -1,15 +1,23 @@
-//! What a change to a file needs before the first of its old bytes becomes another one: nobody else who changes it, and
-//! room on the disk.
+//! What a change to a file needs before the first of its old bytes becomes another one: nobody else who changes it, room
+//! on the disk, and readers who know of it.
+//!
+//! Between two writes of a change, a file is neither the old nor the new one, and its times say nothing about that. So
+//! whoever changes it [says when that begins](begin), and whoever opens a file that somebody has written to just now waits
+//! for the [end]. That is a lock on a byte so far behind that no file has it. It keeps nobody from anything, and is gone
+//! when the program is, whatever has happened to it. Only Linux has such locks, and they work on its own file systems and
+//! on Ceph.
 
+use std::cell::Cell;
 use std::fs::{File, TryLockError};
 use std::io;
 use std::ops::Range;
 use std::path::Path;
-use std::thread::sleep;
+use std::thread::{self, ThreadId, sleep};
 use std::time::{Duration, Instant};
 
-use crate::Version;
+use crate::lock::Lock;
 use crate::system::{FileExt, try_lock, unlock};
+use crate::{Version, file, mounts};
 
 /// The first pause of somebody who waits for a file, and the longest one. Each is twice as long as the one before.
 const PAUSES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(10));
@@ -17,10 +25,29 @@ const PAUSES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_m
 const FEW: u64 = 16 << 10;
 /// So many zeros are written at once.
 const PIECE: u64 = 1 << 20;
+/// A reader waits so long for the end of a change. The first pause and the longest one are shorter than those for the next
+/// change, because most changes take less than a millisecond.
+pub(crate) const LONGEST: Duration = Duration::from_secs(10);
+const SHORT_PAUSES: (Duration, Duration) = (Duration::from_micros(50), Duration::from_millis(5));
+
+/// Whoever has waited in vain does not wait for the same file again within this time.
+const AGAIN: Duration = Duration::from_secs(1);
+/// What to say about a file whose change has not come to its [end] by then.
+pub const UNDER_WAY: &str = "another program or thread is in the middle of a change to this file, and has not come to its \
+                             end in 10 s";
+
+/// The files that this process is changing, and the thread that began with each. Nobody else would end that while this one
+/// waits.
+static OURS: Lock<Vec<((u64, u64), ThreadId)>> = Lock::new(Vec::new());
+
+thread_local! {
+    /// The file for which this thread has waited in vain, and when that was.
+    static IN_VAIN: Cell<Option<((u64, u64), Instant)>> = const { Cell::new(None) };
+}
 
 /// Open a file to change it. Whoever else does so here has to wait until this one is closed, or until [`let_go`]. After
-/// so much `patience`, that is an error. Nobody who only reads has to wait, and nobody at all if the file system has no
-/// locks.
+/// so much `patience`, that is an error. Nobody who only reads has to wait before the change [begins](begin), and nobody
+/// at all if the file system has no locks.
 pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
     let begin = Instant::now();
     let mut pause = PAUSES.0;
@@ -53,6 +80,100 @@ fn place(version: Version) -> (u64, u64) {
 pub fn let_go(file: &File) {
     // Without locks, there is nothing to do.
     let _ = unlock(file);
+}
+
+/// Say that this file changes from now on, before the first write. Whoever [opens](crate::File::open) it then, also in
+/// another program, waits for the [end]. Only the thread that says so does not wait, because it may need to read what
+/// it changes.
+pub fn begin(file: &File) {
+    if let Some(place) = place_with_marks(file) {
+        OURS.lock().push((place, thread::current().id()));
+        mark(file, true);
+    }
+}
+
+/// Say that this file is whole. More changes can follow, and each of them needs its own [`begin`]. Any thread can do that.
+pub fn end(file: &File) {
+    if let Some(place) = place_with_marks(file) {
+        mark(file, false);
+        OURS.lock().retain(|(our, _)| *our != place);
+    }
+}
+
+/// Wait until nobody is in the middle of a change to this file, as far as they [say so](begin). The result is false if that
+/// takes more than `patience`. Whoever tries another way to read the file after that does not wait for so long again.
+pub(crate) fn wait_for_end(file: &File, patience: Duration) -> bool {
+    if !is_under_way(file) {
+        return true;
+    }
+    let (start, place) = (Instant::now(), place_with_marks(file));
+    let is_the_same = |(other, when): (_, Instant)| place == Some(other) && when.elapsed() < AGAIN;
+    let was_in_vain = IN_VAIN.get().is_some_and(is_the_same);
+    let (patience, mut pause) = (if was_in_vain { Duration::ZERO } else { patience }, SHORT_PAUSES.0);
+    while is_under_way(file) {
+        if start.elapsed() >= patience {
+            IN_VAIN.set(place.map(|place| (place, Instant::now())));
+            return false;
+        }
+        sleep(pause);
+        pause = (2 * pause).min(SHORT_PAUSES.1);
+    }
+    true
+}
+
+/// Whether another thread or another program is in the middle of a change to this file, as far as they [say so](begin).
+/// This takes less than a microsecond on a disk of this machine.
+pub fn is_under_way(file: &File) -> bool {
+    let is_ours = |place| OURS.lock().contains(&(place, thread::current().id()));
+    is_marked(file) && !place_with_marks(file).is_none_or(is_ours)
+}
+
+/// Where a file is, if those who change it can tell others about it. A server may take long to answer that there are no
+/// locks.
+fn place_with_marks(file: &File) -> Option<(u64, u64)> {
+    let ([device, inode], is_far) = file::place_of(file).ok()?;
+    (!is_far || mounts::kind(device) == mounts::Kind::Ceph).then_some((device, inode))
+}
+
+/// The lock on a byte that no file has, for a system call.
+#[cfg(target_os = "linux")]
+fn far_byte(kind: libc::c_int) -> libc::flock {
+    // SAFETY: zeros are a valid value of this struct.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = kind as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    (lock.l_start, lock.l_len) = (libc::off_t::MAX - 1, 1);
+    lock
+}
+
+#[cfg(target_os = "linux")]
+fn mark(file: &File, is_new: bool) {
+    use std::os::fd::AsRawFd;
+    let lock = far_byte(if is_new { libc::F_WRLCK } else { libc::F_UNLCK });
+    // SAFETY: the file is open, and the struct is what this call needs.
+    let ask = || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
+    // Without such locks, readers only have the times of the file, as with every other program.
+    while ask() != 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+}
+
+/// Whether the file has the mark of another handle.
+#[cfg(target_os = "linux")]
+fn is_marked(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut lock = far_byte(libc::F_RDLCK);
+    let asked = (lock.l_start, lock.l_len);
+    // SAFETY: the file is open, and the struct is there to be filled.
+    let is_known = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) } == 0;
+    // Somebody can also lock all of a file in this way, for reasons of their own.
+    is_known && lock.l_type != libc::F_UNLCK as libc::c_short && (lock.l_start, lock.l_len) == asked
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mark(_file: &File, _is_new: bool) {}
+
+#[cfg(not(target_os = "linux"))]
+fn is_marked(_file: &File) -> bool {
+    false
 }
 
 /// Take room on the disk for these bytes, which begin where a file ends. They are zero from then on. Unless there is
@@ -117,6 +238,62 @@ mod tests {
         drop((open(&path, Duration::ZERO).unwrap(), first));
         fs::remove_file(&path).unwrap();
         assert_eq!(open(&path, Duration::ZERO).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn whoever_opens_a_file_waits_for_the_end_of_a_change() {
+        use crate::Source;
+        let path = std::env::temp_dir().join(format!("bolide-changing-mark-{}", std::process::id()));
+        fs::write(&path, b"old").unwrap();
+        let (file, other) = (open(&path, Duration::ZERO).unwrap(), File::open(&path).unwrap());
+        let waits = || !wait_for_end(&other, Duration::from_millis(2));
+        let read = || crate::File::open(&path).unwrap().read_range(0..3).unwrap();
+        for turn in 0..3 {
+            std::thread::scope(|scope| {
+                // Nobody waits because the file can change.
+                assert!(!scope.spawn(waits).join().unwrap());
+                assert_eq!(
+                    scope.spawn(read).join().unwrap(),
+                    if turn == 0 { *b"old" } else { *b"new" }
+                );
+                begin(&file);
+                file.write_all_at(b"n", 0).unwrap();
+                assert!(scope.spawn(waits).join().unwrap());
+                let reader = scope.spawn(read);
+                sleep(Duration::from_millis(20));
+                assert!(!reader.is_finished());
+                // Whoever changes the file would wait for ever.
+                assert!(!waits() && read()[0] == b'n');
+                file.write_all_at(b"new", 0).unwrap();
+                end(&file);
+                assert_eq!(reader.join().unwrap(), b"new");
+            });
+        }
+
+        // Whoever has waited in vain gets the answer at once for a moment, and others wait again.
+        let waits = |patience| {
+            let start = Instant::now();
+            (!wait_for_end(&other, patience)).then(|| start.elapsed())
+        };
+        let (short, long) = (Duration::from_millis(20), Duration::from_secs(5));
+        begin(&file);
+        std::thread::scope(|scope| {
+            let twice = scope.spawn(|| [waits(short), waits(long)]);
+            let [first, second] = twice.join().unwrap().map(Option::unwrap);
+            assert!(first >= short && second < long / 5);
+            assert!(scope.spawn(|| waits(short)).join().unwrap() >= Some(short));
+        });
+        end(&file);
+        assert!(waits(short).is_none());
+
+        // Somebody has a lock of the same kind on all of the file, for reasons of their own.
+        let mut all = far_byte(libc::F_WRLCK);
+        (all.l_start, all.l_len) = (0, 0);
+        // SAFETY: the file is open, and the struct is what this call needs.
+        assert!(unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_OFD_SETLK, &all) } == 0);
+        assert!(!is_marked(&File::open(&path).unwrap()));
+        fs::remove_file(&path).unwrap();
     }
 
     /// Windows may not let anybody take the place of a file that is open.

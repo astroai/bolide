@@ -469,7 +469,7 @@ mod tests {
     fn no_file_stays_open() {
         let path = std::env::temp_dir().join(format!("bolide-files-{}", std::process::id()));
         fs::write(&path, b"a").unwrap();
-        clock::SKEW.store(10_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        clock::SKEW.set(10_000_000_000);
         assert!(first(&open(&path).unwrap()) == b'a' && count() == 0);
         fs::remove_file(&path).unwrap();
         assert!(open(&path).is_err());
@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(count(), 0);
 
         // Nobody can set the time of the last change, so the clock of this process goes on instead.
-        clock::SKEW.store(10_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        clock::SKEW.set(10_000_000_000);
         let one = open(path(0)).unwrap();
         assert!(one.is_settled() && Arc::ptr_eq(&one, &open(path(0)).unwrap()));
         assert!(Arc::ptr_eq(
@@ -592,9 +592,9 @@ mod tests {
         let (path, file) = make("replaced");
         fs::write(folder.join("new"), "new").unwrap();
         fs::rename(folder.join("new"), &path).unwrap();
-        clock::SKEW.store(0, std::sync::atomic::Ordering::Relaxed);
+        clock::SKEW.set(0);
         assert!(first(&open(&path).unwrap()) == b'n' && is_closed(&file) && count() == 0);
-        clock::SKEW.store(10_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        clock::SKEW.set(10_000_000_000);
         // Nobody asks for it any more, but somebody uses others. One of them still has another name.
         let (path, file) = make("forgotten");
         let (linked, other) = make("linked");

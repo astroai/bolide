@@ -97,6 +97,7 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
     let has = |name: &[u8]| hdu.header.find(name, 0).is_some();
     let sums = (has(b"DATASUM") || has(b"CHECKSUM")).then(<(Sum, Sum)>::default);
     let storage = edit.storage();
+    let over = storage.over().map_err(failed)?;
     let done = there.in_pieces(size, threads, |from, pixel, count| {
         thread_local! {
             static ROOM: RefCell<[Vec<u8>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
@@ -112,7 +113,7 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
                 before.add(from, was);
                 after.add(from, bytes);
             }
-            storage.write_over(at, bytes).map_err(failed)
+            over.write(at, bytes).map_err(failed)
         })
     });
     done.map_err(|error| edit.give_up_at(&format!("in HDU {}", hdu.index), error))?;

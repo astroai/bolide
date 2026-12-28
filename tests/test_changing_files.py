@@ -1,9 +1,11 @@
 """Files that another program writes to while somebody reads them. What comes out is one of its versions, or an error."""
 
+import os
 import struct
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -11,6 +13,10 @@ import bolide
 from bolide import _native
 
 torch = pytest.importorskip("torch")
+if sys.platform == "linux":
+    import fcntl
+
+needs_marks = pytest.mark.skipif(sys.platform != "linux", reason="only Linux has such locks")
 
 # Cut the file off at any place and restore it, or write the other version over it, or give its name to that in one of four
 # ways, all the time.
@@ -265,6 +271,79 @@ def test_a_long_write_is_seen_as_a_whole(stays_open, tmp_path):
         finally:
             writer.kill()
     assert answers == {(0.0,), (1.0,)}
+
+
+def mark(file, is_new):
+    """Say that a file changes from now on, or that it is whole, as bolide does: with a lock on a byte that no file has."""
+    kind = fcntl.F_WRLCK if is_new else fcntl.F_UNLCK
+    # This is F_OFD_SETLK in Linux, which not every Python has.
+    fcntl.fcntl(file, 37, struct.pack("hhqqi", kind, os.SEEK_SET, 2**63 - 2, 1, 0))
+
+
+@needs_marks
+@pytest.mark.parametrize("what", BY_NAME)
+def test_nobody_reads_in_the_middle_of_a_change(what, tmp_path):
+    kind, read, wanted = BY_NAME[what]
+    versions = [tmp_path / f"version{number}.fits" for number in range(2)]
+    for number, version in enumerate(versions):
+        FILES[kind](version, number)
+    path, new = tmp_path / "file.fits", versions[1].read_bytes()
+    path.write_bytes(versions[0].read_bytes())
+    with open(path, "r+b", 0) as file, ThreadPoolExecutor(1) as pool:
+        mark(file, True)
+        file.write(new[: len(new) // 2])
+        reading = pool.submit(read, str(path))
+        with pytest.raises(TimeoutError):
+            reading.result(0.05)
+        file.write(new[len(new) // 2 :])
+        file.truncate()
+        mark(file, False)
+        made = reading.result(10)
+        # Files that have just changed are not read together, but one by one.
+        assert is_same(made, wanted[1]) or (made is None and what == "a stack")
+
+
+@needs_marks
+def test_a_change_that_takes_too_long(tmp_path):
+    path = tmp_path / "file.fits"
+    path.write_bytes(image_file(IMAGES[0]))
+    calls = [bolide.open, bolide.info, lambda path: _native.read_image(path, 0)]
+    with open(path, "r+b", 0) as file, ThreadPoolExecutor(3) as pool:
+        mark(file, True)
+        for reading in [pool.submit(call, str(path)) for call in calls]:
+            with pytest.raises((OSError, RuntimeError), match=r"file.fits.* in the middle of a change to this file"):
+                reading.result(20)
+        mark(file, False)
+        assert is_same(bolide.open(path).read(), IMAGES[0])
+
+
+# Make one new file after the other, each with its name from the beginning.
+MAKER = """
+import sys, time
+import numpy as np
+from bolide import _native
+print("go", flush=True)
+for number in range(int(sys.argv[2])):
+    pixels = np.full((300, 200), number, "f4")
+    hdus = [{"data": pixels, "header": {}}, {"_raw_data": {"a": pixels[:, 0], "b": pixels}, "header": {}}]
+    _native.write_file(sys.argv[1] % number, hdus)
+    time.sleep(0.0005)
+"""
+
+
+@needs_marks
+def test_nobody_reads_a_part_of_a_new_file(tmp_path):
+    path, count = str(tmp_path / "file%d.fits"), 200
+    environment = os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)}
+    program = [sys.executable, "-c", MAKER, path, str(count)]
+    with subprocess.Popen(program, stdout=subprocess.PIPE, env=environment) as maker:
+        assert maker.stdout.readline() == b"go\n"
+        for number in range(count):
+            while not os.path.exists(path % number):
+                assert maker.poll() is None
+            rows = _native.Table(path % number, 1).read()
+            read = [_native.read_image(path % number, 0), rows["a"], rows["b"]]
+            assert [part.unique().tolist() for part in read] == [[number]] * 3
 
 
 def test_a_file_that_stays_cut_off_is_an_error(tmp_path):

@@ -472,12 +472,34 @@ fn new_ones_come_behind_what_a_file_has() {
     assert_eq!(&found[bytes.len()..][..20], b"XTENSION= 'IMAGE   '");
     assert_eq!(Fits::open_path(file.name()).unwrap().count().unwrap(), 4);
     assert!(sums_are_right(file.name(), 2));
-    // Nothing can follow these.
-    for bytes in [&bytes[..bytes.len() - 1], &[]] {
-        let file = Temporary::new("behind", bytes);
-        assert!(matches!(add(file.name()), Err(Error::File(_))));
+
+    // The end of the last HDU is missing, or it is not the end of the file.
+    let (size, tail) = (bytes.len(), |fill: u8| [&bytes[..], &[fill; BLOCK]].concat());
+    let missing = &format!(
+        "the file is cut off: its last one ends at byte {size}, and it has {} bytes",
+        size - 1
+    );
+    let more = &format!("behind the last one, which ends at byte {size}, are {BLOCK} bytes that are none. If nobody");
+    for (bytes, why) in [
+        (bytes[..size - 1].to_vec(), &missing[..]),
+        (bytes[..size - BLOCK].to_vec(), "is cut off"),
+        (tail(0), more),
+        (tail(b'x'), more),
+        (vec![], "FITS"),
+        (vec![0; 2 * BLOCK], "FITS"),
+        ([&bytes[..], b"XTENSION= 'IMAGE   '"].concat(), "truncated"),
+    ] {
+        let file = Temporary::new("cannot-follow", &bytes);
+        let error = add(file.name()).unwrap_err().to_string();
+        assert!(error.contains(why) && error.contains(file.name()), "{error}");
         assert!(fs::read(file.name()).unwrap() == bytes);
     }
+    // Somebody else changes a file between two that we add.
+    add(file.name()).unwrap();
+    let longer = [fs::read(file.name()).unwrap(), b"x".to_vec()].concat();
+    fs::write(file.name(), longer).unwrap();
+    let error = add(file.name()).unwrap_err().to_string();
+    assert!(error.contains(" 1 bytes that are none"), "{error}");
 }
 
 /// Whatever is wrong with a file, a change of it is made, or it is refused and no byte is another one. The file does

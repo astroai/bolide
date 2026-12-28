@@ -59,6 +59,8 @@ const _: () = assert!(size_of::<Head>() <= HEAD);
 
 impl Head {
     /// Whether this sending has not been opened before. Now it has.
+    // The newest Rust calls it `try_update`, which older ones do not know.
+    #[allow(deprecated)]
     fn open(&self, sending: u32) -> bool {
         let now = sending.wrapping_add(1);
         // The count begins again at some time.

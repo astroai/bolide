@@ -98,6 +98,7 @@ pub fn assemble(path: &str, pieces: &[Piece], at_end: bool) -> Result<()> {
     }
     let file = changing::open(path.as_ref(), PATIENCE).map_err(failed)?;
     let at = file.metadata().map_err(failed)?.len();
+    changing::begin(&file);
     let mut out = Out { file, path, at };
     out.write_all(pieces).inspect_err(|_| {
         let _ = out.file.set_len(at);
@@ -113,6 +114,7 @@ struct Out<'a> {
 
 impl Drop for Out<'_> {
     fn drop(&mut self) {
+        changing::end(&self.file);
         changing::let_go(&self.file);
     }
 }

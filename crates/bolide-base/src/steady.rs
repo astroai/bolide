@@ -92,8 +92,8 @@ fn any(took: Duration, most: Duration) -> Duration {
     Duration::from_nanos(print(&took.subsec_nanos()) % most.as_nanos().max(1) as u64)
 }
 
-/// The version of an open file when nobody writes to it, after a write that is under way. None if another program could change
-/// it now and leave it with the same version, or if one writes to it all the time.
+/// The version of an open file when nobody writes to it, after a write or a [change](crate::changing::begin) that is under
+/// way. None if another program could change it now and leave it with the same version, or if one writes to it all the time.
 ///
 /// What somebody reads then is of this version if the file still has it afterwards. This is for whoever keeps something of a
 /// file that stays open. [`watch`] is simpler for a single answer.
