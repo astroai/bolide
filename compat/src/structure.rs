@@ -991,9 +991,15 @@ fn compressed_image(hdu: &mut Hdu) -> Done {
 /// The number of the column with this name, counted from 1 (`ffgcno`). The name can have wildcards, or be the number.
 /// When there is more than one, the first of them comes with an error, and without any, the number is 0.
 pub fn find_column(columns: &[Column], name: &[u8], sees_case: bool) -> (c_int, Done) {
+    find_next_column(columns, name, sees_case, None)
+}
+
+/// The same behind the column that was found `last`, if there was one. As long as there is another one, it comes with
+/// the error that it is not the only one.
+pub fn find_next_column(columns: &[Column], name: &[u8], sees_case: bool, last: Option<c_int>) -> (c_int, Done) {
     let mut exact = 0;
     let mut similar = Vec::new();
-    for (number, column) in (1..).zip(columns) {
+    for (number, column) in (1..).zip(columns).skip(last.unwrap_or(0) as usize) {
         match matches(name, column.name(), sees_case) {
             (true, true) if exact != 0 => return (exact, Err(Fail(status::COL_NOT_UNIQUE))),
             (true, true) => exact = number,
@@ -1001,11 +1007,12 @@ pub fn find_column(columns: &[Column], name: &[u8], sees_case: bool) -> (c_int, 
             _ => {}
         }
     }
-    match (exact, &similar[..]) {
-        (1.., _) => return (exact, Ok(())),
-        (_, &[number]) => return (number, Ok(())),
-        (_, &[number, ..]) => return (number, Err(Fail(status::COL_NOT_UNIQUE))),
-        _ => {}
+    let found = if exact != 0 { &[exact][..] } else { &similar[..] };
+    match (found, last) {
+        (&[number], None) => return (number, Ok(())),
+        (&[number, ..], _) => return (number, Err(Fail(status::COL_NOT_UNIQUE))),
+        ([], Some(_)) => return (0, Err(Fail(status::COL_NOT_FOUND))),
+        ([], None) => {}
     }
     match cards::whole_long(name) {
         Ok(number) if (1..=columns.len() as i64).contains(&number) => (number as c_int, Ok(())),

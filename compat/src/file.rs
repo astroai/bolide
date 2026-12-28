@@ -44,6 +44,8 @@ pub struct File {
     // C knows nothing of what follows.
     pub columns: Vec<Column>,
     /// The size of the current HDU, if it is an image.
+    /// The number of the column that somebody has found by its name last, or 0 (`startcol` in CFITSIO).
+    pub found_column: c_int,
     pub axes: Vec<i64>,
     pub bitpix: i32,
     pub header: Header,
@@ -88,6 +90,7 @@ impl File {
             layout: Layout::empty(0),
             columns: Vec::new(),
             axes: Vec::new(),
+            found_column: 0,
             bitpix: 0,
             header: Header::default(),
             is_last: false,
