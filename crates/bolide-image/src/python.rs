@@ -418,8 +418,7 @@ fn of_kept<T: Real>(view: &View, keep: &View, limit: f64, passes: usize) -> Resu
             .zip(keep.bytes()?.chunks_exact(width));
         let work = medians.iter_mut().zip(rows).collect();
         pool::run_each(work, usize::MAX, |(median, (row, keep))| {
-            let row = Partial::new(row, Some(keep));
-            let mut kept: Vec<T> = (0..row.len()).filter_map(|i| row.get(i)).collect();
+            let mut kept = Partial::new(row, Some(keep)).kept();
             *median = statistics::clipped_median(&mut kept, limit, passes);
             Ok::<_, Error>(())
         })?;

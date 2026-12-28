@@ -568,6 +568,20 @@ fn middle<T: Real>(below: T, above: T, exact: bool) -> T {
     }
 }
 
+impl<T: Real> Partial<'_, T> {
+    /// The numbers that are there. Each one is written, and the next one takes its place if it is missing: to guess which
+    /// ones are would take longer.
+    pub(crate) fn kept(self) -> Vec<T> {
+        let (mut kept, mut count) = (vec![T::NAN; self.len()], 0);
+        for (i, &x) in self.numbers.iter().enumerate() {
+            kept[count] = x;
+            count += usize::from(x.is_finite() & self.keep.is_none_or(|keep| keep[i] != 0));
+        }
+        kept.truncate(count);
+        kept
+    }
+}
+
 /// The median of what is left after some passes that each take out all numbers which are more than `limit` deviations
 /// away from the median. The deviation is 1.4826 times the median of the distances. Nothing is taken out if that is 0 or
 /// not finite. The numbers are sorted then. The median of no numbers is NaN.
@@ -978,6 +992,14 @@ mod tests {
         for place in [-1, 4, i64::MAX, i64::MIN] {
             assert_eq!(pick(Partial::new(&numbers, None), &[0, place, 1], &mut out), None);
         }
+    }
+
+    #[test]
+    fn missing_numbers_are_left_out() {
+        let numbers = [1.0_f32, f32::NAN, 3.0, f32::INFINITY, 5.0, -0.0];
+        assert_eq!(Partial::new(&numbers, None).kept(), [1.0, 3.0, 5.0, 0.0]);
+        assert_eq!(Partial::new(&numbers, Some(&[0, 1, 1, 1, 255, 0])).kept(), [3.0, 5.0]);
+        assert!(Partial::<f64>::new(&[], None).kept().is_empty());
     }
 
     #[test]

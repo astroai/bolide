@@ -95,11 +95,14 @@ impl<'a, T: Real, W: Real> Weighted<'a, T, W> {
                 return T::NAN;
             };
             let median = T::of_key(median);
+            if pass == passes {
+                return median;
+            }
             // In 64 bits, because 32 have no room for the squares of numbers that are faint in ordinary units.
             let distance = |pair: &Pair<T>| (T::of_key(pair.0).to_f64() - median.to_f64()).abs();
-            let square = |pair: &Pair<T>| pair.1 * distance(pair) * distance(pair);
+            let square = |pair: &Pair<T>| pair.1 * (distance(pair) * distance(pair));
             let most = (left.iter().map(square).sum::<f64>() / total).sqrt() * limit;
-            if pass == passes || !most.is_finite() || most <= 0.0 {
+            if !most.is_finite() || most <= 0.0 {
                 return median;
             }
             let centre = left.partition_point(|pair| T::of_key(pair.0) < median);
