@@ -521,3 +521,90 @@ macro_rules! words {
 
 words!(words32, i32, u32, f32, 8, 5);
 words!(words64, i64, u64, f64, 11, 6);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A head of 32-bit integers in one axis with 100 of them, and these last fields, each with its number of bits.
+    fn head(fields: &[(u64, u32)]) -> Vec<u8> {
+        let first = [
+            (b'z'.into(), 8),
+            (b'f'.into(), 8),
+            (b'p'.into(), 8),
+            (5, 8),
+            (0, 2),
+            (0, 2),
+            (99, 48),
+        ];
+        let bits = first.iter().chain(fields);
+        let bits: Vec<u8> = bits
+            .flat_map(|&(value, count)| (0..count).map(move |i| (value >> i & 1) as u8))
+            .collect();
+        let byte = |bits: &[u8]| bits.iter().rev().fold(0, |byte, bit| byte << 1 | bit);
+        bits.chunks(8).map(byte).collect()
+    }
+
+    /// The bits for each block, the precision and the least exponent.
+    fn mode(fields: &[(u64, u32)]) -> Option<(u32, u32, u32, i32)> {
+        let zfp = Zfp::parse(&head(fields)).ok()?;
+        assert_eq!(
+            (zfp.kind, &zfp.shape[..], zfp.bytes()),
+            (Kind::Int32, &[100][..], Some(400))
+        );
+        Some((zfp.least_bits, zfp.most_bits, zfp.precision, zfp.least_exponent))
+    }
+
+    #[test]
+    fn a_head_says_what_was_left_out() {
+        for (short, right) in [
+            // So many bits for each block.
+            (0, Some((1, 1, 64, -1074))),
+            (2047, Some((2048, 2048, 64, -1074))),
+            // So many of the highest bits, of which there are no more than 64.
+            (2048, Some((1, 16658, 1, -1074))),
+            (2111, Some((1, 16658, 64, -1074))),
+            (2112, None),
+            (2175, None),
+            // Nothing.
+            (2176, Some((1, 16658, 64, -1075))),
+            // What is below a power of 2.
+            (2177, Some((1, 16658, 64, -1074))),
+            (4094, Some((1, 16658, 64, 843))),
+        ] {
+            assert_eq!(mode(&[(short, 12)]), right, "{short}");
+        }
+        let long = |least, most, precision, exponent| {
+            let fields = [(4095, 12), (least, 15), (most, 15), (precision, 7), (exponent, 15)];
+            mode(&fields)
+        };
+        assert_eq!(long(9, 99, 31, 16495 - 20), Some((10, 100, 32, -20)));
+        assert_eq!(long(99, 99, 63, 0), Some((100, 100, 64, -16495)));
+        assert_eq!(long(100, 99, 31, 16495), None);
+        assert_eq!(long(9, 99, 64, 16495), None);
+        // Whatever ends too early is damaged, and so is everything with another mark.
+        let whole = head(&[(4095, 12), (9, 15), (99, 15), (31, 7), (16495, 15)]);
+        assert!(Zfp::parse(&whole).is_ok());
+        for len in 0..whole.len() {
+            assert!(Zfp::parse(&whole[..len]).is_err(), "{len}");
+        }
+        for at in 0..4 {
+            let mut other = whole.clone();
+            other[at] ^= 1;
+            assert!(Zfp::parse(&other).is_err(), "{at}");
+        }
+    }
+
+    #[test]
+    fn powers_of_two() {
+        for exponent in -1074..=1023 {
+            assert_eq!(
+                power(exponent),
+                2_f64.powi(exponent / 2) * 2_f64.powi(exponent - exponent / 2),
+                "{exponent}"
+            );
+        }
+        assert_eq!(power(-1075), 0.0);
+        assert_eq!(power(-1074).to_bits(), 1);
+    }
+}

@@ -147,32 +147,43 @@ fn impossible_wishes_are_errors() {
         is_zstd: false,
     };
     assert!(decoder.vbz(vbz, &[0; 20], &mut [0; 20]).is_err());
+    let szip = |bits, block, line| Szip {
+        bits,
+        block,
+        line,
+        has_differences: false,
+        is_big: false,
+    };
     for (bits, block, line) in [
         (0, 8, 8),
         (33, 8, 8),
+        (63, 8, 8),
+        (65, 8, 8),
         (8, 0, 8),
         (8, 7, 8),
         (8, 258, 8),
         (8, 8, 0),
-        (8, 2, 8194),
+        (8, 2, 8193),
+        (8, 256, 4096 * 256 + 1),
     ] {
-        let szip = Szip {
-            bits,
-            block,
-            line,
-            has_differences: false,
-            is_big: false,
-        };
-        assert!(szip.unpack(&[0; 100], &mut [0; 100]).is_err(), "{szip:?}");
+        let szip = szip(bits, block, line);
+        let error = szip.unpack(&[0xff; 4000], &mut [0; 320]).unwrap_err();
+        assert!(error.to_string().contains("impossible parameters"), "{szip:?}: {error}");
+    }
+    // The last ones that are possible. All bits are set, so all numbers are there as they are.
+    for (bits, block, line) in [
+        (1, 8, 8),
+        (32, 8, 8),
+        (64, 8, 8),
+        (8, 256, 256),
+        (8, 2, 8192),
+        (8, 256, 4096 * 256),
+    ] {
+        let szip = szip(bits, block, line);
+        assert_eq!(szip.unpack(&[0xff; 4000], &mut [0; 320]), Ok(320), "{szip:?}");
     }
     // What is behind the last whole number must not stay as it was.
-    let szip = Szip {
-        bits: 12,
-        block: 8,
-        line: 8,
-        has_differences: false,
-        is_big: false,
-    };
+    let szip = szip(12, 8, 8);
     assert_eq!(szip.unpack(&[0xff; 100], &mut [0; 32]), Ok(32));
     assert!(szip.unpack(&[0xff; 100], &mut [0; 33]).is_err());
 }
