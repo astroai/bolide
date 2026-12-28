@@ -539,11 +539,12 @@ mod tests {
         [3, 4, 5, 6, 3].into_iter().for_each(read);
         read(7);
         assert_eq!(which(), [3, 4, 5, 6]);
-        // Large ones stay at once, and so does a new version of one that is open.
+        // Large ones stay at once, and so does a new version of one that is open. This one has another length, because
+        // its time can be the same where the clock for files goes on in steps.
         fs::write(path(8), vec![8; LARGE as usize]).unwrap();
         read(8);
         assert_eq!(which(), [3, 5, 6, 8]);
-        fs::write(path(5), [50]).unwrap();
+        fs::write(path(5), [50, 0]).unwrap();
         assert!(first(&open(path(5)).unwrap()) == 50 && first(&open(path(5)).unwrap()) == 50);
         assert_eq!(which(), [3, 5, 6, 8]);
         let six = open(path(6)).unwrap();

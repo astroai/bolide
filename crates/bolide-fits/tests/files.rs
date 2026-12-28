@@ -449,6 +449,9 @@ fn cutouts_come_from_images_that_are_there() {
 #[test]
 fn an_open_file_shows_what_others_write_to_it() {
     let temporary = Temporary::new("held", &file());
+    // Where the clock for files goes on in steps, nobody keeps something of a file that has just changed.
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+    wait();
     let held = Held::new(Fits::open(temporary.name()).unwrap().for_many_parts(), temporary.name());
     let first = |hdu| {
         let fits = held.now().unwrap().unwrap();
@@ -460,7 +463,7 @@ fn an_open_file_shows_what_others_write_to_it() {
     assert!(Arc::ptr_eq(&known, &held.now().unwrap().unwrap().image(2).unwrap()));
 
     // The same file with other bytes.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    wait();
     let mut bytes = file();
     let start = held.now().unwrap().unwrap().hdu(2, "").unwrap().data.start as usize;
     bytes[start..start + 2].copy_from_slice(&7i16.to_be_bytes());

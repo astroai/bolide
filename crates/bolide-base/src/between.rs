@@ -734,9 +734,13 @@ mod tests {
         let _alone = alone();
         let (free, used, away) = (room(5000).unwrap(), room(5000).unwrap(), room(5000).unwrap());
         let loan = away.send().open().unwrap();
+        let places = [&free, &used, &away].map(|block| block.map.place());
         drop((free, away));
         thread::sleep(3 * WHILE);
-        assert_eq!(OURS.lock().blocks.len(), 2);
+        let are_there = places.map(|place| OURS.lock().blocks.iter().any(|block| block.map.place() == place));
+        // If another test forks meanwhile, the child has the loan as well. Nobody fills that block again, so it goes.
+        let is_over = loan.map.head().is_over.load(Ordering::Acquire) != 0;
+        assert!(are_there == [false, true, true] || is_over && are_there == [false, true, false]);
         drop((used, loan));
         thread::sleep(3 * WHILE);
         let ours = OURS.lock();

@@ -799,8 +799,11 @@ pub fn is_folder_far(folder: &Path) -> bool {
     let Ok(device) = std::fs::metadata(folder).map(|about| about.dev()) else {
         return false;
     };
+    // The files of a container lie on an overlay, which is no disk for Linux. Whoever knows how such a file system
+    // counts the time knows that it is in this machine.
     #[cfg(target_os = "linux")]
-    return mounts::kind(device) == Kind::Program || !mounts::is_near(device);
+    return mounts::kind(device) == Kind::Program
+        || !mounts::is_near(device) && mounts::times(device) == mounts::Times::Unknown;
     #[cfg(all(unix, not(target_os = "linux")))]
     return std::fs::metadata(folder).is_ok_and(|about| is_far(&about));
     #[cfg(not(unix))]
