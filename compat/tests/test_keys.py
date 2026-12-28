@@ -23,6 +23,7 @@ import pytest
 from astropy.io import fits
 from both import READONLY, READWRITE, Both, Differs, Out, Text, libraries
 from test_cards import some_card, some_value
+from test_files import image
 
 TBYTE, TSBYTE, TLOGICAL, TSTRING, TUSHORT, TSHORT, TUINT, TINT, TULONG, TLONG = 11, 12, 14, 16, 20, 21, 30, 31, 40, 41
 TFLOAT, TULONGLONG, TLONGLONG, TDOUBLE, TCOMPLEX, TDBLCOMPLEX = 42, 80, 81, 82, 83, 163
@@ -230,3 +231,15 @@ def test_checksum_without_data(tmp_path):
     # The disk may have no room for that.
     ours.ffclos(handle, byref(status))
     ours.ffcmsg()
+
+
+def test_a_long_text_after_a_look_behind_the_last_card(tmp_path):
+    """To keep the comment, CFITSIO reads a card again, and it is an error when that one is not there."""
+    both = Both(tmp_path, image(3, cards=[("NAME", 1, "a comment")]))
+    [count, _] = both.ffghsp(Out(c_int), Out(c_int))
+    for number in range(1, count + 5):
+        for comment in ("&", None, "another"):
+            both.ffgrec(number, Text(81), only_good=True)
+            both.ffukls("NAME", f"text {number}", comment)
+            assert both.status == (203 if number > count + 2 and comment != "another" else 0)
+    both.close()

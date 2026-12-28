@@ -216,10 +216,11 @@ impl File {
         let comment = match new_comment(comment) {
             Some(comment) => comment,
             None => {
-                // There can be more keywords with this name, so look for the same one again afterwards.
+                // There can be more keywords with this name, so look for the same one again afterwards. As in CFITSIO,
+                // that is an error when somebody has asked for a card behind the last one before.
                 let next = self.header.next;
                 old_comment = self.header.long_text(name)?.1;
-                self.header.next = next;
+                self.record(next)?;
                 &old_comment
             }
         };
