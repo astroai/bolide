@@ -982,13 +982,25 @@ mod tests {
         let device = |path: &str| std::fs::metadata(path).unwrap().dev();
         // These two have no disk, and only the first one is known to be memory.
         let (memory, other) = (device("/dev/shm"), device("/proc"));
+        // The files of Lustre have a number like this one, which looks as if it were that of a disk.
+        let lustre = libc::makedev(0x2c5, 0x4f966);
         for (block, device, is_far) in [
             (LARGE_BLOCKS, memory, false),
             (LARGE_BLOCKS, other, true),
             (LARGE_BLOCKS - 1, other, false),
-            (LARGE_BLOCKS, 0x801, false),
+            (LARGE_BLOCKS, lustre, true),
         ] {
             assert_eq!(is_far_away(block, device), is_far, "{block} {device}");
+        }
+        // One of the disks of this machine, if it shows them.
+        let mut disks = std::fs::read_dir("/sys/dev/block").into_iter().flatten().flatten();
+        let numbers = disks.next().and_then(|disk| {
+            let name = disk.file_name().into_string().ok()?;
+            let (major, minor) = name.split_once(':')?;
+            Some((major.parse().ok()?, minor.parse().ok()?))
+        });
+        if let Some((major, minor)) = numbers {
+            assert!(!is_far_away(LARGE_BLOCKS, libc::makedev(major, minor)));
         }
     }
 
