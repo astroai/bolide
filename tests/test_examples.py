@@ -84,6 +84,18 @@ def test_train(python, start):
     assert len(right) == 2 and int(right[-1]) >= 90
 
 
+def test_train_with_the_list_of_a_catalogue(python, tmp_path):
+    """From positions on the sky to a training, on images without masks."""
+    pytest.importorskip("torch")
+    pytest.importorskip("astropy")
+    python("made_up_sky.py")
+    files = [f"made-up-sky/{name}" for name in ("catalogue.csv", "field-0.fits", "field-1.fits", "field-2.fits")]
+    found = python("cutouts_for_a_catalogue.py", "--hdu", "SCI", "--keep", "label", "--out", "list.csv", *files)
+    assert found == "list.csv: 915 of 1500 objects\n"
+    right = re.findall(r": (\d+)% of 183 objects are right$", python("train.py", "list.csv", "--hdu", "SCI"), re.M)
+    assert len(right) == 3 and int(right[-1]) >= 80
+
+
 def test_numpy_only(python):
     found = python("numpy_only.py")
     assert found == "The mean of 2000 cutouts: 0.47 in the middle, and 0.02 of noise around it\n"

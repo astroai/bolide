@@ -1,8 +1,9 @@
-"""Cutouts at the positions of a catalogue, from several images that overlap, in one file for a training.
+"""Find the image of each object of a catalogue, and write all cutouts into one file.
 
     python cutouts_for_a_catalogue.py                                       # with a sky that it makes itself
     python cutouts_for_a_catalogue.py catalogue.csv stk-1.fits stk-2.fits   # with your files
     python cutouts_for_a_catalogue.py --size 128 --hdu SCI --ra RAJ2000 --dec DEJ2000 --keep type cat.fits stk-*.fits
+    python cutouts_for_a_catalogue.py --keep label --out list.csv cat.fits stk-*.fits    # the list that train.py reads
 
 The catalogue can be any table that astropy reads, with positions in degrees. Each object comes from the image in which
 it is the farthest from an edge. Pixels that this image does not have are NaN. An object that is in none of the images
@@ -10,7 +11,7 @@ gets no cutout.
 
 The file, cutouts.fits, has the cutouts as one image of shape (n, size, size), and a table with a row for each of them:
 `row`, which is its row in the catalogue, `image`, its pixel `y` and `x` there, and the columns of the catalogue that
-`--keep` names. It needs NumPy and astropy.
+`--keep` names. If `--out` ends with .csv, that is only the table, and no pixel is read. It needs NumPy and astropy.
 """
 
 import argparse
@@ -61,21 +62,25 @@ def make(catalogue, images, out="cutouts.fits", hdu=None, size=64, ra="ra", dec=
     chosen, centres = choose(images, hdu, sky)
     rows = np.flatnonzero(chosen >= 0)
     chosen, centres = chosen[rows], centres[rows]
-    cutouts = cut(images, hdu, chosen, centres, size)
     of_each = Table({"row": rows, "image": np.array(images, str)[chosen], "y": centres[:, 0], "x": centres[:, 1]})
     for name in keep:
         of_each[name] = table[name][rows]
+    if out.endswith(".csv"):
+        of_each.write(out, overwrite=True)
+        print(f"{out}: {len(rows)} of {len(table)} objects")
+        return
+    cutouts = cut(images, hdu, chosen, centres, size)
     fits.HDUList([fits.PrimaryHDU(cutouts), fits.table_to_hdu(of_each)]).writeto(out, overwrite=True)
 
     at_edges = np.isnan(cutouts).any(axis=(1, 2)).sum()
     print(f"{out}: {len(rows)} cutouts of {len(table)} objects. {at_edges} of them have missing pixels.")
-    return out
+    look(out)
 
 
 def look(path):
     """What a training does with this file: any cutouts in any order, and their rows in the table."""
-    some = [40, 7, 23]
     with bolide.open(path, framework="numpy") as image:
+        some = np.random.default_rng(1).permutation(image.shape[0])[:3]
         batch = image.read([(one, 0, 0) for one in some], (1, *image.shape[1:]))[:, 0]
     table = Table.read(path, hdu=1)[some]
     print(f"A batch of shape {batch.shape} from it:")
@@ -101,4 +106,4 @@ if __name__ == "__main__":
         options.catalogue, options.images, options.keep = sky.catalogue, sky.images, ["label"]
     if options.hdu and options.hdu.isdigit():
         options.hdu = int(options.hdu)
-    look(make(**vars(options)))
+    make(**vars(options))

@@ -1,12 +1,13 @@
 """Train a small network on cutouts from many images, with labels and masks. It needs PyTorch.
 
     python train.py                                             # on images that it makes itself, in some seconds
-    python train.py list.csv --hdu SCI --mask-hdu MASK          # on yours
+    python train.py list.csv                                    # on yours, without masks
+    python train.py list.csv --hdu SCI --mask-hdu MASK          # with masks
     python train.py list.csv --workers 8 --start spawn          # with processes that read, started in this way
 
 list.csv has a line `image,y,x,label` for each object: a file, the pixel of the object there, counted from 0, and a
-number from 0 on. The mask is another HDU of the same file, in which every pixel that is not 0 is a bad one. If it is in
-a file of its own, add a column `mask` to the list.
+number from 0 on. `cutouts_for_a_catalogue.py` makes such a list from positions on the sky. A mask is another HDU of the
+same file, in which every pixel that is not 0 is a bad one. If masks have files of their own, add a column `mask`.
 """
 
 import argparse
@@ -44,6 +45,7 @@ class Stamps(Dataset):
         self.corners = torch.tensor([(int(row["y"]) - SIZE // 2, int(row["x"]) - SIZE // 2) for row in rows])
         self.labels = torch.tensor([int(row["label"]) for row in rows])
         self.hdu, self.mask_hdu = hdu, mask_hdu
+        self.has_masks = mask_hdu is not None or "mask" in rows[0]
 
     def __len__(self):
         return len(self.labels)
@@ -55,11 +57,11 @@ class Stamps(Dataset):
         images, which = self.image[numbers].unique(return_inverse=True)  # only those of this batch have to be open
         files = [self.files[image] for image in images.tolist()]
         images = [opened(path, self.hdu) for path, _ in files]
-        masks = [opened(mask_path, self.mask_hdu) for _, mask_path in files]
         pixels = bolide.cutouts(images, which, corners, SIZE, SIZE, fill=math.nan)
-        # Outside of the image, all pixels are bad.
-        is_good = bolide.cutouts(masks, which, corners, SIZE, SIZE, fill=1) == 0
-        is_good &= pixels.isfinite()
+        is_good = pixels.isfinite()  # and so False outside of the image
+        if self.has_masks:
+            masks = [opened(mask_path, self.mask_hdu) for _, mask_path in files]
+            is_good &= bolide.cutouts(masks, which, corners, SIZE, SIZE, fill=1) == 0
         return torch.stack((normalized(pixels, is_good), is_good.float()), dim=1), self.labels[numbers]
 
 
@@ -119,7 +121,7 @@ if __name__ == "__main__":  # Processes that `spawn` starts import this file, an
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("list", nargs="?")
     parser.add_argument("--hdu", help="the name of the HDU with the pixels. By default, it is the first image")
-    parser.add_argument("--mask-hdu", help="the same for the mask")
+    parser.add_argument("--mask-hdu", help="the name of the HDU with the mask. By default, there is none")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--start", choices=("fork", "spawn", "forkserver"), default="fork")
     parser.add_argument("--epochs", type=int, default=3)
