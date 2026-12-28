@@ -675,7 +675,12 @@ impl File {
         }
         let from = whole_records(self.end_of_data());
         let bytes = count.saturating_mul(RECORD);
-        let end = self.whole_end(from)?;
+        let end = match self.mark() {
+            // Whatever this byte is, it goes away. The caller has moved the data of this HDU by now, and an error would
+            // leave them under the old header.
+            Some(mark) if from >= 0 => mark as i64,
+            _ => self.whole_end(from)?,
+        };
         if end > from {
             self.move_bytes(from, end - from, -bytes)
                 .inspect_err(|_| push("Error deleting FITS blocks (ffdblk)"))?;
