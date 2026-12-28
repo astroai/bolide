@@ -80,6 +80,21 @@ def test_random_cards_are_what_astropy_says():
     assert compared > 3000
 
 
+def test_random_long_strings_are_what_astropy_says():
+    """Some programs fill their texts up with blanks, and then whole cards have nothing else."""
+    random = Random(5)
+    for _ in range(3000):
+        parts = ["".join(random.choices(["a", "b/", "''", " ", "   ", "&"], k=random.randint(0, 20))) for _ in range(4)]
+        parts = [random.choice([part, "", " " * len(part), f"{part:40}"]) for part in parts[: random.randint(1, 4)]]
+        # A `&` at the end of the last part belongs to the text, says the standard. Astropy drops it.
+        parts[-1] = parts[-1].rstrip("& ") + random.choice(["", "  "])
+        ends = [random.choice(["", "", " / note"]) for _ in parts]
+        starts, more = ["KEY     = ", *["CONTINUE  "] * (len(parts) - 1)], [*["&"] * (len(parts) - 1), ""]
+        cards = [f"{start}'{part}{go_on}'{end}" for start, part, go_on, end in zip(starts, parts, more, ends)]
+        text = "".join(card.ljust(80) for card in cards)
+        assert repr(cards_of(text)) == repr([as_astropy_says(text)]), cards
+
+
 def test_tables_in_comments_keep_their_form(tmp_path):
     lines = ["step one", "  col1   col2", "     1      2", "", "end"]
     header = fits.Header([("HISTORY", line) for line in lines] + [("COMMENT", line) for line in lines])

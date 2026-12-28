@@ -300,6 +300,11 @@ impl<'a> Raw<'a> {
             if goes_on && !self.key.is_empty() {
                 text.to_mut().push('&');
             }
+            // Blanks in front of a `&` matter only if more than blanks comes after it.
+            if !self.more.is_empty() {
+                let end = strip_end(text).len();
+                text.to_mut().truncate(end);
+            }
         }
         Entry {
             key: self.key,
@@ -529,6 +534,9 @@ mod tests {
             "B       = 5",
             "CONTINUE  'orphan&'",
             "C       = 'open&'",
+            "PADDED  = 'many blanks       &'",
+            "CONTINUE  '     &'",
+            "CONTINUE  '' / of a program that fills its texts up",
             "HIERARCH ESO TEL AMBI = 12.5 / C",
             "HISTORY = not a value",
             "COMMENT   col1   col2",
@@ -545,6 +553,7 @@ mod tests {
             ("B", Value::Integer(5), ""),
             ("CONTINUE", text("orphan&"), ""),
             ("C", text("open&"), ""),
+            ("PADDED", text("many blanks"), "of a program that fills its texts up"),
             ("ESO TEL AMBI", Value::Real(12.5), "C"),
             ("HISTORY", text("= not a value"), ""),
             ("COMMENT", text("  col1   col2"), ""),
