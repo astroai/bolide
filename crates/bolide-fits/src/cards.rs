@@ -84,10 +84,18 @@ impl Work for IsClean<'_> {
     }
 }
 
+/// To do something with eight characters at once.
+const EACH: u64 = u64::from_le_bytes([1; 8]);
+
+/// Bits that say where a `=` is among eight characters. The lowest of them is right, and there are none without a `=`.
+fn equals_among(word: u64) -> u64 {
+    let other = word ^ (EACH * u64::from(b'='));
+    other.wrapping_sub(EACH) & !other & (EACH << 7)
+}
+
 /// The same for nothing but those cards that can have one of these names, whatever the case of their letters, and maybe
 /// some others. Cards that go on with the string of another one stay with it.
 pub fn text_with(cards: &[Card], names: &[&str]) -> String {
-    const EACH: u64 = u64::from_le_bytes([1; 8]);
     const CASE: u64 = EACH << 5;
     let first = |text: &[u8]| {
         let mut word = [b' '; 8];
@@ -114,9 +122,7 @@ pub fn text_with(cards: &[Card], names: &[&str]) -> String {
         // Characters below the blank, and those that are not ASCII. All of them can count as a blank.
         let is_odd = (word | (word.wrapping_sub(EACH * u64::from(b' ')) & !word)) & (EACH << 7) != 0;
         // A name can end at a `=`.
-        let other = word ^ (EACH * u64::from(b'='));
-        let has_equals = other.wrapping_sub(EACH) & !other & (EACH << 7) != 0;
-        is_with_it = is_odd || has_equals || word == long || wanted.contains(&(word | CASE));
+        is_with_it = is_odd || equals_among(word) != 0 || word == long || wanted.contains(&(word | CASE));
         is_with_it
     });
     let some: Vec<Card> = some.copied().collect();
@@ -155,6 +161,8 @@ pub struct Raw<'a> {
     pub key: &'a str,
     kind: Kind,
     card: &'a str,
+    /// Where the value begins, if there is one.
+    value: usize,
     /// The cards CONTINUE behind it.
     more: &'a str,
 }
@@ -181,11 +189,16 @@ impl<'a> Cards<'a> {
     }
 }
 
-/// The name of a card with a `=`. That belongs into column 9, but some programs put it right behind the name, and
-/// CFITSIO reads that as well.
-fn name_before_value(card: &str) -> Option<&str> {
-    let equals = card.bytes().take(9).position(|c| c == b'=')?;
-    (equals > 0 && !card.starts_with(' ')).then(|| strip(&card[..equals]))
+/// Where a card has the `=` that ends its name. That belongs into column 9, but some programs put it right behind the
+/// name, and CFITSIO reads that as well.
+fn equals_behind_name(card: &str) -> Option<usize> {
+    let Some(name) = card.as_bytes().first_chunk() else {
+        return card.find('=');
+    };
+    match equals_among(u64::from_le_bytes(*name)) {
+        0 => (card.as_bytes().get(8) == Some(&b'=')).then_some(8),
+        bits => Some(bits.trailing_zeros() as usize / 8),
+    }
 }
 
 fn is_segment(card: &str) -> bool {
@@ -200,9 +213,12 @@ impl<'a> Iterator for Cards<'a> {
             let card = self.card()?;
             let bytes = card.as_bytes();
             let is_text = card.starts_with("COMMENT ") || card.starts_with("HISTORY ");
+            // A name begins in the first column.
+            let equals = equals_behind_name(card).filter(|&at| at > 0 && bytes[0] != b' ' && !is_text);
+            let mut value = equals.map_or(0, |at| at + 1);
             let (kind, key) = if is_segment(card) {
                 (Kind::Orphan, "CONTINUE")
-            } else if let Some(key) = name_before_value(card).filter(|&key| !is_text && key != "END") {
+            } else if let Some(key) = equals.map(|at| strip(&card[..at])).filter(|&key| key != "END") {
                 // The text of these begins in column 9, where it always does.
                 let is_text = key == "COMMENT" || key == "HISTORY";
                 (if is_text { Kind::Text } else { Kind::Value }, key)
@@ -212,13 +228,15 @@ impl<'a> Iterator for Cards<'a> {
             } else if card.bytes().all(is_space) {
                 continue;
             } else if bytes[0] == b' ' {
-                // A name begins in the first column, so this is text.
                 (Kind::Nameless, "")
             } else if is_text {
                 // Also with a `=` in column 9.
                 (Kind::Text, &card[..7])
-            } else if card.starts_with("HIERARCH") && card.contains('=') {
-                let key = strip(&card[8..card.find('=').unwrap_or(card.len()).max(8)]);
+            } else if card.starts_with("HIERARCH")
+                && let Some(at) = card.find('=')
+            {
+                value = at + 1;
+                let key = strip(&card[8..at]);
                 (Kind::Long, if key.is_empty() { "HIERARCH" } else { key })
             } else {
                 match strip(tail_to(card, 8)) {
@@ -230,6 +248,7 @@ impl<'a> Iterator for Cards<'a> {
                 key,
                 kind,
                 card,
+                value,
                 more: "",
             };
             if matches!(kind, Kind::Value | Kind::Long) && is_segment(self.text) && !key.is_empty() {
@@ -250,7 +269,7 @@ impl<'a> Iterator for Cards<'a> {
 impl<'a> Raw<'a> {
     /// Where the value and the comment are, for a card that has a value.
     fn field(&self) -> &'a str {
-        tail(self.card, self.card.find('=').map_or(CARD, |at| at + 1))
+        tail(self.card, self.value)
     }
 
     /// The value of the first card, and whether its string goes on.
@@ -295,7 +314,7 @@ impl<'a> Raw<'a> {
         if let Value::Text(text) = &mut value {
             let mut rest = Cards { text: self.more };
             while let Some(card) = rest.card() {
-                let is_cut = ends_with_half_a_quote(split(field).0);
+                let is_cut = ends_with_half_a_quote(strip_end(field));
                 field = tail(card, 8);
                 if is_cut {
                     // A `&` in front of the half quote is no sign that the string goes on.
@@ -450,9 +469,9 @@ fn marked(text: Cow<'_, str>) -> (Cow<'_, str>, bool) {
 }
 
 /// Whether the two quotes that stand for one are on two cards. Astropy cuts them like that when a string has more than
-/// 64 characters without a blank.
-fn ends_with_half_a_quote(value: &str) -> bool {
-    value.ends_with("'&'") && value.bytes().filter(|&c| c == b'\'').count() % 2 == 1
+/// 64 characters without a blank, and never writes a comment behind them.
+fn ends_with_half_a_quote(field: &str) -> bool {
+    field.ends_with("'&'") && field.bytes().filter(|&c| c == b'\'').count() % 2 == 1
 }
 
 /// What the text behind CONTINUE adds to a string, whether that goes on, and its comment.
