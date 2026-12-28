@@ -160,6 +160,20 @@ def test_arrays_behind_a_gap(tmp_path):
     assert np.asarray(numbers).tolist() == [5, 6, 9, 5, 6]
 
 
+@pytest.mark.parametrize("place", [0, 31, -5, 100_000])
+def test_arrays_at_a_place_that_nobody_can_mean(tmp_path, place):
+    """A heap among the rows, or behind the HDU. The zeros that fill the last block are no values of anybody."""
+    rows = np.array([[2, 0], [0, 7], [1, 4], [1, 0]], ">i4").tobytes()
+    data = rows + np.array([5, 6, 9], ">i2").tobytes()
+    more = "TFIELDS = 1", "TFORM1  = '1PI(2)'", f"THEAP   = {place}"
+    path = write(tmp_path, EMPTY, table("BINTABLE", 8, 4, *more, heap=6), block(data))
+    made = _native.Table(path, 1)
+    with pytest.raises(RuntimeError, match="Invalid VLA geometry for column COL1 row 1: 2 values"):
+        made.read()
+    # This row has none, so nobody has to look for them.
+    assert np.asarray(made.read(rows=[1])["COL1"][1]).tolist() == [0, 0]
+
+
 def test_several_texts_in_a_cell(tmp_path):
     """`20A5` is how CFITSIO writes four texts of five characters, and others use TDIM."""
     cell = b"ab   cde  \0\0\0\0\0fghij"

@@ -309,21 +309,20 @@ impl Table {
             )));
         }
         let heap = u64::try_from(hdu.heap).ok().and_then(|heap| heap.checked_add(start));
-        // Where nothing can be, no array has any values, and all others are damaged.
         let last = hdu.data.end.min(size).max(end);
-        let heap = heap.filter(|heap| (start + table..=last).contains(heap)).unwrap_or(end);
-        // CFITSIO does not count a gap before the heap when it writes there. All of the HDU can belong to the heap
-        // then.
-        let end = if heap > start + table {
-            heap.saturating_add(more).min(last).max(end)
-        } else {
-            end
+        let heap = match heap.filter(|heap| (start + table..=last).contains(heap)) {
+            // CFITSIO does not count a gap before the heap when it writes there. All of the HDU can belong to the heap
+            // then.
+            Some(heap) if heap > start + table => heap..heap.saturating_add(more).min(last).max(end),
+            Some(heap) => heap..end,
+            // Where nothing can be, no array has any values, and all others are damaged.
+            None => end..end,
         };
         Ok(Table {
             rows,
             row,
             data: start..start + table,
-            heap: heap..end,
+            heap,
             direct: Direct::new(start..start + table),
             is_text,
             columns,
