@@ -190,16 +190,16 @@ pub fn columns<'a>(hdu: &'a Hdu, reader: &str) -> Result<&'a Columns> {
 fn find_columns(hdu: &Hdu) -> Columns {
     let (count, is_packed) = (hdu.columns.len(), is_packed(hdu));
     let (mut names, mut formats) = (vec![None; count], vec![None; count]);
-    // The first card with a name counts.
+    // If a card comes twice, the first one counts, but not for TFORM: the numbers are read as the last one says.
     for card in hdu.header.cards() {
-        let texts = match &card[..5] {
-            b"TTYPE" => &mut names,
-            b"TFORM" if !is_packed => &mut formats,
-            b"ZFORM" if is_packed => &mut formats,
+        let (texts, is_last) = match &card[..5] {
+            b"TTYPE" => (&mut names, false),
+            b"TFORM" if !is_packed => (&mut formats, true),
+            b"ZFORM" if is_packed => (&mut formats, false),
             _ => continue,
         };
         let place = number_in_name(card).and_then(|number| texts.get_mut(number - 1));
-        if let Some(place) = place.filter(|place| place.is_none()) {
+        if let Some(place) = place.filter(|place| is_last || place.is_none()) {
             *place = Some(text_of(card));
         }
     }

@@ -131,6 +131,14 @@ def test_a_name_in_the_file_leads_to_its_own_column(tmp_path, written, read):
         assert made.find(("cmp", name, "==", i)).tolist() == [0]
 
 
+def test_the_last_of_two_formats_counts_everywhere(tmp_path):
+    path = tmp_path / "a.fits"
+    table(path, [("A", "1J", {"TFORM": "2I"})], cut(np.array([1, 2], ">i4")))
+    assert _native.Table(str(path)).read()["A"].tolist() == [[0, 1], [0, 2]]
+    with _native.FitsFile(str(path)) as file:
+        assert file.table_info(1) == {"nrows": 2, "colnames": ["A"], "tforms": ["2I"]}
+
+
 def test_conditions_with_very_many_parts(tmp_path):
     count = 100_000
     made = table(tmp_path / "a.fits", [("A", "J", {})], cut(np.arange(50, dtype=">i4")))
