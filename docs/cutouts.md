@@ -1,0 +1,80 @@
+# From a catalogue to cutouts
+
+You have a table with positions on the sky, and images. This page makes a cutout around each position. The images are
+those of [the first steps](first-steps.md). Astropy knows where on the sky a pixel is, and bolide reads the pixels.
+
+```python
+import math
+
+import bolide
+import numpy as np
+from astropy.coordinates import SkyCoord
+from astropy.io import fits
+from astropy.table import Table
+from astropy.wcs import WCS
+
+SIZE = 64
+path = "made-up-sky/field-0.fits"
+table = Table.read("made-up-sky/catalogue.csv")
+sky = SkyCoord(table["ra"], table["dec"], unit="deg")
+
+with bolide.open(path, hdu="SCI") as image:
+    wcs = WCS(fits.getheader(path, image.hdu))
+    rows, columns = wcs.world_to_array_index(sky)
+    height, width = image.shape
+    is_inside = (rows >= 0) & (rows < height) & (columns >= 0) & (columns < width)
+    corners = np.stack((rows, columns), axis=1)[is_inside] - SIZE // 2
+    cutouts = image.cutouts(corners, SIZE, SIZE, fill=math.nan)
+
+table = table[is_inside]
+print(len(sky), "objects,", tuple(cutouts.shape), "cutouts, and", len(table), "rows for them")
+```
+
+```text
+1500 objects, (361, 64, 64) cutouts, and 361 rows for them
+```
+
+Row `i` of `table` belongs to `cutouts[i]`, because the same `is_inside` has chosen both.
+
+## What to decide
+
+**Where the object is.** bolide wants the corner of a cutout, and a catalogue has its middle. With `- SIZE // 2`, the
+object is in the pixel `[SIZE // 2, SIZE // 2]`. If `SIZE` is odd, that is exactly the middle. `world_to_array_index`
+rounds to whole pixels, and bolide does not shift an image by parts of one.
+
+**Rows first.** A corner is (y, x), and in torchfits it is (x, y). `world_to_array_index` returns rows and columns, in
+this order. `world_to_pixel` returns x and y, which is the other one. Both come as two arrays, and
+`np.stack(.., axis=1)` makes pairs of them. If you forget it, that is an error, except for exactly two objects:
+`(rows, columns)` then looks like two corners, and nobody can notice.
+
+**Over the edge.** With `fill`, a cutout may reach out of the image, or lie beside it, and the pixels that the image
+does not have get this number. NaN is a good choice for floats, because missing pixels inside of the image are NaN as
+well. Without `fill`, one such cutout is an error for the whole call. To leave them out instead, choose corners from 0
+to `height - SIZE` and `width - SIZE`.
+
+**Objects that are elsewhere.** Without `is_inside`, all positions outside get a cutout with nothing but `fill`, also
+those on the other side of the sky. That takes hardly any time, but a training should not see them.
+
+**Several images.** Where they overlap, an object is in more than one, and near an edge one of them has more of its
+surroundings than the other. [`cutouts_for_a_catalogue.py`](../examples/cutouts_for_a_catalogue.py) takes each object
+from the image in which it is the farthest from an edge, and writes all cutouts into one file, with the row of the
+catalogue for each of them:
+
+    python examples/cutouts_for_a_catalogue.py --size 64 catalogue.csv stk-*.fits
+
+**Several bands.** If their images have the same pixels, use the same corners for each of them, and stack the results:
+`torch.stack([image.cutouts(corners, 64, 64) for image in images], dim=1)`. A cube has them in one file, and `cutouts`
+returns all its planes.
+
+**Masks.** Read them with the same corners, and with a `fill` that means "bad", such as 1. They come in their own type
+if that has 32 bits or more, and else as float32, unless you add `dtype=mask.dtype`.
+
+## How many at once
+
+Ask for all cutouts of an image in one call. Each of them then takes a third of the time of a call of its own, and
+bolide reads in the order of the file, whatever the order of the corners is. The result needs `4 * SIZE * SIZE` bytes
+for each cutout, 1.6 GB for 100,000 of 64 x 64 pixels. If this is too much, take some thousand at a time, sorted by
+their rows.
+
+`threads=4` shares the work among four threads. If the images are on a network, or their tiles are large, read about
+[storage and the index](storage-and-index.md).

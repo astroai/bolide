@@ -90,7 +90,11 @@ def finished(framework: ModuleType | None, tensor: Any) -> Any:
 
 
 class Numbers:
-    """Memory for numbers in C order. `from_dlpack` of any library makes a tensor of it, once, and without a copy."""
+    """Memory for numbers in C order. `from_dlpack` of any library makes a tensor of it, once, and without a copy.
+
+    dtype, shape: the type, by the name that PyTorch and NumPy have for it, and the sides
+    address, size: where the numbers are in memory, and how many bytes they take
+    """
 
     HEAD = 256  # bytes for a struct of DLPack, and for the shape and the strides of a tensor with up to 11 axes
     # DLTensor: data, device, its number, axes, kind, bits, lanes, shape, strides, offset. In the old struct, two

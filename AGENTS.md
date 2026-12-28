@@ -71,6 +71,9 @@ which GCC has it. `engines/to_float32/zig` shows how.
 | Python 3.11+ | `ruff format` | `ruff check`, `pytest` |
 | C17 | `clang-format` | `-Wall -Wextra -Werror` |
 
+After a change to a docstring of `bolide.open` or what it returns, run `python docs/make_reference.py`. The programs in
+`docs/` and `examples/` are tests, too: `pytest tests/test_documents.py tests/test_examples.py`.
+
 Lines are at most 120 characters. The library needs nothing but Python. The gate also needs NumPy, fitsio and astropy.
 
 Test images are looked up in `$BOLIDE_DATA`, by default `~/.cache/bolide/data`.

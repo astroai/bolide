@@ -44,8 +44,8 @@ def open(
     """Open an image with any number of axes. This reads its header and its table, and the rest when it is first needed.
 
     Other programs may write to the file meanwhile. Each request gives one version of it as a whole, and later ones give
-    the new version, or an error if its shape, type or tiles are others. README.md names two ways of writing that nobody
-    can see.
+    the new version, or an error if its shape, type or tiles are others. If another file gets the name of this one, the
+    image stays with the old file. docs/when-something-goes-wrong.md names two ways of writing that nobody can see.
 
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody should
         change the bytes as long as the image exists.
@@ -82,9 +82,12 @@ class Image:
 
     hdu: the number of its HDU, counted from 0
     shape, tile: the sides of the image and of its tiles, the fastest axis last
-    dtype: the type that can hold all values, as the framework calls it
+    dtype: the type that can hold all values, as the framework calls it. `read` returns it
     stored: the type of the numbers in the file, before BSCALE and BZERO are applied
+    is_compressed: whether the pixels are in tiles
     compression: the codec of its tiles, as ZCMPTYPE calls it, such as "RICE_1", or None
+    bytepix, block: with RICE_1, the bytes of a number before it was packed, and how many numbers make a block
+    cell_px: with RICE_1, the pixels between two places in a tile where the index lets a decoder begin
     """
 
     hdu: int
@@ -92,6 +95,9 @@ class Image:
     tile: tuple[int, ...]
     compression: str | None
     is_compressed: bool
+    bytepix: int
+    block: int
+    cell_px: int
 
     def __init__(self, path, hdu, index, cell_px, keep, readers, gap, header=None, framework="torch"):
         self._handle, self._lib, about = None, library(), About()
@@ -290,7 +296,7 @@ class Image:
         return tensors.finished(framework, out)
 
     def explain(self, corners: Any, height: SupportsIndex, width: SupportsIndex) -> dict[str, int | float]:
-        """What a request takes when the index is complete and the image is not in memory.
+        """What `cutouts` with these arguments takes when the index is complete and the image is not in memory.
 
         To find out, tiles that the index does not know yet are added to it.
 
@@ -321,7 +327,12 @@ class Image:
         self._lib.bl_save_index(self._handle, os.fsencode(file_name(path, "path")))
 
     def use(self, operation: str, path: str | os.PathLike[str], symbol: str) -> None:
-        """Take a function of another shared library as the kernel for one of KERNELS."""
+        """Take a function of another shared library to decode or to convert pixels, for whoever works on a faster one.
+
+        operation: "rice_cells", "to_float32" or "hcompress_boxes". include/bolide.h says what each of them does
+        path: the shared library
+        symbol: the name of the function in it
+        """
         if operation not in KERNELS:
             raise ValueError(f"operation should be one of {', '.join(KERNELS)}, not {operation!r}")
         kernel = C.CDLL(os.path.abspath(path))[symbol]

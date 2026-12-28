@@ -21,97 +21,35 @@ an emulator.
 ## Use
 
 ```python
+import math
+
 import bolide
 
 image = bolide.open("stk-r.fits")  # the first HDU that holds pixels, or for example hdu=1 or hdu="SCI"
 image.shape  # (height, width)
 
 corners = [(3000, 2000), (10, 4500)]  # the lowest pixel (y, x) of each cutout, counted from 0
-cutouts = image.cutouts(corners, 64, 64)  # a torch.Tensor of float32 [2, 64, 64]
+cutouts = image.cutouts(corners, 64, 64, fill=math.nan)  # a torch.Tensor of float32 [2, 64, 64]
 ```
 
-A corner is (y, x), the row and then the column, as in `image.shape` and in NumPy. In torchfits it is (x, y). Rows and
-columns that come as two arrays, `(rows, columns)`, have to become one with `np.stack((rows, columns), axis=1)`.
+`cutouts[0]` holds the pixels `data[3000:3064, 2000:2064]` of the image that astropy reads. A cutout may reach over the
+edges of the image, and pixels that the image does not have are `fill`. With `bolide.open(path, framework="jax")` or
+`framework="numpy"`, the same call returns an array of JAX or NumPy.
 
-`cutouts[0]` holds the pixels `data[3000:3064, 2000:2064]` of the image that astropy reads. Their last digits can
-differ, because astropy scales 16-bit integers in float32, and CFITSIO and bolide in float64. Missing pixels are NaN.
-For positions on the sky, astropy finds the corners:
+Without an image at hand, `python examples/look_at_a_file.py` makes one and looks at it. It needs NumPy and Astropy.
 
-```python
-import numpy as np
-from astropy.coordinates import SkyCoord
-from astropy.io import fits
-from astropy.wcs import WCS
+## Where to go next
 
-wcs = WCS(fits.getheader("stk-r.fits", image.hdu))
-rows, columns = wcs.world_to_array_index(SkyCoord([150.1, 150.2], [2.2, 2.3], unit="deg"))
-corners = np.stack((rows, columns), axis=1) - 32
-cutouts = image.cutouts(corners, 64, 64, fill=np.nan)
-```
+- **With images and positions:** [first steps](docs/first-steps.md), then
+  [from a catalogue to cutouts](docs/cutouts.md), and [training](docs/training.md) with PyTorch, JAX or NumPy.
+- **In C, C++ or Rust:** [from C](docs/from-c.md) and [from Rust](docs/from-rust.md).
+- **With files of another format:** [a reader for your format](docs/a-reader-for-your-format.md).
+- **To look something up:** [all functions of the Python package](docs/reference.md), and
+  [errors with their causes](docs/when-something-goes-wrong.md).
+- **To make bolide better:** [AGENTS.md](AGENTS.md), for people and for agents.
 
-**Over the edge.** With `fill`, a cutout may reach out of the image, or lie beside it, and all pixels that the image
-does not have get this number. It has to fit into the type of the cutouts. Without `fill`, such a cutout is an error.
-
-**What is in a file.** `bolide.info(path)` lists the HDUs, and so does `bolide info stk-r.fits` in a shell. An HDU has a
-number, counted from 0, and often a name. `hdu="SCI"` takes the first image with this name, and `hdu=("SCI", 2)` the one
-whose EXTVER is 2.
-
-**Close an image** with `image.close()`, or let `with bolide.open(path) as image:` do it. Otherwise its file stays open
-as long as `image` exists.
-
-**JAX, NumPy and others.** The same with `bolide.open(path, framework="jax")` or `framework="numpy"`, and any module
-that has `from_dlpack` will do as well. Nothing is copied on the way. The arrays of JAX are on its CPU device, and
-`jax.device_put` sends them to a GPU. Pixels of 64 bits need `jax_enable_x64`, and raise an error without it, because
-JAX would change them. Corners can be lists, or tensors of any of these libraries, and `cutouts(..., out=tensor)`
-writes into a tensor of PyTorch or NumPy that is already there.
-
-**Whole images, cubes and other types.** `image.read()` returns everything, in the type that can hold all values, and
-`image.read(start, shape)` a box, with a number for every axis. `cutouts` returns all planes of a cube, and also takes a
-`dtype`. Without it, cutouts are float32, unless that could change them: it holds whole numbers of 24 bits, so cutouts
-from an image of int32, such as a mask, are int32.
-
-```python
-cube = bolide.open("cube.fits")
-cube.shape, cube.dtype  # for example (5, 4000, 4000) and uint16
-cube.read()  # uint16 [5, 4000, 4000]
-cube.read((2, 3000, 2000), (1, 64, 64))  # uint16 [1, 64, 64]
-cube.cutouts(corners, 64, 64, dtype=cube.dtype)  # uint16 [2, 5, 64, 64]
-```
-
-**Ask for many cutouts in one call.** Each of them then takes about a third of the time.
-
-**Save an index** when you will read many cutouts from a file again. It has at most a tenth of the size of the
-compressed image, and lets the first cutout from a tile start in the middle of it. Without one, bolide builds the
-index in memory while you read. For a single cutout from a cold file a saved index gains little, because it has to be
-read as well, unless the tiles are very large.
-
-```python
-image.save_index("stk-r.index")
-image = bolide.open("stk-r.fits", index="stk-r.index")
-```
-
-**Threads and processes.** Any number of threads can use one image, and `cutouts(..., threads=4)` starts some itself. An
-image can also be sent to another process, which opens the file again. So it works in a PyTorch `DataLoader`:
-
-```python
-import torch
-
-class Cutouts(torch.utils.data.Dataset):
-    def __init__(self, path, index, corners):
-        self.image, self.corners = bolide.open(path, index=index), corners
-
-    def __len__(self):
-        return len(self.corners)
-
-    def __getitems__(self, numbers):  # a whole batch at once
-        return self.image.cutouts(self.corners[numbers], 64, 64, fill=float("nan"))
-
-data = Cutouts("stk-r.fits", "stk-r.index", corners)
-as_it_is = torch.utils.data.default_convert
-loader = torch.utils.data.DataLoader(data, batch_size=256, shuffle=True, num_workers=4, collate_fn=as_it_is)
-```
-
-`help(bolide.open)` describes the other options.
+[The list of all documents](docs/README.md) says more about each of them, and also has the programs in
+[`examples/`](examples), which are made to be copied.
 
 ## How fast it is
 
@@ -133,19 +71,9 @@ torchfits 2.0 on bolide. The first five images are compressed with RICE_1, in ti
 the pixels of the DES one as float32. bolide keeps pixels that it has unpacked, up to 256 MB for all images, and
 rustfits up to the size of the file. `benchmarks/times.py` makes such tables on any machine.
 
-What to expect elsewhere:
-
-- **The first cutout from an open image** takes 0.02 to 0.21 ms, and 7.4 ms from the single tile of ZTF, or 0.6 ms with
-  a saved index. torchfits needs 0.06 to 2.8 ms, and 45 ms for ZTF.
-- **One cutout from a file that is not open** takes 0.05 to 0.7 ms with a saved index, and torchfits needs 0.04 to 71
-  ms. From a cold disk these are 0.3 to 1.3 ms and 0.6 to 76 ms.
-- **100 cutouts from a file on a cold disk** take 1 to 39 ms, and torchfits needs 16 to 330 ms.
-- **On storage that is shared over a network**, nearly all of the time is waiting. bolide notices this and reads up to
-  64 ranges at once. On `/arc` at CANFAR it opened a file and read 65 cutouts in 70 to 340 ms, and torchfits in 260 to
-  1,490 ms.
-- **Whole images** take torchfits 2 to 8 times as long, and fitsio 4 to 29 times.
-- **Without compression**, torchfits is as fast for single cutouts when the page cache has the file. From a cold disk it
-  takes six times as long.
+Whole images take torchfits 2 to 8 times as long, and fitsio 4 to 29 times. Without compression, torchfits is as fast
+for single cutouts when the page cache has the file, and takes six times as long from a cold disk.
+[Slow storage](docs/storage-and-index.md#how-long-it-takes) has times for a first cutout, cold disks and networks.
 
 The gate described below times whole visits, with `open`, to copies of 15 compressed images, among them small masks, and
 to two without compression, for 10 and for 1,000 cutouts. There bolide was 21 times as fast as CFITSIO (95% range 19.7
@@ -170,17 +98,11 @@ The inner loops are *engines*, small programs in any language. An engine only ge
 it: a program that compares every bit of its answers on thousands of real, synthetic and damaged images, and then races
 it against the best one so far. To add a faster engine, start with [AGENTS.md](AGENTS.md).
 
-If another program writes to a file while somebody reads it, they get one of its versions as a whole, or an error if it
-never rests for 2 seconds. An image from `bolide.open` gives the new version from then on, as long as its shape, type
-and tiles are the same. bolide sees changes in the times of the file, and two ways of writing do not always show there:
-to memory to which the file is mapped (astropy's `mode="update"` with memmap), and directly to the disk (`O_DIRECT`).
-Whoever changes files in such a way while others read them has to write a new file and give it the old name.
+[The engines](engines/README.md) lists them with the verdict of the gate on each, and
+[the contract](docs/contract.md) says where CFITSIO and bolide differ.
 
-- [The engines](engines/README.md), and the verdict of the gate on each of them
-- [The contract](docs/contract.md): what an engine has to do, and where CFITSIO and bolide differ
-- [The gate](docs/gate.md), [the test images](docs/corpus.md) and [the limits of the machine](docs/limits.md)
-- [How the parts fit](docs/interfaces.md) and [the format of the index](docs/index-format.md)
-- [The crates](docs/crates.md) under torchfits 2.0, torchhdf5 and torchvisibility
+While another program writes to a file, a call gives one of its versions as a whole, or an error. Only
+[two ways of writing](docs/when-something-goes-wrong.md#files-that-another-program-changes) can escape it.
 
 ## Licence
 

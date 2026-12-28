@@ -27,6 +27,8 @@ engines/<operation>/<name> engines, each with an engine.toml
 build.rs                   compiles the fastest accepted engines into the core
 planted/<name>             engines with a known bug, which the gate must reject
 gpu/                       the same cells on a GPU
+examples/                  programs to copy, for users
+docs/make_reference.py     makes reference.md from the docstrings
 benchmarks/times.py        times bolide and other readers in many situations, for the tables in these pages
 benchmarks/versions.py     compares two versions of torchfits: images, cutouts, small files, tables, and writing
 census/                    which codecs the public archives use
