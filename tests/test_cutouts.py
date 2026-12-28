@@ -48,6 +48,21 @@ def test_corners_are_a_list_or_a_tensor(path, pixels, give):
     assert torch.equal(out, want.float())
 
 
+def test_pixels_are_not_cast_into_out_and_do_not_go_past_it_in_silence(path, pixels):
+    want = expected(pixels, 9, 10)
+    out = torch.zeros(want.shape, dtype=torch.int64)
+    assert torch.equal(native.read_cutouts(path, 0, CORNERS, 10, 9, out), want)
+    assert not out.any()
+    with pytest.raises(ValueError, match="out has the shape"):
+        native.read_cutouts(path, 0, CORNERS, 10, 9, out[:2])
+    for read in (
+        native.read_cutouts,
+        lambda path, hdu, *rest, **more: native.ImageReader(path, hdu).read_cutouts(*rest, **more),
+    ):
+        with pytest.raises(ValueError, match="not both"):
+            read(path, 0, CORNERS, 10, 9, out.short(), device="cuda")
+
+
 @pytest.mark.parametrize("corners", [[(1, 2, 3)], [(1.5, 2)], [("1", "2")], ["12"], 5, None])
 def test_other_corners_are_errors(path, corners):
     with pytest.raises((TypeError, ValueError)):

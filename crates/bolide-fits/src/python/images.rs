@@ -8,6 +8,7 @@ use bolide::Image;
 use bolide_base::python::{self, Gpu, Library, View, gpu};
 use bolide_base::steady::{self, steady, steady_by};
 use bolide_base::{Array, DType, Error, intern, pool};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::wrap_pyfunction;
@@ -417,6 +418,9 @@ impl<'py> Request<'_, 'py> {
         device: &Bound<'py, PyAny>,
         open: impl Fn(Needs) -> bolide_base::Result<Arc<Image>> + Sync,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if self.out.is_some() {
+            return Err(PyValueError::new_err("cutouts go into `out` or to a device, not both"));
+        }
         let corners = Corners::of(self.corners)?;
         let (width, height) = (self.width, self.height);
         let cut = || {
