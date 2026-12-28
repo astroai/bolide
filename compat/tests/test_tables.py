@@ -2,10 +2,11 @@
 
 import ctypes
 import random
+import re
 from ctypes import c_double, c_int, c_long, c_longlong
 
 import pytest
-from both import Both, Out, Text
+from both import Both, Differs, Out, Text
 from test_files import ascii_table, image
 
 ASCII, BINARY = 1, 2
@@ -279,3 +280,35 @@ def test_changes_that_cannot_be(tmp_path):
             for column in 0, 3:
                 both.ffdcol(column)
             both.members()
+
+
+@pytest.mark.parametrize("count", [1, 1000])
+def test_rows_after_new_ones(tmp_path, count):
+    """Rows written behind the end, then others put before them, and then more behind the end: CFITSIO does not count
+    the last ones in NAXIS2, and nobody finds them again."""
+    both = Both(tmp_path)
+    both.create()
+    create(both, ["J"], 4)
+    both.ffpcl(41, 1, 6, 1, 1, (c_long * 1)(7))
+    both.ffirow(0, count)
+    both.ffpcl(41, 1, 6 + count + 1, 1, 1, (c_long * 1)(7))
+    with pytest.raises(Differs, match="NAXIS2"):
+        both.close()
+    theirs, ours = (int(re.search(rb"NAXIS2  = +(\d+)", path.read_bytes())[1]) for path in both.paths)
+    assert (theirs, ours) == (6 + count, 7 + count)
+
+
+def test_a_scale_stays_when_rows_need_more_blocks(tmp_path):
+    """CFITSIO reads the header again when it needs more than one new block, and then stores numbers without the
+    scale."""
+    both = Both(tmp_path)
+    both.create()
+    create(both, ["J"], 4)
+    both.ffcrim(8, 0, None)
+    both.ffmahd(2, None)
+    both.fftscl(1, 2.0, 0.0)
+    both.ffirow(4, 2000)
+    both.ffpcl(41, 1, 1, 1, 1, (c_long * 1)(10))
+    both.ffclos()
+    theirs, ours = (path.read_bytes()[2 * 2880 :][:4] for path in both.paths)
+    assert (theirs, ours) == (b"\0\0\0\x0a", b"\0\0\0\x05")

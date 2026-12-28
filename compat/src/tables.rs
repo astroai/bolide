@@ -419,7 +419,9 @@ pub fn insert_rows(file: &mut File, after: i64, count: i64) -> Done {
     }
     move_heap(file, bytes);
     set_rows(file, new_rows)?;
-    file.layout.origrows += count;
+    // CFITSIO adds `count`, which is less when rows were written behind the end before. Then it believes that somebody
+    // has changed NAXIS2, and leaves out the rows that come after these.
+    file.layout.origrows = new_rows;
     Ok(())
 }
 
