@@ -103,7 +103,10 @@ mod parcel {
     const LARGE: usize = 1 << 20;
     /// So many bytes between tensors that share memory cost next to nothing.
     const NEAR: usize = 64 << 10;
-    /// A message begins with the number of its blocks, or with this one if it is a question.
+    /// What a message begins with. It has to be another number after each change of what follows, because a program that
+    /// runs for days can start a process after somebody has put another version of this library in place.
+    const FORMAT: u64 = 0xb011_de00_0000_0001;
+    /// A message that is only a question begins with this one.
     const KNOCK: u64 = u64::MAX;
 
     pub fn room<'py>(py: Python<'py>, shape: &[usize], dtype: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -227,7 +230,7 @@ mod parcel {
             };
             blocks.push(block);
         }
-        let mut message = vec![blocks.len() as u64];
+        let mut message = vec![FORMAT, blocks.len() as u64];
         for piece in &pieces {
             let (block, at) = piece.place.expect("each piece is in a block now");
             let dtype = DType::ALL.iter().position(|&dtype| dtype == piece.dtype);
@@ -241,7 +244,7 @@ mod parcel {
         }
         // Whoever has a token has to come for the block. So nothing can go wrong from here on.
         let tokens = blocks.iter().flat_map(|block| <[u64; 5]>::from(block.send()));
-        message.splice(1..1, tokens);
+        message.splice(2..2, tokens);
         Ok((bytes(message), rest))
     }
 
@@ -389,16 +392,21 @@ mod parcel {
         let py = parcel.py();
         let (words, _) = message.as_chunks::<8>();
         let words: Vec<_> = words.iter().map(|&word| u64::from_le_bytes(word)).collect();
-        let Some((&blocks, mut rest)) = words.split_first() else {
+        let Some((&format, rest)) = words.split_first() else {
             return Ok(parcel);
         };
         let is_wrong = || PyErr::from(Error::Internal("this message of another process is damaged".into()));
-        if blocks == KNOCK {
+        if format == KNOCK {
             let (token, _) = rest.split_first_chunk::<5>().ok_or_else(is_wrong)?;
             // If it cannot be opened, nobody hears of it, and everything goes on as PyTorch does it.
             drop(Token::from(*token).open());
             return Ok(parcel);
         }
+        if format != FORMAT {
+            let text = "the other process has another version of this library, so the program has to be started again";
+            return Err(Error::Internal(text.into()).into());
+        }
+        let (&blocks, mut rest) = rest.split_first().ok_or_else(is_wrong)?;
         // All of them, also if one cannot be opened, because the other process waits until they are back.
         let mut loans = Vec::new();
         for _ in 0..blocks {

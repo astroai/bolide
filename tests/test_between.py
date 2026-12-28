@@ -421,8 +421,8 @@ def test_a_message_that_is_damaged_is_an_error():
         def sent(number):
             """The message as if this were a later one, because each can be read only once."""
             later = bytearray(message)
-            for block in range(message[0]):
-                later[12 + 40 * block : 16 + 40 * block] = number.to_bytes(4, "little")
+            for block in range(message[8]):
+                later[20 + 40 * block : 24 + 40 * block] = number.to_bytes(4, "little")
             return later
 
         same(arrive(bytes(sent(0)), parcel), wanted)
@@ -434,7 +434,7 @@ def test_a_message_that_is_damaged_is_an_error():
                 del wrong[draw.randrange(len(wrong)) :]
             else:
                 for _ in range(draw.randint(1, 3)):
-                    wrong[draw.randrange(8, len(wrong))] ^= 1 << draw.randrange(8)
+                    wrong[draw.randrange(16, len(wrong))] ^= 1 << draw.randrange(8)
             # Shapes and places can still be possible, but nothing outside of the blocks.
             try:
                 result = arrive(bytes(wrong), parcel)
@@ -449,6 +449,11 @@ def test_a_message_that_is_damaged_is_an_error():
         wrong = sent(9001)
         wrong[-8:] = ((2**64 - 1) // 5).to_bytes(8, "little")
         with pytest.raises(RuntimeError, match="message of another process is damaged"):
+            arrive(bytes(wrong), parcel)
+        # Somebody has installed another version while the program ran.
+        wrong = sent(9002)
+        wrong[0] ^= 3
+        with pytest.raises(RuntimeError, match="has another version of this library"):
             arrive(bytes(wrong), parcel)
 
     in_another_process(work)
