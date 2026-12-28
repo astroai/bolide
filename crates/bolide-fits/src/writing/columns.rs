@@ -14,7 +14,7 @@ use bolide_compat::structure::{ASCII_TBL, Column, NULL_UNDEFINED};
 use bolide_compat::{errors, heap, status};
 use bolide_pack::wide::{Work, with_wide_vectors};
 
-use super::texts::Texts;
+use super::texts::{self, Texts};
 
 /// What goes into a column.
 pub enum Payload<'a> {
@@ -86,6 +86,16 @@ impl<'a> Lists<'a> {
 
     pub fn counts(&self) -> impl Iterator<Item = usize> {
         (0..self.rows()).map(|row| self.count(row))
+    }
+
+    fn bytes(&self, row: usize) -> &[u8] {
+        match self {
+            Lists::Each(rows) => &rows[row].bytes,
+            Lists::Joined(all, starts) => {
+                let size = all.dtype.size();
+                &all.bytes[starts[row] * size..starts[row + 1] * size]
+            }
+        }
     }
 
     /// Every array, or a single one with the numbers of all rows.
@@ -987,6 +997,10 @@ impl Target<'_> {
             count(arrays.rows())?;
             let change = |row| self.change_array(row, &column);
             let mut changes: Vec<_> = arrays.whole().iter().map(change).collect::<Result<_>>()?;
+            if code == -TSTRING && !arrays.whole().iter().all(|row| texts::are_printable(&row.bytes)) {
+                let check = |row| texts::check_row(texts::without_zeros(arrays.bytes(row)), self.name, row);
+                (0..rows).try_for_each(check)?;
+            }
             let mut lists = arrays;
             if let (Lists::Joined(..), Some(&Change::Bits)) = (&lists, changes.first()) {
                 // Each row begins with a new byte.

@@ -39,10 +39,10 @@ impl Texts<'_> {
         match self {
             Texts::Fixed { size: 0, .. } => 0,
             Texts::Fixed { bytes, size } => with_wide_vectors(Longest { bytes, size: *size }),
-            Texts::List { .. } => {
-                let length = |text: &[u8]| text.iter().rposition(|&c| c != 0).map_or(0, |last| last + 1);
-                (0..self.count()).map(|row| length(self.get(row))).max().unwrap_or(0)
-            }
+            Texts::List { .. } => (0..self.count())
+                .map(|row| without_zeros(self.get(row)).len())
+                .max()
+                .unwrap_or(0),
         }
     }
 
@@ -51,21 +51,19 @@ impl Texts<'_> {
         let are_fine = match self {
             Texts::Fixed { size: 0, .. } => true,
             Texts::Fixed { bytes, size } => with_wide_vectors(AreFine { bytes, size: *size }),
-            Texts::List { bytes, .. } => bytes.iter().fold(true, |all, c| all & is_printable(c)),
+            Texts::List { bytes, .. } => are_printable(bytes),
         };
         if are_fine {
             return Ok(());
         }
-        for row in 0..self.count() {
+        (0..self.count()).try_for_each(|row| {
             let text = self.get(row);
             let text = match self {
-                Texts::Fixed { .. } => &text[..text.iter().rposition(|&c| c != 0).map_or(0, |last| last + 1)],
+                Texts::Fixed { .. } => without_zeros(text),
                 Texts::List { .. } => text,
             };
-            let what = format!("column '{column}', row {row}: a text");
-            check_text(text, &what)?;
-        }
-        Ok(())
+            check_row(text, column, row)
+        })
     }
 
     /// Write the texts from the row `first` on into cells of `size` bytes, which begin `stride` bytes apart. They are cut
@@ -104,6 +102,20 @@ fn is_printable(c: &u8) -> bool {
     (b' '..=b'~').contains(c)
 }
 
+pub fn are_printable(text: &[u8]) -> bool {
+    text.iter().fold(true, |all, c| all & is_printable(c))
+}
+
+/// A text without the zeros that fill it up.
+pub fn without_zeros(text: &[u8]) -> &[u8] {
+    &text[..text.iter().rposition(|&c| c != 0).map_or(0, |last| last + 1)]
+}
+
+/// Make sure that the text for a row of this column is printable ASCII.
+pub fn check_row(text: &[u8], column: &str, row: usize) -> Result<()> {
+    check_text(text, &format!("column '{column}', row {row}: a text"))
+}
+
 /// A short text up to its first zero byte, and blanks from there on.
 #[inline(always)]
 fn until_zero<const N: usize>(text: &[u8; N]) -> [u8; N] {
@@ -139,8 +151,8 @@ impl Work for Longest<'_> {
         for rows in self.bytes.chunks(all.len()) {
             all.iter_mut().zip(rows).for_each(|(all, c)| *all |= c);
         }
-        let length = |text: &[u8]| text.iter().rposition(|&c| c != 0).map_or(0, |last| last + 1);
-        all.chunks(self.size).map(length).max().unwrap_or(0)
+        let lengths = all.chunks(self.size).map(|text| without_zeros(text).len());
+        lengths.max().unwrap_or(0)
     }
 }
 

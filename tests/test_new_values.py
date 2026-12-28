@@ -207,6 +207,12 @@ WRONG = [
     ({"format": "5A"}, ["a", "b", "a\0b"], "'c', row 2: .* byte 0 at index 1"),
     ({"format": "5A"}, [b"a", b"b", b"abc\xff"], "'c', row 2: .* byte 255 at index 3"),
     ({"format": "2A"}, Fixed(np.array([[65, 0], [66, 67], [68, 9]], "u1")), "'c', row 2: .* byte 9 at index 1"),
+    (
+        {"format": "1PA"},
+        [np.array(row, "u1") for row in ([65, 66, 0], [], [65, 10])],
+        "'c', row 2: .* byte 10 at index 1",
+    ),
+    ({"format": "1QA"}, [np.array(row, "u1") for row in ([65], [], [66, 0, 65])], "'c', row 2: .* byte 0 at index 1"),
 ]
 WRONG_IN_ASCII = [
     ({"format": "I3"}, np.array([1, 2, -100]), "-100 of row 2"),
