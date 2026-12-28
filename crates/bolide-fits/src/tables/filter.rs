@@ -35,7 +35,8 @@ pub enum Step {
     And,
     /// Yes if one of the last two answers is yes.
     Or,
-    /// No for all rows in which a value that the part compares is missing.
+    /// The other answer, but no for a row in which a value is missing of any column that the part names. If the part does
+    /// nothing but ask whether values are missing, it is the other answer for all rows.
     Not,
     /// Whether the value of the column with this name compares like this with a constant.
     Compare(String, Op, Literal),
