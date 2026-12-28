@@ -335,10 +335,10 @@ mod tests {
         // Otherwise it is a new one, which nobody changes.
         thread::sleep(Duration::from_millis(70));
         let file = fs::File::options().write(true).open(&path).unwrap();
-        let (is_done, mut answers, mut again) = (AtomicBool::new(false), 0, 0);
+        let (is_done, mut answers, mut again, mut wrong) = (AtomicBool::new(false), 0, 0, None);
         thread::scope(|scope| {
             scope.spawn(|| {
-                for i in (0..=250).cycle() {
+                for i in (0..=u8::MAX).cycle() {
                     if is_done.load(Relaxed) {
                         break;
                     }
@@ -350,7 +350,9 @@ mod tests {
             });
             let start = Instant::now();
             // On a machine that is busy, it takes longer to see enough.
-            while start.elapsed().as_millis() < if answers > 100 && again > 10 { 700 } else { 10_000 } {
+            while wrong.is_none()
+                && start.elapsed().as_millis() < if answers > 100 && again > 10 { 700 } else { 10_000 }
+            {
                 let mut tries = 0;
                 let read = steady(|| {
                     tries += 1;
@@ -367,14 +369,23 @@ mod tests {
                     file.check().map(|()| out)
                 });
                 if let Ok(read) = read {
-                    let wrong = read.iter().position(|&byte| byte != read[0]);
-                    assert!(is_right(&read), "after {answers} answers, from {wrong:?} on");
                     (answers, again) = (answers + 1, again + usize::from(tries > 1));
+                    if !is_right(&read) {
+                        wrong = Some(
+                            read.chunk_by(|a, b| a == b)
+                                .map(|part| (part[0], part.len()))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
                 }
             }
             is_done.store(true, Relaxed);
         });
         fs::remove_file(path).unwrap();
+        assert!(
+            wrong.is_none(),
+            "answer {answers} has these bytes, and so many of each: {wrong:?}"
+        );
         assert!(
             answers > 100 && again > 10,
             "{answers} answers, and {again} of them not at once"
@@ -401,7 +412,8 @@ mod tests {
             file.write_all_at(&[i ^ 1; 100], 50_000).unwrap();
             file.write_all_at(&[i], size as u64 - 1).unwrap();
         };
-        numbers_are_right_while(change, size, |read| read[0].abs_diff(read[size - 1]) <= 1);
+        // The program can be on its way from the first one to the last one, and after 255 comes 0.
+        numbers_are_right_while(change, size, |read| read[0].wrapping_sub(read[size - 1]) <= 1);
     }
 
     #[test]

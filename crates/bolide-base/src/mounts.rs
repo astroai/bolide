@@ -166,6 +166,9 @@ fn times_in(mounts: &str, number: &str, release: &str) -> Times {
     match names_in(mounts, number).next() {
         Some("ext4" | "xfs" | "btrfs" | "tmpfs") if version >= FINER => Times::Fine,
         Some("ext4" | "xfs" | "btrfs" | "tmpfs" | "ext3" | "ext2") => Times::Steps,
+        // The files of a container lie on the disk of this machine, and take their times from there. They can be finer, but
+        // nobody inside of the container sees on what kind of file system.
+        Some("overlay") => Times::Steps,
         _ => Times::Unknown,
     }
 }
@@ -244,11 +247,13 @@ mod tests {
             22 29 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
             23 29 0:21 / /dev/shm rw - tmpfs tmpfs rw\n\
             24 29 8:2 / /old rw - ext2 /dev/sda2 rw\n\
-            25 29 0:42 / /far rw - nfs4 server:/ rw";
+            25 29 0:42 / /far rw - nfs4 server:/ rw\n\
+            26 29 0:44 / /inside rw - overlay overlay rw,lowerdir=/a:/b,upperdir=/c,workdir=/d";
         for (number, old, new) in [
             ("8:1", Times::Steps, Times::Fine),
             ("0:21", Times::Steps, Times::Fine),
             ("8:2", Times::Steps, Times::Steps),
+            ("0:44", Times::Steps, Times::Steps),
             ("0:42", Times::Unknown, Times::Unknown),
             ("0:43", Times::Unknown, Times::Unknown),
         ] {
