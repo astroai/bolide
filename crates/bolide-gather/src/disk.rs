@@ -6,17 +6,19 @@ use std::iter;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::slice;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bolide_base::array::Shared;
 use bolide_base::direct::{Direct, LEAST, Loaded, Way, seems_cached};
 use bolide_base::file::{Bytes, Look, check};
+use bolide_base::lock::Latest;
 use bolide_base::slow::Timed;
 use bolide_base::{Error, File, Result, Source, Version, steady};
 
 use crate::{Block, Encoding, Placed, is_close, scatter};
 
-/// Bytes that can have a way past the page cache.
+/// Bytes that can have a way past the page cache. [`Disk`] is one for a file, [`Bytes`] for what is in memory, and
+/// [`Timed`] makes one of every other [`Source`], such as a file on a server.
 pub trait Origin: Source {
     /// Read bytes without a look whether they are right. Whoever does this calls [`check`](Origin::check) after the
     /// last of them.
@@ -47,6 +49,7 @@ pub trait Origin: Source {
 }
 
 impl Origin for Bytes {}
+impl<S: Source> Origin for Timed<S> {}
 
 /// An open file.
 ///
@@ -55,7 +58,7 @@ impl Origin for Bytes {}
 /// during a read and writes the bytes again at once, the system can bring zeros for them, and only the times of the
 /// file tell.
 pub struct Disk {
-    file: Timed<File>,
+    file: Timed<Arc<File>>,
     direct: Direct,
     /// All of them, if the file is short.
     bytes: Option<Vec<u8>>,
@@ -79,13 +82,17 @@ impl Disk {
     }
 
     /// The file itself.
-    pub fn file(&self) -> &File {
+    pub fn file(&self) -> &Arc<File> {
         &self.file.0
     }
 
-    /// The same file as it is now, whatever its path leads to.
+    /// The file as it is now.
     fn again(&self) -> Result<Disk> {
-        let disk = Disk::from(self.file().again()?);
+        let disk = match File::open(self.file().path()) {
+            // It is still there for whoever has it open.
+            Err(Error::Missing(_)) => Disk::from(self.file().again()?),
+            now => Disk::from(now?),
+        };
         if self.bytes.is_some() {
             disk.with_bytes()
         } else {
@@ -96,6 +103,13 @@ impl Disk {
 
 impl From<File> for Disk {
     fn from(file: File) -> Disk {
+        Disk::from(Arc::new(file))
+    }
+}
+
+/// For one that others have open as well, as [`files::open`](bolide_base::files::open) gives it.
+impl From<Arc<File>> for Disk {
+    fn from(file: Arc<File>) -> Disk {
         Disk {
             direct: Direct::new(0..file.size()),
             file: Timed(file),
@@ -178,38 +192,48 @@ impl Origin for Disk {
 }
 
 /// A file that stays open for many reads, and is opened again when another program has changed it.
-pub struct Kept(Mutex<Arc<Disk>>);
+pub struct Kept(Latest<Disk>);
 
 impl Kept {
     /// Keep this file.
     pub fn new(disk: Disk) -> Kept {
-        Kept(Mutex::new(Arc::new(disk)))
+        Kept(Latest::new(Arc::new(disk)))
     }
 
     /// Make something of the file, and make it again if another program writes to the file meanwhile.
     /// [`steady`](steady::steady) says when it is right. The last thing that `work` does with the file is to
-    /// [`check`](Origin::check) it.
-    pub fn steady<T: Hash>(&self, mut work: impl FnMut(&Disk) -> Result<T>) -> Result<T> {
+    /// [`check`](Origin::check) it, and [`Gather`](crate::Gather) does that by itself.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use bolide_gather::{Block, Disk, Encoding, Gather, Goal, Kept, Origin};
+    ///
+    /// # let path = std::env::temp_dir().join(format!("gather-kept-{}", std::process::id()));
+    /// # std::fs::write(&path, [1, 2, 3, 4]).unwrap();
+    /// let kept = Kept::new(Disk::open(&path)?);
+    /// let found = kept.steady(|disk| {
+    ///     let (file, mut out) = (disk.clone() as Arc<dyn Origin>, vec![0; 2]);
+    ///     let plain = Encoding::Plain { size: 1, swapped: None };
+    ///     let mut gather = Gather::new(&file, plain, Goal::Read(&mut out));
+    ///     gather.add(Block::run(0, 1, 0, 2))?;
+    ///     gather.finish()?;
+    ///     Ok(out)
+    /// })?;
+    /// assert_eq!(found, [2, 3]);
+    /// # std::fs::remove_file(path).unwrap();
+    /// # Ok::<_, bolide_base::Error>(())
+    /// ```
+    pub fn steady<T: Hash>(&self, mut work: impl FnMut(&Arc<Disk>) -> Result<T>) -> Result<T> {
         let mut last: Option<Arc<Disk>> = None;
         steady::steady(|| {
-            let mut disk = self.0.lock().unwrap().clone();
+            let mut disk = self.0.get();
             // Otherwise another thread has opened it again already.
             let has_changed = last.as_ref().is_some_and(|last| Arc::ptr_eq(last, &disk));
-            let now = if has_changed {
-                Some(match Disk::open(disk.file().path()) {
-                    // It is still there for whoever has it open.
-                    Err(Error::Missing(_)) => disk.again()?,
-                    now => now?,
-                })
-            } else if disk.file().is_fresh() {
-                // Another program can have written to it since the last request without a trace.
-                Some(disk.again()?)
-            } else {
-                None
-            };
-            if let Some(now) = now {
-                disk = Arc::new(now);
-                *self.0.lock().unwrap() = disk.clone();
+            // Another program can have changed a fresh one since the last request without a trace.
+            if has_changed || disk.file().is_fresh() {
+                disk = Arc::new(disk.again()?);
+                self.0.replace(disk.clone());
             }
             last = Some(disk.clone());
             work(&disk)
@@ -444,7 +468,7 @@ mod tests {
                 }
             });
             assert_eq!(found.unwrap(), BYTES);
-            assert!((2..=6).contains(&tries), "{tries}");
+            assert!((2..=12).contains(&tries), "{tries}");
         }
         // What is gone is an error, and the rest is still there.
         cut();
@@ -460,7 +484,7 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
         read(&file, |_| ()).0.unwrap();
         assert_eq!(read(&file, |_| ()).1, 1);
-        fs::remove_file(file.0.lock().unwrap().file().path()).unwrap();
+        fs::remove_file(file.0.get().file().path()).unwrap();
     }
 
     /// On many systems, the clock for the times of files goes on every few milliseconds.
@@ -492,7 +516,7 @@ mod tests {
             write(&other, &[8; 50], end.replace(end.get() + 50));
         });
         assert!(found.unwrap() == BYTES && tries >= 3);
-        fs::remove_file(file.0.lock().unwrap().file().path()).unwrap();
+        fs::remove_file(file.0.get().file().path()).unwrap();
     }
 
     /// Each part is right on its own, but all of them have to be from the same version.

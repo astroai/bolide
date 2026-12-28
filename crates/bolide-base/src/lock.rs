@@ -7,6 +7,7 @@
 //! library are for what belongs to a single call.
 
 use std::cell::UnsafeCell;
+use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
@@ -240,6 +241,15 @@ impl<T> Once<T> {
         self.get().unwrap_or_else(|| self.fill(make))
     }
 
+    /// The same if to find out can fail. Then there is still nothing here, and the next one tries again.
+    #[inline]
+    pub fn get_or_try_init<E>(&self, make: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+        match self.get() {
+            Some(value) => Ok(value),
+            None => self.try_fill(make),
+        }
+    }
+
     /// Put a value there, unless there is one. Then this one comes back.
     pub fn set(&self, value: T) -> Result<(), T> {
         let mut value = Some(value);
@@ -247,17 +257,23 @@ impl<T> Once<T> {
         value.map_or(Ok(()), Err)
     }
 
-    #[cold]
     fn fill(&self, make: impl FnOnce() -> T) -> &T {
+        let Ok(value) = self.try_fill(|| Ok::<T, Infallible>(make()));
+        value
+    }
+
+    #[cold]
+    fn try_fill<E>(&self, make: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
         let _turn = self.turn.lock();
-        self.get().unwrap_or_else(|| {
-            let value = make();
-            // SAFETY: nobody looks at the place before the value is there, and nobody else has the turn. What a thread
-            // of the parent of this process may have left there is not dropped.
-            let value = unsafe { (*self.value.get()).write(value) };
-            self.is_there.store(true, Ordering::Release);
-            value
-        })
+        if let Some(value) = self.get() {
+            return Ok(value);
+        }
+        let value = make()?;
+        // SAFETY: nobody looks at the place before the value is there, and nobody else has the turn. What a thread of the
+        // parent of this process may have left there is not dropped.
+        let value = unsafe { (*self.value.get()).write(value) };
+        self.is_there.store(true, Ordering::Release);
+        Ok(value)
     }
 }
 
@@ -422,6 +438,15 @@ pub(crate) mod tests {
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| _ = once.get_or_init(|| panic!("no"))));
         assert!(failed.is_err() && once.set(1).is_ok());
         assert_eq!((once.get(), Once::from(2).get_or_init(|| 3)), (Some(&1), &2));
+    }
+
+    #[test]
+    fn what_could_not_be_found_out_is_tried_again() {
+        let once = Once::new();
+        assert_eq!(once.get_or_try_init(|| Err::<u32, _>("no")), Err("no"));
+        assert_eq!(once.get(), None);
+        assert_eq!(once.get_or_try_init(|| Ok::<_, &str>(1)), Ok(&1));
+        assert_eq!(once.get_or_try_init(|| Err::<u32, _>("no")), Ok(&1));
     }
 
     #[cfg(unix)]

@@ -33,6 +33,9 @@
 //! # Ok::<_, bolide_base::Error>(())
 //! ```
 //!
+//! [`Disk`] is a file on a disk. What is in memory is a [`Bytes`](bolide_base::file::Bytes), and a file on a server, or any
+//! other [`Source`], becomes an [`Origin`] within a [`Timed`](bolide_base::slow::Timed).
+//!
 //! If another program may write to the file meanwhile, do all of it within [`Kept::steady`], or within
 //! [`steady`](mod@bolide_base::steady).
 
@@ -58,8 +61,8 @@ const LONGEST: u64 = 1 << 19;
 const LONG: u64 = 1 << 23;
 /// Pieces of this length are read straight to where they belong.
 const DIRECT: u64 = 1 << 13;
-/// Where a range of this length has gaps, it is not read. The system shows it, if it is in memory. For less, that takes
-/// longer than to copy everything.
+/// If the blocks of a file go over so many bytes, they are not read. The system shows the file, if they are in memory. For
+/// less, that takes longer than to copy everything.
 const SHOWN: u64 = 1 << 16;
 /// What is between two pieces is read as well when they are closer than this, because one more read takes as long as
 /// so many bytes.
@@ -81,7 +84,8 @@ pub enum Encoding {
         /// So many bytes for each value.
         size: usize,
         /// The file has the bytes in the other order than this machine, in every word of so many bytes. A complex
-        /// number has two words.
+        /// number has two words. If rows of a file can have any length, count its values in bytes, so with a size of 1
+        /// and words of 8 bytes for a number of 64 bits. Every run then has whole words.
         swapped: Option<usize>,
     },
     /// A bit, the lowest one of a byte first. In memory it takes a byte.
@@ -128,7 +132,7 @@ pub struct Block {
     pub to: usize,
     /// So many values follow each other.
     pub run: usize,
-    /// How that comes again, with the shortest distance first.
+    /// How that comes again.
     pub repeats: SmallVec<[Repeat; 3]>,
 }
 
@@ -265,7 +269,12 @@ impl<'a> Gather<'a> {
             return Ok(());
         }
         block.repeats.retain(|repeat| repeat.count > 1);
+        // The order says nothing about the values, but the steps below begin with the widest one.
+        if !block.repeats.is_sorted_by_key(|repeat| repeat.from) {
+            block.repeats.sort_by_key(|repeat| repeat.from);
+        }
         let (start, end) = block.place(self.encoding).ok_or_else(outside)?;
+        check(&(start..end), self.source.size())?;
         if let Some((first, last_end, last)) = self.blocks.last_mut() {
             // The next tile often goes on where the last one ended.
             let is_next = last.repeats.is_empty() && block.repeats.is_empty() && last.to + last.run == block.to;
@@ -305,7 +314,7 @@ impl<'a> Gather<'a> {
             }
         }
         let most = match self.encoding {
-            Encoding::Plain { size, .. } => (LONG as usize / size.max(1)).max(1),
+            Encoding::Plain { size, swapped } => whole_words(LONG as usize / size.max(1), swapped),
             // Without the last byte, because the first and the last one can be shared with other runs.
             Encoding::Bits => (LONGEST as usize - 1) * 8,
         };
@@ -403,7 +412,7 @@ fn read(
                 i += 1;
                 continue;
             }
-            for part in out.chunks_mut(LONGEST as usize) {
+            for part in out.chunks_mut(whole_words(LONGEST as usize, swapped)) {
                 source.read_once(part, at)?;
                 swap(part, swapped);
                 at += part.len() as u64;
@@ -421,8 +430,8 @@ fn read(
         }
         let length = check(&range, source.size())?;
         let bytes = match &look {
-            Some(look) if length as u64 >= SHOWN => &look.bytes()[start as usize..range.end as usize],
-            _ => {
+            Some(look) => &look.bytes()[start as usize..range.end as usize],
+            None => {
                 if scratch.len() < length {
                     scratch.resize(length, 0);
                 }
@@ -491,6 +500,12 @@ pub fn meanwhile<T>(ask: impl FnOnce() + Send, work: impl FnOnce() -> T) -> T {
         let _ = thread::Builder::new().spawn_scoped(scope, ask);
         work()
     })
+}
+
+/// The next lower number that has whole words, or a single one.
+fn whole_words(n: usize, swapped: Option<usize>) -> usize {
+    let word = swapped.unwrap_or(1).max(1);
+    (n / word).max(1).saturating_mul(word)
 }
 
 fn outside() -> Error {
@@ -581,8 +596,15 @@ fn scatter_run(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out:
 
 /// Copy bytes to a part of a large result, past the processor's caches.
 fn copy_past(mut bytes: &[u8], swapped: Option<usize>, out: &mut [u8]) {
-    if swapped.is_none() {
-        return stores::copy(bytes, out);
+    let ends_with_words = |word: usize| matches!(word, 2 | 4 | 8 | 16) && out.as_ptr().addr().is_multiple_of(word);
+    match swapped {
+        None => return stores::copy(bytes, out),
+        Some(word) if ends_with_words(word) => (),
+        // Some of the parts below would end within a word.
+        Some(_) => {
+            out.copy_from_slice(bytes);
+            return swap(out, swapped);
+        }
     }
     stores::fill(out, |out| {
         let (now, later) = bytes.split_at(out.len());
@@ -623,6 +645,9 @@ fn copy_short<const N: usize>(bytes: &[u8], out: &mut [u8], (count, from, to): (
 
 /// Write each piece of `size` bytes `n` times.
 pub fn repeat(from: &[u8], size: usize, n: usize, out: &mut [u8]) {
+    if size == 0 || n == 0 {
+        return;
+    }
     match size {
         1 => repeat_short::<1>(from, n, out),
         2 => repeat_short::<2>(from, n, out),
@@ -653,7 +678,8 @@ fn repeat_short<const N: usize>(from: &[u8], n: usize, out: &mut [u8]) {
     }
 }
 
-/// Turn the bytes of every word around.
+/// Turn the bytes of every word around. A word can have any number of bytes, and what is left behind the last whole one
+/// stays as it is.
 pub fn swap(bytes: &mut [u8], word: Option<usize>) {
     macro_rules! turn {
         ($type:ty) => {
@@ -666,7 +692,9 @@ pub fn swap(bytes: &mut [u8], word: Option<usize>) {
         Some(2) => turn!(u16),
         Some(4) => turn!(u32),
         Some(8) => turn!(u64),
-        _ => (),
+        Some(16) => turn!(u128),
+        None | Some(0 | 1) => (),
+        Some(word) => bytes.chunks_exact_mut(word).for_each(<[u8]>::reverse),
     }
 }
 
