@@ -492,3 +492,17 @@ def parts(path):
     with open(path, "rb") as file:
         content = file.read()
     return [content[start:end] for start, _, end, _ in _native.read_places(str(path))]
+
+
+def test_bytes_that_no_column_has_stay_as_they_are(tmp_path):
+    """Two columns of an ASCII table can have the same bytes, as many as a row has together, and others have none."""
+    path, spare = tmp_path / "a.fits", tmp_path / "before.fits"
+    columns = [("TTYPE1", "A"), ("TBCOL1", 1), ("TFORM1", "A4"), ("TTYPE2", "B"), ("TBCOL2", 1), ("TFORM2", "A4")]
+    cards = [("XTENSION", "TABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 8), ("NAXIS2", 2), ("PCOUNT", 0)]
+    header = fits.Header([*cards, ("GCOUNT", 1), ("TFIELDS", 2), *columns]).tostring().encode()
+    fits.PrimaryHDU().writeto(spare)
+    start = spare.stat().st_size + len(header)
+    path.write_bytes(spare.read_bytes() + header + b"aaaa1234bbbb5678".ljust(2880))
+    _native.update_rows(str(path), 1, 0, {"A": ["c", "d"], "B": ["c", "d"]})
+    _native.append_rows(str(path), 1, {"A": ["e"], "B": ["e"]})
+    assert path.read_bytes()[start:] == b"c   1234d   5678e       ".ljust(2880)

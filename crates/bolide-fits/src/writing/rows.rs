@@ -279,13 +279,15 @@ fn put_cells(file: &mut File, cells: &[Put<'_>], rows: Rows, sum: Option<&Sum>, 
         return Ok(());
     };
     let end = cells.iter().map(|put| put.start + put.size).max().unwrap_or(row);
-    let is_whole = cells.iter().map(|put| put.size).sum::<usize>() == row;
+    // In an ASCII table, several columns can have the same bytes, and others none.
+    let is_ascii = file.layout.hdutype == ASCII_TBL;
+    let is_whole = !is_ascii && cells.iter().map(|put| put.size).sum::<usize>() == row;
     let keeps = !is_whole && !rows.are_new;
     // Nothing outside of the cells has to be read when the rest of the rows stays.
     let (skipped, end) = if keeps { (begin, end) } else { (0, row) };
     let length = (rows.count - 1) * row + end - skipped;
     let at = file.layout.datastart as u64 + (rows.first * row + skipped) as u64;
-    let blank = if file.layout.hdutype == ASCII_TBL { b' ' } else { 0 };
+    let blank = if is_ascii { b' ' } else { 0 };
     let pieces = Pieces {
         unit: row,
         keeps,
