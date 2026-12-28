@@ -260,7 +260,7 @@ def write(random, path):
         for hdu in hdus:
             if codec is None and random.random() < 0.3:
                 columns, schema, expected = table(random)
-                hdu.update({"_raw_data": columns, "_schema": schema, "expected": expected})
+                hdu.update({"_raw_data": columns, "_schema": schema, "_expected": expected})
         if codec and len(hdus) == 1 and hdus[0]["data"].size and random.random() < 0.5:
             stream(random, path, codec, hdus[0])
         else:
@@ -281,7 +281,7 @@ def write(random, path):
             # A new table gets the numbers that the file has, and one that is there those that a reader finds.
             stored = [name for name in schema if "bscale" in schema[name]]
             _native.append_rows(path, 1, parts[1], stored=stored)
-        hdus = [{"data": None, "_cards": []}, {"expected": expected, "_cards": cards}]
+        hdus = [{"data": None, "_cards": []}, {"_expected": expected, "_cards": cards}]
     return hdus
 
 
@@ -297,8 +297,8 @@ def wrong(path, hdus):
             found = []
             for number, (given, hdu) in enumerate(zip(hdus, file)):
                 lines = [*wrong_cards(given["_cards"], hdu.header)]
-                if "expected" in given:
-                    lines += wrong_columns(given["expected"], hdu)
+                if "_expected" in given:
+                    lines += wrong_columns(given["_expected"], hdu)
                 else:
                     lines += wrong_pixels(given["data"], hdu, given.get("_compression"))
                 found += [f"HDU {number}: {line}" for line in lines]
