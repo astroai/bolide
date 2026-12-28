@@ -1,0 +1,550 @@
+//! Reads files that are not on a disk of this machine, such as the objects of a server.
+//!
+//! Each question costs a round trip, but many of them can be on their way at the same time. So a reader says early what
+//! it will need, and waits for it late. [`Far`] puts parts together that lie close to each other, and what is on its
+//! way is there for everybody who wants the same. Who gets the bytes is not decided here: a [`Store`] does that, and
+//! with the feature `python`, there is one for all that fsspec knows, and one for files that are open in Python.
+//!
+//! [`FarFile`] is for a reader that knows nothing about servers. It is a [`Source`](bolide_base::Source) as a file on a
+//! disk is.
+//!
+//! Such files have no version that would tell whether somebody has changed them. They have to stay as they are for as
+//! long as somebody has them open.
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use bolide_base::array::Shared;
+//! use bolide_far::{Answer, Far, Part, Store, Wanted};
+//!
+//! /// A server with a single file, whose bytes are here from the beginning.
+//! struct Here(Vec<u8>);
+//!
+//! struct Known(Vec<u8>);
+//!
+//! impl Store for Here {
+//!     fn ask(&self, wanted: &[Wanted]) -> bolide_base::Result<Vec<Box<dyn Answer>>> {
+//!         println!("{} questions", wanted.len());
+//!         let part = |wanted: &Wanted| match wanted.part {
+//!             Part::Between(start, end) => &self.0[start as usize..end as usize],
+//!             Part::Last(count) => &self.0[self.0.len() - count as usize..],
+//!             Part::Whole(_) => &self.0,
+//!         };
+//!         Ok(wanted.iter().map(|wanted| Box::new(Known(part(wanted).to_vec())) as Box<dyn Answer>).collect())
+//!     }
+//!
+//!     fn size(&self) -> bolide_base::Result<u64> {
+//!         Ok(self.0.len() as u64)
+//!     }
+//! }
+//!
+//! impl Answer for Known {
+//!     fn wait(self: Box<Self>) -> bolide_base::Result<Option<Shared>> {
+//!         Ok(Some(Arc::new(self.0)))
+//!     }
+//! }
+//!
+//! let far = Far::new(Arc::new(Here((0..100).collect())));
+//! let part = |start, end| Wanted { path: String::new(), part: Part::Between(start, end) };
+//! // These are so close to each other that it takes one question.
+//! let asked = far.ask(&[part(10, 13), part(50, 52)])?;
+//! assert_eq!(asked[0].wait()?.unwrap().get(), [10, 11, 12]);
+//! assert_eq!(asked[1].wait()?.unwrap().get(), [50, 51]);
+//! # Ok::<_, bolide_base::Error>(())
+//! ```
+
+mod coming;
+mod file;
+#[cfg(feature = "python")]
+pub mod python;
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
+
+use bolide_base::array::Shared;
+use bolide_base::lock::Lock;
+use bolide_base::{Error, Result};
+use coming::Coming;
+pub use file::FarFile;
+
+/// Parts of a file that lie closer together than this come as one, because that costs less than another question.
+const GAP: u64 = 1 << 16;
+/// No question that is made of several is about more bytes.
+const LONG: u64 = 1 << 24;
+
+/// Somebody who can get the files of a folder that is far away, or a single file. They are named by their paths in it,
+/// with `/` between the parts. The path of a single file is empty.
+pub trait Store: Send + Sync {
+    /// Ask for all of these at the same time, and do not wait for any. There is one answer for each.
+    fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>>;
+
+    /// How many bytes there are, if this is a single file.
+    fn size(&self) -> Result<u64>;
+
+    /// The names of all folders in a folder.
+    fn folders(&self, _path: &str) -> Result<Vec<String>> {
+        Err(Error::Unsupported("nobody lists these files".into()))
+    }
+}
+
+/// Bytes that are on their way.
+pub trait Answer: Send {
+    /// Wait for them. There are none if there is no such file.
+    fn wait(self: Box<Self>) -> Result<Option<Shared>>;
+}
+
+/// What somebody wants from a [`Store`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Wanted {
+    /// The path of a file in the store.
+    pub path: String,
+    /// Some of its bytes, or all of them.
+    pub part: Part,
+}
+
+/// Which bytes of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Part {
+    /// All of them. It is an error if there are more than so many.
+    Whole(u64),
+    /// So many at the end.
+    Last(u64),
+    /// From the first number up to the second one, without that.
+    Between(u64, u64),
+}
+
+/// A store, and what somebody has asked it for.
+pub struct Far {
+    store: Arc<dyn Store>,
+    /// What is on its way, and what has come and is still in use.
+    coming: Lock<HashMap<Wanted, Known>>,
+}
+
+struct Known {
+    coming: Weak<Coming>,
+    range: Option<Range<u64>>,
+}
+
+/// What somebody has asked for. It is let go of with the last one who has it.
+#[derive(Clone)]
+pub struct Asked {
+    coming: Arc<Coming>,
+    /// Where the bytes are, if they come with others.
+    range: Option<Range<u64>>,
+}
+
+impl Far {
+    /// A store of which nobody wants anything yet.
+    pub fn new(store: Arc<dyn Store>) -> Far {
+        Far {
+            store,
+            coming: Lock::default(),
+        }
+    }
+
+    /// Who gets the files.
+    pub fn store(&self) -> &dyn Store {
+        &*self.store
+    }
+
+    /// Ask for all of these that are not on their way yet, and do not wait for any.
+    pub fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Asked>> {
+        let mut asked: Vec<_> = {
+            let coming = self.coming.lock();
+            let known = |wanted: &Wanted| {
+                if matches!(wanted.part, Part::Between(start, end) if end <= start) {
+                    return Some(Asked::nothing());
+                }
+                let known = coming.get(wanted)?;
+                let answer = known.coming.upgrade().filter(|answer| answer.is_of_use())?;
+                Some(Asked {
+                    coming: answer,
+                    range: known.range.clone(),
+                })
+            };
+            wanted.iter().map(known).collect()
+        };
+        let missing: Vec<_> = (0..wanted.len()).filter(|&i| asked[i].is_none()).collect();
+        if missing.is_empty() {
+            return Ok(asked.into_iter().flatten().collect());
+        }
+        let questions = together(wanted, missing);
+        let whole: Vec<_> = questions.iter().map(|question| question.whole.clone()).collect();
+        let answers = self.store.ask(&whole)?;
+        if answers.len() != questions.len() {
+            let text = format!("{} questions have {} answers", questions.len(), answers.len());
+            return Err(Error::Internal(text));
+        }
+        let mut coming = self.coming.lock();
+        // Those that nobody has any more go when there are many, and then not again before there are twice as many.
+        let count: usize = questions.iter().map(|question| question.parts.len()).sum();
+        if coming.len() + count > coming.capacity().max(1024) {
+            coming.retain(|_, known| known.coming.strong_count() > 0);
+        }
+        for (question, answer) in questions.into_iter().zip(answers) {
+            let answer = Arc::new(Coming::new(question.whole.part, answer));
+            for (i, range) in question.parts {
+                let known = Known {
+                    coming: Arc::downgrade(&answer),
+                    range: range.clone(),
+                };
+                coming.insert(wanted[i].clone(), known);
+                asked[i] = Some(Asked {
+                    coming: answer.clone(),
+                    range,
+                });
+            }
+        }
+        Ok(asked.into_iter().flatten().collect())
+    }
+}
+
+/// One question to the store, about one file or parts of it that lie close together.
+struct Question {
+    whole: Wanted,
+    /// Which of the wanted ones it answers, and where in the answer they are.
+    parts: Vec<(usize, Option<Range<u64>>)>,
+}
+
+/// The questions for these of the wanted ones, in about the same order.
+fn together(wanted: &[Wanted], missing: Vec<usize>) -> Vec<Question> {
+    let mut parts = Vec::new();
+    let mut questions = Vec::new();
+    for i in missing {
+        match wanted[i].part {
+            Part::Between(start, end) => parts.push((&wanted[i].path, start, end, i)),
+            _ => questions.push(Question {
+                whole: wanted[i].clone(),
+                parts: vec![(i, None)],
+            }),
+        }
+    }
+    parts.sort_unstable();
+    let mut rest = &parts[..];
+    while let [(path, start, end, _), ..] = *rest {
+        let (mut last, mut count) = (end, 0);
+        while let Some((next, from, to, _)) = rest.get(count)
+            && *next == path
+            && *from <= last.saturating_add(GAP)
+            && (count == 0 || to.saturating_sub(start) <= LONG)
+        {
+            last = last.max(*to);
+            count += 1;
+        }
+        let (these, others) = rest.split_at(count);
+        rest = others;
+        questions.push(Question {
+            whole: Wanted {
+                path: path.clone(),
+                part: Part::Between(start, last),
+            },
+            parts: these
+                .iter()
+                .map(|&(_, from, to, i)| (i, Some(from - start..to - start)))
+                .collect(),
+        });
+    }
+    questions.sort_by_key(|question| question.parts.iter().map(|part| part.0).min());
+    questions
+}
+
+/// Bytes that have come, alone or with others.
+#[derive(Clone)]
+pub struct Piece {
+    bytes: Shared,
+    range: Range<usize>,
+}
+
+impl Piece {
+    /// The bytes that somebody asked for.
+    pub fn get(&self) -> &[u8] {
+        &(*self.bytes).as_ref()[self.range.clone()]
+    }
+
+    /// The same bytes, without many others that would stay in memory with them.
+    pub fn alone(self) -> Piece {
+        if 2 * self.range.len() >= (*self.bytes).as_ref().len() {
+            return self;
+        }
+        let bytes = self.get().to_vec();
+        Piece {
+            range: 0..bytes.len(),
+            bytes: Arc::new(bytes),
+        }
+    }
+}
+
+impl AsRef<[u8]> for Piece {
+    fn as_ref(&self) -> &[u8] {
+        self.get()
+    }
+}
+
+impl Asked {
+    /// No bytes, for which nobody has to ask.
+    fn nothing() -> Asked {
+        Asked {
+            coming: Arc::new(Coming::nothing()),
+            range: None,
+        }
+    }
+
+    /// Wait for the bytes. There are none if there is no such file.
+    ///
+    /// What has gone wrong is not asked for again by this, but by the next [`Far::ask`], once everybody has let go of
+    /// what they have. That is also the way for a child process that has this from its parent.
+    pub fn wait(&self) -> Result<Option<Piece>> {
+        let Some(bytes) = self.coming.wait()? else {
+            return Ok(None);
+        };
+        let size = (*bytes).as_ref().len();
+        let range = self.range.as_ref();
+        let range = range.map_or(0..size, |range| range.start as usize..range.end as usize);
+        Ok(Some(Piece { bytes, range }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    use super::*;
+
+    /// A server with one file. It counts the questions, and can do wrong what servers do wrong.
+    pub struct Server {
+        pub bytes: Vec<u8>,
+        questions: AtomicUsize,
+        /// So many answers fail.
+        failures: AtomicUsize,
+        is_lost: AtomicBool,
+        /// Whether it sends the whole file, whatever somebody asks for.
+        knows_no_parts: AtomicBool,
+    }
+
+    impl Server {
+        pub fn new(size: usize) -> Arc<Server> {
+            Arc::new(Server {
+                bytes: (0..size).map(|i| (i * 7 + i / 256) as u8).collect(),
+                questions: AtomicUsize::new(0),
+                failures: AtomicUsize::new(0),
+                is_lost: AtomicBool::new(false),
+                knows_no_parts: AtomicBool::new(false),
+            })
+        }
+
+        /// How many questions there were since the last time.
+        pub fn questions(&self) -> usize {
+            self.questions.swap(0, Relaxed)
+        }
+
+        pub fn fail(&self, times: usize) {
+            self.failures.store(times, Relaxed);
+        }
+
+        pub fn lose(&self) {
+            self.is_lost.store(true, Relaxed);
+        }
+    }
+
+    /// The answer is there at once, but nobody knows it before they ask for it.
+    struct Ready(Result<Option<Vec<u8>>>);
+
+    impl Answer for Ready {
+        fn wait(self: Box<Self>) -> Result<Option<Shared>> {
+            self.0.map(|bytes| bytes.map(|bytes| Arc::new(bytes) as Shared))
+        }
+    }
+
+    impl Store for Server {
+        fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
+            self.questions.fetch_add(wanted.len(), Relaxed);
+            let answer = |wanted: &Wanted| {
+                let fails = self
+                    .failures
+                    .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+                    .is_ok();
+                if fails {
+                    return Err(Error::File("the server is busy".into()));
+                }
+                if self.is_lost.load(Relaxed) || wanted.path == "nothing" {
+                    return Ok(None);
+                }
+                let size = self.bytes.len();
+                let range = match wanted.part {
+                    _ if self.knows_no_parts.load(Relaxed) => 0..size,
+                    Part::Whole(_) => 0..size,
+                    Part::Last(count) => size.saturating_sub(count as usize)..size,
+                    Part::Between(start, end) => start as usize..(end as usize).min(size),
+                };
+                Ok(Some(self.bytes[range].to_vec()))
+            };
+            let answers = wanted
+                .iter()
+                .map(|wanted| Box::new(Ready(answer(wanted))) as Box<dyn Answer>);
+            Ok(answers.collect())
+        }
+
+        fn size(&self) -> Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+    }
+
+    fn wanted(path: &str, part: Part) -> Wanted {
+        Wanted {
+            path: path.into(),
+            part,
+        }
+    }
+
+    fn between(start: u64, end: u64) -> Wanted {
+        wanted("", Part::Between(start, end))
+    }
+
+    #[test]
+    fn close_parts_come_together_and_in_any_order() {
+        let server = Server::new(1 << 25);
+        let far = Far::new(server.clone());
+        let parts = [
+            between(10_000_000, 10_000_005),
+            between(3, 9),
+            between(9_999_000, 9_999_001),
+            between(5, 5),
+            between(5, 7),
+            wanted("", Part::Last(6)),
+            wanted("other", Part::Between(3, 4)),
+            wanted("nothing", Part::Whole(5)),
+            wanted("", Part::Whole(1 << 25)),
+        ];
+        let asked = far.ask(&parts).unwrap();
+        assert_eq!(server.questions(), 6);
+        let found: Vec<_> = asked.iter().map(|asked| asked.wait().unwrap()).collect();
+        let bytes = |range: Range<usize>| Some(server.bytes[range].to_vec());
+        let end = 1 << 25;
+        let right = [
+            bytes(10_000_000..10_000_005),
+            bytes(3..9),
+            bytes(9_999_000..9_999_001),
+            bytes(5..5),
+            bytes(5..7),
+            bytes(end - 6..end),
+            bytes(3..4),
+            None,
+            bytes(0..end),
+        ];
+        assert!(
+            found
+                .iter()
+                .map(|found| found.as_ref().map(|piece| piece.get().to_vec()))
+                .eq(right)
+        );
+
+        // Whoever wants the same gets it without a question, for as long as somebody has it.
+        let again = far.ask(&parts[..5]).unwrap();
+        assert_eq!(server.questions(), 0);
+        assert_eq!(again[1].wait().unwrap().unwrap().get(), &server.bytes[3..9]);
+        drop((asked, again, found));
+        far.ask(&parts[..5]).unwrap();
+        assert_eq!(server.questions(), 2);
+    }
+
+    #[test]
+    fn one_question_is_not_about_too_much() {
+        let far = Far::new(Server::new(0));
+        let parts: Vec<_> = (0..100).map(|i| between(i << 20, (i + 1) << 20)).collect();
+        assert_eq!(together(&parts, (0..100).collect()).len(), 7, "16 MB each");
+        // One that is longer goes alone.
+        let long = [between(0, 1 << 30), between(1 << 30, (1 << 30) + 5)];
+        assert_eq!(together(&long, vec![0, 1]).len(), 2);
+        assert!(far.ask(&[]).unwrap().is_empty());
+    }
+
+    /// Bytes at other places than somebody asked for look like any others.
+    #[test]
+    fn a_server_that_knows_no_parts_gives_no_wrong_bytes() {
+        let server = Server::new(1000);
+        server.knows_no_parts.store(true, Relaxed);
+        let far = Far::new(server.clone());
+        for part in [
+            Part::Between(0, 10),
+            Part::Between(10, 20),
+            Part::Between(990, 1000),
+            Part::Last(10),
+        ] {
+            let error = far.ask(&[wanted("", part)]).unwrap()[0].wait().err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("the server has sent 1000 bytes, and not the 10"),
+                "{error}"
+            );
+        }
+        let all = far.ask(&[between(0, 1000), wanted("", Part::Whole(1000))]).unwrap();
+        assert!(all.iter().all(|all| all.wait().unwrap().unwrap().get() == server.bytes));
+        let error = far.ask(&[wanted("", Part::Whole(999))]).unwrap()[0]
+            .wait()
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("more than 999 bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_file_that_ends_early_is_an_error() {
+        let far = Far::new(Server::new(1000));
+        let asked = far.ask(&[between(0, 10), between(500, 1001)]).unwrap();
+        // They come together, so nobody knows which bytes these are.
+        assert!(asked.iter().all(|asked| asked.wait().is_err()));
+        assert!(far.ask(&[wanted("", Part::Last(1001))]).unwrap()[0].wait().is_err());
+    }
+
+    #[test]
+    fn an_error_is_for_all_who_wait_and_not_for_later_ones() {
+        let server = Server::new(1000);
+        let far = Far::new(server.clone());
+        server.fail(1);
+        let asked = far.ask(&[between(0, 10), between(20, 30)]).unwrap();
+        for asked in &asked {
+            assert!(asked.wait().err().unwrap().to_string().contains("busy"));
+        }
+        assert_eq!(server.questions(), 1);
+        drop(asked);
+        assert!(far.ask(&[between(0, 10)]).unwrap()[0].wait().is_ok());
+    }
+
+    #[test]
+    fn several_threads_get_one_answer() {
+        let server = Server::new(1000);
+        let far = Far::new(server.clone());
+        let asked = far.ask(&[between(100, 200)]).unwrap().remove(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert_eq!(asked.wait().unwrap().unwrap().get(), &server.bytes[100..200]));
+            }
+        });
+        assert_eq!(server.questions(), 1);
+    }
+
+    #[test]
+    fn a_small_piece_leaves_the_others() {
+        let server = Server::new(100_000);
+        let asked = Far::new(server.clone())
+            .ask(&[between(0, 10), between(50_000, 100_000)])
+            .unwrap();
+        let [small, large] = [0, 1].map(|i| asked[i].wait().unwrap().unwrap());
+        let size = |piece: &Piece| (*piece.bytes).as_ref().len();
+        assert_eq!((size(&small), size(&large)), (100_000, 100_000));
+        let (small, large) = (small.alone(), large.alone());
+        assert_eq!((size(&small), size(&large)), (10, 100_000));
+        assert!(small.get() == &server.bytes[..10] && large.as_ref() == &server.bytes[50_000..]);
+    }
+
+    /// What nobody has any more does not pile up.
+    #[test]
+    fn old_questions_are_forgotten() {
+        let far = Far::new(Server::new(1 << 20));
+        for start in 0..100_000 {
+            far.ask(&[between(start, start + 1)]).unwrap();
+        }
+        assert!(far.coming.lock().len() < 10_000);
+    }
+}

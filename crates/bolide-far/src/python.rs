@@ -1,0 +1,227 @@
+//! What Python can read, as a [`Store`]: addresses of servers and everything else that fsspec knows, and files that are
+//! open.
+//!
+//! ```no_run
+//! use std::path::PathBuf;
+//!
+//! use bolide_base::{Error, Source};
+//! use bolide_far::{FarFile, python};
+//! use pyo3::prelude::*;
+//!
+//! /// The first bytes of a file on a disk, on a server, or in the memory of Python.
+//! #[pyfunction]
+//! fn head(source: &Bound<'_, PyAny>, count: usize) -> PyResult<Vec<u8>> {
+//!     let given = python::Given::of(source)?;
+//!     python::away(source.py(), || {
+//!         let mut head = vec![0; count];
+//!         match given {
+//!             python::Given::Path(path) => bolide_base::files::open(path)?.read_at(&mut head, 0)?,
+//!             python::Given::Bytes(bytes) => bolide_base::file::Bytes(bytes).read_at(&mut head, 0)?,
+//!             python::Given::Store(store, name) => {
+//!                 let read = FarFile::open(store).and_then(|file| file.read_at(&mut head, 0));
+//!                 read.map_err(|error| error.at(name))?;
+//!             }
+//!         }
+//!         Ok(head)
+//!     })
+//! }
+//! ```
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bolide_base::array::Shared;
+use bolide_base::lock::process;
+use bolide_base::python::{View, known};
+use bolide_base::{Error, Result, intern};
+use pyo3::exceptions::{PyFileNotFoundError, PyKeyboardInterrupt, PyMemoryError, PyPermissionError};
+use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyString};
+
+use crate::{Answer, Part, Store, Wanted};
+
+/// What somebody in Python gives for a file or a folder.
+pub enum Given {
+    /// The path of a file that the system can open.
+    Path(PathBuf),
+    /// Bytes that are in memory: of `bytes`, a `memoryview`, or anything else with a buffer.
+    Bytes(Shared),
+    /// What only Python can read, and what to call it when something is wrong.
+    Store(Arc<dyn Store>, String),
+}
+
+impl Given {
+    /// A path, an address such as `s3://bucket/numbers`, something with a file system of fsspec in it, a file that is
+    /// open for reading, or an object with bytes. Anything else is a `TypeError`.
+    pub fn of(source: &Bound<'_, PyAny>) -> PyResult<Given> {
+        let is_text = source.is_instance_of::<PyString>();
+        if (is_text || source.hasattr("__fspath__")?)
+            && let Ok(path) = source.extract::<PathBuf>()
+            && !path.to_str().is_some_and(|path| path.contains("://"))
+        {
+            return Ok(Given::Path(path));
+        }
+        if !is_text && let Ok(view) = View::of(source) {
+            view.bytes()?;
+            return Ok(Given::Bytes(Arc::new(Kept(view))));
+        }
+        let find = names(source.py())?.get_item(intern!(source.py(), "find"))?;
+        let find = find.ok_or_else(|| Error::Internal("far.py has lost a function".into()))?;
+        let found = find.call1((source,))?;
+        if let Ok(path) = found.extract::<PathBuf>() {
+            return Ok(Given::Path(path));
+        }
+        let name = found.getattr("name")?.extract()?;
+        Ok(Given::Store(Arc::new(PyStore(found.unbind())), name))
+    }
+}
+
+/// The bytes of an object of Python, for as long as it exists.
+struct Kept(View);
+
+impl AsRef<[u8]> for Kept {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes().unwrap_or(&[])
+    }
+}
+
+/// The names in `far.py`. Each library that has this crate in it has its own, with a version of its own.
+fn names(py: Python<'_>) -> PyResult<&Bound<'_, PyDict>> {
+    static NAMES: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
+    let run = || {
+        let builtins = py.import(intern!(py, "builtins"))?;
+        let code = (include_str!("far.py"), "bolide_far.py", "exec");
+        let code = builtins.getattr(intern!(py, "compile"))?.call1(code)?;
+        let names = PyDict::new(py);
+        names.set_item(intern!(py, "__name__"), "bolide_far")?;
+        builtins.getattr(intern!(py, "exec"))?.call1((code, &names))?;
+        Ok::<_, PyErr>(names.unbind())
+    };
+    Ok(known(py, &NAMES, run)?.bind(py))
+}
+
+thread_local! {
+    /// Somebody has pressed Ctrl-C while this thread waited. Errors of Rust cannot carry that.
+    static INTERRUPT: RefCell<Option<PyErr>> = const { RefCell::new(None) };
+}
+
+/// Do something without Python, while other threads of Python run. Whatever reads from a [`Given::Store`] has to be
+/// done like that: if somebody presses Ctrl-C while it waits, the error is a `KeyboardInterrupt`.
+pub fn away<T: Send>(py: Python<'_>, work: impl FnOnce() -> Result<T> + Send) -> PyResult<T> {
+    INTERRUPT.take();
+    let done = py.detach(work);
+    match INTERRUPT.take() {
+        Some(interrupt) => Err(interrupt),
+        None => done.map_err(PyErr::from),
+    }
+}
+
+/// An object of a class in `far.py`.
+struct PyStore(Py<PyAny>);
+
+/// What it answers: a future.
+struct PyAnswer {
+    future: Option<Py<PyAny>>,
+    process: u32,
+}
+
+impl Store for PyStore {
+    fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
+        let number = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let parts = wanted.iter().map(|wanted| {
+            let (start, end) = match wanted.part {
+                // One byte more than there may be shows whether there are more.
+                Part::Whole(most) => (None, Some(number(most.saturating_add(1)))),
+                Part::Last(count) => (Some(-number(count)), None),
+                Part::Between(start, end) => (Some(number(start)), Some(number(end))),
+            };
+            (&*wanted.path, start, end)
+        });
+        let parts: Vec<_> = parts.collect();
+        let ask = |py: Python<'_>| {
+            let futures = self.0.bind(py).call_method1(intern!(py, "ask"), (parts,))?;
+            let futures = futures.try_iter()?.map(|future| {
+                let answer: Box<dyn Answer> = Box::new(PyAnswer {
+                    future: Some(future?.unbind()),
+                    process: process(),
+                });
+                Ok(answer)
+            });
+            futures.collect::<PyResult<Vec<_>>>()
+        };
+        Python::attach(|py| ask(py).map_err(|error| explained(py, error)))
+    }
+
+    fn size(&self) -> Result<u64> {
+        Python::attach(|py| {
+            let size = self.0.bind(py).call_method0(intern!(py, "size"));
+            let size: Option<u64> = size
+                .and_then(|size| size.extract())
+                .map_err(|error| explained(py, error))?;
+            size.ok_or_else(|| Error::File("the server does not say how long this file is".into()))
+        })
+    }
+
+    fn folders(&self, path: &str) -> Result<Vec<String>> {
+        Python::attach(|py| {
+            let names = self.0.bind(py).call_method1(intern!(py, "folders"), (path,));
+            names
+                .and_then(|names| names.extract())
+                .map_err(|error| explained(py, error))
+        })
+    }
+}
+
+impl Answer for PyAnswer {
+    fn wait(mut self: Box<Self>) -> Result<Option<Shared>> {
+        let Some(future) = self.future.take() else {
+            return Err(Error::Internal("nobody has asked for this".into()));
+        };
+        Python::attach(|py| {
+            let answer = future.bind(py).call_method0(intern!(py, "result"));
+            let answer = answer.map_err(|error| explained(py, error))?;
+            if answer.is_none() {
+                return Ok(None);
+            }
+            if let Ok(bytes) = answer.extract::<PyBackedBytes>() {
+                return Ok(Some(Arc::new(bytes) as Shared));
+            }
+            let view = View::of(&answer).map_err(|error| explained(py, error))?;
+            view.bytes()?;
+            Ok(Some(Arc::new(Kept(view)) as Shared))
+        })
+    }
+}
+
+impl Drop for PyAnswer {
+    /// Nobody needs the answer any more, so it does not have to come. A child process leaves the questions of its
+    /// parent alone, because another thread may have had their locks during the fork.
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take()
+            && self.process == process()
+        {
+            Python::try_attach(|py| drop(future.bind(py).call_method0(intern!(py, "cancel"))));
+        }
+    }
+}
+
+/// What Python says is wrong, with the name of the error, because the text alone may say little.
+fn explained(py: Python<'_>, error: PyErr) -> Error {
+    let text = match error.get_type(py).name() {
+        Ok(name) => format!("{name}: {}", error.value(py)),
+        Err(_) => error.to_string(),
+    };
+    if error.is_instance_of::<PyKeyboardInterrupt>(py) {
+        INTERRUPT.set(Some(error));
+        return Error::File(text);
+    }
+    match error {
+        _ if error.is_instance_of::<PyFileNotFoundError>(py) => Error::Missing(text),
+        _ if error.is_instance_of::<PyPermissionError>(py) => Error::Forbidden(text),
+        _ if error.is_instance_of::<PyMemoryError>(py) => Error::Memory(text),
+        _ => Error::File(text),
+    }
+}

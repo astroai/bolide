@@ -1,0 +1,25 @@
+[package]
+name = "bolide-far"
+description = "Reads parts of files on servers, many at the same time, and files that only Python can read"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Everything that fsspec knows, and files that are open in Python.
+python = ["dep:pyo3", "bolide-base/python"]
+
+[dependencies]
+bolide-base.workspace = true
+pyo3 = { workspace = true, optional = true }
+
+# A module of Python that tests/test_far.py builds and imports.
+[[example]]
+name = "from_afar"
+crate-type = ["cdylib"]
+required-features = ["python"]
+
+[lints]
+workspace = true
