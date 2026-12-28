@@ -833,6 +833,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sample_that_misleads_costs_time_and_nothing_else() {
+        let q = [0.0, 1e-4, 0.25, 0.5, 0.75, 0.9999, 1.0];
+        for count in [4097, 5000, 300_000] {
+            let mut sorted = many(count);
+            let mut numbers = sorted.clone();
+            for (i, place) in any_places(count).enumerate() {
+                // Everybody whom the sample asks is an outlier, or most of them, or they are all the same.
+                numbers[place] = [1e9, -1e9, 5.0][count % 3] + if i % 8 == 0 { i as f32 } else { 0.0 };
+            }
+            sorted.copy_from_slice(&numbers);
+            sorted.sort_by(f32::total_cmp);
+            for (part, found) in q.iter().zip(quantiles(Partial::new(&numbers, None), &q)) {
+                let (below, above, weight) = f32::place(*part, count);
+                let right = (sorted[below], sorted[above], weight);
+                assert_eq!((found.below, found.above, found.weight), right, "{part} of {count}");
+            }
+        }
+    }
+
+    #[test]
     fn keys_have_the_order_of_the_numbers() {
         let floats = [
             f32::NEG_INFINITY,
