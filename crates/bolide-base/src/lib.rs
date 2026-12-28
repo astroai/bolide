@@ -46,6 +46,8 @@
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
+mod access;
+#[allow(unsafe_code)]
 pub mod array;
 pub mod arrow;
 #[cfg(target_os = "linux")]

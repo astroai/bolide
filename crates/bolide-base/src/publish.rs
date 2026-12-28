@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::changing::Changing;
 use crate::system::FileExt;
-use crate::{file, files, lock};
+use crate::{access, file, files, lock};
 
 /// How many symbolic links may lead from one to another, as in Linux.
 const MOST_LINKS: usize = 40;
@@ -26,6 +26,8 @@ pub struct Draft {
     path: PathBuf,
     target: PathBuf,
     replaces: bool,
+    /// The file that it replaces, as it was when this one got its permissions.
+    old: Option<fs::Metadata>,
     begun: Instant,
     is_published: bool,
     /// The process that has made it.
@@ -37,13 +39,16 @@ pub struct Draft {
 impl Draft {
     /// Create an empty file beside `target`, under a hidden name that ends with `ending`. If `target` is a symbolic
     /// link, the file that it leads to is meant. What is there already may be replaced, or is an error.
+    ///
+    /// The new file is for the same people as the one that it replaces, from the beginning: it has the owner, the group
+    /// and the permissions of that, and on Linux its access list and the notes of users (`user.*`) as well.
     pub fn new(target: &Path, replaces: bool, ending: &str) -> io::Result<(Draft, fs::File)> {
         let target = follow(target)?;
         let old = match fs::symlink_metadata(&target) {
             Ok(_) if !replaces => return Err(exists()),
             Ok(old) => {
                 refuse_other_things(&old)?;
-                Some(old.permissions())
+                Some(old)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -59,13 +64,19 @@ impl Draft {
             // A child process begins with the same random state, but has another id.
             let number = RandomState::new().hash_one(std::process::id());
             let path = folder.join(format!(".{name}.{number:016x}{ending}"));
-            let file = match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            if old.is_some() {
+                access::only_mine(&mut options);
+            }
+            let file = match options.open(&path) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 file => file?,
             };
-            let draft = Draft::begin(path, target, replaces, None);
-            if let Some(old) = old.filter(|old| file.metadata().is_ok_and(|new| new.permissions() != *old)) {
-                file.set_permissions(old)?;
+            let mut draft = Draft::begin(path, target, replaces, None);
+            draft.old = old;
+            if let Some(old) = &draft.old {
+                access::take_over(&file, &draft.target, old)?;
             }
             return Ok((draft, file));
         }
@@ -122,6 +133,7 @@ impl Draft {
             path,
             target,
             replaces,
+            old: None,
             begun: Instant::now(),
             is_published: false,
             process: lock::process(),
@@ -137,7 +149,10 @@ impl Draft {
     /// Give the file its name, after everything is written. If it `lasts`, it is there after a power failure as well,
     /// which takes a lot longer.
     pub fn publish(mut self, lasts: bool) -> io::Result<()> {
-        publish(&self.path, &self.target, self.replaces, lasts)?;
+        if self.replaces {
+            take_over(&self.path, &self.target, self.old.as_ref())?;
+        }
+        give_name(&self.path, &self.target, self.replaces, lasts)?;
         self.is_published = true;
         // Whoever reads a file soon after its last change has a doubt if it took longer than usual to make it.
         if self.begun.elapsed() > SOON {
@@ -165,12 +180,44 @@ impl Drop for Draft {
 }
 
 /// Give the file `path` the name `target` in one step, in place of the file that has it, or only if there is none.
-/// Both are in the same folder. Nothing changes for a file that has this name already.
+/// Both are in the same folder. Nothing changes for a file that has this name already. The new file is for the same
+/// people as the one that it replaces, as in [`Draft::new`].
 pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Result<()> {
+    if replaces {
+        take_over(path, target, None)?;
+    }
+    give_name(path, target, replaces, lasts)
+}
+
+/// Let the file `path` be for the same people as the one that it is about to replace, if there is one. `seen` is that
+/// one at the time when the new file got all of this from it before, and somebody can have changed it since then.
+fn take_over(path: &Path, target: &Path, seen: Option<&fs::Metadata>) -> io::Result<()> {
+    let is_file = |about: &fs::Metadata| about.is_file();
+    let Some(old) = fs::symlink_metadata(target).ok().filter(is_file) else {
+        return Ok(());
+    };
+    if path == target
+        || seen.is_some_and(|seen| !access::has_changed(seen, &old))
+        || !fs::symlink_metadata(path)?.is_file()
+    {
+        return Ok(());
+    }
+    match open(path) {
+        Ok(file) => access::take_over(&file, target, &old),
+        // Whoever made it does not want to have it read, not even by us.
+        Err(_) => Ok(()),
+    }
+}
+
+/// Open a file that is complete.
+fn open(path: &Path) -> io::Result<fs::File> {
+    // Windows does more with it for somebody who may write.
+    OpenOptions::new().read(true).write(cfg!(windows)).open(path)
+}
+
+fn give_name(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Result<()> {
     if lasts {
-        // Windows only does it for somebody who may write.
-        let file = OpenOptions::new().read(true).write(cfg!(windows)).open(path);
-        file?.sync_all()?;
+        open(path)?.sync_all()?;
     }
     if path != target {
         let done = if replaces {
@@ -192,7 +239,6 @@ pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::R
 /// which takes longer than everything else. They do not when the two exchange their names, and the old file goes
 /// afterwards.
 fn replace(path: &Path, target: &Path) -> io::Result<()> {
-    keep_owner(path, target);
     if exchange(path, target).is_err() {
         // There is no file yet, or the file system cannot do it.
         if let Ok(old) = fs::symlink_metadata(target) {
@@ -205,25 +251,10 @@ fn replace(path: &Path, target: &Path) -> io::Result<()> {
         exchange(path, target)?;
         return Err(error);
     }
-    fs::remove_file(path)
+    // The new file has its name. An error would say that nothing has happened.
+    let _ = fs::remove_file(path);
+    Ok(())
 }
-
-/// Let a file belong to whom the one belongs that it replaces, as far as the system allows that.
-#[cfg(unix)]
-fn keep_owner(path: &Path, target: &Path) {
-    use std::os::unix::fs::{MetadataExt, lchown};
-    let (Ok(new), Ok(old)) = (fs::symlink_metadata(path), fs::symlink_metadata(target)) else {
-        return;
-    };
-    if (new.uid(), new.gid()) != (old.uid(), old.gid()) && lchown(path, Some(old.uid()), Some(old.gid())).is_err() {
-        // Only root can give a file to somebody else, but everybody can choose among the own groups.
-        let _ = lchown(path, None, Some(old.gid()));
-    }
-}
-
-/// Whoever makes a file has it there.
-#[cfg(not(unix))]
-fn keep_owner(_path: &Path, _target: &Path) {}
 
 /// Give a file a name that nothing has.
 fn name(path: &Path, target: &Path) -> io::Result<()> {

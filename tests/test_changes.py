@@ -642,6 +642,53 @@ def test_every_change_waits_for_whoever_makes_the_file(tmp_path):
             assert without_sums(path.read_bytes()) == without_sums(after), name
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Python only has these functions for Linux")
+def test_a_file_in_the_place_of_another_one_is_for_the_same_people(tmp_path):
+    """It has the permissions of the old one, its access list, and what somebody has noted about it."""
+    path = tmp_path / "a.fits"
+    before, new = make(path, "arrays at the end")
+
+    def write(length, **how):
+        _native.write_file(str(path), [{"data": np.ones((3, length), "i2")}], replace=True, **how)
+
+    def publish():
+        (tmp_path / "new").write_bytes(before)
+        _native.publish_file(str(tmp_path / "new"), str(path), replace=True)
+
+    several = {
+        name: partial(change, str(path), new, atomic=True) for name, change in CHANGES.items() if name != "pixels"
+    }
+    several |= {"a small file": partial(write, 100), "a longer one": partial(write, 1_000_000)}
+    several |= {"a compressed one": partial(write, 1000, algorithm="RICE_1"), "a finished file": publish}
+    several["a table"] = lambda: _native.write_table(str(path), {"n": np.arange(1000)}, replace=True)
+    # Who may read (4) and write (2): the owner, user 12345, the group, the most for these two, and all others.
+    entries = [(1, 6, -1), (2, 4, 12345), (4, 0, -1), (16, 4, -1), (32, 0, -1)]
+    given = {
+        "system.posix_acl_access": struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *entry) for entry in entries),
+        "user.note": b"of mine",
+    }
+
+    def about():
+        file = path.stat()
+        return file.st_mode, file.st_uid, file.st_gid, {name: os.getxattr(path, name) for name in os.listxattr(path)}
+
+    for has_more in [False, True]:
+        for name, change in several.items():
+            path.unlink()
+            path.write_bytes(before)
+            path.chmod(0o640)
+            for attribute, value in given.items() if has_more else ():
+                try:
+                    os.setxattr(path, attribute, value)
+                except OSError:
+                    pytest.skip("this file system has none of them")
+            old, number = about(), path.stat().st_ino
+            change()
+            assert about() == old, name
+            assert path.stat().st_ino != number, f"{name}, which has not made a new file"
+            assert list(tmp_path.iterdir()) == [path]
+
+
 @pytest.mark.parametrize("is_atomic", [False, True])
 def test_a_change_finds_the_hdu_that_has_the_name_when_its_turn_comes(tmp_path, is_atomic):
     def tables(*names):

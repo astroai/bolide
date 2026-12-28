@@ -143,7 +143,10 @@ A program that is stopped does no harm while it adds rows behind the last ones o
 such as those of the rows behind a new one, it leaves a damaged file. Whoever cannot risk that makes the change in a
 copy, which then takes the place of the file. The functions of `bolide._native` that change rows, columns and headers do
 that with `atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and
-ZFS, where a full disk can refuse new bytes in the place of old ones.
+ZFS, where a full disk can refuse new bytes in the place of old ones. A file that takes the place of another one is for
+the same people from its first moment ([`access.rs`](../crates/bolide-base/src/access.rs)): it has the owner, the group
+and the permissions of the old one, as far as the system allows that, and on Linux its access list and the notes of
+users (`user.*`) as well.
 
 `changing::open` gives a file to one change at a time, also among several programs, until the `Changing` that it returns
 is dropped. The others wait, and it is an error if that takes too long. They also wait for a new file that is not

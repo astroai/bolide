@@ -74,7 +74,9 @@ fn keep_unpacked(bytes: usize) {
 }
 
 /// Give a finished file the name `target` in one step, in place of the file that has it, or only if there is none. Both
-/// are in the same folder. If it `lasts`, it is there after a power failure as well, which takes a lot longer.
+/// are in the same folder. It is for the same people as the file that it replaces: the owner, the group, the permissions
+/// and, on Linux, the access list and the notes of users are those of the old one. If it `lasts`, it is there after a
+/// power failure as well, which takes a lot longer.
 #[pyfunction]
 #[pyo3(signature = (path, target, *, replace, lasts=false))]
 fn publish_file(py: Python<'_>, path: PathBuf, target: PathBuf, replace: bool, lasts: bool) -> PyResult<()> {
