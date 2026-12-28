@@ -130,7 +130,7 @@ fn write_votable_rows<W: Write + Send>(
     columns: &[Lent<'_>],
     missing: &[Option<String>],
 ) -> Result<(), Failure> {
-    let values = columns.iter().map(votable::width).sum();
+    let values = columns.iter().map(votable::width).fold(0, usize::saturating_add);
     write_rows(to, rows, values, pool::available(), |out, row| {
         votable::put_row(out, columns, row, missing)
     })

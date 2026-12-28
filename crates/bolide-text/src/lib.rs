@@ -57,7 +57,7 @@ pub fn write_rows<W: Write + Send, E: Send + From<bolide_base::Error> + From<io:
         Write(&'t mut W, &'t [Vec<u8>]),
         Make(Range<usize>, &'t mut Vec<u8>),
     }
-    let each = (PIECE / (values.max(1) * GUESS)).max(1);
+    let each = (PIECE / values.max(1).saturating_mul(GUESS)).max(1);
     let count = rows.div_ceil(each).min(PIECES);
     let (mut ready, mut next) = (vec![Vec::new(); count], vec![Vec::new(); count]);
     let mut first = 0;
