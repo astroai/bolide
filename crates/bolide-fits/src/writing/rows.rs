@@ -705,7 +705,12 @@ pub fn delete(at: At<'_>, first: usize, count: usize) -> Result<()> {
     let count = count.min(there - first);
     edit.change("deleting rows", |file| {
         file.keep_sums(moves(file, first, count, 0))?;
-        let done = tables::remove_rows(file, first as i64 + 1, count as i64);
+        let done = if file.layout.rowlength == 0 {
+            // Rows without bytes are no more than their number. As CFITSIO, `remove_rows` fails when they end the file.
+            tables::set_rows(file, (there - count) as i64)
+        } else {
+            tables::remove_rows(file, first as i64 + 1, count as i64)
+        };
         done.and_then(|()| heap::compact(file, false))
             .map_err(|fail| failed("Failed to delete rows from FITS table", fail))
     })

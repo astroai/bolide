@@ -493,7 +493,8 @@ fn move_heap(file: &mut File, bytes: i64) {
     let _ = file.change_key(b"THEAP", Value::Integer(start), None);
 }
 
-fn set_rows(file: &mut File, rows: i64) -> Done {
+/// Give the table so many rows, without a change to its data.
+pub fn set_rows(file: &mut File, rows: i64) -> Done {
     file.layout.numrows = rows;
     file.change_key(b"NAXIS2", Value::Integer(rows), None)
 }

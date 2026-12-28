@@ -337,6 +337,24 @@ def test_a_column_without_room_for_descriptors(tmp_path, where):
     assert rows() == wanted
 
 
+@pytest.mark.parametrize("is_last", [True, False])
+def test_rows_without_bytes(tmp_path, is_last):
+    """They are no more than a number in the header, and go away as they came, also at the end of a file."""
+    path = str(tmp_path / "a.fits")
+    _native.write_file(path, [{"data": np.arange(9)}])
+    cards = [("XTENSION", "BINTABLE"), ("BITPIX", 8), ("NAXIS", 2), ("NAXIS1", 0), ("NAXIS2", 5), ("PCOUNT", 0)]
+    cards += [("GCOUNT", 1), ("TFIELDS", 1), ("TTYPE1", "A"), ("TFORM1", "0E")]
+    others = [] if is_last else [fits.ImageHDU(np.arange(9)).header.tostring().encode() + bytes(2880)]
+    _native.assemble_file(path, [fits.Header(cards).tostring().encode(), *others], at_end=True)
+    behind = [part[-1] for part in _native.read_places(path)[2:]]
+    for first, count, left in ((1, 1, 4), (2, 9, 2), (0, 2, 0)):
+        _native.delete_rows(path, 1, first, count)
+        assert _native.Table(path, 1).read()["A"].shape == (left, 0)
+    _native.insert_rows(path, 1, 0, {"A": np.zeros((3, 0), "f4")})
+    assert _native.Table(path, 1).read()["A"].shape == (3, 0)
+    assert [part[-1] for part in _native.read_places(path)[2:]] == behind
+
+
 @pytest.mark.parametrize("what", ["image", "table"])
 def test_the_tiles_of_a_compressed_hdu_are_no_rows(tmp_path, what):
     """Whoever adds or removes some of them ruins the image or the table that they are parts of."""
