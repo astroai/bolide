@@ -41,6 +41,12 @@ const MOST_COMPRESSED_AXES: usize = 6;
 const UNREAD_SCALE: i32 = 1;
 const UNREAD_ZERO: i32 = 2;
 const UNREAD_BLANK: i32 = 4;
+/// The bits of [`Layout::unread`].
+pub const UNREAD: [(i32, &str); 3] = [
+    (UNREAD_SCALE, "BSCALE"),
+    (UNREAD_ZERO, "BZERO"),
+    (UNREAD_BLANK, "BLANK"),
+];
 /// The values of ZCMPTYPE.
 const CODECS: [&CStr; 7] = [
     c"RICE_1",

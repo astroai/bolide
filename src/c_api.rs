@@ -283,6 +283,11 @@ pub extern "C" fn bl_descriptor(image: Option<&Held>) -> RawFd {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn bl_warning(image: Option<&Held>) -> *const c_char {
+    image.and_then(Held::warning).map_or(ptr::null(), CStr::as_ptr)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn bl_memory(image: Option<&Held>) -> i64 {
     image.map_or(0, |image| image.last().memory() as i64)
 }

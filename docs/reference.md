@@ -27,7 +27,8 @@ new version, or an error if its shape, type or tiles are others. If another file
 stays with the old file. docs/when-something-goes-wrong.md names two ways of writing that nobody can see.
 
 - **`path`**: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody
-  should change the bytes as long as the image exists.
+  should change the bytes as long as the image exists. If gzip or bzip2 has packed the whole file, all of it is unpacked
+  into memory at once, and again in each process that opens it.
 - **`hdu`**: the number of the HDU, counted from 0, or its name, which is EXTNAME or HDUNAME in letters of any size, or
   its name and its EXTVER as in ("SCI", 2), where 0 stands for any version. The first image that fits counts. None takes
   the one that the index is about, or the first HDU that holds pixels of an image. `bolide.info` lists them.
@@ -171,10 +172,13 @@ Take a function of another shared library to decode or to convert pixels, for wh
 ## `bolide.info`
 
 ```python
-bolide.info(path: str | os.PathLike[str]) -> list[Hdu]
+bolide.info(path: str | os.PathLike[str] | IO[bytes] | Any) -> list[Hdu]
 ```
 
 All HDUs of a file. This reads their headers, and the tables of compressed images.
+
+- **`path`**: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file, as in
+  `bolide.open`. If gzip or bzip2 has packed the whole file, all of it is unpacked once.
 
 ## `bolide.contents.Hdu`
 

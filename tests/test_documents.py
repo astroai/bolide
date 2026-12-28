@@ -3,6 +3,7 @@ are right, and their links lead somewhere."""
 
 import gzip
 import importlib.util
+import lzma
 import os
 import platform
 import re
@@ -200,7 +201,7 @@ def test_the_table_of_types(table):
             assert [str(one) for one in found] == types_of, (bitpix, cards)
 
 
-@pytest.mark.filterwarnings("error:.*ignoring")
+@pytest.mark.filterwarnings("error:.*ignoring", "error:.*the end of this packed file")
 def test_errors(tmp_path, monkeypatch):
     """Each error of the page has the text that stands there."""
     fits = pytest.importorskip("astropy.io.fits")
@@ -261,7 +262,12 @@ def test_errors(tmp_path, monkeypatch):
     cases = {
         "No such file or directory": lambda: look(None, "nothing.fits"),
         "there is no FITS header at byte 0": lambda: look(b"<html>" * 1000),
-        "gzip has packed the whole file, so unpack it first": lambda: look(gzip.compress(rice)),
+        "… has packed the whole file, so unpack it first": lambda: look(lzma.compress(rice)),
+        "… has packed the whole file, and it is damaged": lambda: look(gzip.compress(rice)[:-8] + bytes(8)),
+        "… has packed the whole file, and nothing of it is there": lambda: look(gzip.compress(rice)[:20]),
+        "the end of this packed file is missing, so nobody could check its content": lambda: look(
+            gzip.compress(rice)[:-8]
+        ),
         "the file ends at byte …, in the middle of the image": lambda: look(plain[:9000]).read(),
         "the file ends at byte …, before byte …": lambda: look(plain[:1000]),
         "the file ends after … HDUs, without an image": lambda: look(None, "table.fits"),
@@ -298,11 +304,14 @@ def test_errors(tmp_path, monkeypatch):
     if is_here("import torch"):
         cases["can't allocate memory"] = lambda: look(plain, framework="torch").read((0, 0), (1 << 24, 1 << 24), fill=0)
     # These would take longer than all others together.
-    elsewhere = {"another program changes the file all the time": "crates/bolide-base/src/steady.rs"}
+    elsewhere = {
+        "another program changes the file all the time": "crates/bolide-base/src/steady.rs",
+        "there is no memory for what … has packed in this file": "src/disk.rs",
+    }
     quotes = re.findall(r"\*\*`([^`]+)`\*\*", page)
     assert {*cases, *elsewhere, "can't allocate memory"} == {*quotes}
     for quote, case in cases.items():
         with pytest.raises(Exception, match=re.escape(quote).replace("…", ".+")):
             case()
     for quote, path in elsewhere.items():
-        assert quote in (ROOT / path).read_text()
+        assert quote.replace("…", "{packer}") in (ROOT / path).read_text()

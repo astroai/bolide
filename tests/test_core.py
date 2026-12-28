@@ -2,7 +2,6 @@
 
 import ctypes as C
 import functools
-import gzip
 import io
 import os
 import pickle
@@ -844,9 +843,6 @@ def test_mistakes_have_clear_errors(path, tmp_path):
     (tmp_path / "other.fits").write_bytes(path.read_bytes().replace(b"RICE_1  ", b"LZMA_1  "))
     with pytest.raises(OSError, match="LZMA_1"):
         open_image(tmp_path / "other.fits")
-    (tmp_path / "other.fits.gz").write_bytes(gzip.compress(path.read_bytes()))
-    with pytest.raises(OSError, match="unpack it"):
-        open_image(tmp_path / "other.fits.gz")
 
 
 def test_errors_say_what_is_needed_and_what_came(path):

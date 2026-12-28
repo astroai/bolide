@@ -13,4 +13,3 @@ crate-type = ["cdylib", "rlib"]
 bolide = { path = ".." }
 bolide-base = { path = "../crates/bolide-base" }
 bolide-pack = { path = "../crates/bolide-pack" }
-bzip2 = "0.6"

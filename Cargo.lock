@@ -30,7 +30,6 @@ dependencies = [
  "bolide",
  "bolide-base",
  "bolide-pack",
- "bzip2",
 ]
 
 [[package]]

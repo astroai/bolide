@@ -81,6 +81,9 @@ typedef struct {
  * The file is given by its name, by a descriptor, or by all of its bytes. bolide has a descriptor of its own
  * afterwards, and never moves the position in the file. The bytes stay with the caller, who must not change or free
  * them before the image is closed. After a failure, *image is NULL.
+ *
+ * If gzip or bzip2 has packed the whole file, all of it is unpacked into memory, on as many threads as there are cores,
+ * and stays there until the image is closed. What becomes of the file does not matter then.
  */
 int32_t bl_open(const char *path, const bl_options *options, bl_image **image);
 int32_t bl_open_file(int file, const bl_options *options, bl_image **image);
@@ -88,11 +91,15 @@ int32_t bl_open_memory(const void *bytes, int64_t n, const bl_options *options, 
 /* NULL is no image, and this does nothing then. */
 void bl_close(bl_image *image);
 
-/* The descriptor through which the image is read, to ask the system about the file. It is -1 for bytes in memory, and
- * for NULL. */
+/* What a user should know about an image although it can be read, or NULL if there is nothing: the end of a packed file is
+ * missing, or cards do not count (`unread` in bl_about). The text is valid until the image is closed. */
+const char *bl_warning(const bl_image *image);
+
+/* The descriptor through which the image is read, to ask the system about the file. It is -1 for bytes in memory, for a
+ * file that was unpacked, and for NULL. */
 int bl_descriptor(const bl_image *image);
-/* About how many bytes of memory the image takes: its index, buffers, and a copy of the compressed image. NULL takes
- * none. */
+/* About how many bytes of memory the image takes: its index, buffers, and a copy of the compressed image, or
+ * all of a file that was unpacked. NULL takes none. */
 int64_t bl_memory(const bl_image *image);
 /* Keep no more bytes than this of unpacked pixels, for whoever wants others from the same place: whole tiles of codecs
  * like GZIP, and rows of any compressed image from which somebody has read as many pixels in small parts as they have.

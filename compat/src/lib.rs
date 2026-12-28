@@ -33,7 +33,6 @@ pub mod keys;
 pub mod names;
 pub mod numbers;
 pub mod open;
-pub mod packed;
 pub mod section;
 pub mod status;
 pub mod storage;

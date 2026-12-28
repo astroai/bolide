@@ -14,8 +14,17 @@ download the file first. It also takes no brackets as in `image.fits[1]`: say `h
 **`there is no FITS header at byte 0`** The file is something else, such as a web page with a message that came in the
 place of a download: `head -c 300 FILE` shows it.
 
-**`gzip has packed the whole file, so unpack it first`** Do it once with `gunzip`, or each time in memory:
-`bolide.open(gzip.open(path).read())`.
+**`… has packed the whole file, so unpack it first`** bolide unpacks what gzip, bzip2 and compress have packed. For zip,
+xz and zstd, there are programs of the same names.
+
+**`… has packed the whole file, and it is damaged`**, **`… has packed the whole file, and nothing of it is there`** Some
+bytes of the file are wrong, or it ends too early. `gzip -t FILE` says the same. Download it again.
+
+**`there is no memory for what … has packed in this file`** All of it would have to be in memory. Unpack it on a disk, with
+`gunzip`, and open the file that comes out.
+
+**`the end of this packed file is missing, so nobody could check its content`** This is a warning. What is there can be
+read, but the checksum stood at the end, so pixels may be wrong. Download the file again.
 
 **`the file ends at byte …, in the middle of the image`**, **`the file ends at byte …, before byte …`** The file is not
 complete. Download it again, or wait until the program that writes it is done. If it ends before byte 2880, it may be

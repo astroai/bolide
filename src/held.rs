@@ -1,6 +1,7 @@
 //! An image that stays open for a caller, who gets one version of its file with every request, although other programs
 //! can write to it at any time.
 
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::hash::Hash;
 use std::path::{self, Path, PathBuf};
@@ -15,8 +16,8 @@ use crate::fits::Header;
 use crate::hdus::Name;
 use crate::image::{Image, Options};
 use crate::kernels::Kernels;
-use crate::layout::Rules;
-use crate::{Error, Result, file_error};
+use crate::layout::{Rules, UNREAD};
+use crate::{Error, Result, below, file_error};
 
 /// `bl_image`
 pub struct Held {
@@ -28,8 +29,10 @@ pub struct Held {
     before: Lock<Vec<Arc<Image>>>,
     /// As the caller has given it, for errors.
     path: Option<PathBuf>,
-    /// How to open the image once more. None if its bytes are in the memory of the caller, who does not change them.
+    /// How to open the image once more. None if its bytes are in memory, where nobody changes them.
     again: Option<Again>,
+    /// What the user should know about the image, although it can be read.
+    warning: Option<CString>,
 }
 
 struct Again {
@@ -44,8 +47,7 @@ struct Again {
 impl Held {
     /// Open an image in the file at this path. `hdu` is its name, unless the options have its number.
     pub fn open(path: &Path, hdu: Option<Name>, options: &Options) -> Result<Held> {
-        let open = || named(Disk::open(path, options.reading)?, hdu.as_ref(), options);
-        let held = Held::new(hdu.clone(), options, open);
+        let held = Held::new(hdu, options, || Disk::open(path, options.reading));
         let mut held = held.map_err(|error| match error {
             Error::File(text) => file_error!("{}: {text}", path.display()),
             error => error,
@@ -57,22 +59,29 @@ impl Held {
     /// The same for a file that is open already.
     pub fn from_file(file: File, hdu: Option<Name>, options: &Options) -> Result<Held> {
         let file = Arc::new(file);
-        let open = || named(Disk::from_file(file.clone(), options.reading)?, hdu.as_ref(), options);
-        Held::new(hdu.clone(), options, open)
+        Held::new(hdu, options, || Disk::from_file(file.clone(), options.reading))
     }
 
     /// The same for the bytes of a file, which nobody changes.
     pub fn from_memory(bytes: Shared, hdu: Option<Name>, options: &Options) -> Result<Held> {
-        let open = || named(Disk::from_memory(bytes.clone()), hdu.as_ref(), options);
-        Held::new(hdu.clone(), options, open)
+        Held::new(hdu, options, || Ok(Disk::from_memory(bytes.clone())))
     }
 
-    fn new(hdu: Option<Name>, options: &Options, open: impl FnMut() -> Result<Image>) -> Result<Held> {
+    fn new(hdu: Option<Name>, options: &Options, disk: impl Fn() -> Result<Disk>) -> Result<Held> {
         if hdu.is_some() && (options.hdu.is_some() || options.header.is_some()) {
             let text = "the name of an HDU leaves no choice, so give neither its number nor its header";
             return Err(Error::Argument(text.to_owned()));
         }
-        let image = Arc::new(at_rest(open)?);
+        let open = |disk| named(disk, hdu.as_ref(), options);
+        let image = at_rest(|| open(disk()?)).or_else(|error| match Disk::unpacked(disk)? {
+            Some(disk) if disk.is_cut() => open(disk).map_err(|error| match error {
+                Error::File(text) => file_error!("{text}. The end of the packed file is missing"),
+                error => error,
+            }),
+            Some(disk) => open(disk),
+            None => Err(error),
+        });
+        let image = Arc::new(image?);
         image.rest();
         let again = image.disk().shared_file().map(|file| Again {
             file: file.clone(),
@@ -91,6 +100,7 @@ impl Held {
             },
         });
         Ok(Held {
+            warning: warning_about(&image),
             image: Latest::new(image),
             is_pinned: AtomicBool::new(false),
             before: Lock::default(),
@@ -111,6 +121,11 @@ impl Held {
     /// The image as the last request has found it. All that `bl_describe` says is true for every version.
     pub fn last(&self) -> Arc<Image> {
         self.image.get()
+    }
+
+    /// What the user should know about the image, although it can be read.
+    pub fn warning(&self) -> Option<&CStr> {
+        self.warning.as_deref()
     }
 
     /// Make something of the image as it is now, and make it again if another program writes to the file meanwhile.
@@ -216,6 +231,21 @@ fn named(disk: Disk, name: Option<&Name>, options: &Options) -> Result<Image> {
     Ok(image)
 }
 
+/// See [`Held::warning`].
+fn warning_about(image: &Image) -> Option<CString> {
+    let is_unread = |(bit, name): (i32, &'static str)| (image.layout().unread & bit != 0).then_some(name);
+    let unread: Vec<_> = UNREAD.into_iter().filter_map(is_unread).collect();
+    let cards = (!unread.is_empty()).then(|| {
+        let cards = unread.join(" and ");
+        format!("ignoring {cards}, because no number can be read there")
+    });
+    let end = "the end of this packed file is missing, so nobody could check its content";
+    let end = image.disk().is_cut().then(|| end.to_owned());
+    let all: Vec<_> = end.into_iter().chain(cards).collect();
+    let text = CString::new(all.join("; ")).expect("these texts have no zeros");
+    (!all.is_empty()).then_some(text)
+}
+
 fn is_pinned() -> Error {
     file_error!("another program has written to the file since somebody asked for its tiles, so open it again")
 }
@@ -231,14 +261,6 @@ fn at_rest(mut open: impl FnMut() -> Result<Image>) -> Result<Image> {
         || open().map_err(below),
         |image| print(&image.layout().face()),
     )?)
-}
-
-/// The same error for [`steady`], which belongs to the crate below.
-fn below(error: Error) -> bolide_base::Error {
-    match error {
-        Error::Argument(text) => bolide_base::Error::Argument(text),
-        Error::File(text) => bolide_base::Error::File(text),
-    }
 }
 
 #[cfg(test)]

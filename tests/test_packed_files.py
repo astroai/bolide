@@ -2,13 +2,19 @@
 
 import bz2
 import gzip
+import io
+import lzma
 import re
+import subprocess
+import sys
 import warnings
+import zlib
 
 import numpy as np
 import pytest
 from astropy.io import fits
 
+import bolide
 from bolide import _native
 
 PACKERS = {"gz": lambda file: gzip.compress(file, mtime=0), "bz2": lambda file: bz2.compress(file, 1)}
@@ -157,3 +163,176 @@ def test_a_damaged_file_is_the_same_plain_and_packed(tmp_path):
             assert str(ours).replace(packed, plain) == str(theirs) and count == 0
             errors += isinstance(ours, RuntimeError)
     assert errors > 500
+
+
+def pixels_of(source, **options):
+    with bolide.open(source, framework="numpy", **options) as image:
+        return image.read()
+
+
+def answer(work, *arguments):
+    """What comes out, or the text of the error, and how many warnings there were about a missing end."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            result = work(*arguments)
+        except OSError as error:
+            result = str(error)
+    assert all("the end of this packed file is missing" in str(one.message) for one in caught)
+    return result, len(caught)
+
+
+def test_everybody_opens_packed_files_as_others(tmp_path):
+    """By a name, as an open file, and as bytes. An index is about the file inside, whoever has made it."""
+    plain, index = tmp_path / "image.fits", tmp_path / "index"
+    names = {"first": NOISE[0], "second": NOISE[1] + 7}
+    images = [fits.CompImageHDU(image.astype("i4"), name=name) for name, image in names.items()]
+    fits.HDUList([fits.PrimaryHDU(), *images]).writeto(plain)
+    bolide.open(plain, hdu="second").save_index(index)
+    file = plain.read_bytes()
+    for ending, pack in {
+        **PACKERS,
+        "members": lambda file: gzip.compress(file[:9999]) + gzip.compress(file[9999:]),
+    }.items():
+        path = tmp_path / f"image.fits.{ending}"
+        path.write_bytes(pack(file) + b"\0" * 7)  # as on a tape
+        for source in path, path.open("rb"), path.read_bytes(), io.BytesIO(path.read_bytes()):
+            assert bolide.info(source) == bolide.info(plain)
+            assert np.array_equal(pixels_of(source), names["first"])
+            assert np.array_equal(pixels_of(source, hdu="SECOND", index=index), names["second"])
+            assert np.array_equal(pixels_of(source, hdu=2, keep=False), names["second"])
+        with bolide.open(path, hdu=2, framework="numpy") as image:
+            header = file.index(b"XTENSION", file.index(b"XTENSION") + 1)
+            assert np.array_equal(pixels_of(path, hdu=2, header=header), image.read())
+            assert image._lib.bl_memory(image._handle) > len(file) and image._lib.bl_descriptor(image._handle) == -1
+            # It is in memory, so nobody can change it.
+            path.write_bytes(b"something else")
+            assert np.array_equal(image.read(), names["second"])
+            image.save_index(tmp_path / "again")
+        assert (tmp_path / "again").read_bytes()[-1000:] == index.read_bytes()[-1000:]
+
+
+def test_what_is_missing_is_a_warning_or_an_error(tmp_path):
+    """Files that end anywhere. Whatever comes out is right, and somebody says that nobody could check it."""
+    random = np.random.default_rng(5)
+    image = random.integers(0, 50, (30, 40)).astype(">i2")
+    path = tmp_path / "image.fits"
+    counts = {True: 0, False: 0}
+    for pack in PACKERS.values():
+        # Two members, and nothing comes out of a block of bzip2 before its end.
+        members = [
+            pack(file_of(image)),
+            pack(file_of(NOISE[0]).replace(b"SIMPLE  =                    T", b"XTENSION= 'IMAGE   '          ")),
+        ]
+        whole = b"".join(members)
+        for size in [*random.integers(0, len(members[0]), 100), *random.integers(len(members[0]) + 2, len(whole), 100)]:
+            path.write_bytes(whole[:size])
+            for source in path, whole[:size]:
+                (result, count), (hdus, _count) = answer(pixels_of, source), answer(bolide.info, source)
+                is_there = not isinstance(result, str)
+                assert count == is_there and (not is_there or np.array_equal(result, image)), size
+                counts[is_there] += 1
+                assert is_there or "missing" in result or "nothing of it is there" in result or size < 3, (size, result)
+                assert not is_there or hdus[0] == bolide.info(whole)[0], size
+        path.write_bytes(whole[:-3])
+        assert answer(bolide.info, path)[1] == 1 and answer(bolide.info, path)[1] == 0  # once for each version
+        with pytest.warns(UserWarning, match=f"^<bolide.Image '{path}', HDU 0: .*>: the end of this") as said:
+            bolide.open(path)
+        assert said[0].filename == __file__
+    assert min(counts.values()) > 100, counts
+
+
+def test_no_wrong_bit_is_silent_for_open(tmp_path):
+    image = np.arange(12, dtype=">i2").reshape(3, 4)
+    for pack in PACKERS.values():
+        whole = pack(file_of(image))
+        silent = 0
+        for bit in range(0, 8 * len(whole), 3):
+            damaged = bytearray(whole)
+            damaged[bit // 8] ^= 1 << bit % 8
+            result, count = answer(pixels_of, bytes(damaged))
+            if not isinstance(result, str) and count == 0:
+                assert np.array_equal(result, image), bit
+                silent += 1
+        assert silent < 40, silent
+
+
+def test_errors_say_what_has_packed_a_file_and_what_is_wrong(tmp_path):
+    path, file = tmp_path / "image.fits.gz", file_of(NOISE[0])
+    damaged = bytearray(gzip.compress(file))
+    damaged[len(damaged) // 2] ^= 8
+    for content, text in {
+        bytes(damaged): "gzip has packed the whole file, and it is damaged",
+        bz2.compress(file)[:100]: "bzip2 has packed the whole file, and nothing of it is there",
+        gzip.compress(b"no image" * 1000): "there is no FITS header at byte 0",
+        gzip.compress(file)[:20_000]: "in the middle of the image. The end of the packed file is missing",
+        gzip.compress(gzip.compress(file)): "there is no FITS header at byte 0",
+        b"PK\x03\x04" + file: "zip has packed the whole file, so unpack it first",
+        lzma.compress(file): "xz has packed the whole file, so unpack it first",
+        b"\x28\xb5\x2f\xfd" + file: "zstd has packed the whole file, so unpack it first",
+    }.items():
+        path.write_bytes(content)
+        with pytest.raises(OSError, match=f"^{re.escape(str(path))}: .*{re.escape(text)}$"):
+            bolide.open(path)
+        with pytest.raises(OSError, match=re.escape(text)):
+            bolide.open(content)
+        if "in the middle of the image" not in text:  # which does not matter for its header
+            with pytest.raises(OSError, match=re.escape(str(path))):
+                bolide.info(path)
+            with path.open("rb") as opened, pytest.raises(OSError, match=re.escape(str(path))):
+                bolide.info(opened)
+
+
+TIGHT = """
+import re, resource, sys
+import bolide
+
+in_use = int(re.search(r"VmSize:\\s*(\\d+)", open("/proc/self/status").read())[1]) << 10
+_, most = resource.getrlimit(resource.RLIMIT_AS)
+resource.setrlimit(resource.RLIMIT_AS, (in_use + (300 << 20), most))
+for path in sys.argv[1:]:
+    try:
+        bolide.open(path, framework=None)
+    except OSError as error:
+        print(error)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the memory of a process has no limit elsewhere")
+def test_a_file_that_does_not_fit_into_memory_is_an_error(tmp_path):
+    """A gigabyte of zeros takes a megabyte or less. One of the files says how much comes out, and the others do not."""
+    header = fits.PrimaryHDU(np.zeros((1, 1), "i2")).header
+    header["NAXIS1"], header["NAXIS2"] = 1 << 14, 1 << 15
+    mega = bytes(1 << 20)
+    paths = []
+    for name, packer in {"gzip": zlib.compressobj(1, zlib.DEFLATED, 31), "bzip2": bz2.BZ2Compressor(1)}.items():
+        paths.append(tmp_path / name)
+        with paths[-1].open("wb") as file:
+            file.write(packer.compress(header.tostring().encode()))
+            for _ in range(1024 if name == "gzip" else 500):
+                file.write(packer.compress(mega))
+            file.write(packer.flush())
+    done = subprocess.run([sys.executable, "-c", TIGHT, *paths], capture_output=True, text=True, timeout=100)
+    text = "there is no memory for what {0} has packed in this file"
+    assert done.stdout.splitlines() == [f"{path}: {text.format(path.name)}" for path in paths], done.stderr
+
+
+def test_info_takes_what_open_takes(tmp_path):
+    path = tmp_path / "image.fits"
+    path.write_bytes(file_of(*NOISE))
+    hdus = bolide.info(path)
+    assert [(hdu.shape, hdu.type) for hdu in hdus] == [((200, 300), "int16")] * 2
+    file = path.read_bytes()
+    with path.open("rb") as opened:
+        opened.seek(100)
+        for source in str(path), opened, file, bytearray(file), np.frombuffer(file, "u1"), io.BytesIO(file):
+            assert bolide.info(source) == hdus
+        assert opened.tell() == 100
+        # It has no name any more, but it is still open.
+        path.unlink()
+        assert bolide.info(opened) == hdus
+    for wrong, text in (5, "and not 5"), (gzip.GzipFile(fileobj=io.BytesIO(file)), "which has no descriptor"):
+        with pytest.raises(TypeError, match=text):
+            bolide.info(wrong)
+    with pytest.raises(OSError, match="this is not a file"), open("/dev/null", "rb") as nothing:
+        bolide.info(nothing)

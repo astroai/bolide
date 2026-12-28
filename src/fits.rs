@@ -42,9 +42,6 @@ impl Header {
         loop {
             let bytes = disk.read(start..start + size + BLOCK)?.with_the_rest();
             if size == 0 && !bytes.starts_with(first) {
-                if bytes.starts_with(b"\x1f\x8b") {
-                    return Err(file_error!("gzip has packed the whole file, so unpack it first"));
-                }
                 return Err(file_error!("there is no FITS header at byte {start}"));
             }
             let (blocks, _) = bytes[size as usize..].as_chunks::<{ BLOCK as usize }>();

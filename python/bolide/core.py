@@ -48,7 +48,8 @@ def open(
     image stays with the old file. docs/when-something-goes-wrong.md names two ways of writing that nobody can see.
 
     path: the name of a FITS file, a file that is open for reading in binary mode, or the bytes of a file. Nobody should
-        change the bytes as long as the image exists.
+        change the bytes as long as the image exists. If gzip or bzip2 has packed the whole file, all of it is unpacked
+        into memory at once, and again in each process that opens it.
     hdu: the number of the HDU, counted from 0, or its name, which is EXTNAME or HDUNAME in letters of any size, or its
         name and its EXTVER as in ("SCI", 2), where 0 stands for any version. The first image that fits counts. None
         takes the one that the index is about, or the first HDU that holds pixels of an image. `bolide.info` lists them.
@@ -120,8 +121,10 @@ class Image:
         )
         handle = Handle()
         where = C.byref(options), C.byref(handle)
-        if isinstance(path, (str, os.PathLike)):
-            path = file_name(path, "path")
+        path = path.getvalue() if isinstance(path, io.BytesIO) else path
+        source = source_of(path)
+        if isinstance(source, str):
+            path = source
             try:
                 self._lib.bl_open(os.fsencode(path), *where)
             except OSError:
@@ -129,15 +132,11 @@ class Image:
                     if file is not None:
                         os.stat(file)  # raises FileNotFoundError or PermissionError
                 raise
+        elif isinstance(source, int):
+            self._lib.bl_open_file(source, *where)
         else:
-            path = path.getvalue() if isinstance(path, io.BytesIO) else path
-            if hasattr(path, "fileno"):
-                self._lib.bl_open_file(descriptor_of(path), *where)
-            else:
-                handle.bytes = view = view_of(path)
-                if view is None:
-                    raise TypeError(f"{NEEDED}, and not {reprlib.repr(path)}")
-                self._lib.bl_open_memory(view.address, view.size, *where)
+            handle.bytes = source
+            self._lib.bl_open_memory(source.address, source.size, *where)
         self._opened = path, hdu, index, cell_px, keep, readers, gap, header, framework
         self._handle = handle
         self._lib.bl_describe(handle, C.byref(about))
@@ -148,9 +147,8 @@ class Image:
         # float32 has 24 bits for whole numbers, and a mask often uses all of its 32.
         self._of_cutouts = self._values if about.is_whole and self._stored[-2:] in ("32", "64") else "float32"
         self.bytepix, self.block, self.cell_px = about.bytepix, about.block, about.cell_px
-        if about.unread:
-            cards = " and ".join(name for bit, name in UNREAD.items() if about.unread & bit)
-            warnings.warn(f"{self}: ignoring {cards}, because no number can be read there", stacklevel=3)
+        if warning := self._lib.bl_warning(handle):
+            warnings.warn(f"{self}: {warning.decode()}", stacklevel=3)
 
     def close(self) -> None:
         """Close the files and give back the memory, as soon as no other thread is in a call.
@@ -358,12 +356,20 @@ def name_of_module(framework):
         raise TypeError(f"framework should be a module or its name, and not {reprlib.repr(framework)}") from None
 
 
-def descriptor_of(file):
-    try:
-        return file.fileno()
-    except io.UnsupportedOperation:
-        why = "which has no descriptor. Its `read()` gives the bytes"
-        raise TypeError(f"{NEEDED}, and not {reprlib.repr(file)}, {why}") from None
+def source_of(path):
+    """What a file is read from: its name from the root, the descriptor of one that is open, or the `View` of its bytes."""
+    if isinstance(path, (str, os.PathLike)):
+        return file_name(path, "path")
+    if hasattr(path, "fileno"):
+        try:
+            return path.fileno()
+        except io.UnsupportedOperation:
+            why = "which has no descriptor. Its `read()` gives the bytes"
+            raise TypeError(f"{NEEDED}, and not {reprlib.repr(path)}, {why}") from None
+    view = view_of(path)
+    if view is None:
+        raise TypeError(f"{NEEDED}, and not {reprlib.repr(path)}")
+    return view
 
 
 def file_name(path, name):
@@ -434,9 +440,6 @@ class About(C.Structure):
     ]
 
 
-UNREAD = {1: "BSCALE", 2: "BZERO", 4: "BLANK"}  # the bits of `unread`
-
-
 class Cost(C.Structure):
     _fields_ = [(name, C.c_int64) for name in ("bytes", "requests", "cells", "pixels")]
 
@@ -486,6 +489,7 @@ def library():
     lib.bl_describe.argtypes = [image, C.POINTER(About)]  # it cannot fail for an image that is open
     for text in lib.bl_error, lib.bl_built_in_kernels:
         text.argtypes, text.restype = [], C.c_char_p
+    lib.bl_warning.argtypes, lib.bl_warning.restype = [image], C.c_char_p
     lib.bl_close.argtypes, lib.bl_close.restype = [image], None
     lib.bl_keep_unpacked.argtypes, lib.bl_keep_unpacked.restype = [long], None
     return lib

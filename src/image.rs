@@ -81,7 +81,8 @@ const fn tiles_side_by_side(coding: Coding) -> usize {
     }
 }
 
-/// How to open an image.
+/// How to open an image. The default is what `bolide.open` does: the first image, a copy in memory once that pays, and reads
+/// as the storage likes them.
 #[derive(Clone, Copy, Debug)]
 pub struct Options<'a> {
     /// The HDU, counted from 0, or None for the one that the index is about, or for the first one that holds pixels of
@@ -93,8 +94,23 @@ pub struct Options<'a> {
     pub index: Option<&'a Path>,
     /// Pixels per cell when there is no saved index. None lets the index choose.
     pub cell_px: Option<usize>,
+    /// Which copy of the compressed image stays, once that has paid off.
     pub keep: Keep,
+    /// How many reads there are at the same time, and how large they are.
     pub reading: Reading,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Options {
+            hdu: None,
+            header: None,
+            index: None,
+            cell_px: None,
+            keep: Keep::Copied,
+            reading: Reading::default(),
+        }
+    }
 }
 
 /// `bl_cost`: what a request takes when the index is complete and the image is not in memory.
@@ -210,9 +226,14 @@ fn find(disk: &Disk, options: &Options, rules: Rules) -> Result<(Layout, Index)>
 }
 
 impl Image {
-    /// Open an image in the file with this name.
+    /// Open an image in the file with this name, which something like gzip can have packed as a whole.
     pub fn open(path: &Path, options: &Options) -> Result<Image> {
-        let image = Disk::open(path, options.reading).and_then(|disk| Image::from(disk, options));
+        let disk = || Disk::open(path, options.reading);
+        let image = disk().and_then(|disk| Image::from(disk, options));
+        let image = image.or_else(|error| match Disk::unpacked(disk)? {
+            Some(disk) => Image::from(disk, options),
+            None => Err(error),
+        });
         image.map_err(|error| match error {
             Error::File(text) => file_error!("{}: {text}", path.display()),
             error => error,
@@ -288,7 +309,7 @@ impl Image {
     /// About how many bytes of memory the image takes, without what is in [`Kept`] and [`Bands`], which have a limit of
     /// their own.
     pub fn memory(&self) -> usize {
-        self.layout.memory() + self.index.memory() + self.store.copied()
+        self.layout.memory() + self.index.memory() + self.store.copied() + self.disk().memory()
     }
 
     /// Complete the index, on up to `threads` threads. As for [`read`](Self::read), they are never more than
