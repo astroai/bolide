@@ -334,6 +334,13 @@ fn limit(most: usize) {
 }
 
 /// The memory that this process can use, if the system tells: what the machine has left, or less in a container.
+#[cfg(windows)]
+pub(crate) fn available() -> Option<u64> {
+    crate::system::available_memory()
+}
+
+/// The memory that this process can use, if the system tells: what the machine has left, or less in a container.
+#[cfg(not(windows))]
 pub(crate) fn available() -> Option<u64> {
     let number = |text: &str| text.trim().trim_end_matches(" kB").trim().parse::<u64>().ok();
     let about = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -899,6 +906,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_child_takes_none_of_its_parent() {
         let _alone = ALONE.lock();

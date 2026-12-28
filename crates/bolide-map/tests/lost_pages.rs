@@ -1,4 +1,5 @@
 //! What happens when a file gets shorter while somebody looks at it.
+#![cfg(unix)]
 #![allow(unsafe_code)]
 
 use std::fs::{self, File, OpenOptions};

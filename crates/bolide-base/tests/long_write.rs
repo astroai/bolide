@@ -1,4 +1,7 @@
 //! Files that another program writes with one long call. This is a process of its own, because another test sets the clock.
+//!
+//! Windows only gives a file its new times when somebody who writes to it closes it. So nobody notices this there.
+#![cfg(unix)]
 
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;

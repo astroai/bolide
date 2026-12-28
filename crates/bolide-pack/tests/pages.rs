@@ -1,6 +1,7 @@
 //! Streams and rooms right next to pages that nobody may touch, and what zlib in C says about the same streams.
 //!
 //! The other tests see when bytes are written behind a room, but nothing else shows one that is read too far.
+#![cfg(unix)]
 
 mod common;
 

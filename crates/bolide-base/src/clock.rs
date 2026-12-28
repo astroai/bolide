@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use crate::mounts::{self, OfDevices, Times};
+#[cfg(any(unix, test))]
+use crate::system::FileExt;
 use crate::{Version, files, steady};
 
 /// How old the last change has to be. File systems count time in steps, some of them of 2 s, and a second change
@@ -12,6 +14,7 @@ use crate::{Version, files, steady};
 const SETTLED_NS: i64 = 3_000_000_000;
 /// The same if another machine serves the file, whose clock gives the time and can be behind ours. Such clocks are seldom
 /// apart by more than some seconds.
+#[cfg(unix)]
 const SETTLED_FROM_AFAR_NS: i64 = 60_000_000_000;
 /// The clock went back if it lost more than this. To adjust it slowly takes far less.
 const LOST_NS: i64 = 1_000_000_000;
@@ -35,6 +38,7 @@ const NEW_NS_EACH: i128 = 10;
 pub(crate) static SKEW: AtomicI64 = AtomicI64::new(0);
 
 /// What a clock of the system says, in ns.
+#[cfg(unix)]
 fn read(clock: libc::clockid_t) -> Option<i64> {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: the struct is there to be filled.
@@ -44,6 +48,9 @@ fn read(clock: libc::clockid_t) -> Option<i64> {
 
 /// For how long processors have worked for this thread. Without such a clock, it always seems to wait.
 pub(crate) fn busy() -> Duration {
+    #[cfg(windows)]
+    return crate::system::busy().unwrap_or_default();
+    #[cfg(unix)]
     Duration::from_nanos(read(libc::CLOCK_THREAD_CPUTIME_ID).unwrap_or(0) as u64)
 }
 
@@ -61,15 +68,34 @@ pub(crate) fn queued() -> Option<Duration> {
 /// second change could have an earlier time than the first one.
 pub(crate) fn now() -> Option<i64> {
     static SEEN: Seen = Seen::new();
-    // Nobody can set the second clock. On Linux, only this one goes on while a machine sleeps.
-    #[cfg(target_os = "linux")]
-    const STEADY: libc::clockid_t = libc::CLOCK_BOOTTIME;
-    #[cfg(not(target_os = "linux"))]
-    const STEADY: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    let time = SEEN.time(|| Some((read(libc::CLOCK_REALTIME)?, read(STEADY)?)))?;
+    let time = SEEN.time(|| Some((usual_clock()?, steady_clock()?)))?;
     #[cfg(test)]
     let time = time + SKEW.load(Ordering::Relaxed);
     Some(time)
+}
+
+/// The time in ns since 1970, as everybody sees it.
+fn usual_clock() -> Option<i64> {
+    #[cfg(unix)]
+    return read(libc::CLOCK_REALTIME);
+    #[cfg(windows)]
+    {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        i64::try_from(now.ok()?.as_nanos()).ok()
+    }
+}
+
+/// A clock that nobody can set. On Linux, only this one goes on while a machine sleeps.
+fn steady_clock() -> Option<i64> {
+    #[cfg(windows)]
+    {
+        static BEGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        i64::try_from(BEGIN.get_or_init(std::time::Instant::now).elapsed().as_nanos()).ok()
+    }
+    #[cfg(target_os = "linux")]
+    return read(libc::CLOCK_BOOTTIME);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    read(libc::CLOCK_MONOTONIC)
 }
 
 /// What the clock of the system has shown so far.
@@ -137,7 +163,6 @@ pub(crate) fn is_recent(version: &Version, now: Option<i64>) -> bool {
 /// Wait until the call is complete with which another program writes to the file now, if there is one. Otherwise this takes
 /// less than a microsecond.
 pub(crate) fn wait_for_write(file: &File) {
-    use std::os::unix::fs::FileExt;
     // Linux does one write to a file after the other. Whoever asks where the next byte is that is no hole has to wait for it
     // as well on ext4, btrfs and tmpfs, and whoever reads on XFS and on file systems that come from other machines. No file
     // has a byte there, so this fails and leaves the position in the file where it is. It can be somebody else's.
@@ -147,7 +172,11 @@ pub(crate) fn wait_for_write(file: &File) {
         // SAFETY: the file is open, and nothing changes.
         unsafe { libc::lseek(file.as_raw_fd(), libc::off_t::MAX, libc::SEEK_DATA) };
     }
+    // On Windows, this would change the position, and nobody waits there.
+    #[cfg(unix)]
     let _ = file.read_at(&mut [0], 0);
+    #[cfg(not(unix))]
+    let _ = file;
 }
 
 /// Wait until nobody writes to the file, which had this version. The result is the version that it has then, and whether it is
@@ -174,10 +203,9 @@ fn at_rest(file: &File, mut version: Version) -> (Version, bool) {
 /// The clock from which Linux takes the times of files.
 fn clock_of_files() -> Option<i64> {
     #[cfg(target_os = "linux")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_REALTIME_COARSE;
+    return read(libc::CLOCK_REALTIME_COARSE);
     #[cfg(not(target_os = "linux"))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_REALTIME;
-    read(CLOCK)
+    usual_clock()
 }
 
 /// Whether the next change of a file could have the same time as its last one, because the clock has not gone on since then.
@@ -212,7 +240,15 @@ fn is_new(version: &Version, file: &File) -> bool {
     })
 }
 
+/// Windows only gives a file its times when somebody who writes to it closes it, so a change can go unnoticed until then. And as
+/// long as somebody has a file open, others may not be able to put another one in its place. So no file stays open.
+#[cfg(windows)]
+fn settles_after(_file: &File) -> Option<i64> {
+    None
+}
+
 /// How old the last change of this file has to be, or None if its file system does not tell when that was.
+#[cfg(unix)]
 fn settles_after(file: &File) -> Option<i64> {
     use std::os::fd::AsRawFd;
     // SAFETY: zeros are a valid value of this struct.
@@ -271,8 +307,8 @@ fn settles_after_on(kind: u32) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::FileExt;
 
+    #[cfg(unix)]
     #[test]
     fn a_file_is_young_after_a_change_of_another_program() {
         let path = std::env::temp_dir().join(format!("bolide-young-{}", std::process::id()));

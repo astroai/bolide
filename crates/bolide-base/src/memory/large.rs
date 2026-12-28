@@ -9,7 +9,9 @@ use std::alloc::Layout;
 use std::thread;
 
 use super::{Block, LONGEST, MOST, Spare, available, free, has_large_pages, roughly_available};
-use crate::lock::{Lock, Once, process};
+#[cfg(unix)]
+use crate::lock::Once;
+use crate::lock::{Lock, process};
 
 /// All together take no more than one of so many parts of the memory that is left.
 const PART: u64 = 8;
@@ -135,7 +137,14 @@ fn watch() {
     }
 }
 
+/// Whether the system counts memory that nobody uses. Windows always does.
+#[cfg(not(unix))]
+fn is_limited() -> bool {
+    true
+}
+
 /// Whether the system counts memory that nobody uses.
+#[cfg(unix)]
 fn is_limited() -> bool {
     static ANSWER: Once<bool> = Once::new();
     *ANSWER.get_or_init(|| {

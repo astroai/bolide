@@ -173,13 +173,25 @@ fn times_in(mounts: &str, number: &str, release: &str) -> Times {
 /// Whether this is the number of no disk. File systems on a disk have its number, and those of programs, servers and memory
 /// have one of their own, whose first part is 0. Other systems do not tell.
 fn has_no_disk(device: u64) -> bool {
-    cfg!(target_os = "linux") && libc::major(device as libc::dev_t) == 0
+    #[cfg(target_os = "linux")]
+    return libc::major(device as libc::dev_t) == 0;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = device;
+        false
+    }
 }
 
 /// The number of a device, as Linux writes it.
 fn number(device: u64) -> String {
-    let device = device as libc::dev_t;
-    format!("{}:{}", libc::major(device), libc::minor(device))
+    #[cfg(target_os = "linux")]
+    let device = {
+        let device = device as libc::dev_t;
+        format!("{}:{}", libc::major(device), libc::minor(device))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let device = device.to_string();
+    device
 }
 
 /// The names of the file systems on the device with this number in a list of all mounts. Its lines look like
@@ -289,9 +301,8 @@ mod tests {
 
     #[test]
     fn no_program_brings_the_folder_for_temporary_files() {
-        use std::os::unix::fs::MetadataExt;
-        let device = std::env::temp_dir().metadata().unwrap().dev();
-        assert_ne!(kind(device), Kind::Program);
+        let folder = crate::Version::at(&std::env::temp_dir()).unwrap();
+        assert_ne!(kind(folder.device), Kind::Program);
         assert_eq!(kind(0x801), Kind::Other);
     }
 }

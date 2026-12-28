@@ -52,6 +52,9 @@ at_load!(count_forks);
 /// started another program.
 #[inline]
 pub(crate) fn at_fork(known: &AtomicBool, before: Option<extern "C" fn()>, child: Option<extern "C" fn()>) {
+    #[cfg(not(unix))]
+    fn register(_: &AtomicBool, _: Option<extern "C" fn()>, _: Option<extern "C" fn()>) {}
+    #[cfg(unix)]
     #[cold]
     fn register(known: &AtomicBool, before: Option<extern "C" fn()>, child: Option<extern "C" fn()>) {
         let function = |function: extern "C" fn()| function as unsafe extern "C" fn();
@@ -75,6 +78,7 @@ pub(crate) fn at_fork(known: &AtomicBool, before: Option<extern "C" fn()>, child
 #[macro_export]
 macro_rules! at_load {
     ($function:ident) => {
+        #[cfg(unix)]
         const _: () = {
             // SAFETY: the system calls each function in this section once, and ignores what it returns. It may give it
             // arguments, which a function of C does not have to take.
@@ -333,9 +337,11 @@ impl<T> Drop for Latest<T> {
 pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    #[cfg(unix)]
     use std::sync::mpsc::channel;
 
     /// Whether `work` is true in a child process, which has some seconds for it.
+    #[cfg(unix)]
     pub fn holds_in_a_child(work: impl FnOnce() -> bool) -> bool {
         // SAFETY: the child does `work` and ends. The parent waits for it.
         unsafe {
@@ -366,6 +372,7 @@ pub(crate) mod tests {
         assert!(lock.try_lock().is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_child_opens_what_another_thread_had_locked() {
         static LOCKS: [Lock<u32>; 2] = [const { Lock::new(5) }; 2];
@@ -405,6 +412,7 @@ pub(crate) mod tests {
         assert_eq!((once.get(), Once::from(2).get_or_init(|| 3)), (Some(&1), &2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_child_finds_out_what_another_thread_was_about_to() {
         static ONCE: Once<String> = Once::new();
@@ -440,6 +448,7 @@ pub(crate) mod tests {
         assert_eq!(*latest.replace(first.clone()), 10_000);
         // Also if a thread of the parent had its turn.
         let turn = latest.turn.lock();
+        #[cfg(unix)]
         std::thread::scope(|scope| scope.spawn(|| assert!(holds_in_a_child(|| *latest.get() == 0))).join()).unwrap();
         drop(turn);
         assert_eq!(Arc::strong_count(&first), 2);

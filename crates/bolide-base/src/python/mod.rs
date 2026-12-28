@@ -49,10 +49,18 @@ impl From<Error> for PyErr {
 /// What the system says about the file `path`, as Python itself raises it: `FileExistsError`, `IsADirectoryError` or
 /// another `OSError`, with its number.
 pub fn os_error(path: &Path, error: io::Error) -> PyErr {
+    // Python finds its own number for one of Windows, and the class that goes with it.
+    #[cfg(windows)]
+    if let Some(number) = error.raw_os_error() {
+        let text = error.to_string().replace(&format!(" (os error {number})"), "");
+        return PyOSError::new_err((0, text, path.to_path_buf(), number));
+    }
     let (number, text) = match error.raw_os_error() {
         // The number follows the text, and Python shows it anyway.
         Some(number) => (number, error.to_string().replace(&format!(" (os error {number})"), "")),
         None if error.kind() == io::ErrorKind::InvalidInput => (libc::EINVAL, error.to_string()),
+        None if error.kind() == io::ErrorKind::AlreadyExists => (libc::EEXIST, error.to_string()),
+        None if error.kind() == io::ErrorKind::IsADirectory => (libc::EISDIR, error.to_string()),
         None => (libc::EIO, error.to_string()),
     };
     PyOSError::new_err((number, text, path.to_path_buf()))

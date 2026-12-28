@@ -1,4 +1,5 @@
 //! What comes out is what went in, for another library.
+#![cfg(unix)]
 
 mod common;
 

@@ -11,7 +11,7 @@
 //! complete, and [`changing`] is about files that change in their place. [`steady`](mod@steady) reads a file again if
 //! another program has written to it meanwhile, and [`lost`] knows those that a disk could not show. [`lock`] is a lock
 //! that a child process can open. On Linux, there is also `between` for memory that goes to another process and comes
-//! back. [`Error`] says what went wrong, and which exception that is in Python.
+//! back. [`system`] has what Windows does in another way than all others. [`Error`] says what went wrong, and which exception that is in Python.
 //!
 //! With the feature `python` there is `python`, which hands arrays to other libraries and takes theirs. A crate for a
 //! format has a function `register()` that adds its functions to a module, and so can go into any wheel.
@@ -89,6 +89,8 @@ pub mod slow;
 pub mod steady;
 #[allow(unsafe_code)]
 pub mod stores;
+#[allow(unsafe_code)]
+pub mod system;
 
 pub use array::{Array, DType, Element};
 pub use error::{Error, Result};

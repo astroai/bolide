@@ -2,12 +2,9 @@
 //! they replace stays as it is until then.
 
 use std::collections::hash_map::RandomState;
-use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, lchown};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -120,7 +117,9 @@ impl Drop for Draft {
 /// Both are in the same folder. Nothing changes for a file that has this name already.
 pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Result<()> {
     if lasts {
-        fs::File::open(path)?.sync_all()?;
+        // Windows only does it for somebody who may write.
+        let file = OpenOptions::new().read(true).write(cfg!(windows)).open(path);
+        file?.sync_all()?;
     }
     if path != target {
         let done = if replaces {
@@ -130,7 +129,8 @@ pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::R
         };
         done?;
     }
-    if lasts {
+    // Windows cannot do this with a folder.
+    if lasts && cfg!(unix) {
         let folder = target.parent().filter(|folder| !folder.as_os_str().is_empty());
         fs::File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;
     }
@@ -157,7 +157,9 @@ fn replace(path: &Path, target: &Path) -> io::Result<()> {
 }
 
 /// Let a file belong to whom the one belongs that it replaces, as far as the system allows that.
+#[cfg(unix)]
 fn keep_owner(path: &Path, target: &Path) {
+    use std::os::unix::fs::{MetadataExt, lchown};
     let (Ok(new), Ok(old)) = (fs::symlink_metadata(path), fs::symlink_metadata(target)) else {
         return;
     };
@@ -166,6 +168,10 @@ fn keep_owner(path: &Path, target: &Path) {
         let _ = lchown(path, None, Some(old.gid()));
     }
 }
+
+/// Whoever makes a file has it there.
+#[cfg(not(unix))]
+fn keep_owner(_path: &Path, _target: &Path) {}
 
 /// Give a file a name that nothing has.
 fn name(path: &Path, target: &Path) -> io::Result<()> {
@@ -186,7 +192,16 @@ fn name(path: &Path, target: &Path) -> io::Result<()> {
 }
 
 fn exists() -> io::Error {
-    io::Error::from_raw_os_error(libc::EEXIST)
+    error(libc::EEXIST, io::ErrorKind::AlreadyExists)
+}
+
+/// An error with the number that the system would give it. Windows has numbers of its own.
+fn error(number: i32, kind: io::ErrorKind) -> io::Error {
+    if cfg!(unix) {
+        io::Error::from_raw_os_error(number)
+    } else {
+        kind.into()
+    }
 }
 
 /// The path that a chain of symbolic links leads to, whether something is there or not.
@@ -198,7 +213,7 @@ fn follow(path: &Path) -> io::Result<PathBuf> {
         };
         path = path.parent().unwrap_or(Path::new("")).join(next);
     }
-    Err(io::Error::from_raw_os_error(libc::ELOOP))
+    Err(error(libc::ELOOP, io::ErrorKind::InvalidInput))
 }
 
 /// Only a file is replaced, and never a folder, a pipe or a device.
@@ -207,7 +222,7 @@ fn refuse_other_things(about: &fs::Metadata) -> io::Result<()> {
         return Ok(());
     }
     Err(if about.is_dir() {
-        io::Error::from_raw_os_error(libc::EISDIR)
+        error(libc::EISDIR, io::ErrorKind::IsADirectory)
     } else {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -230,7 +245,18 @@ enum Rename {
     IfNew,
 }
 
+#[cfg(windows)]
 fn rename(from: &Path, to: &Path, how: Rename) -> io::Result<()> {
+    match how {
+        Rename::Both => Err(io::ErrorKind::Unsupported.into()),
+        Rename::IfNew => crate::system::rename_if_new(from, to),
+    }
+}
+
+#[cfg(unix)]
+fn rename(from: &Path, to: &Path, how: Rename) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     let name = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(io::Error::from);
     let (from, to) = (name(from)?, name(to)?);
     #[cfg(target_os = "linux")]
@@ -273,7 +299,6 @@ fn rename(from: &Path, to: &Path, how: Rename) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
 
@@ -327,8 +352,10 @@ mod tests {
         assert_eq!(folder.names(), ["a", "b"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_replaced_file_keeps_its_permissions_and_its_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let folder = Folder::new("replace");
         let (path, link) = (folder.0.join("a"), folder.0.join("link"));
         fs::write(&path, "one").unwrap();
@@ -356,10 +383,10 @@ mod tests {
         // Somebody puts a folder there before the new file is ready.
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert_eq!(draft.publish(false).unwrap_err().raw_os_error(), Some(libc::EISDIR));
+        assert_eq!(draft.publish(false).unwrap_err().kind(), io::ErrorKind::IsADirectory);
         assert_eq!(
-            write(&path, true, "two").unwrap_err().raw_os_error(),
-            Some(libc::EISDIR)
+            write(&path, true, "two").unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
         );
         assert!(path.is_dir());
         assert_eq!(folder.names(), ["a"]);
@@ -382,6 +409,8 @@ mod tests {
         assert_eq!(folder.names(), ["b"]);
     }
 
+    /// Elsewhere, letters count instead of bytes.
+    #[cfg(unix)]
     #[test]
     fn every_name_that_the_system_allows_can_be_replaced() {
         let folder = Folder::new("long");
@@ -395,8 +424,10 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_replaced_file_keeps_its_owner() {
+        use std::os::unix::fs::{MetadataExt, lchown};
         let folder = Folder::new("owner");
         let path = folder.0.join("a");
         fs::write(&path, "one").unwrap();

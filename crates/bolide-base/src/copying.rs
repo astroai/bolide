@@ -3,8 +3,8 @@
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 
+use crate::system::FileExt;
 use crate::{direct, file};
 
 /// Bytes that are copied at once where the system does not do it.
@@ -16,7 +16,7 @@ const PIECE: usize = 256 << 10;
 /// goes there is left to the system, because a server can do that alone. Everything else is written as
 /// [other new bytes](direct::write_new) are.
 pub fn copy(from: &File, range: Range<u64>, to: &File, at: u64, threads: usize) -> io::Result<()> {
-    if file::is_far(&from.metadata()?) || file::is_far(&to.metadata()?) {
+    if file::comes_from_afar(from)? || file::comes_from_afar(to)? {
         return copy_by_system(from, range, to, at);
     }
     let shared = share(from, &range, to, at).unwrap_or(range.start..range.start);

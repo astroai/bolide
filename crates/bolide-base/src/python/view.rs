@@ -562,9 +562,10 @@ fn type_of(format: &[u8], size: usize) -> Option<(DType, bool)> {
         (b"q" | b"l", 8) => DType::Int64,
         (b"e", 2) => DType::Float16,
         (b"f", 4) => DType::Float32,
-        (b"d", 8) => DType::Float64,
+        // A long double is only longer than this on other systems than Windows.
+        (b"d" | b"g", 8) => DType::Float64,
         (b"Zf", 8) => DType::Complex64,
-        (b"Zd", 16) => DType::Complex128,
+        (b"Zd" | b"Zg", 16) => DType::Complex128,
         _ => return None,
     };
     Some((dtype, is_swapped && size > 1))

@@ -3,7 +3,8 @@
 use std::fs::Metadata;
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, MetadataExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -16,6 +17,9 @@ use crate::lock::{Lock, Once};
 use crate::lost::{self, Since};
 use crate::memory::{self, Buffer};
 use crate::mounts::{self, Kind};
+#[cfg(windows)]
+use crate::system;
+use crate::system::FileExt;
 use crate::{Error, Result, clock, direct, pool, steady};
 
 /// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
@@ -51,6 +55,7 @@ pub struct Version {
 
 impl Version {
     /// The version that the system describes with this.
+    #[cfg(unix)]
     pub fn of(about: &Metadata) -> Version {
         let ns = |seconds: i64, rest: i64| seconds.wrapping_mul(1_000_000_000).wrapping_add(rest);
         Version {
@@ -62,14 +67,36 @@ impl Version {
         }
     }
 
+    #[cfg(windows)]
+    fn of(about: &system::About) -> Version {
+        Version {
+            device: about.device,
+            inode: about.inode,
+            size: about.size,
+            modified_ns: about.modified_ns,
+            changed_ns: about.changed_ns,
+        }
+    }
+
     /// The version of an open file now. Small requests ask for it each time.
     pub fn now(file: &std::fs::File) -> io::Result<Version> {
+        #[cfg(windows)]
+        return system::about(file).map(|about| Version::of(&about));
+        #[cfg(unix)]
         About::now(file).map(|about| about.version)
     }
 
     /// The version that a path leads to now.
     pub fn at(path: &Path) -> Result<Version> {
-        let about = look_up(path).map_err(|error| Error::io(path, &error))?;
+        Version::at_path(path).map_err(|error| Error::io(path, &error))
+    }
+
+    /// The same with the error of the system.
+    pub(crate) fn at_path(path: &Path) -> io::Result<Version> {
+        #[cfg(windows)]
+        let about = system::about_at(path)?;
+        #[cfg(unix)]
+        let about = look_up(path)?;
         Ok(Version::of(&about))
     }
 }
@@ -123,7 +150,17 @@ impl About {
                 block: about.st_blksize as u64,
             })
         }
-        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(windows)]
+        return system::about(file).map(|about| About {
+            version: Version::of(&about),
+            is_file: about.is_file,
+            is_folder: about.is_folder,
+            block: if system::is_remote(file) { LARGE_BLOCKS } else { 0 },
+        });
+        #[cfg(all(
+            unix,
+            not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))
+        ))]
         file.metadata().map(|about| About {
             version: Version::of(&about),
             is_file: about.is_file(),
@@ -150,6 +187,7 @@ pub fn look_up(path: &Path) -> io::Result<Metadata> {
 
 /// Open a file and ask nothing before that, because where it comes from a server, each question is a round trip. The result
 /// is None if there is no ordinary file, or if anything else goes wrong.
+#[cfg(unix)]
 fn open_at_once(path: &Path) -> Option<(About, std::fs::File)> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -168,6 +206,16 @@ fn open_at_once(path: &Path) -> Option<(About, std::fs::File)> {
     // SAFETY: this changes nothing but the flags of a file that is ours.
     let is_usual = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) } == 0;
     is_usual.then_some((about, file))
+}
+
+/// The same, with a handle for which the system does not let one thread wait for another.
+#[cfg(windows)]
+fn open_at_once(path: &Path) -> Option<(About, std::fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = std::fs::File::options();
+    let file = options.read(true).custom_flags(system::MANY_AT_ONCE).open(path).ok()?;
+    let about = About::now(&file).ok().filter(|about| about.is_file)?;
+    Some((about, file))
 }
 
 /// Open a file after a look at what is there, and find out what is wrong if something is.
@@ -668,8 +716,20 @@ const MOST_AHEAD: u64 = 8 << 20;
 
 /// Whether each read of a file is a round trip through a network, as far as the size of its blocks and its file system
 /// tell.
+#[cfg(unix)]
 pub fn is_far(about: &Metadata) -> bool {
     is_far_away(about.blksize(), about.dev())
+}
+
+/// The same for an open file.
+pub fn comes_from_afar(file: &std::fs::File) -> io::Result<bool> {
+    place_of(file).map(|(_, is_far)| is_far)
+}
+
+/// The numbers of the file system and of a file there, and whether [it is far away](is_far).
+pub(crate) fn place_of(file: &std::fs::File) -> io::Result<([u64; 2], bool)> {
+    let About { version, block, .. } = About::now(file)?;
+    Ok(([version.device, version.inode], is_far_away(block, version.device)))
 }
 
 fn is_far_away(block: u64, device: u64) -> bool {
@@ -796,9 +856,13 @@ fn is_from_program(file: &std::fs::File) -> bool {
 }
 
 fn kind_of(file: &std::fs::File) -> Kind {
-    file.metadata().map_or(Kind::Other, |about| mounts::kind(about.dev()))
+    Version::now(file).map_or(Kind::Other, |version| mounts::kind(version.device))
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn hint(_file: &std::fs::File, _range: Range<u64>, _at_once: usize) {}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn hint(file: &std::fs::File, range: Range<u64>, at_once: usize) {
     use std::os::fd::AsRawFd;
     // Linux reads no more for each call than the device takes at once, and forgets the rest.
@@ -906,6 +970,7 @@ mod tests {
         let path = temporary("ways", b"some");
         let file = std::fs::File::options().append(true).open(&path).unwrap();
         let version = Version::now(&file).unwrap();
+        #[cfg(unix)]
         assert_eq!(version, Version::of(&file.metadata().unwrap()));
         assert_eq!(version, Version::at(&path).unwrap());
         std::io::Write::write_all(&mut &file, b" more").unwrap();
@@ -936,6 +1001,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_changed_file_has_another_version() {
         let path = temporary("version", b"one");
@@ -951,6 +1017,7 @@ mod tests {
         assert!(!file.is_current());
     }
 
+    #[cfg(unix)]
     #[test]
     fn what_is_no_file_does_not_open() {
         assert!(matches!(File::open("/no/such/file"), Err(Error::Missing(_))));
@@ -969,6 +1036,19 @@ mod tests {
         std::fs::remove_file(pipe).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn what_is_no_file_does_not_open() {
+        assert!(matches!(File::open("C:/no/such/file"), Err(Error::Missing(_))));
+        let error = File::open(std::env::temp_dir()).err().unwrap();
+        assert!(
+            matches!(&error, Error::File(text) if text.contains("not a file")),
+            "{error}"
+        );
+        assert!(File::open("NUL").is_err());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn an_open_file_waits_as_usual() {
         use std::os::fd::AsRawFd;
