@@ -32,6 +32,7 @@ use bolide_compat::{cards, names as compat_names, open, status};
 use crate::about::{self, Columns};
 use crate::cut;
 use crate::guess::Guess;
+use crate::images;
 use crate::names;
 use crate::skim::Skim;
 use crate::tables::{self, Reader, Table};
@@ -771,7 +772,9 @@ impl Fits {
     /// Where an image reads its bytes.
     fn disk(&self) -> bolide::Result<Disk> {
         match (self.source.whole(), &self.file) {
-            (Some(bytes), _) => Ok(Disk::from_memory(bytes)),
+            (Some(bytes), None) => Ok(Disk::from_memory(bytes)),
+            // It was packed, and all of it is in memory now.
+            (Some(bytes), Some(file)) => Ok(Disk::from_memory(bytes).named(file.path())),
             (None, Some(file)) => Ok(Disk::of(file, Reading::default())),
             (None, None) => Err(bolide::Error::File("its bytes are not here".into())),
         }
@@ -798,7 +801,7 @@ impl Fits {
         }
         if hdu.axes.len() > bolide::layout::MOST_AXES {
             return Error::File(format!(
-                "torchfits supports FITS images with at most {} axes; got NAXIS={}",
+                "an image can have at most {} axes; got NAXIS={}",
                 bolide::layout::MOST_AXES,
                 hdu.axes.len()
             ));
@@ -817,13 +820,14 @@ impl Fits {
         };
         let declared = cells.saturating_add(hdu.heap_size);
         let (end, size) = (declared.saturating_add_unsigned(hdu.data.start), self.source.size());
+        let about = images::about_pixels(number, self.file.as_ref().map(|file| file.path()));
         if end > size as i64 {
             return Error::File(format!(
-                "FITS image is truncated: its header declares {declared} data bytes through offset {end} but the file \
+                "{about}: it is truncated: its header declares {declared} data bytes through offset {end} but the file \
                  holds only {size} bytes; the copy is incomplete or the header is corrupt"
             ));
         }
-        Error::File(format!("Error reading image data: {error}"))
+        Error::File(format!("{about}: {error}"))
     }
 
     /// Find out where the HDU behind this one begins. That needs little of the header if it is a usual one.

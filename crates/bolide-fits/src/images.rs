@@ -1,6 +1,7 @@
 //! Pixels of images: whole ones, and parts of one.
 
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use bolide::Image;
@@ -31,13 +32,35 @@ pub(crate) fn type_of(image: &Image, is_raw: bool) -> Type {
     if is_raw { layout.kind.into() } else { layout.values }
 }
 
+/// With this, an error about the pixels of an image begins.
+const ABOUT_PIXELS: &str = "Error reading image data of HDU ";
+
+/// The beginning of such an error, with the number of the HDU and the name of the file, unless that is in memory.
+pub(crate) fn about_pixels(hdu: impl std::fmt::Display, path: Option<&Path>) -> String {
+    let path = path.map(|path| format!(" in {}", path.display()));
+    format!("{ABOUT_PIXELS}{hdu}{}", path.unwrap_or_default())
+}
+
+/// Why the pixels of an image could not be read, for somebody who reads thousands of files.
 pub(crate) fn failed(image: &Image, error: &bolide::Error) -> Error {
-    let what = if image.layout().is_compressed {
+    let layout = image.layout();
+    let about = about_pixels(layout.hdu, image.disk().path());
+    let what = if layout.is_compressed {
         "compressed tile data is truncated or corrupt: "
     } else {
         ""
     };
-    Error::File(format!("Error reading image data: {what}{error}"))
+    Error::File(format!("{about}: {what}{error}"))
+}
+
+/// The same error with the name of its file in front, if it does not say that by itself.
+pub(crate) fn in_file(name: &str, error: Error) -> Error {
+    let is_there = error.text().starts_with(ABOUT_PIXELS) && error.text().contains(name);
+    if is_there {
+        error
+    } else {
+        error.at(format_args!("Error reading {name}"))
+    }
 }
 
 /// All pixels of an image.
@@ -188,7 +211,7 @@ pub(crate) fn boxes(of_image: &[usize], corners: &[i64], [width, height]: [i64; 
         if x < 0 || y < 0 || x > most.0 - width || y > most.1 - height {
             return Err(Error::Argument(format!(
                 "cutout {i} with {width} x {height} pixels at x = {x}, y = {y} reaches outside of the image with {} x {} \
-                 pixels; pass fill= to give the pixels outside a value",
+                 pixels. With a number for the pixels outside (`fill`), it may",
                 most.0, most.1
             )));
         }
@@ -201,7 +224,9 @@ pub(crate) fn boxes(of_image: &[usize], corners: &[i64], [width, height]: [i64; 
 pub fn check_axes(image: &Image) -> Result<usize> {
     let axes = image.layout().grid.shape.len();
     if axes < 2 {
-        return Err(Error::File("SubsetReader requires at least 2D image HDU".into()));
+        let hdu = image.layout().hdu;
+        let text = format!("a cutout needs an image with two axes or more, and HDU {hdu} has none");
+        return Err(Error::File(text));
     }
     Ok(axes)
 }
@@ -250,7 +275,10 @@ pub fn read_hdus(fits: &Fits, name: &str, hdus: &[Which], is_raw: bool) -> Resul
     let read = |hdu: &Which| {
         let image = fits.number(hdu).and_then(|number| fits.image(number));
         let array = image.and_then(|image| read_whole(&image, is_raw, pool::available()));
-        array.map_err(|error| error.at(format_args!("Error reading {name} HDU {hdu}")))
+        array.map_err(|error| match error.text().starts_with(ABOUT_PIXELS) {
+            true => in_file(name, error),
+            false => error.at(format_args!("Error reading {name} HDU {hdu}")),
+        })
     };
     hdus.iter().map(read).collect()
 }

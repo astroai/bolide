@@ -12,7 +12,7 @@ use std::fs::File;
 use std::hint::black_box;
 use std::io::ErrorKind;
 use std::ops::{Deref, Range};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -270,6 +270,8 @@ enum Origin {
 
 pub struct Disk {
     origin: Origin,
+    /// What somebody has called the file, for errors.
+    path: Option<PathBuf>,
     pub size: u64,
     /// So many bytes from the start on were in memory or on their way when somebody opened the file.
     begun: u64,
@@ -379,8 +381,19 @@ impl Disk {
         Disk {
             begun: file.begun(),
             is_young: file.is_young(),
-            ..Disk::new(origin, file.size(), file.is_far(), reading)
+            ..Disk::new(origin, file.size(), file.is_far(), reading).named(file.path())
         }
+    }
+
+    /// The same with the name of the file, for errors.
+    pub fn named(self, path: &Path) -> Disk {
+        let path = Some(path.to_owned()).filter(|path| !path.as_os_str().is_empty());
+        Disk { path, ..self }
+    }
+
+    /// The name of the file, if somebody has given it.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// The same for somebody who has the first bytes of the file already.
@@ -452,6 +465,7 @@ impl Disk {
         let (window, source, far, direct, has_changed, was_cut) = Default::default();
         Disk {
             origin,
+            path: None,
             size,
             begun: 0,
             is_remote,
