@@ -121,6 +121,7 @@ def test_whole_image(python, tmp_path, monkeypatch):
     rng.normal(size=(800, 800))
     stars = rng.uniform(0, 800, (300, 2))
     places = np.stack(made_up_sky.pixels_of(found["ra"], found["dec"], made_up_sky.CENTRES[0]), axis=1)
+    assert np.allclose(places, np.stack((found["x"], found["y"]), axis=1) - 1, atol=1e-3)
     distances = np.linalg.norm(places[:, None] - stars, axis=2)
     assert 280 <= len(found) <= 300 and np.mean(distances.min(axis=1) < 1) > 0.95
 

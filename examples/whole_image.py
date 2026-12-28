@@ -4,8 +4,8 @@
     python whole_image.py stk-r.fits.fz SCI     # on yours, with the name or the number of its HDU
 
 It writes two files. `score.fits` is an image with the answer of the network for each pixel. It has the header of the
-first image, so DS9 can lay one over the other. `found.fits` is a table with the places on the sky where the score is
-high, and TOPCAT knows their units.
+first image, so DS9 can lay one over the other. `found.fits` is a table for TOPCAT with the places where the score is
+high, as pixels and on the sky.
 
 The network here is a filter for stars. Put yours in its place, and make MARGIN as wide as it looks around a pixel. It
 needs PyTorch and astropy.
@@ -69,8 +69,10 @@ def search(path, hdu=None, least=6):
 
     highest = nn.functional.max_pool2d(scores[None], 9, stride=1, padding=4)[0]
     y, x = ((scores == highest) & (scores > least)).nonzero().numpy().T
-    sky = WCS(header).celestial.pixel_to_world(x, y).icrs
-    found = Table({"ra": sky.ra, "dec": sky.dec, "score": scores[y, x].numpy()})  # ra and dec are in degrees
+    found = Table({"x": x + 1, "y": y + 1, "score": scores[y, x].numpy()})  # DS9 counts pixels from 1
+    if (wcs := WCS(header)).has_celestial:
+        sky = wcs.celestial.pixel_to_world(x, y).icrs
+        found["ra"], found["dec"] = sky.ra, sky.dec  # in degrees, which the table says as well
     found.write("found.fits", overwrite=True)
     print(f"score.fits: {scores.shape[0]} x {scores.shape[1]} pixels. found.fits: {len(found)} rows")
 
