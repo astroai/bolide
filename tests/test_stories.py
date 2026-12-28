@@ -1,8 +1,8 @@
-"""Long random stories with a file, next to a model of what it should hold. HDUs come, and rows, columns, cards and pixels
-change. After each step, everybody who can read the file finds what the model has, and no other byte has changed.
+"""Long random stories with a file, next to a model of what it should hold. HDUs come, and rows, columns, cards and
+pixels change. After each step, everybody who can read the file finds what the model has, and no other byte has changed.
 
-A story is a list of steps. What a step does follows from its own seed and from what the file has then, so any step can be
-left out. When a story fails, the error has the calls that still fail when no other one can be left out.
+A story is a list of steps. What a step does follows from its own seed and from what the file has then, so any step can
+be left out. When a story fails, the error has the calls that still fail when no other one can be left out.
 
     BOLIDE_STORIES=5000 pytest tests/test_stories.py          # so many stories
     BOLIDE_STORIES=70:71 pytest tests/test_stories.py         # those with these seeds
@@ -439,6 +439,9 @@ class Story:
 
     def create(self):
         self.hdus = []
+        if self.chance(0.1):
+            self.stream_image()
+            return
         has_sums, codec = self.chance(), self.pick([None, None, *CODECS])
         options = {"replace": True, "checksum": has_sums}
         if self.chance(0.4):
@@ -455,6 +458,25 @@ class Story:
         if codec:
             self.hdus = [Image(None, has_sums=has_sums)]
         self.call("write_file", self.path, self.new_hdus(codec, has_sums), algorithm=codec, **options)
+
+    def stream_image(self):
+        """A new file with one compressed image, which comes in bands."""
+        codec = self.pick(["RICE_1", "GZIP_1", "GZIP_2"])
+        values, image = self.new_image(codec)
+        while values.ndim < 2:
+            values, image = self.new_image(codec)
+        cards = {name: value for name, value, _ in self.new_cards(with_name=False) if name not in NOTES}
+        image.set_cards([(name, value, "") for name, value in cards.items()])
+        draft, kind = self.path + ".draft", values.dtype.name
+        stream = self.call("ImageStream", draft, values.shape, kind, codec, None, cards, self.pick([0, 0, 50]))
+        opened = self.calls[-1]
+        self.calls[-1] = lambda: "stream = " + opened()
+        step = stream.tile_rows * int(self.rng.integers(1, 4))
+        for first in range(0, len(values), step):
+            self.call(("stream.write", stream.write), values[first : first + step], first)
+        self.call(("stream.close", stream.close))
+        self.call("publish_file", draft, self.path, replace=True)
+        self.hdus = [Image(None), image]
 
     def add_hdus(self):
         if len(self.hdus) < 6:
@@ -613,7 +635,7 @@ class Story:
             table.columns = [column for column in table.columns if column.name not in names]
 
     def add_column(self):
-        """Behind the others, in a new file, as torchfits does it: the cells come from this file and from another one."""
+        """Behind the others, in a new file, as torchfits does it. The cells come from this file and another one."""
         number, table = self.any_of(Table)
         is_simple = table and table.count and not table.is_ascii and not any(column.kind for column in table.columns)
         if not is_simple or len(table.columns) > 8:
@@ -622,9 +644,11 @@ class Story:
         new = self.new_table([form for form in FORMS if form[1] not in "PQ"], table.count)
         [column] = new.columns = new.columns[:1]
         column.name = f"New{len(self.calls)}"
+        start, data, end, header = _native.read_places(self.path)[number]
+        if fits.Header.fromstring(header.decode())["PCOUNT"]:
+            return  # A dropped column has left its arrays.
         columns, schema, nulls = self.as_arguments(new)
         self.call("write_table", alone, columns, schema=schema, logical_nulls=nulls)
-        start, data, end, header = _native.read_places(self.path)[number]
         _, (_, cells, _, other) = _native.read_places(alone)
         header, other = (fits.Header.fromstring(text.decode()) for text in (header, other))
         width, more = header["NAXIS1"], other["NAXIS1"]
@@ -1334,8 +1358,8 @@ def judge_cfitsio(path, hdus):
                 continue
             assert theirs.get_nrows() == ours.count and theirs.get_colnames() == ours.names()
             for column in ours.columns:
-                # It cannot read nothing, writes past the end of its memory for texts in an ASCII table, has no arrays of
-                # bits.
+                # It cannot read nothing, writes past the end of its memory for texts in an ASCII table, and has no
+                # arrays of bits.
                 is_odd = not column.repeat or not ours.count or (ours.is_ascii and column.is_text)
                 is_odd = (
                     is_odd
@@ -1357,8 +1381,8 @@ OTHERS = {"Astropy": judge_astropy, "CFITSIO": judge_cfitsio}
 # ---- playing ----
 
 STEP_NAMES = "append append insert insert update update delete drop rename stream append_plain write_cards write_cards "
-STEP_NAMES += "add_column add_column describe_column delete_key write_sums write_box write_box add_hdus add_odd_table copy_hdu create "
-STEP_NAMES += "set_threads refuse_rows refuse_rows refuse_changes refuse_changes refuse_changes"
+STEP_NAMES += "add_column add_column describe_column delete_key write_sums write_box write_box add_hdus add_odd_table "
+STEP_NAMES += "copy_hdu create set_threads refuse_rows refuse_rows refuse_changes refuse_changes refuse_changes"
 
 
 def parts_of(path):
@@ -1451,7 +1475,8 @@ def ask(path, name, number):
     try:
         found = CALLS[name](path, number)
     except Exception as error:
-        return f"{type(error).__name__}: {error}"
+        # New rows can lie behind the last HDU already. Then there are other reasons why nothing else comes.
+        return re.sub(r"(could not move to HDU) \(.*", r"\1", f"{type(error).__name__}: {error}", flags=re.S | re.I)
     seen = hashlib.md5()
     for name, values in found.items() if isinstance(found, dict) else [("", found)]:
         seen.update(name.encode())
@@ -1461,7 +1486,7 @@ def ask(path, name, number):
 
 
 def read_all_the_time(path, over):
-    """Call one function after the other until there is a file with the name `over`. Only new answers are of interest."""
+    """Call one function after the other until there is a file with the name `over`. Only new answers count."""
     rng, last, answers = np.random.default_rng(0), {}, []
     while not os.path.exists(over):
         question = list(CALLS)[rng.integers(4)], int(rng.integers(4))
@@ -1485,18 +1510,22 @@ class Watched(Story):
 
     def call(self, name, *args, **options):
         done = super().call(name, *args, **options)
-        if os.path.exists(self.path):
-            self.states.append({(name, number): ask(self.path, name, number) for name in CALLS for number in range(4)})
+        self.look()
         return done
 
+    def look(self):
+        if os.path.exists(self.path):
+            self.states.append({(name, number): ask(self.path, name, number) for name in CALLS for number in range(4)})
+
     def stream(self):
-        """Batches change the file itself. Nobody sees that behind the last row, if there is no heap that has to move."""
+        """Batches change the file itself. Nobody sees that behind the last row, if no heap has to move."""
         last = len(self.hdus) - 1
         if isinstance(self.hdus[last], Table) and _native.read_keys(self.path, last, ["PCOUNT"])["PCOUNT"] == 0:
             hdus = self.hdus
             self.any_of = lambda kind: (last, hdus[last])
             super().stream()
             del self.any_of
+            self.look()  # Without `close`, the stream has ended only now.
 
 
 WATCHED = (
