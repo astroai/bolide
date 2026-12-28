@@ -168,6 +168,9 @@ def test_what_is_no_hdu(tmp_path, hdus, why):
     assert os.listdir(tmp_path) == []
     # Whoever calls this can have notes of their own there.
     _native.write_file(str(tmp_path / "a.fits"), [{"data": None, "header": {"A": 1}, "_note": 5}, {}])
+    # Before compressed images is an empty HDU.
+    _native.write_file(str(tmp_path / "b.fits"), [], algorithm="RICE_1")
+    assert _native.read_num_hdus(str(tmp_path / "b.fits")) == 1
 
 
 def test_wrong_images(tmp_path):

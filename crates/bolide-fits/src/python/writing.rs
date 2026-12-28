@@ -639,9 +639,6 @@ fn write_file(
         let cards = cards(hdu.get("_cards")?.as_ref())?;
         headers.push((hdu, keys, cards));
     }
-    if headers.is_empty() {
-        return Err(PyValueError::new_err("there is no HDU to write"));
-    }
     let mut file = if at_end {
         away(py, || Edit::behind(path))?
     } else {
@@ -649,6 +646,8 @@ fn write_file(
     };
     if codec.is_some() && !at_end {
         away(py, || images::add(&mut file, None, Header::default(), checksum, 1))?;
+    } else if headers.is_empty() {
+        return Err(PyValueError::new_err("there is no HDU to write"));
     }
     for (hdu, keys, cards) in headers {
         let header = Header {
