@@ -11,7 +11,7 @@ use bolide_compat::storage::Pieces;
 
 use super::cards::{self, Header};
 use super::columns::Change;
-use super::{failed, set_checksums};
+use super::{Edit, failed, set_checksums};
 use crate::checksums::Sum;
 
 /// How an image is compressed.
@@ -270,9 +270,9 @@ fn numbers_of(dtype: DType, bytes: &[u8]) -> Option<Pixels<'_>> {
     })
 }
 
-/// A file with one compressed image, whose rows come one block after the other.
+/// A new file with one compressed image, whose rows come one block after the other. It goes away unless it is finished.
 pub struct Stream {
-    file: File,
+    file: Edit,
     dtype: DType,
     shape: Vec<usize>,
     /// So many rows make a row of tiles.
@@ -300,7 +300,7 @@ impl Stream {
             let text = "Unsupported storage dtype for a compressed image stream";
             return wrong(&format!("{text}: {}", dtype.name()));
         }
-        let mut file = super::create(path)?;
+        let mut file = Edit::create(path)?;
         add(&mut file, None, Header::default(), false, 1)?;
         begin_compressed(&mut file, dtype, shape, compression, header)?;
         // HCOMPRESS_1 can have larger tiles than those that the caller wants.
@@ -355,6 +355,13 @@ impl Stream {
     }
 
     pub fn finish(self) -> Result<()> {
-        super::finish(self.file, "a compressed image stream")
+        let (rows, missing) = (self.shape[0], self.shape[0] - self.done);
+        if missing > 0 {
+            return Err(Error::Argument(format!(
+                "the image is not complete: {missing} of its {rows} rows are missing, from row {} on",
+                self.done
+            )));
+        }
+        self.file.finish("a compressed image stream")
     }
 }

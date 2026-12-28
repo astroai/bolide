@@ -1,0 +1,376 @@
+//! A file that somebody makes or changes, from the beginning until it is whole again.
+//!
+//! Every change has three steps. First comes everything that can be wrong with what the caller has, and with the file.
+//! Then the disk has to have room for all of the new file, see [`Edit::take_room`]. Only then the first byte changes
+//! that the file had before. So an error leaves the file as it was. The exceptions are a disk that breaks, and a
+//! program that is stopped while it moves old bytes to another place. A change in a copy is safe from both, see
+//! [`At::is_atomic`].
+
+use std::fmt::Display;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::ops::{Deref, DerefMut};
+use std::path::Path;
+use std::time::Instant;
+
+use bolide_base::publish::Draft;
+use bolide_base::{Error, Result, Version, copying, pool};
+use bolide_compat::errors::{Done, Fail};
+use bolide_compat::file::File;
+use bolide_compat::storage::Storage;
+use bolide_compat::structure::{DATA_UNDEFINED, IMAGE_HDU, RECORD, whole_records};
+use bolide_compat::{errors, packed, status};
+
+use super::failed;
+use super::sums::{Sums, What};
+use crate::{Fits, names};
+
+/// The end of the name that a new file has until it is complete. When a program dies meanwhile, whoever finds such a
+/// file can tell what it is.
+pub const ENDING: &str = ".tmp.fits";
+
+/// Where somebody changes a file, and how.
+#[derive(Clone, Copy, Debug)]
+pub struct At<'a> {
+    pub path: &'a str,
+    /// The number of the HDU, counted from the one that the name asks for.
+    pub hdu: usize,
+    /// Whether the change happens in a copy, which takes the place of the file when it is complete. That takes longer,
+    /// but the file is whole at any time, whatever happens to the program, and whoever reads it meanwhile.
+    pub is_atomic: bool,
+}
+
+impl<'a> At<'a> {
+    /// In the file itself.
+    pub fn new(path: &'a str, hdu: usize) -> At<'a> {
+        At {
+            path,
+            hdu,
+            is_atomic: false,
+        }
+    }
+}
+
+/// A file with an HDU that is about to change, or a new file. Unless it comes to [`Edit::finish`], it is as it was
+/// before.
+pub struct Edit {
+    file: File,
+    path: String,
+    /// What gets its name or its place in the end: a new file, or a changed copy.
+    draft: Option<Draft>,
+    /// The file that the draft is a copy of, and what was known about it then.
+    original: Option<(fs::File, Version)>,
+    /// What becomes of the checksums of the HDU, if it has some.
+    sums: Option<Sums>,
+    lacks_sum: bool,
+    is_finished: bool,
+}
+
+impl Deref for Edit {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl DerefMut for Edit {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+}
+
+impl Edit {
+    // ---- the beginning ----
+
+    /// Open a file to change one of its HDUs. `what` says what for. A name means the same as for a reader, except that
+    /// nobody can change a section of an image.
+    pub fn open(at: At<'_>, what: &str) -> Result<Edit> {
+        let edit = Edit::open_header(at, what)?;
+        refuse_short_data(&edit, at)?;
+        Ok(edit)
+    }
+
+    /// The same for the header of the last HDU, in a file that ends with it, and gets the data later.
+    pub fn open_alone(at: At<'_>, what: &str) -> Result<Edit> {
+        let mut edit = Edit::open_header(at, what)?;
+        edit.is_alone = true;
+        Ok(edit)
+    }
+
+    fn open_header(At { path, hdu, is_atomic }: At<'_>, what: &str) -> Result<Edit> {
+        let name = names::parse(path)?;
+        if name.has_section {
+            let why = "an edit cannot be limited to the section of an image; see write_subset";
+            return names::refuse(path, why);
+        }
+        let hdu = if name.rest.is_empty() {
+            hdu
+        } else {
+            hdu.saturating_add(Fits::open(path)?.first())
+        };
+        let begin = Instant::now();
+        let cannot = |why: &dyn Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
+        let file = OpenOptions::new().read(true).write(true).open(name.path);
+        let mut file = file.map_err(|error| cannot(&error))?;
+        let (mut draft, mut original) = (None, None);
+        if is_atomic {
+            let copied = copy_beside(&file, name.path.as_ref());
+            let (new, copy, version) = copied.map_err(|error| cannot(&error))?;
+            (draft, original) = (Some(new), Some((std::mem::replace(&mut file, copy), version)));
+        }
+        let mut edit = Edit::begin(file, draft, path, begin)?;
+        edit.original = original;
+
+        let mut start = [0; 2];
+        if edit.size() >= 2 && edit.read_at(0, &mut start).is_ok() && packed::is_packed(start) {
+            return Err(cannot(
+                &"it is compressed as a whole, and cannot be changed in its place",
+            ));
+        }
+        edit.go_to(hdu, what)?;
+        Ok(edit)
+    }
+
+    /// Read the header of an HDU, which is the one that changes. `what` says what for.
+    pub fn go_to(&mut self, hdu: usize, what: &str) -> Result<()> {
+        let Edit { file, path, .. } = self;
+        let opened = file.begin();
+        opened.map_err(|fail| failed(format_args!("Could not open FITS file {what}: {path}"), fail))?;
+        let number = i32::try_from(hdu).ok().and_then(|hdu| hdu.checked_add(1));
+        let moved = number
+            .ok_or(Fail(status::BAD_HDU_NUM))
+            .and_then(|number| file.move_to(number));
+        moved.map_err(|fail| failed(format_args!("Could not move to HDU {hdu} of {path}"), fail))
+    }
+
+    /// Create a file where none is.
+    pub fn create(path: &str) -> Result<Edit> {
+        names::refuse_programs(path)?;
+        let begin = Instant::now();
+        let made = Draft::with_its_name(path.as_ref());
+        let cannot = |error| Error::Internal(format!("Could not create FITS file {path}: {error}"));
+        let (draft, file) = made.map_err(cannot)?;
+        Edit::begin(file, Some(draft), path, begin)
+    }
+
+    /// Write to a file that was opened just now, and is empty if it is a draft. Its name should be one that
+    /// [`names::refuse_programs`] accepts.
+    pub fn begin(file: fs::File, draft: Option<Draft>, path: &str, begin: Instant) -> Result<Edit> {
+        let file = File::new(path.as_bytes(), storage(file, path, begin)?, true);
+        Ok(Edit::new(file, draft, path))
+    }
+
+    /// Add HDUs to a file that exists, and ends with whole blocks. What it has already does not change.
+    pub fn behind(path: &str) -> Result<Edit> {
+        let begin = Instant::now();
+        let file = OpenOptions::new().read(true).write(true).open(path);
+        let storage = storage(file.map_err(|error| Error::io(path.as_ref(), &error))?, path, begin)?;
+        if storage.size() == 0 || storage.size() % RECORD as u64 != 0 {
+            return Err(Error::File(format!(
+                "{path}: nothing can follow a file that does not end with a whole block"
+            )));
+        }
+        Ok(Edit::new(File::behind(path.as_bytes(), storage), None, path))
+    }
+
+    fn new(file: File, draft: Option<Draft>, path: &str) -> Edit {
+        Edit {
+            file,
+            path: path.to_owned(),
+            draft,
+            original: None,
+            sums: None,
+            lacks_sum: false,
+            is_finished: false,
+        }
+    }
+
+    /// The file on the disk, for somebody who writes to it past everything else here.
+    pub fn disk(&self) -> &fs::File {
+        self.storage().file().expect("nobody makes one of a file in memory")
+    }
+
+    // ---- before the first byte changes ----
+
+    /// Look at the checksums of the HDU, which are right in the end if they are right now. `what` is about to change.
+    /// Nothing happens if there are none.
+    pub fn keep_sums(&mut self, what: What) -> Result<()> {
+        let has = |file: &mut File, name| file.find(name, 0).is_some();
+        self.lacks_sum = has(self, "CHECKSUM") != has(self, "DATASUM");
+        self.sums = Sums::before(self, what, pool::available())?;
+        if self.lacks_sum {
+            let done = self.take_room(self.size());
+            done.map_err(|fail| incomplete("the checksums", fail))?;
+        }
+        Ok(())
+    }
+
+    /// The same for an HDU that gets checksums if it has none.
+    pub fn renew_sums(&mut self, what: What) -> Result<()> {
+        self.keep_sums(what)?;
+        self.sums.get_or_insert(Sums::Unknown);
+        Ok(())
+    }
+
+    /// Whether the HDU has one of the two checksums, and gets the other one.
+    pub fn lacks_sum(&self) -> bool {
+        self.lacks_sum
+    }
+
+    /// So many bytes come in the place of the old ones, and not as many as [`Edit::keep_sums`] has heard.
+    pub fn count_new(&mut self, bytes: u64) {
+        if let Some(Sums::Changed(_, moves)) = &mut self.sums {
+            moves.new = bytes;
+        }
+    }
+
+    /// Make sure that the disk has room for a file that is so long, and for what the checksums need beyond that.
+    pub fn take_room(&mut self, size: i64) -> Done {
+        // The card that is missing can be the first one of another block.
+        let more = if self.lacks_sum { RECORD } else { 0 };
+        self.file.take_room(whole_records(size).saturating_add(more))
+    }
+
+    // ---- the change ----
+
+    /// Let `work` change the file, and finish that. After an error, all of it is taken back.
+    pub fn change(self, what: &str, work: impl FnOnce(&mut Edit) -> Result<()>) -> Result<()> {
+        self.change_if(what, |edit| work(edit).map(|()| true)).map(|_| ())
+    }
+
+    /// The same for somebody who may find out that nothing changes, and says false then.
+    pub fn change_if(mut self, what: &str, work: impl FnOnce(&mut Edit) -> Result<bool>) -> Result<bool> {
+        match work(&mut self) {
+            Ok(true) => self.finish(what).map(|()| true),
+            Ok(false) => Ok(false),
+            Err(error) => Err(self.give_up(error)),
+        }
+    }
+
+    /// Change nothing but the header. `work` gets a copy of it, so that the file does not change before all of it is
+    /// right, and what is behind it moves only once.
+    pub fn change_header(&mut self, work: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+        let mut header = self.header_alone();
+        work(&mut header)?;
+        let take = || {
+            header.redefine()?;
+            let more = header.layout.datastart - (self.layout.datastart - self.start());
+            if more > 0 {
+                self.take_room(self.size().saturating_add(more))?;
+            }
+            self.take_header(header)
+        };
+        take().map_err(|fail| failed("Failed to write a FITS header", fail))
+    }
+
+    // ---- the end ----
+
+    /// Put everything in order, and hand it to the system. A draft gets its name.
+    pub fn finish(mut self, what: &str) -> Result<()> {
+        self.complete(what)?;
+        let path = std::mem::take(&mut self.path);
+        self.publish(false).map_err(|error| Error::io(path.as_ref(), &error))
+    }
+
+    /// The same without the name.
+    pub fn complete(&mut self, what: &str) -> Result<()> {
+        self.save(what).map_err(|error| self.give_up(error))?;
+        self.is_finished = true;
+        Ok(())
+    }
+
+    /// Hand all rows to the system, for somebody who goes on with more. From here on, nobody can take them back. What
+    /// needs a look at all of the data waits for the end, such as the checksums.
+    pub fn save_rows(&mut self, what: &str) -> Result<()> {
+        self.file.save_rows().map_err(|fail| incomplete(what, fail))
+    }
+
+    fn save(&mut self, what: &str) -> Result<()> {
+        let wrong = |fail| incomplete(what, fail);
+        self.file.finish().map_err(wrong)?;
+        if let Some(sums) = self.sums.take() {
+            sums.after(&mut self.file, pool::available())?;
+            self.file.redefine().map_err(wrong)?;
+        }
+        self.file.flush().map_err(wrong)
+    }
+
+    /// Give a draft its name, or the place of the file that it is a copy of. If it `lasts`, it survives a power
+    /// failure.
+    pub fn publish(mut self, lasts: bool) -> io::Result<()> {
+        if let Some((original, version)) = &self.original
+            && Version::now(original)? != *version
+        {
+            return Err(io::Error::other("another program has changed it meanwhile"));
+        }
+        self.draft.take().map_or(Ok(()), |draft| draft.publish(lasts))
+    }
+
+    /// Take everything back. The error says so if that is not possible any more.
+    pub fn give_up(&mut self, error: Error) -> Error {
+        let place = format!("from HDU {} on", self.current());
+        self.give_up_at(&place, error)
+    }
+
+    /// The same for somebody who knows better which part of the file is damaged then.
+    pub fn give_up_at(&mut self, place: &str, error: Error) -> Error {
+        let Some(lost) = self.file.undo().filter(|_| self.draft.is_none()) else {
+            return error;
+        };
+        let (path, first, last) = (&self.path, lost.start, lost.end - 1);
+        error.at(format_args!(
+            "{path} is damaged {place}, because only a part of the bytes {first} to {last} has changed"
+        ))
+    }
+}
+
+impl Drop for Edit {
+    fn drop(&mut self) {
+        if !self.is_finished {
+            self.file.undo();
+        }
+    }
+}
+
+fn storage(file: fs::File, path: &str, begin: Instant) -> Result<Storage> {
+    errors::clear();
+    let mut storage = Storage::disk(file, begin).map_err(|error| Error::io(path.as_ref(), &error))?;
+    storage.threads = pool::available();
+    Ok(storage)
+}
+
+/// Copy a file, and tell what is known about it.
+fn copy_beside(file: &fs::File, path: &Path) -> io::Result<(Draft, fs::File, Version)> {
+    let version = Version::now(file)?;
+    let (draft, copy) = Draft::new(path, true, ENDING)?;
+    copying::copy(file, 0..version.size, &copy, 0, pool::available())?;
+    Ok((draft, copy, version))
+}
+
+/// Whatever is written into an HDU that ends too early would hide that something is missing.
+fn refuse_short_data(file: &File, At { path, hdu, .. }: At<'_>) -> Result<()> {
+    let layout = &file.layout;
+    if layout.datastart == DATA_UNDEFINED {
+        return Ok(());
+    }
+    // THEAP can count the gap before the heap twice, together with PCOUNT.
+    let rows = if layout.hdutype == IMAGE_HDU {
+        layout.heapstart
+    } else {
+        layout.rowlength.saturating_mul(layout.numrows)
+    };
+    let declared = rows.saturating_add(layout.heapsize);
+    let there = file.size().saturating_sub(layout.datastart).max(0);
+    if there >= declared {
+        return Ok(());
+    }
+    Err(Error::File(format!(
+        "{path}: HDU {hdu}: data truncated ({there} of {declared} bytes)"
+    )))
+}
+
+fn incomplete(what: &str, fail: Fail) -> Error {
+    let why = "the file is incomplete: disk full, quota or file-size limit?";
+    failed(format_args!("Failed to finish {what}, {why}"), fail)
+}

@@ -613,6 +613,8 @@ pub(super) enum How<'a> {
 
 /// A column that is ready to be written.
 pub(super) struct Put<'a> {
+    /// The number of the column, counted from 0.
+    pub index: usize,
     pub name: String,
     /// The first byte of its cells in a row, and how many there are.
     pub start: usize,
@@ -781,6 +783,7 @@ impl Target<'_> {
         let code = column.tdatatype;
         let start = usize::try_from(column.tbcol).map_err(|_| self.wrong("found a column that begins nowhere"))?;
         let put = |size: usize, how, missing| Put {
+            index: self.index,
             name: self.name.to_owned(),
             start,
             size,
@@ -813,12 +816,14 @@ impl Target<'_> {
             }
             let is_long = column.format().contains(&b'Q');
             let arrays = Arrays {
+                index: self.index,
                 name: self.name.to_owned(),
                 start,
                 is_long,
                 code,
                 lists,
                 changes,
+                places: Vec::new(),
             };
             arrays.check()?;
             return Ok(Ready::Arrays(arrays));
@@ -1043,8 +1048,21 @@ pub(super) enum Ready<'a> {
     Arrays(Arrays<'a>),
 }
 
+impl Ready<'_> {
+    /// The column is somewhere else in the rows now, because all descriptors have 16 bytes.
+    pub fn follow(&mut self, columns: &[Column]) {
+        let start = |index: usize| columns[index].tbcol as usize;
+        match self {
+            Ready::Cells(put) => put.start = start(put.index),
+            Ready::Arrays(arrays) => (arrays.start, arrays.is_long) = (start(arrays.index), true),
+        }
+    }
+}
+
 /// Arrays of variable length that need a place behind the rows.
 pub(super) struct Arrays<'a> {
+    /// The number of the column, counted from 0.
+    pub index: usize,
     pub name: String,
     pub start: usize,
     pub is_long: bool,
@@ -1053,6 +1071,8 @@ pub(super) struct Arrays<'a> {
     pub lists: Lists<'a>,
     /// One for each array, or for the numbers of all rows.
     changes: Vec<Change>,
+    /// How many numbers each array has, and where it begins in the heap, as soon as that is known.
+    pub places: Vec<(u64, u64)>,
 }
 
 impl Arrays<'_> {

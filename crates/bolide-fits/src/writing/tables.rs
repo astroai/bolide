@@ -274,18 +274,13 @@ pub fn add(
         ready.push(target.prepare(file, column.payload, rows)?);
     }
     let sum = has_checksums.then(Sum::default);
-    rows::put(
-        file,
-        ready,
-        Rows {
-            first: 0,
-            count: rows,
-            are_new: true,
-        },
-        sum.as_ref(),
-        threads,
-        CREATE,
-    )?;
+    let rows = Rows {
+        first: 0,
+        count: rows,
+        are_new: true,
+    };
+    let heap = rows::place_arrays(file, &mut ready, rows).map_err(cannot)?;
+    rows::put(file, ready, rows, heap, sum.as_ref(), threads, CREATE)?;
     let Some(sum) = sum else { return Ok(()) };
     if is_ascii {
         // The blanks that fill the last record count too.

@@ -13,7 +13,8 @@ use crate::fits::BLOCK;
 use crate::tables::Table;
 use crate::tables::packed::Summary;
 
-/// Compress a table, and write the data of the new one from the byte `at` of the file `out`, which exists.
+/// Compress a table, and write the data of the new one from the byte `at` of the file `out`, which exists. After an
+/// error, that has its old length.
 pub fn pack(path: &str, hdu: usize, out: &str, at: u64, codecs: &[String], rows: usize) -> Result<Summary> {
     let (fits, table) = open(path, hdu)?;
     if table.is_text || table.packed.is_some() {
@@ -21,13 +22,15 @@ pub fn pack(path: &str, hdu: usize, out: &str, at: u64, codecs: &[String], rows:
     }
     let out = Out::open(out)?;
     let reader = fits.reader(&table, pool::available());
-    let made = reader.pack(codecs, rows, |bytes, place| out.write(bytes, at + place))?;
-    check_source(&fits, &out.file)?;
-    Ok(made)
+    out.grow(|| {
+        let made = reader.pack(codecs, rows, |bytes, place| out.write(bytes, at.saturating_add(place)))?;
+        check_source(&fits, &out.file)?;
+        Ok(made)
+    })
 }
 
 /// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and ends
-/// there. Return where the file ends then.
+/// there. After an error, it still does. Return where the file ends then.
 pub fn unpack(path: &str, hdu: usize, out: &str, at: u64) -> Result<u64> {
     let (fits, table) = open(path, hdu)?;
     let without = || Error::Argument("not a tile-compressed table (ZTABLE is not T)".into());
@@ -37,14 +40,19 @@ pub fn unpack(path: &str, hdu: usize, out: &str, at: u64) -> Result<u64> {
     let mut header = packed.plain.header.cards().as_flattened().to_vec();
     header.extend(b"END");
     header.resize(header.len().next_multiple_of(BLOCK as usize), b' ');
-    out.write(&header, at)?;
-    let at = at + header.len() as u64;
-    let end = at + size.next_multiple_of(BLOCK);
-    out.file.set_len(end).map_err(|error| out.failed(&error))?;
-    fits.reader(&table, pool::available())
-        .restore(packed, |bytes, place| out.write(bytes, at + place))?;
-    check_source(&fits, &out.file)?;
-    Ok(end)
+    let start = at.saturating_add(header.len() as u64);
+    let end = size
+        .checked_next_multiple_of(BLOCK)
+        .and_then(|size| start.checked_add(size));
+    let end = end.ok_or_else(|| Error::Argument("no file can be as long as this table".into()))?;
+    out.grow(|| {
+        out.write(&header, at)?;
+        out.file.set_len(end).map_err(|error| out.failed(&error))?;
+        fits.reader(&table, pool::available())
+            .restore(packed, |bytes, place| out.write(bytes, start + place))?;
+        check_source(&fits, &out.file)?;
+        Ok(end)
+    })
 }
 
 fn open(path: &str, hdu: usize) -> Result<(Fits, Arc<Table>)> {
@@ -63,6 +71,14 @@ impl Out<'_> {
         let file = OpenOptions::new().write(true).open(path);
         let file = file.map_err(|error| Error::io(path.as_ref(), &error))?;
         Ok(Out { file, path })
+    }
+
+    /// Do something that makes the file longer. After an error, it ends where it did.
+    fn grow<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let old = self.file.metadata().map_err(|error| self.failed(&error))?.len();
+        work().inspect_err(|_| {
+            let _ = self.file.set_len(old);
+        })
     }
 
     fn write(&self, bytes: &[u8], at: u64) -> Result<()> {

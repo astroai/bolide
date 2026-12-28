@@ -25,14 +25,16 @@ use crate::checksums::{self, Answer};
 use crate::writing::boxes;
 use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Lists, Payload, Row};
+use crate::writing::edit::ENDING;
 use crate::writing::images::Stream;
 use crate::writing::images::{self, Compression};
 use crate::writing::packed;
 use crate::writing::rows::{self, Batch, MOST_SHORT, Stored, Way};
 use crate::writing::splice::{self, Piece};
-use crate::writing::sums::{Sums, What};
+use crate::writing::sums::What;
 use crate::writing::tables::{self, Format, New, Null, Schema};
 use crate::writing::texts::Texts;
+use crate::writing::{At, Edit};
 use crate::{Fits, about, compare};
 use crate::{Which, names, writing};
 
@@ -557,33 +559,29 @@ fn compression(codec: Codec, options: Option<&Bound<'_, PyDict>>) -> PyResult<Co
     })
 }
 
-/// The name of a new file until it is complete. When a program dies meanwhile, whoever finds such a file can tell what it
-/// is by its name.
-const ENDING: &str = ".tmp.fits";
-
 /// A file that begins now: at once under its name if nothing has it, or beside it. In the second case it gets the name
 /// when it is complete, and with `replaces` in place of the file that has it.
-fn begin(py: Python<'_>, path: &str, replaces: Option<bool>) -> PyResult<(File, Option<Draft>)> {
+fn begin(py: Python<'_>, path: &str, replaces: Option<bool>) -> PyResult<Edit> {
     let Some(replaces) = replaces else {
-        return Ok((away(py, || writing::create(path))?, None));
+        return away(py, || Edit::create(path));
     };
     names::refuse_programs(path).map_err(raised)?;
     let start = Instant::now();
     let draft = py.detach(|| Draft::new(path.as_ref(), replaces, ENDING));
     let (draft, file) = draft.map_err(|error| os_error(path.as_ref(), error))?;
-    Ok((away(py, || writing::begin_with(file, path, start))?, Some(draft)))
+    away(py, || Edit::begin(file, Some(draft), path, start))
 }
 
-fn finish(py: Python<'_>, file: File, draft: Option<Draft>, path: &str, lasts: bool, what: &str) -> PyResult<()> {
-    away(py, || writing::finish(file, what))?;
-    let Some(draft) = draft else { return Ok(()) };
-    py.detach(|| draft.publish(lasts))
+fn finish(py: Python<'_>, mut file: Edit, path: &str, lasts: bool, what: &str) -> PyResult<()> {
+    away(py, || file.complete(what))?;
+    py.detach(|| file.publish(lasts))
         .map_err(|error| os_error(path.as_ref(), error))
 }
 
 /// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the new
 /// one is complete. Without it, nothing may be there. If the file `lasts`, it survives a power failure. With `at_end`, the
-/// HDUs come behind those of a file that exists, whose bytes stay as they are.
+/// HDUs come behind those of a file that exists, whose bytes stay as they are. After an error, nothing is left of what
+/// is new.
 ///
 /// Each has the pixels of an image in `data`, or what its method `to_tensor()` returns, or the columns of a table in
 /// `_raw_data`, with `_schema` and `_logical_nulls`. `header` has its keywords, and `_cards` more of them with their
@@ -610,8 +608,8 @@ fn write_file(
         let cards = cards(hdu.get("_cards")?.as_ref())?;
         headers.push((hdu, keys, cards));
     }
-    let (mut file, draft) = if at_end {
-        (away(py, || writing::append(path))?, None)
+    let mut file = if at_end {
+        away(py, || Edit::behind(path))?
     } else {
         begin(py, path, replace)?
     };
@@ -659,12 +657,13 @@ fn write_file(
             }
         })?;
     }
-    finish(py, file, draft, path, lasts, "a new FITS file")
+    finish(py, file, path, lasts, "a new FITS file")
 }
 
-/// Put pixels into the box of an image that begins at `start`, in the place of the old ones. The numbers are those that a
-/// reader finds, whatever BSCALE and BZERO make of them. The result is the number of the HDU if only all of its data can
-/// tell the new checksums, which is left to the caller, and `None` otherwise.
+/// Put pixels into the box of an image that begins at `start`, in the place of the old ones. The numbers are those that
+/// a reader finds, whatever BSCALE and BZERO make of them. The result is the number of the HDU if only all of its data
+/// can tell the new checksums, which is left to the caller, and `None` otherwise. If the program is stopped meanwhile,
+/// some of these pixels have their old values, and the checksums are wrong.
 #[pyfunction]
 fn write_box(
     py: Python<'_>,
@@ -717,7 +716,7 @@ fn write_table(
 ) -> PyResult<()> {
     let (keys, cards) = (keys(header)?, self::cards(cards)?);
     let table = Table::new(columns, logical_nulls, schema, ascii)?;
-    let (mut file, draft) = begin(py, path, replace)?;
+    let mut file = begin(py, path, replace)?;
     away(py, || {
         images::add(&mut file, None, Header::default(), checksum, 1)?;
         let header = Header {
@@ -727,7 +726,7 @@ fn write_table(
         };
         table.write(&mut file, header, ascii, checksum)
     })?;
-    finish(py, file, draft, path, lasts, "a new FITS table")
+    finish(py, file, path, lasts, "a new FITS table")
 }
 
 /// Where an HDU begins, where its data begin, where the next HDU does, and the header.
@@ -761,7 +760,8 @@ fn read_places<'py>(py: Python<'py>, path: &str) -> PyResult<Vec<PyPlace<'py>>> 
     Ok(places.into_iter().map(place).collect())
 }
 
-/// Create a file, where none is, of pieces. With `at_end`, put them behind what a file has already.
+/// Create a file, where none is, of pieces. With `at_end`, put them behind what a file has already. After an error,
+/// nothing is left of what is new.
 ///
 /// A piece is bytes, or `(path, start, end)` for a range of a FITS file, which goes to the end of it with None, or
 /// `(count, tables, cells)` for the rows of a table. Those take their cells, `(table, start, size)` each, from the same
@@ -796,16 +796,20 @@ type OfPacked = (usize, usize, u64, Vec<usize>, Vec<&'static str>);
 /// Pack a whole file with gzip into a new one.
 #[pyfunction]
 fn pack_gzip(py: Python<'_>, path: PathBuf, target: PathBuf) -> PyResult<()> {
-    py.detach(|| {
-        let bytes = std::fs::read(&path).map_err(|error| (&path, error))?;
-        let file = std::fs::File::create_new(&target).map_err(|error| (&target, error))?;
-        bolide_compat::packed::pack(&bytes, &file).map_err(|error| (&target, error))
-    })
-    .map_err(|(path, error)| os_error(path, error))
+    let pack = |bytes: &[u8]| {
+        let (draft, file) = Draft::with_its_name(&target)?;
+        bolide_compat::packed::pack(bytes, &file)?;
+        draft.publish(false)
+    };
+    let done = py.detach(|| match std::fs::read(&path) {
+        Ok(bytes) => pack(&bytes).map_err(|error| (&target, error)),
+        Err(error) => Err((&path, error)),
+    });
+    done.map_err(|(path, error)| os_error(path, error))
 }
 
-/// Compress a table, and write the data of the new one from the byte `at` of the file `out`, which exists.
-/// Returns what its header has to say.
+/// Compress a table, and write the data of the new one from the byte `at` of the file `out`, which exists. After an
+/// error, that has its old length. Returns what the header has to say.
 #[pyfunction]
 fn pack_table(
     py: Python<'_>,
@@ -821,19 +825,29 @@ fn pack_table(
 }
 
 /// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and ends
-/// there. Returns where the file ends then.
+/// there. After an error, it still does. Returns where the file ends then.
 #[pyfunction]
 fn unpack_table(py: Python<'_>, path: &str, hdu: usize, out: &str, at: u64) -> PyResult<u64> {
     away(py, || packed::unpack(path, hdu, out, at))
 }
 
 // ---- changes ----
+//
+// Whatever goes wrong, a file that one of these has changed is as it was before, unless the error says that it is
+// damaged. Only a disk that breaks can do that. What a program leaves that is stopped in the middle of a change is
+// another question, and each function has its answer. All of them make the change in a copy if it is `atomic`, which
+// then takes the place of the file. So the file is whole at any time, for a program that is stopped and for one that
+// reads.
 
 /// Change a file. What is known about it is wrong from then on.
-fn change<T: Send>(py: Python<'_>, path: &str, work: impl FnOnce() -> bolide_base::Result<T> + Send) -> PyResult<T> {
+fn change<T: Send>(
+    py: Python<'_>,
+    (path, hdu, is_atomic): (&str, usize, bool),
+    work: impl FnOnce(At<'_>) -> bolide_base::Result<T> + Send,
+) -> PyResult<T> {
     away(py, || {
         files::forget(path);
-        let done = work();
+        let done = work(At { path, hdu, is_atomic });
         files::changed(path);
         done
     })
@@ -879,8 +893,13 @@ fn way(may_widen: bool, most_heap: u64) -> Way {
 ///
 /// Without `may_widen`, it returns False and changes nothing when a table with arrays of different lengths gets so much
 /// of them that all rows have to become longer.
+///
+/// If the table is the last HDU and has no arrays of different lengths, a program that is stopped leaves it as it was.
+/// Otherwise the arrays or the HDUs behind it have to move, and the file is damaged if that is not finished. An
+/// `atomic` change is safe from that, and takes as long as to copy the file.
 #[pyfunction]
-#[pyo3(signature = (path, hdu, columns, *, logical_nulls=None, stored=Vec::new(), may_widen=true, most_heap=MOST_SHORT))]
+#[pyo3(signature = (path, hdu, columns, *, logical_nulls=None, stored=Vec::new(), may_widen=true, most_heap=MOST_SHORT,
+                    atomic=false))]
 #[expect(clippy::too_many_arguments, reason = "all but three have names in Python")]
 fn append_rows(
     py: Python<'_>,
@@ -891,26 +910,31 @@ fn append_rows(
     stored: Vec<String>,
     may_widen: bool,
     most_heap: u64,
+    atomic: bool,
 ) -> PyResult<bool> {
     let mut new = NewRows::new(columns, logical_nulls)?;
-    let work = || rows::append(path, hdu, new.batch(Stored::Those(stored))?, way(may_widen, most_heap));
-    change(py, path, work)
+    change(py, (path, hdu, atomic), |at| {
+        rows::append(at, new.batch(Stored::Those(stored))?, way(may_widen, most_heap))
+    })
 }
 
 /// Add rows of numbers to a table which stores them as they are. Returns False, and changes nothing, if a column is
 /// missing or has another type, a scale or an offset, or if the table cannot be changed. `append_rows` is for all of
-/// that.
+/// that, and says what happens if the program is stopped, and for whom `atomic` is.
 #[pyfunction]
-fn append_plain(py: Python<'_>, path: &str, hdu: usize, columns: &Bound<'_, PyDict>) -> PyResult<bool> {
+#[pyo3(signature = (path, hdu, columns, *, atomic=false))]
+fn append_plain(py: Python<'_>, path: &str, hdu: usize, columns: &Bound<'_, PyDict>, atomic: bool) -> PyResult<bool> {
     let mut new = NewRows::new(columns, None)?;
-    let work = || rows::append_plain(path, hdu, new.batch(Stored::Those(Vec::new()))?, pool::available());
-    change(py, path, work)
+    change(py, (path, hdu, atomic), |at| {
+        rows::append_plain(at, new.batch(Stored::Those(Vec::new()))?, pool::available())
+    })
 }
 
-/// The same as `append_rows` for rows that come before the one with the number `first`, counted from 0.
+/// The same as `append_rows` for rows that come before the one with the number `first`, counted from 0. Those behind it
+/// have to move, so if the program is stopped meanwhile and the change is not `atomic`, the file is damaged.
 #[pyfunction]
 #[pyo3(signature = (path, hdu, first, columns, *, logical_nulls=None, stored=Vec::new(), may_widen=true,
-                    most_heap=MOST_SHORT))]
+                    most_heap=MOST_SHORT, atomic=false))]
 #[expect(clippy::too_many_arguments, reason = "all but four have names in Python")]
 fn insert_rows(
     py: Python<'_>,
@@ -922,24 +946,21 @@ fn insert_rows(
     stored: Vec<String>,
     may_widen: bool,
     most_heap: u64,
+    atomic: bool,
 ) -> PyResult<bool> {
     let mut new = NewRows::new(columns, logical_nulls)?;
-    let work = || {
-        rows::insert(
-            path,
-            hdu,
-            first,
-            new.batch(Stored::Those(stored))?,
-            way(may_widen, most_heap),
-        )
-    };
-    change(py, path, work)
+    change(py, (path, hdu, atomic), |at| {
+        rows::insert(at, first, new.batch(Stored::Those(stored))?, way(may_widen, most_heap))
+    })
 }
 
 /// The same for rows that are there already, from the one with the number `first` on. Other columns stay as they are.
+///
+/// If the program is stopped meanwhile and the change is not `atomic`, some of these cells have their old values and
+/// some the new ones. Only if HDUs behind the table have to move for longer arrays, the file can be damaged.
 #[pyfunction]
 #[pyo3(signature = (path, hdu, first, columns, *, logical_nulls=None, stored=Vec::new(), may_widen=true,
-                    most_heap=MOST_SHORT))]
+                    most_heap=MOST_SHORT, atomic=false))]
 #[expect(clippy::too_many_arguments, reason = "all but four have names in Python")]
 fn update_rows(
     py: Python<'_>,
@@ -951,93 +972,120 @@ fn update_rows(
     stored: Vec<String>,
     may_widen: bool,
     most_heap: u64,
+    atomic: bool,
 ) -> PyResult<bool> {
     let mut new = NewRows::new(columns, logical_nulls)?;
-    let work = || {
-        rows::update(
-            path,
-            hdu,
-            first,
-            new.batch(Stored::Those(stored))?,
-            way(may_widen, most_heap),
-        )
-    };
-    change(py, path, work)
+    change(py, (path, hdu, atomic), |at| {
+        rows::update(at, first, new.batch(Stored::Those(stored))?, way(may_widen, most_heap))
+    })
 }
 
-/// Delete up to `count` rows from the one with the number `first` on, counted from 0.
+/// Delete up to `count` rows from the one with the number `first` on, counted from 0. All that follows has to move, so
+/// if the program is stopped meanwhile and the change is not `atomic`, the file is damaged.
 #[pyfunction]
-fn delete_rows(py: Python<'_>, path: &str, hdu: usize, first: usize, count: usize) -> PyResult<()> {
-    change(py, path, || rows::delete(path, hdu, first, count, pool::available()))
+#[pyo3(signature = (path, hdu, first, count, *, atomic=false))]
+fn delete_rows(py: Python<'_>, path: &str, hdu: usize, first: usize, count: usize, atomic: bool) -> PyResult<()> {
+    change(py, (path, hdu, atomic), |at| rows::delete(at, first, count))
 }
 
-/// Give columns other names, from a mapping of the old ones to the new ones.
+/// Give columns other names, from a mapping of the old ones to the new ones. This is a change of the header, see
+/// `write_cards`.
 #[pyfunction]
-fn rename_columns(py: Python<'_>, path: &str, hdu: usize, names: HashMap<String, String>) -> PyResult<()> {
-    change(py, path, || rows::rename(path, hdu, &names, pool::available()))
+#[pyo3(signature = (path, hdu, names, *, atomic=false))]
+fn rename_columns(
+    py: Python<'_>,
+    path: &str,
+    hdu: usize,
+    names: HashMap<String, String>,
+    atomic: bool,
+) -> PyResult<()> {
+    change(py, (path, hdu, atomic), |at| rows::rename(at, &names))
 }
 
+/// Remove columns. All rows have to move, so if the program is stopped meanwhile and the change is not `atomic`, the
+/// file is damaged.
 #[pyfunction]
-fn drop_columns(py: Python<'_>, path: &str, hdu: usize, names: Vec<String>) -> PyResult<()> {
-    change(py, path, || rows::drop(path, hdu, &names, pool::available()))
+#[pyo3(signature = (path, hdu, names, *, atomic=false))]
+fn drop_columns(py: Python<'_>, path: &str, hdu: usize, names: Vec<String>, atomic: bool) -> PyResult<()> {
+    change(py, (path, hdu, atomic), |at| rows::drop(at, &names))
 }
 
 /// Write keywords into the header of an HDU, from cards with a key, a value and a comment. What follows from the data
 /// stays as it is. When `is_alone` is true, the file ends with this header, and its data come later. When they are there,
 /// another call, which can be without cards, does what depends on them.
+///
+/// A header with room for all of them is written at once. Otherwise everything behind it has to move, and if the
+/// program is stopped meanwhile and the change is not `atomic`, the file is damaged.
 #[pyfunction]
-#[pyo3(name = "write_cards", signature = (path, hdu, cards, *, is_alone=false))]
-fn write_cards(py: Python<'_>, path: &str, hdu: usize, cards: &Bound<'_, PyAny>, is_alone: bool) -> PyResult<()> {
+#[pyo3(name = "write_cards", signature = (path, hdu, cards, *, is_alone=false, atomic=false))]
+fn write_cards(
+    py: Python<'_>,
+    path: &str,
+    hdu: usize,
+    cards: &Bound<'_, PyAny>,
+    is_alone: bool,
+    atomic: bool,
+) -> PyResult<()> {
     let cards = self::cards(Some(cards))?;
-    change(py, path, || {
-        let mut file = change_header(path, hdu, is_alone)?;
-        cards::put_all(&mut file, &cards)?;
-        writing::finish(file, "writing a header")
+    change(py, (path, hdu, atomic), |at| {
+        change_header(at, is_alone, "writing a header", |header| {
+            cards::put_all(header, &cards)
+        })
     })
 }
 
-fn change_header(path: &str, hdu: usize, is_alone: bool) -> bolide_base::Result<File> {
-    let open = if is_alone {
-        writing::change_alone
-    } else {
-        writing::change
-    };
-    open(path, hdu, "to write its header")
+/// Change nothing but a header. If its data are there, its checksums stay right.
+fn change_header(
+    at: At<'_>,
+    is_alone: bool,
+    what: &str,
+    work: impl FnOnce(&mut File) -> bolide_base::Result<()>,
+) -> bolide_base::Result<()> {
+    let open = if is_alone { Edit::open_alone } else { Edit::open };
+    open(at, "to write its header")?.change(what, |file| {
+        if !is_alone {
+            file.keep_sums(What::Header)?;
+        }
+        file.change_header(work)
+    })
 }
 
-/// Take a keyword out of the header of an HDU. `is_alone` is the same as for [`write_cards`].
+/// Take a keyword out of the header of an HDU. `is_alone` and `atomic` are the same as for `write_cards`.
 #[pyfunction]
-#[pyo3(signature = (path, hdu, key, *, is_alone=false))]
-fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str, is_alone: bool) -> PyResult<()> {
-    change(py, path, || {
+#[pyo3(signature = (path, hdu, key, *, is_alone=false, atomic=false))]
+fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str, is_alone: bool, atomic: bool) -> PyResult<()> {
+    change(py, (path, hdu, atomic), |at| {
         let key = cards::clean_key(key)?;
         if cards::is_structural(&key) {
             return Err(Error::Internal(format!(
                 "Refusing to delete structural FITS keyword: {key}"
             )));
         }
-        let mut file = change_header(path, hdu, is_alone)?;
-        cards::remove(&mut file, &key)?;
-        writing::finish(file, "deleting a keyword")
+        change_header(at, is_alone, "deleting a keyword", |header| cards::remove(header, &key))
     })
 }
 
 /// Write DATASUM and CHECKSUM of an HDU, or bring them up to date. After a change of nothing but its header, a DATASUM
 /// that is there is believed, and no data are read. When `is_alone` is true, the file ends with this header, and its data
-/// come later. Another call has to follow then, and does not have to move them.
+/// come later. Another call has to follow then, and does not have to move them. This is a change of the header, see
+/// `write_cards`.
 #[pyfunction]
-#[pyo3(signature = (path, hdu, *, only_header=false, is_alone=false))]
-fn write_checksums(py: Python<'_>, path: &str, hdu: usize, only_header: bool, is_alone: bool) -> PyResult<()> {
+#[pyo3(signature = (path, hdu, *, only_header=false, is_alone=false, atomic=false))]
+fn write_checksums(
+    py: Python<'_>,
+    path: &str,
+    hdu: usize,
+    only_header: bool,
+    is_alone: bool,
+    atomic: bool,
+) -> PyResult<()> {
     let why = "to write its checksums";
-    change(py, path, || {
+    change(py, (path, hdu, atomic), |at| {
         if is_alone {
-            return writing::make_room_for_sums(path, hdu, why);
+            return writing::make_room_for_sums(at, why);
         }
-        let mut file = writing::change(path, hdu, why)?;
         let what = if only_header { What::Header } else { What::Anything };
-        let sums = Sums::before(&mut file, what, pool::available())?;
-        sums.unwrap_or(Sums::Unknown).after(&mut file, pool::available())?;
-        writing::finish(file, "writing FITS checksums")
+        Edit::open(at, why)?.change("writing FITS checksums", |file| file.renew_sums(what))
     })
 }
 
@@ -1084,13 +1132,14 @@ fn changed_columns(
     })
 }
 
-/// Write a DATASUM that the caller has computed, and bring CHECKSUM up to date if there is one.
+/// Write a DATASUM that the caller has computed, and bring CHECKSUM up to date if there is one. This is a change of the
+/// header, see `write_cards`.
 #[pyfunction]
-fn write_datasum(py: Python<'_>, path: &str, hdu: usize, sum: &str) -> PyResult<()> {
-    change(py, path, || {
-        let mut file = writing::change(path, hdu, "to write its checksums")?;
-        writing::set_datasum(&mut file, sum)?;
-        writing::finish(file, "writing FITS checksums")
+#[pyo3(signature = (path, hdu, sum, *, atomic=false))]
+fn write_datasum(py: Python<'_>, path: &str, hdu: usize, sum: &str, atomic: bool) -> PyResult<()> {
+    change(py, (path, hdu, atomic), |at| {
+        Edit::open(at, "to write its checksums")?
+            .change("writing FITS checksums", |file| writing::set_datasum(file, sum))
     })
 }
 
@@ -1139,7 +1188,8 @@ impl<T: Send> Open<T> {
     }
 }
 
-/// A new file with one compressed image, whose rows come one block after the other.
+/// A new file with one compressed image, whose rows come one block after the other. It has all of its rows when it is
+/// closed, or it goes away.
 #[pyclass(frozen, module = "bolide")]
 struct ImageStream {
     stream: Open<Stream>,
@@ -1194,12 +1244,18 @@ impl ImageStream {
         })
     }
 
+    /// Complete the file. If rows are missing, that is an error, and there is no file.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         self.stream.close(py, "the stream", Stream::finish)
     }
 }
 
-/// A table whose rows come one batch after the other.
+/// A table whose rows come one batch after the other. When it is closed, or nobody has it any more, the file has all of
+/// them. If the program is stopped before that, the table is as it was.
+///
+/// If the table has arrays of different lengths or is not the last HDU, other bytes have to move for each batch. Then
+/// the file has its rows as soon as they are written, and only a program that is stopped in the middle of it leaves a
+/// damaged file. If the table has checksums, they are wrong before the end.
 #[pyclass(frozen, module = "bolide")]
 struct TableStream {
     stream: Open<rows::Stream>,
@@ -1228,7 +1284,7 @@ impl TableStream {
 impl TableStream {
     #[new]
     fn new(py: Python<'_>, path: String, hdu: usize) -> PyResult<TableStream> {
-        let stream = change(py, &path, || rows::Stream::open(&path, hdu))?;
+        let stream = change(py, (&path, hdu, false), rows::Stream::open)?;
         Ok(TableStream {
             path,
             rows: stream.rows().into(),
@@ -1237,7 +1293,8 @@ impl TableStream {
         })
     }
 
-    /// Add rows, whose values are what the file has, whatever TSCAL and TZERO say.
+    /// Add rows, whose values are what the file has, whatever TSCAL and TZERO say. If something is wrong with them, or
+    /// if the disk is full, those before them stay, and others can follow.
     #[pyo3(signature = (columns, logical_nulls=None))]
     fn write(
         &self,

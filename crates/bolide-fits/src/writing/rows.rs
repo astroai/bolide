@@ -1,18 +1,24 @@
 //! Rows of tables: new ones, other values for old ones, and those that go away.
+//!
+//! Rows behind the last one of a file change no byte that it had, except for the header, which comes last. So a program
+//! that is stopped leaves the old table. If the table has arrays of different lengths, or if something follows it,
+//! other bytes have to move for new rows. Whoever is stopped in the middle of that leaves a damaged file, unless the
+//! change [`At::is_atomic`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 use bolide_base::{Error, Result};
 use bolide_compat::errors::{Done, Fail};
 use bolide_compat::file::{File, Insert};
 use bolide_compat::keys::Value;
 use bolide_compat::storage::Pieces;
-use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, Column, IMAGE_HDU, RECORD, find_column};
+use bolide_compat::structure::{ASCII_TBL, BINARY_TBL, Column, IMAGE_HDU, RECORD, find_column, whole_records};
 use bolide_compat::{errors, heap, status, tables};
 
 use super::columns::{Arrays, How, Payload, Put, Ready, Target};
-use super::sums::{Moves, Sums, What};
-use super::{change, failed, finish};
+use super::sums::{Moves, What};
+use super::{At, Edit, failed};
 use crate::about;
 use crate::checksums::Sum;
 
@@ -42,7 +48,7 @@ pub struct Way {
     pub threads: usize,
     /// The heap can have so many bytes before its descriptors get 16 bytes.
     pub most_heap: u64,
-    /// Whether the descriptors may get longer. That moves every row, so nobody else should use the file meanwhile.
+    /// Whether the descriptors may get longer, for which every row has to move.
     pub may_widen: bool,
 }
 
@@ -76,26 +82,90 @@ fn find(file: &File, names: &[String], name: &str) -> Option<usize> {
     }
 }
 
-/// Write a batch of rows, for which there is room already unless they come behind the last one.
-pub(super) fn write(file: &mut File, batch: Batch<'_>, rows: Rows, way: Way, what: &str) -> Result<bool> {
+/// Whether a column has descriptors of 8 bytes.
+fn is_short(column: &Column) -> bool {
+    column.tdatatype < 0 && !column.format().contains(&b'Q')
+}
+
+/// Everything about a change of rows that is known before the first byte of the file changes.
+struct Plan<'a> {
+    rows: Rows,
+    ready: Vec<Ready<'a>>,
+    /// So many bytes does the heap have then.
+    heap: u64,
+    /// Whether all descriptors get longer.
+    is_wider: bool,
+    /// Whether the rows come behind everything that the file has.
+    is_behind_all: bool,
+}
+
+/// Write a batch of rows, for which nobody has made room yet if they are new. It is false, and nothing has changed,
+/// when the descriptors have to get longer first and that is not allowed.
+fn write(file: &mut Edit, batch: Batch<'_>, rows: Rows, way: Way, what: &str) -> Result<bool> {
+    let Some(plan) = plan(file, batch, rows, way, what)? else {
+        return Ok(false);
+    };
+    carry_out(file, plan, way.threads, what)?;
+    Ok(true)
+}
+
+/// Find out everything that is wrong with a batch, and take room on the disk for all of it if other bytes have to move.
+/// It is None when the descriptors have to get longer and that is not allowed.
+fn plan<'a>(file: &mut Edit, batch: Batch<'a>, rows: Rows, way: Way, what: &str) -> Result<Option<Plan<'a>>> {
+    let mut ready = prepare(file, batch, rows.count, what)?;
+    let cannot = |fail| failed(format_args!("Failed to write rows of a FITS table ({what})"), fail);
+    let heap = place_arrays(file, &mut ready, rows).map_err(cannot)?;
+    let is_wider = arrays(&mut ready).any(|column| {
+        let mut counts = column.lists.counts();
+        !column.is_long && (heap > way.most_heap || counts.any(|count| count as u64 > way.most_heap))
+    });
+    if is_wider && !way.may_widen {
+        return Ok(None);
+    }
+    let has_arrays = arrays(&mut ready).next().is_some();
+    let is_behind = rows.are_new && rows.first as i64 >= file.layout.numrows;
+    let is_behind_all = is_behind && !has_arrays && is_last_without_heap(file);
+    make_ready(file, rows, heap, is_wider, is_behind_all).map_err(cannot)?;
+    Ok(Some(Plan {
+        rows,
+        ready,
+        heap,
+        is_wider,
+        is_behind_all,
+    }))
+}
+
+/// Change the file as planned.
+fn carry_out(file: &mut File, plan: Plan<'_>, threads: usize, what: &str) -> Result<()> {
+    let Plan {
+        rows, mut ready, heap, ..
+    } = plan;
+    if plan.is_wider {
+        widen(file).map_err(|fail| failed("Failed to make room for long arrays", fail))?;
+        ready.iter_mut().for_each(|column| column.follow(&file.columns));
+    }
+    if rows.count == 0 {
+        return Ok(());
+    }
+    if rows.are_new {
+        let (first, count) = (rows.first as i64, rows.count as i64);
+        let done = if plan.is_behind_all {
+            tables::grow(file, first.saturating_add(count))
+        } else {
+            tables::insert_rows(file, first, count)
+        };
+        done.map_err(|fail| failed(format_args!("Failed to write rows of a FITS table ({what})"), fail))?;
+    }
+    put(file, ready, rows, heap, None, threads, what)
+}
+
+/// Bring what the caller has into the form that the columns need.
+fn prepare<'a>(file: &mut File, batch: Batch<'a>, rows: usize, what: &str) -> Result<Vec<Ready<'a>>> {
     let names = names(&file.columns);
     let mut columns = BTreeMap::new();
-    let mut added: u64 = 0;
-    let mut is_too_long = false;
     for (name, payload) in batch.columns {
         let index = find(file, &names, &name);
         let index = index.ok_or_else(|| Error::Internal(format!("Column not found for {what}: {name}")))?;
-        let column = &file.columns[index];
-        if let Payload::Arrays(arrays) = &payload
-            && column.tdatatype < 0
-        {
-            let is_short = !column.format().contains(&b'Q');
-            for count in arrays.counts() {
-                let bytes = heap::bytes(column.tdatatype, count as i64).unwrap_or(i64::MAX);
-                added = added.saturating_add(bytes as u64);
-                is_too_long |= is_short && count as u64 > way.most_heap;
-            }
-        }
         if columns.insert(index, (name, payload)).is_some() {
             return Err(Error::Argument(format!(
                 "{what}: a column has two names here: {}",
@@ -103,18 +173,6 @@ pub(super) fn write(file: &mut File, batch: Batch<'_>, rows: Rows, way: Way, wha
             )));
         }
     }
-    let is_short = |index: &usize| {
-        let column = &file.columns[*index];
-        column.tdatatype < 0 && !column.format().contains(&b'Q')
-    };
-    let heap = (file.layout.heapsize.max(0) as u64).saturating_add(added);
-    if columns.keys().any(is_short) && (is_too_long || heap > way.most_heap) {
-        if !way.may_widen {
-            return Ok(false);
-        }
-        widen(file).map_err(|fail| failed("Failed to make room for long arrays", fail))?;
-    }
-
     let mut ready = Vec::new();
     for (index, (name, payload)) in columns {
         let is_stored = match &batch.stored {
@@ -127,41 +185,55 @@ pub(super) fn write(file: &mut File, batch: Batch<'_>, rows: Rows, way: Way, wha
             is_stored,
             what,
         };
-        ready.push(target.prepare(file, payload, rows.count)?);
+        ready.push(target.prepare(file, payload, rows)?);
     }
-    if rows.count == 0 {
-        return Ok(true);
-    }
-    let has_arrays = ready.iter().any(|column| matches!(column, Ready::Arrays(_)));
-    let cannot = |fail| failed(format_args!("Failed to write rows of a FITS table ({what})"), fail);
-    if rows.are_new {
-        make_room(file, rows, has_arrays).map_err(cannot)?;
-    }
-    let done = put(file, ready, rows, None, way.threads, what);
-    if done.is_err() && rows.are_new {
-        // Then the table is again as it was.
-        let _ = tables::delete_rows(file, rows.first as i64 + 1, rows.count as i64);
-        errors::clear();
-    }
-    done.map(|()| true)
+    Ok(ready)
 }
 
-/// Insert new rows. Behind the last row of a file, nothing is in the way unless there is a heap.
-fn make_room(file: &mut File, rows: Rows, needs_heap: bool) -> Done {
-    let (first, count) = (rows.first as i64, rows.count as i64);
+fn arrays<'r, 'a>(ready: &'r mut [Ready<'a>]) -> impl Iterator<Item = &'r mut Arrays<'a>> {
+    ready.iter_mut().filter_map(|column| match column {
+        Ready::Arrays(arrays) => Some(arrays),
+        Ready::Cells(_) => None,
+    })
+}
+
+/// Whether new rows behind the last one change nothing that the file has.
+fn is_last_without_heap(file: &File) -> bool {
+    file.is_last && file.layout.heapsize == 0
+}
+
+/// Take room on the disk for everything that comes, unless it only makes the file longer.
+fn make_ready(file: &mut Edit, rows: Rows, heap: u64, is_wider: bool, is_behind_all: bool) -> Done {
+    file.free_fill()?;
+    if is_behind_all && !file.lacks_sum() {
+        return Ok(());
+    }
     let layout = &file.layout;
-    if first >= layout.numrows && file.is_last && layout.heapsize == 0 && !needs_heap {
-        tables::grow(file, first + count)
+    let new_rows = if rows.are_new { rows.count as i64 } else { 0 };
+    let wider = if is_wider {
+        8 * file.columns.iter().filter(|column| is_short(column)).count() as i64
     } else {
-        tables::insert_rows(file, first, count)
-    }
+        0
+    };
+    let size = || {
+        let row = layout.rowlength.checked_add(wider)?;
+        let rows = row.checked_mul(layout.numrows.checked_add(new_rows)?)?;
+        let gap = layout.heapstart - layout.rowlength.checked_mul(layout.numrows)?;
+        let data = rows.checked_add(gap)?.checked_add(i64::try_from(heap).ok()?)?;
+        let behind = (file.size() - file.next_start()).max(0);
+        whole_records(layout.datastart.checked_add(data)?).checked_add(behind)
+    };
+    let size = size().ok_or(Fail(status::BAD_ROW_NUM))?;
+    file.take_room(size)
 }
 
-/// Write columns that are ready into rows that the table has. `sum` gets what is written.
+/// Write columns that are ready into rows that the table has. `heap` is what [`place_arrays`] has told, and `sum` gets
+/// what is written.
 pub(super) fn put(
     file: &mut File,
     ready: Vec<Ready<'_>>,
     rows: Rows,
+    heap: u64,
     sum: Option<&Sum>,
     threads: usize,
     what: &str,
@@ -173,10 +245,16 @@ pub(super) fn put(
             Ready::Arrays(column) => arrays.push(column),
         }
     }
-    let mut work = || {
+    let work = || {
         // Arrays come first, so that no row ever points to something that is not there.
         if !arrays.is_empty() {
-            cells.extend(put_arrays(file, &arrays, rows, sum, threads)?);
+            let is_longer = heap > file.layout.heapsize as u64;
+            cells.extend(put_arrays(file, arrays, heap, sum, threads)?);
+            if is_longer && !rows.are_new {
+                // The header has to know them as well, before a row points to them that was there already.
+                file.redefine()?;
+                file.settle()?;
+            }
         }
         put_cells(file, &cells, rows, sum, threads)
     };
@@ -227,64 +305,122 @@ fn put_cells(file: &mut File, cells: &[Put<'_>], rows: Rows, sum: Option<&Sum>, 
     })
 }
 
-/// Write arrays into the heap. What is left to write are the cells that say where they are.
+/// Find a place in the heap for each array, and tell how many bytes the heap has then. An array takes the place of the
+/// one that its row had, if that is not shorter, and if no other row has a byte of it. All others come behind the end.
+pub(super) fn place_arrays(file: &mut File, ready: &mut [Ready<'_>], rows: Rows) -> Done<u64> {
+    let mut end = file.layout.heapsize.max(0) as u64;
+    let mut columns: Vec<_> = arrays(ready).collect();
+    if columns.is_empty() {
+        return Ok(end);
+    }
+    tables::check_heap(file)?;
+    let old = if rows.are_new {
+        Vec::new()
+    } else {
+        old_places(file, &columns, rows)?
+    };
+    for (index, column) in columns.iter_mut().enumerate() {
+        column.places = Vec::with_capacity(rows.count);
+        for (row, count) in column.lists.counts().enumerate() {
+            let mut place = old.get(index).and_then(|old| old[row]);
+            let place = *place.get_or_insert(end);
+            if place == end {
+                let bytes = column.bytes(count as u64);
+                end = end.checked_add(bytes).ok_or(Fail(status::BAD_HEAP_PTR))?;
+            }
+            column.places.push((count as u64, place));
+        }
+    }
+    Ok(end)
+}
+
+/// Where the arrays begin that the rows have now, for each column, as far as the new ones can take their places.
+fn old_places(file: &mut File, columns: &[&mut Arrays<'_>], rows: Rows) -> Done<Vec<Vec<Option<u64>>>> {
+    let size = file.layout.heapsize.max(0) as u64;
+    let mut found = Vec::new();
+    for (index, column) in columns.iter().enumerate() {
+        let mut wanted = column
+            .lists
+            .counts()
+            .map(|count| column.bytes(count as u64))
+            .enumerate();
+        let (first, count) = (rows.first as i64 + 1, rows.count as i64);
+        heap::descriptors(file, column.index as i32 + 1, first, count, |old| {
+            if let (Some((row, wanted)), Some(place)) = (wanted.next(), place_of(column.code, old))
+                && (1..=place.end - place.start).contains(&wanted)
+                && place.end <= size
+            {
+                found.push((place, index, row));
+            }
+        })?;
+    }
+    found.sort_unstable_by_key(|(place, ..)| (place.start, place.end));
+    let (mut alone, mut end) = (Vec::with_capacity(found.len()), 0);
+    for found in found {
+        let place = found.0.clone();
+        if place.start >= end {
+            alone.push(found);
+        } else {
+            alone.pop_if(|(last, ..)| last.end > place.start);
+        }
+        end = end.max(place.end);
+    }
+
+    // These have no byte in common. So each array of the table covers some that follow each other, and at the first one
+    // of them, there is one more owner than before it.
+    let mut more = vec![0i64; alone.len() + 1];
+    let codes: Vec<_> = (1..).zip(file.columns.iter().map(|column| column.tdatatype)).collect();
+    for (number, code) in codes.into_iter().filter(|&(_, code)| code < 0 && !alone.is_empty()) {
+        heap::descriptors(file, number, 1, file.layout.numrows, |array| {
+            if let Some(place) = place_of(code, array) {
+                more[alone.partition_point(|(other, ..)| other.end <= place.start)] += 1;
+                more[alone.partition_point(|(other, ..)| other.start < place.end)] -= 1;
+            }
+        })?;
+    }
+    let mut places = vec![vec![None; rows.count]; columns.len()];
+    let mut owners = 0;
+    for ((place, column, row), more) in alone.into_iter().zip(more) {
+        owners += more;
+        if owners == 1 {
+            places[column][row] = Some(place.start);
+        }
+    }
+    Ok(places)
+}
+
+/// The bytes of the heap that belong to an array, if it has any.
+fn place_of(code: i32, array: heap::Descriptor) -> Option<Range<u64>> {
+    let (length, start) = (heap::bytes(code, array.length)?, u64::try_from(array.offset).ok()?);
+    (length > 0).then(|| start..start.saturating_add(length as u64))
+}
+
+/// Write arrays to their places in the heap, which has so many bytes then. What is left to write are the cells that say
+/// where they are.
 fn put_arrays<'a>(
     file: &mut File,
-    columns: &[Arrays<'_>],
-    rows: Rows,
+    columns: Vec<Arrays<'_>>,
+    size: u64,
     sum: Option<&Sum>,
     threads: usize,
 ) -> Done<Vec<Put<'a>>> {
-    tables::check_heap(file)?;
-    let size = file.layout.heapsize.max(0) as u64;
-    let mut end = size;
-    let mut all = Vec::new();
-    for column in columns {
-        // An array that is not longer than the old one takes its place.
-        let mut old = Vec::new();
-        if !rows.are_new {
-            let number = file
-                .columns
-                .iter()
-                .position(|other| other.tbcol == column.start as i64)
-                .unwrap_or(0)
-                + 1;
-            heap::descriptors(file, number as i32, rows.first as i64 + 1, rows.count as i64, |place| {
-                old.push(place)
-            })?;
-        }
-        let place = |(row, count): (usize, usize)| {
-            let bytes = column.bytes(count as u64);
-            let old = old.get(row).and_then(|old| {
-                let room = u64::try_from(heap::bytes(column.code, old.length)?).ok()?;
-                let offset = u64::try_from(old.offset).ok()?;
-                (room >= bytes && offset.checked_add(room)? <= size).then_some(offset)
-            });
-            let offset = old.unwrap_or(end);
-            if old.is_none() {
-                end += bytes;
-            }
-            (count as u64, offset)
-        };
-        all.push(column.lists.counts().enumerate().map(place).collect::<Vec<_>>());
-    }
     let start = file.layout.datastart + file.layout.heapstart;
-    let behind = i64::try_from(end)
+    let end = i64::try_from(size)
         .ok()
-        .and_then(|end| end.checked_add(start))
+        .and_then(|size| size.checked_add(start))
         .ok_or(Fail(status::BAD_HEAP_PTR))?;
-    if !file.is_last && behind > file.next_start() {
-        file.insert_blocks((behind - 1 - file.next_start()) / RECORD + 1, Insert::Data)?;
+    if !file.is_last && end > file.next_start() {
+        file.insert_blocks((end - 1 - file.next_start()) / RECORD + 1, Insert::Data)?;
     }
-    file.layout.heapsize = end as i64;
+    file.layout.heapsize = size as i64;
     let heap = file.layout.heapstart as usize;
 
     let mut cells = Vec::new();
-    for (column, places) in columns.iter().zip(all) {
+    for column in columns {
         let mut first = 0;
         let end = |&(count, offset): &(u64, u64)| offset + column.bytes(count);
         // Arrays that lie side by side are written together.
-        for run in places.chunk_by(|a, b| end(a) == b.1) {
+        for run in column.places.chunk_by(|a, b| end(a) == b.1) {
             let begins = run[0].1;
             let length = end(&run[run.len() - 1]) - begins;
             let pieces = Pieces {
@@ -307,11 +443,12 @@ fn put_arrays<'a>(
             first += run.len();
         }
         cells.push(Put {
-            name: column.name.clone(),
+            index: column.index,
+            name: column.name,
             start: column.start,
             size: if column.is_long { 16 } else { 8 },
             how: How::Places {
-                places,
+                places: column.places,
                 is_long: column.is_long,
             },
             missing: Default::default(),
@@ -328,7 +465,6 @@ fn widen(file: &mut File) -> Done {
         return Err(Fail(status::NOT_TABLE));
     }
     let row = file.layout.rowlength;
-    let is_short = |column: &Column| column.tdatatype < 0 && !column.format().contains(&b'Q');
     // Each cell with its first byte, and whether it is a descriptor that gets longer.
     let starts: Vec<_> = file
         .columns
@@ -410,13 +546,14 @@ fn widen(file: &mut File) -> Done {
 // ---- changes to files ----
 
 /// Open a file at a table, and count its rows.
-fn table(path: &str, hdu: usize) -> Result<(File, usize)> {
-    let mut file = change(path, hdu, "for writing")?;
-    if file.layout.hdutype == IMAGE_HDU {
+fn table(at: At<'_>) -> Result<(Edit, usize)> {
+    let At { path, hdu, .. } = at;
+    let mut edit = Edit::open(at, "for writing")?;
+    if edit.layout.hdutype == IMAGE_HDU {
         return Err(Error::Internal(format!("HDU {hdu} of {path} is not a table")));
     }
-    let rows = tables::rows(&mut file).map_err(|fail| failed("Failed to get table row count", fail))?;
-    Ok((file, rows.max(0) as usize))
+    let rows = tables::rows(&mut edit).map_err(|fail| failed("Failed to get table row count", fail))?;
+    Ok((edit, rows.max(0) as usize))
 }
 
 /// What it means for the data that some rows make room for `new` ones. Only for a table without a heap is that easy to
@@ -441,38 +578,32 @@ fn moves(file: &File, first: usize, old: usize, new: usize) -> What {
     moves().map_or(What::Anything, What::Rows)
 }
 
-/// Write the checksums of a table that had some, and put the file in order.
-fn finish_table(mut file: File, sums: Option<Sums>, threads: usize, what: &str) -> Result<()> {
-    if let Some(sums) = sums {
-        sums.after(&mut file, threads)?;
-    }
-    finish(file, what)
-}
-
 /// Add rows behind the last one. It is false, and nothing has changed, when the descriptors have to get longer first and
 /// that is not allowed.
-pub fn append(path: &str, hdu: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
-    let (file, first) = table(path, hdu)?;
-    append_to(file, first, batch, way)
+pub fn append(at: At<'_>, batch: Batch<'_>, way: Way) -> Result<bool> {
+    let (edit, first) = table(at)?;
+    edit.change_if("appending rows", |file| append_to(file, first, batch, way))
 }
 
 /// Add rows if every column gets the very numbers that the table stores. It is false, and nothing has changed, when
 /// anything about them or about the table is left to decide.
-pub fn append_plain(path: &str, hdu: usize, batch: Batch<'_>, threads: usize) -> Result<bool> {
+pub fn append_plain(at: At<'_>, batch: Batch<'_>, threads: usize) -> Result<bool> {
     // `append` tells what is wrong with a table that cannot be changed.
-    let Ok((file, first)) = table(path, hdu) else {
+    let Ok((edit, first)) = table(at) else {
         return Ok(false);
     };
-    let is_packed = file.find("ZTABLE", 0).is_some();
-    if is_packed || file.layout.hdutype != BINARY_TBL || batch.rows == 0 || !fits(&file, &batch) {
-        return Ok(false);
-    }
-    let way = Way {
-        threads,
-        most_heap: MOST_SHORT,
-        may_widen: false,
-    };
-    append_to(file, first, batch, way)
+    edit.change_if("appending rows", |file| {
+        let is_packed = file.find("ZTABLE", 0).is_some();
+        if is_packed || file.layout.hdutype != BINARY_TBL || batch.rows == 0 || !fits(file, &batch) {
+            return Ok(false);
+        }
+        let way = Way {
+            threads,
+            most_heap: MOST_SHORT,
+            may_widen: false,
+        };
+        append_to(file, first, batch, way)
+    })
 }
 
 /// Whether each column of a table gets numbers of the type that it stores.
@@ -488,27 +619,22 @@ fn fits(file: &File, batch: &Batch<'_>) -> bool {
         && columns.all(|(given, column)| given.is_some_and(|(_, numbers)| numbers.is_as_stored(column, batch.rows)))
 }
 
-fn append_to(mut file: File, first: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
+fn append_to(file: &mut Edit, first: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
     let rows = Rows {
         first,
         count: batch.rows,
         are_new: true,
     };
-    let moves = moves(&file, first, 0, batch.rows);
-    let sums = Sums::before(&mut file, moves, way.threads)?;
-    let is_done = write(&mut file, batch, rows, way, "append_rows")?;
-    if is_done {
-        finish_table(file, sums, way.threads, "appending rows")?;
-    }
-    Ok(is_done)
+    file.keep_sums(moves(file, first, 0, batch.rows))?;
+    write(file, batch, rows, way, "append_rows")
 }
 
 /// Insert rows before the one with the number `first`, counted from 0.
-pub fn insert(path: &str, hdu: usize, first: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
+pub fn insert(at: At<'_>, first: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
     if batch.rows == 0 {
         return Ok(true);
     }
-    let (mut file, there) = table(path, hdu)?;
+    let (edit, there) = table(at)?;
     if first > there {
         return Err(Error::Internal("insert_rows start_row out of range".into()));
     }
@@ -517,21 +643,19 @@ pub fn insert(path: &str, hdu: usize, first: usize, batch: Batch<'_>, way: Way) 
         count: batch.rows,
         are_new: true,
     };
-    let moves = moves(&file, first, 0, batch.rows);
-    let sums = Sums::before(&mut file, moves, way.threads)?;
-    let is_done = write(&mut file, batch, rows, way, "insert_rows")?;
-    if is_done {
-        finish_table(file, sums, way.threads, "inserting rows")?;
-    }
-    Ok(is_done)
+    edit.change_if("inserting rows", |file| {
+        file.keep_sums(moves(file, first, 0, batch.rows))?;
+        write(file, batch, rows, way, "insert_rows")
+    })
 }
 
-/// Give columns other values in rows that exist.
-pub fn update(path: &str, hdu: usize, first: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
+/// Give columns other values in rows that exist. A program that is stopped meanwhile leaves some of these rows, or
+/// cells of them, with their old values. All other rows stay as they are.
+pub fn update(at: At<'_>, first: usize, batch: Batch<'_>, way: Way) -> Result<bool> {
     if batch.rows == 0 {
         return Ok(true);
     }
-    let (mut file, there) = table(path, hdu)?;
+    let (edit, there) = table(at)?;
     if first.checked_add(batch.rows).is_none_or(|end| end > there) {
         return Err(Error::Internal(format!(
             "update_rows goes beyond the last of {there} rows"
@@ -542,47 +666,46 @@ pub fn update(path: &str, hdu: usize, first: usize, batch: Batch<'_>, way: Way) 
         count: batch.rows,
         are_new: false,
     };
-    let moves = moves(&file, first, batch.rows, batch.rows);
-    let sums = Sums::before(&mut file, moves, way.threads)?;
-    let is_done = write(&mut file, batch, rows, way, "update_rows")?;
-    if is_done {
-        finish_table(file, sums, way.threads, "updating rows")?;
-    }
-    Ok(is_done)
+    edit.change_if("updating rows", |file| {
+        file.keep_sums(moves(file, first, batch.rows, batch.rows))?;
+        write(file, batch, rows, way, "update_rows")
+    })
 }
 
-/// Delete up to so many rows from the one with the number `first` on, counted from 0.
-pub fn delete(path: &str, hdu: usize, first: usize, count: usize, threads: usize) -> Result<()> {
+/// Delete up to so many rows from the one with the number `first` on, counted from 0. What they had in the heap goes
+/// away too, unless some row says that its array is outside of the heap. Then nobody can tell what the heap has for
+/// whom.
+pub fn delete(at: At<'_>, first: usize, count: usize) -> Result<()> {
     if count == 0 {
         return Ok(());
     }
-    let (mut file, there) = table(path, hdu)?;
+    let (edit, there) = table(at)?;
     if first >= there {
         return Err(Error::Internal("delete_rows start_row out of range".into()));
     }
     let count = count.min(there - first);
-    let moves = moves(&file, first, count, 0);
-    let sums = Sums::before(&mut file, moves, threads)?;
-    let done = tables::delete_rows(&mut file, first as i64 + 1, count as i64);
-    done.map_err(|fail| failed("Failed to delete rows from FITS table", fail))?;
-    finish_table(file, sums, threads, "deleting rows")
+    edit.change("deleting rows", |file| {
+        file.keep_sums(moves(file, first, count, 0))?;
+        let done = tables::remove_rows(file, first as i64 + 1, count as i64);
+        done.and_then(|()| heap::compact(file, false))
+            .map_err(|fail| failed("Failed to delete rows from FITS table", fail))
+    })
 }
 
 /// Give columns other names. All of them get theirs at once, so two can trade names.
-pub fn rename(path: &str, hdu: usize, names_of: &HashMap<String, String>, threads: usize) -> Result<()> {
-    let (mut file, _) = table(path, hdu)?;
-    let sums = Sums::before(&mut file, What::Header, threads)?;
-    let there = names(&file.columns);
+pub fn rename(at: At<'_>, names_of: &HashMap<String, String>) -> Result<()> {
+    let (edit, _) = table(at)?;
+    let there = names(&edit.columns);
     let mut new: BTreeMap<usize, &str> = BTreeMap::new();
     for (old, name) in names_of.iter().filter(|(old, name)| old != name) {
-        let index = find(&file, &there, old);
+        let index = find(&edit, &there, old);
         let index = index.ok_or_else(|| Error::Internal(format!("Column not found for rename_columns: {old}")))?;
         if new.insert(index, name).is_some() {
             return Err(Error::Internal(format!("Column renamed more than once: {old}")));
         }
     }
     let mut seen = BTreeSet::new();
-    let all = file
+    let all = edit
         .columns
         .iter()
         .enumerate()
@@ -603,47 +726,74 @@ pub fn rename(path: &str, hdu: usize, names_of: &HashMap<String, String>, thread
             return Err(Error::Internal(format!("Target column already exists: {name}")));
         }
     }
-    for (index, name) in new {
-        file.header.next = 0;
-        let key = format!("TTYPE{}", index + 1);
-        let done = file.set_key(key.as_bytes(), Value::Text(name.as_bytes()), None);
-        done.map_err(|fail| {
-            failed(
-                format_args!("Failed to update column name for column {}", index + 1),
-                fail,
-            )
-        })?;
-    }
-    finish_table(file, sums, threads, "renaming columns")
+    let put = |header: &mut File| {
+        for (index, name) in new {
+            let number = index + 1;
+            header.header.next = 0;
+            let done = header.set_key(format!("TTYPE{number}").as_bytes(), Value::Text(name.as_bytes()), None);
+            done.map_err(|fail| failed(format_args!("Failed to update column name for column {number}"), fail))?;
+        }
+        Ok(())
+    };
+    edit.change("renaming columns", |file| {
+        file.keep_sums(What::Header)?;
+        file.change_header(put)
+    })
 }
 
-/// Remove columns.
-pub fn drop(path: &str, hdu: usize, columns: &[String], threads: usize) -> Result<()> {
-    let (mut file, _) = table(path, hdu)?;
-    let sums = Sums::before(&mut file, What::Anything, threads)?;
-    let names = names(&file.columns);
-    let mut indexes = BTreeSet::new();
+/// Remove columns. What they have in the heap stays there.
+pub fn drop(at: At<'_>, columns: &[String]) -> Result<()> {
+    let (edit, _) = table(at)?;
+    let names = names(&edit.columns);
+    let mut numbers = BTreeSet::new();
     for name in columns {
-        let index = find(&file, &names, name);
-        indexes.insert(index.ok_or_else(|| Error::Internal(format!("Column not found for drop_columns: {name}")))?);
+        let index = find(&edit, &names, name);
+        let index = index.ok_or_else(|| Error::Internal(format!("Column not found for drop_columns: {name}")))?;
+        numbers.insert(index as i32 + 1);
     }
-    for index in indexes.into_iter().rev() {
-        let done = tables::delete_column(&mut file, index as i32 + 1);
-        done.map_err(|fail| failed("Failed to delete column", fail))?;
-    }
-    finish_table(file, sums, threads, "dropping columns")
+    edit.change("dropping columns", |file| {
+        file.keep_sums(What::Anything)?;
+        let mut drop = || {
+            // Whatever is wrong with the header shows before a row changes.
+            let mut header = file.header_alone();
+            for &number in numbers.iter().rev() {
+                tables::forget_column(&mut header, number)?;
+            }
+            numbers
+                .iter()
+                .rev()
+                .try_for_each(|&number| tables::delete_column(file, number))
+        };
+        drop().map_err(|fail| failed("Failed to delete column", fail))
+    })
 }
 
-/// A table that gets rows one batch after the other.
+/// A table that gets rows one batch after the other. After an error, it has all rows of the batches before. Usually the
+/// header tells of them in the end, so if the program is stopped before, the table is as it was. But if other bytes of
+/// the file have to move for a batch, the header tells of it at once.
 pub struct Stream {
-    file: File,
+    file: Edit,
+    /// So many rows had the table before, and so many has it now.
+    old: usize,
     rows: usize,
+    /// Whether the file is complete, or damaged.
+    is_over: bool,
 }
+
+/// What [`Stream`] does, for the text of an error.
+const STREAM: &str = "write_rows";
 
 impl Stream {
-    pub fn open(path: &str, hdu: usize) -> Result<Stream> {
-        let (file, rows) = table(path, hdu)?;
-        Ok(Stream { file, rows })
+    pub fn open(at: At<'_>) -> Result<Stream> {
+        let (mut file, rows) = table(at)?;
+        let moves = moves(&file, rows, 0, 0);
+        file.keep_sums(moves)?;
+        Ok(Stream {
+            file,
+            old: rows,
+            rows,
+            is_over: false,
+        })
     }
 
     /// So many rows does the table have.
@@ -655,28 +805,83 @@ impl Stream {
         self.file.layout.rowlength.max(0) as usize
     }
 
+    /// Add rows.
     pub fn append(&mut self, batch: Batch<'_>, way: Way) -> Result<()> {
-        let rows = Rows {
-            first: self.rows,
-            count: batch.rows,
-            are_new: true,
+        let rows = self.next(batch.rows)?;
+        let Some(plan) = plan(&mut self.file, batch, rows, way, STREAM)? else {
+            return Err(Error::Internal("the descriptors of this table are too short".into()));
         };
-        write(&mut self.file, batch, rows, way, "write_rows")?;
-        self.rows += rows.count;
-        Ok(())
+        let is_behind_all = plan.is_behind_all;
+        let done = carry_out(&mut self.file, plan, way.threads, STREAM);
+        self.count(rows, is_behind_all, done)
     }
 
-    /// Add rows as their bytes.
+    /// The same for rows as their bytes.
     pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        if !bytes.is_empty() {
-            let done = tables::write_bytes(&mut self.file, self.rows as i64 + 1, 1, bytes);
-            done.map_err(|fail| failed("Failed to write rows of a FITS table", fail))?;
-            self.rows += bytes.len() / self.row_bytes();
+        if bytes.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let cannot = |fail| failed("Failed to write rows of a FITS table", fail);
+        let rows = self.next(bytes.len() / self.row_bytes())?;
+        let (heap, is_behind_all) = (
+            self.file.layout.heapsize.max(0) as u64,
+            is_last_without_heap(&self.file),
+        );
+        make_ready(&mut self.file, rows, heap, false, is_behind_all).map_err(cannot)?;
+        let done = tables::write_bytes(&mut self.file, rows.first as i64 + 1, 1, bytes);
+        self.count(rows, is_behind_all, done.map_err(cannot))
     }
 
-    pub fn finish(self) -> Result<()> {
-        finish(self.file, "a table stream")
+    fn next(&self, count: usize) -> Result<Rows> {
+        if self.is_over {
+            return Err(Error::Internal("an error has ended this stream".into()));
+        }
+        Ok(Rows {
+            first: self.rows,
+            count,
+            are_new: true,
+        })
+    }
+
+    /// Count rows that are written now, or take them back.
+    fn count(&mut self, rows: Rows, is_behind_all: bool, mut done: Result<()>) -> Result<()> {
+        if !is_behind_all {
+            done = done.and_then(|()| self.file.save_rows("rows of a table stream"));
+        }
+        let Err(mut error) = done else {
+            self.rows += rows.count;
+            return Ok(());
+        };
+        if is_behind_all {
+            self.is_over = tables::shrink(&mut self.file, self.rows as i64).is_err();
+        } else {
+            let hdu = self.file.current() as usize;
+            error = self.file.give_up(error);
+            // What the header says holds again.
+            self.is_over = self.file.undo().is_some() || self.file.go_to(hdu, "for writing").is_err();
+        }
+        errors::clear();
+        Err(error)
+    }
+
+    /// Let the header tell of all rows, and bring the checksums up to date.
+    pub fn finish(mut self) -> Result<()> {
+        self.complete()
+    }
+
+    fn complete(&mut self) -> Result<()> {
+        // Whatever happens now, it is not tried again.
+        if std::mem::replace(&mut self.is_over, true) || self.rows == self.old {
+            return Ok(());
+        }
+        let bytes = (self.rows - self.old) * self.row_bytes();
+        self.file.count_new(bytes as u64);
+        self.file.complete("a table stream")
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.complete();
     }
 }

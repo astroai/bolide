@@ -1,0 +1,392 @@
+"""Changes inside of a file. After an error it has the bytes that it had, whatever the change was."""
+
+import os
+import re
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import pytest
+from astropy.io import fits
+
+from bolide import _native
+
+resource = pytest.importorskip("resource")
+
+ROWS = 300
+FORMATS = {"I": "1J", "X": "1D", "W": "40E", "T": "10A", "V": "1PI", "U": "1PD"}
+# What a file has: whether its table has arrays of different lengths, whether an HDU follows it, whether there are
+# checksums.
+KINDS = {
+    "a table at the end": (False, False, False),
+    "arrays at the end": (True, False, True),
+    "a table in the middle": (False, True, True),
+    "arrays in the middle": (True, True, False),
+}
+
+
+def columns(first, count, has_arrays, longest=5):
+    """Values for so many rows. Without the arrays, a row has 182 bytes."""
+    numbers = np.arange(first, first + count)
+    values = {
+        "I": numbers.astype("i4"),
+        "X": numbers / 7,
+        "W": np.outer(numbers, np.arange(40, dtype="f4")).astype("f4"),
+        "T": [f"row {number}" for number in numbers],
+    }
+    if has_arrays:
+        values["V"] = [np.arange(number, number + number % longest, dtype="i2") for number in numbers]
+        values["U"] = [np.arange(-number % longest) / 3 for number in numbers]
+    return values
+
+
+def make(path, kind):
+    has_arrays, is_followed, has_sums = KINDS[kind]
+    image = {"data": np.arange(600, dtype="i2").reshape(20, 30), "header": {}}
+    values = columns(0, ROWS, has_arrays)
+    table = {"_raw_data": values, "_schema": {name: {"format": FORMATS[name]} for name in values}}
+    table["header"] = {"NOTE": "a text"}
+    hdus = [image, table, image] if is_followed else [image, table]
+    _native.write_file(str(path), hdus, checksum=has_sums, replace=True)
+    return path.read_bytes(), partial(columns, 1000, has_arrays=has_arrays)
+
+
+def without_sums(content):
+    """The bytes of a file without its checksums, whose cards tell the time."""
+    return re.sub(rb"(CHECKSUM|DATASUM )= .{70}", b"", content)
+
+
+def read_all(path):
+    """The rows of the table and the pixels of the first image, for bolide and for Astropy."""
+    ours = _native.Table(str(path), 1).read()
+    ours = [[part.tolist() for part in (values if isinstance(values, tuple) else [values])] for values in ours.values()]
+    with fits.open(path, memmap=False) as file:
+        table = file[1].data
+        others = [[np.asarray(row).tolist() for row in table[name]] for name in table.columns.names]
+        return ours, others, file[0].data.tolist()
+
+
+MANY = [(f"KEY{i}", i, "a comment") for i in range(60)]
+# Every change that there is, for rows from `new`. A new one belongs here, and all that follows is about it as well.
+CHANGES = {
+    "append": lambda path, new, **how: _native.append_rows(path, 1, new(100), **how),
+    "append one row": lambda path, new, **how: _native.append_rows(path, 1, new(1), **how),
+    "append plain numbers": lambda path, new, **how: (
+        _native.append_plain(path, 1, new(100), **how) or _native.append_rows(path, 1, new(100), **how)
+    ),
+    "append with long descriptors": lambda path, new, **how: _native.append_rows(
+        path, 1, new(100), most_heap=100, **how
+    ),
+    "insert": lambda path, new, **how: _native.insert_rows(path, 1, 10, new(100), **how),
+    "update with longer arrays": lambda path, new, **how: _native.update_rows(path, 1, 10, new(100, longest=20), **how),
+    "update numbers": lambda path, new, **how: _native.update_rows(path, 1, 10, {"X": np.ones(100)}, **how),
+    "delete": lambda path, new, **how: _native.delete_rows(path, 1, 10, 100, **how),
+    "drop": lambda path, new, **how: _native.drop_columns(path, 1, ["X", "T"], **how),
+    "rename": lambda path, new, **how: _native.rename_columns(path, 1, {"X": "Y"}, **how),
+    "many cards": lambda path, new, **how: _native.write_cards(path, 1, MANY, **how),
+    "many cards of the first HDU": lambda path, new, **how: _native.write_cards(path, 0, MANY, **how),
+    "a long text": lambda path, new, **how: _native.write_cards(path, 1, [("NOTE", "x" * 3000)], **how),
+    "delete a keyword": lambda path, new, **how: _native.delete_key(path, 1, "NOTE", **how),
+    "checksums": lambda path, new, **how: _native.write_checksums(path, 1, **how),
+    "a sum": lambda path, new, **how: _native.write_datasum(path, 1, "123", **how),
+    "pixels": lambda path, new: _native.write_box(path, 0, [3, 4], np.ones((10, 11), "f8")),
+}
+
+
+def changes(kind):
+    has_sums = KINDS[kind][2]
+    return {name: change for name, change in CHANGES.items() if has_sums or name != "a sum"}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_full_disk_changes_nothing(tmp_path, kind):
+    path = tmp_path / "a.fits"
+    before, new = make(path, kind)
+    most = resource.getrlimit(resource.RLIMIT_FSIZE)
+    for name, change in changes(kind).items():
+        path.write_bytes(before)
+        change(str(path), new)
+        after = path.read_bytes()
+        sizes = {*range(len(before), len(after), 4096), len(after) - 1, len(after), len(after) + 4096}
+        for size in sorted(size for size in sizes if size >= len(before)):
+            path.write_bytes(before)
+            # For a file at its largest size, the system does the same as for a full disk.
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, most[1]))
+            try:
+                change(str(path), new)
+                error = None
+            except Exception as caught:
+                error = str(caught)
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, most)
+            assert (error is None) == (size >= len(after)), (name, size - len(before), error)
+            now = path.read_bytes()
+            is_right = now == before if error else without_sums(now) == without_sums(after)
+            assert is_right, (name, size - len(before), error)
+    assert os.listdir(tmp_path) == [path.name]
+
+
+# Values that do not go into the table. Each of them comes together with others that do.
+WRONG = {
+    "too large": lambda count: {"I": np.full(count, 2**40)},
+    "a row is missing": lambda count: {"I": np.zeros(count - 1, "i4")},
+    "too narrow": lambda count: {"W": np.zeros((count, 39), "f4")},
+    "no such column": lambda count: {"Z": np.zeros(count)},
+    "no numbers": lambda count: {"X": ["a"] * count},
+}
+WRONG_ARRAYS = {
+    "too large": lambda count: {"V": [np.array([1, 2**40])] * count},
+    "a row is missing": lambda count: {"V": [np.zeros(9, "i2")] * (count - 1)},
+}
+WRITES = {
+    "append": lambda path, new, **how: _native.append_rows(path, 1, new, **how),
+    "insert": lambda path, new, **how: _native.insert_rows(path, 1, 10, new, **how),
+    "update": lambda path, new, **how: _native.update_rows(path, 1, 10, new, **how),
+    "stream": lambda path, new, **how: _native.TableStream(path, 1).write(new),
+}
+REFUSED = {
+    "rows behind the end": lambda path: _native.insert_rows(path, 1, ROWS + 1, {"I": np.zeros(1, "i4")}),
+    "update behind the end": lambda path: _native.update_rows(path, 1, ROWS - 1, {"I": np.zeros(2, "i4")}),
+    "delete behind the end": lambda path: _native.delete_rows(path, 1, ROWS, 1),
+    "rename what is not there": lambda path: _native.rename_columns(path, 1, {"X": "Y", "Z": "B"}),
+    "rename to a name that is there": lambda path: _native.rename_columns(path, 1, {"X": "Y", "T": "w"}),
+    "drop what is not there": lambda path: _native.drop_columns(path, 1, ["X", "Z"]),
+    "a card without a legal name": lambda path: _native.write_cards(path, 1, [*MANY, ("A\nB", 1)]),
+    "a card with a newline": lambda path: _native.write_cards(path, 1, [*MANY, ("A", "1\n2")]),
+    "a keyword that has to stay": lambda path: _native.delete_key(path, 1, "NAXIS2"),
+    "no such HDU": lambda path: _native.write_checksums(path, 7),
+    "rows of an image": lambda path: _native.append_rows(path, 0, {"I": np.zeros(1, "i4")}),
+    "a box outside": lambda path: _native.write_box(path, 0, [15, 4], np.ones((10, 11))),
+    "a pixel that does not fit": lambda path: _native.write_box(path, 0, [3, 4], np.eye(10) * 1e9),
+}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_wrong_value_changes_nothing(tmp_path, kind):
+    path = tmp_path / "a.fits"
+    before, new = make(path, kind)
+    has_arrays = KINDS[kind][0]
+    for (how, write), (name, wrong) in (
+        (write, wrong) for write in WRITES.items() for wrong in [*WRONG.items(), *has_arrays * [*WRONG_ARRAYS.items()]]
+    ):
+        # The descriptors have to get longer for that, but nothing begins before the last column is right.
+        for options in ({}, {"most_heap": 100}):
+            with pytest.raises((ValueError, RuntimeError)):
+                write(str(path), new(100) | wrong(100), **options)
+            assert path.read_bytes() == before, (how, name)
+    for name, change in REFUSED.items():
+        with pytest.raises((ValueError, RuntimeError)):
+            change(str(path))
+        assert path.read_bytes() == before, name
+    assert os.listdir(tmp_path) == [path.name]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_every_batch_of_a_stream_counts(tmp_path, kind):
+    path = tmp_path / "a.fits"
+    before, new = make(path, kind)
+    _native.append_rows(str(path), 1, new(1))
+    _native.append_rows(str(path), 1, new(100))
+    expected = read_all(path)
+    has_sums = KINDS[kind][2]
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    for end in ("closed", "dropped"):
+        path.write_bytes(before)
+        stream = _native.TableStream(str(path), 1)
+        stream.write(new(1))
+        with pytest.raises((ValueError, RuntimeError)):
+            stream.write(new(100) | {"I": np.full(100, 2**40)})
+        # The next batch has no room.
+        resource.setrlimit(resource.RLIMIT_FSIZE, (path.stat().st_size + 4096, limits[1]))
+        try:
+            with pytest.raises(RuntimeError):
+                stream.write(new(1000))
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+        assert stream.num_rows == ROWS + 1
+        stream.write(new(100))
+        if end == "closed":
+            stream.close()
+        del stream
+        assert read_all(path) == expected, end
+        assert _native.verify_checksums(str(path), 1) == ((1, 1) if has_sums else (0, 0)), end
+    assert os.listdir(tmp_path) == [path.name]
+
+
+def test_an_image_that_is_not_complete_is_no_file(tmp_path):
+    path = tmp_path / "a.fits"
+    pixels = np.arange(600, dtype="i2").reshape(20, 30)
+    options = str(path), pixels.shape, "int16", "RICE_1"
+    stream = _native.ImageStream(*options)
+    stream.write(pixels[:7], 0)
+    with pytest.raises(ValueError, match="13 of its 20 rows are missing, from row 7 on"):
+        stream.close()
+    assert os.listdir(tmp_path) == []
+    stream = _native.ImageStream(*options)
+    stream.write(pixels, 0)
+    del stream
+    assert os.listdir(tmp_path) == []
+    stream = _native.ImageStream(*options)
+    for first, end in [(0, 7), (7, 20)]:
+        stream.write(pixels[first:end], first)
+    stream.close()
+    assert np.array_equal(fits.getdata(path), pixels)
+
+
+# It stands before the system. Of all calls that change a file, one fails. If it has many bytes, a half of them is
+# written, and the call after it fails. Or the program ends there.
+HOOK = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static int calls, last, kills;
+void arm(int number, int how) { calls = 0; last = number; kills = how; }
+int count(void) { return calls; }
+
+static int is_last(void) { return __sync_add_and_fetch(&calls, 1) == last; }
+static int fail(void) {
+    if (kills) _exit(9);
+    errno = EIO;
+    return -1;
+}
+
+#define WRITE(name) \
+    ssize_t name(int file, const void *bytes, size_t size, off_t at) { \
+        ssize_t (*write)(int, const void *, size_t, off_t) = dlsym(RTLD_NEXT, #name); \
+        if (!is_last()) return write(file, bytes, size, at); \
+        size_t half = size / 2 / 4096 * 4096; \
+        if (half) write(file, bytes, half, at); \
+        if (!half || kills) return fail(); \
+        last++; \
+        return half; \
+    }
+WRITE(pwrite)
+WRITE(pwrite64)
+#define TRUNCATE(name) \
+    int name(int file, off_t size) { \
+        int (*truncate)(int, off_t) = dlsym(RTLD_NEXT, #name); \
+        return is_last() ? fail() : truncate(file, size); \
+    }
+TRUNCATE(ftruncate)
+TRUNCATE(ftruncate64)
+"""
+
+
+class Disk:
+    """A disk with one file, whose writes fail when they should."""
+
+    def __init__(self, folder, hook, kind):
+        self.path, self.hook = folder / "a.fits", hook
+        self.before, self.new = make(self.path, kind)
+        self.old = read_all(self.path)
+
+    def write(self, content):
+        with open(self.path, "r+b") as file:
+            file.write(content)
+            file.truncate()  # to do that first takes much longer
+
+    def run(self, change, number=0, dies=False):
+        """The error, if there is one, after a change whose write with this number is the last one."""
+        self.write(self.before)
+        self.hook.arm(number, dies)
+        try:
+            change(str(self.path), self.new)
+        except Exception as error:
+            return str(error)
+        finally:
+            self.count = self.hook.count()
+            self.hook.arm(0, 0)
+
+    def die(self, change, number):
+        """The same for a program that ends there."""
+        child = os.fork()
+        if not child:
+            self.run(change, number, dies=True)
+            os._exit(0)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 9
+
+    def check(self, error, after):
+        """After an error, the file has its old bytes, or the error says which ones it has not. Tells whether it has."""
+        now = self.path.read_bytes()
+        damage = re.search(r"is damaged .*HDU \d.* because only a part of the bytes (\d+) to (\d+) has", error or "")
+        if damage:
+            # Up to the zeros that fill the last block, everything else is there.
+            start, end, needed = int(damage[1]), int(damage[2]) + 1, self.before.rstrip(b"\0")
+            assert (now[:start], now[end : len(needed)]) == (needed[:start], needed[end:])
+        elif error:
+            assert now == self.before
+        else:
+            assert without_sums(now) == without_sums(after)
+        return not damage
+
+
+def stream(path, new, counts=(1, 100, 20)):
+    rows = _native.TableStream(path, 1)
+    for count in counts:
+        rows.write(new(count))
+    rows.close()
+
+
+def fail_everywhere(folder, hook):
+    """Every change with every write that fails, and with every one that the program does not come to."""
+    for kind, (has_arrays, is_followed, _) in KINDS.items():
+        disk = Disk(folder, hook, kind)
+        for name, change in changes(kind).items():
+            assert disk.run(change) is None, (kind, name)
+            count, after, done = disk.count, disk.path.read_bytes(), read_all(disk.path)
+            is_behind_all = name.startswith("append") and not has_arrays and not is_followed
+            for number in range(1, count + 1):
+                error = disk.run(change, number)
+                what = kind, name, number, error
+                assert disk.check(error, after) or not is_behind_all, what
+                if is_behind_all:
+                    disk.die(change, number)
+                    assert read_all(disk.path) == disk.old, what
+                    # What it has left is in the way of nobody.
+                    change(str(disk.path), disk.new)
+                    assert read_all(disk.path) == done, what
+
+            if not (has_arrays and is_followed) or name == "pixels":
+                continue
+            # In a copy, no write can do any harm.
+            change = partial(change, atomic=True)
+            assert disk.run(change) is None and disk.check(None, after), name
+            for number in range(1, disk.count + 1):
+                error = disk.run(change, number)
+                assert disk.check(error, after) and os.listdir(folder) == [disk.path.name], (name, number, error)
+                disk.die(change, number)
+                assert disk.path.read_bytes() == disk.before, (name, number)
+                for draft in set(folder.iterdir()) - {disk.path}:
+                    draft.unlink()
+
+        # Each batch of a stream is a change of its own.
+        batches = [partial(stream, counts=(1, 100, 20)[:count]) for count in range(4)]
+        states = [disk.run(batch) or read_all(disk.path) for batch in batches]
+        for number in range(1, disk.count + 1):
+            error = disk.run(batches[-1], number)
+            if not error or "is damaged" not in error:
+                assert read_all(disk.path) in (states if error else states[-1:]), (kind, number, error)
+            if not (has_arrays or is_followed):
+                assert not error or "is damaged" not in error, (kind, number, error)
+                disk.die(batches[-1], number)
+                assert read_all(disk.path) in states, (kind, number)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="it needs LD_PRELOAD")
+def test_a_write_that_fails_and_a_program_that_dies(tmp_path):
+    (tmp_path / "hook.c").write_text(HOOK)
+    hook = tmp_path / "hook.so"
+    subprocess.run(["cc", "-Wall", "-Werror", "-shared", "-fPIC", "-o", hook, tmp_path / "hook.c", "-ldl"], check=True)
+    (tmp_path / "files").mkdir()
+    code = "import ctypes, pathlib, sys, test_changes as tests\n"
+    code += "tests.fail_everywhere(pathlib.Path(sys.argv[1]), ctypes.CDLL(sys.argv[2]))"
+    folders = [str(Path(__file__).parent), *sys.path]
+    environment = os.environ | {"LD_PRELOAD": str(hook), "PYTHONPATH": os.pathsep.join(folders)}
+    program = [sys.executable, "-c", code, tmp_path / "files", hook]
+    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr

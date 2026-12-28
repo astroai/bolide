@@ -123,6 +123,16 @@ def test_numbers_without_a_value(tmp_path, name, change):
         getattr(both, change[0])(*change[1:])
 
 
+@pytest.mark.parametrize("place", [(0, 10**6), (3, 10**6), (3, -4), (-1, 0)])
+def test_rows_are_deleted_although_an_array_is_nowhere(tmp_path, place):
+    """The heap stays as it is then, and the other rows are right."""
+    with Both(tmp_path, short((1, 0), (2, 8), (3, 16), place, (4, 28))) as both:
+        both.ffmahd(2, None)
+        both.ffdrow(2, 1)
+        assert both.status == 264
+        both.members()
+
+
 class Changed:
     """The table in a file, open for writing in this library alone. CFITSIO does not survive what is done here."""
 

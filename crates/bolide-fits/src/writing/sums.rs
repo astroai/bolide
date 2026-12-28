@@ -2,13 +2,11 @@
 //! was there before the change still shows.
 
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 
 use bolide_base::{Error, Result};
-use bolide_compat::errors::Done;
 use bolide_compat::file::File;
 
-use super::{failed, set_checksums, sum_up};
+use super::set_checksums;
 use crate::checksums::{self, difference};
 
 /// The number in DATASUM, which is a string.
@@ -70,14 +68,13 @@ impl Sums {
         Ok(Some(Sums::Changed([sum.unwrap_or(0), gone, elsewhere], moves)))
     }
 
-    /// Write the checksums after the change.
+    /// Write the checksums after the change, when the HDU is in order.
     pub fn after(self, file: &mut File, threads: usize) -> Result<()> {
         let ([sum, gone, elsewhere], moves) = match self {
-            Sums::Unknown => return sum_up(file, threads),
+            Sums::Unknown => return sum_all(file, threads),
             Sums::Same(sum) => return set_checksums(file, Some(sum)),
             Sums::Changed(sums, moves) => (sums, moves),
         };
-        settle(file)?;
         let Moves { old, new, end } = moves;
         let come = part(file, old.start..old.start + new, threads)?;
         let filling = part(file, old.start + new + (end - old.end)..u64::MAX, threads)?;
@@ -85,28 +82,23 @@ impl Sums {
         match difference(sum, gone, come) {
             Some(sum) => set_checksums(file, Some(sum)),
             // There are two zeros, and only all of the data can tell which one is right.
-            None => sum_up(file, threads),
+            None => sum_all(file, threads),
         }
     }
 }
 
-/// Everything that was written gets into the file.
-pub(super) fn settle(file: &mut File) -> Result<()> {
-    let mut done = || -> Done {
-        file.finish()?;
-        file.flush()
-    };
-    done().map_err(|fail| failed("Failed to write FITS checksums", fail))
+/// Read all data of an HDU that is in order, and write its checksums.
+pub(super) fn sum_all(file: &mut File, threads: usize) -> Result<()> {
+    let sum = part(file, file.layout.datastart as u64..u64::MAX, threads)?;
+    set_checksums(file, Some(sum))
 }
 
 /// The sum of a part of the data, which ends at the latest where they do.
 fn part(file: &File, range: Range<u64>, threads: usize) -> Result<u32> {
     let end = range.end.min(file.next_start().min(file.size()) as u64);
-    let Some(disk) = file.storage().file() else {
-        return Err(Error::Internal("a file in memory has no sums".into()));
-    };
+    let storage = file.storage();
     let read = |bytes: &mut [u8], at| {
-        let done = disk.read_exact_at(bytes, at);
+        let done = storage.read_shared(at, bytes);
         done.map_err(|error| Error::File(format!("cannot read the data for their checksum: {error}")))
     };
     let sum = checksums::sum(range.start..end, threads, read, |_| ())?;

@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::fs::OpenOptions;
-use std::os::unix::fs::FileExt;
+use std::time::Instant;
 
 use bolide_base::{DType, Error, Numbers, Result, Version, pool};
 use bolide_compat::numbers::Number;
@@ -11,7 +11,7 @@ use bolide_compat::structure::NULL_UNDEFINED;
 
 use super::columns::{Change, Exact, ForType, for_type};
 use super::sums::stated;
-use super::{change, set_datasum};
+use super::{Edit, set_datasum};
 use crate::checksums::{Sum, difference};
 use crate::fits::Which;
 use crate::{Fits, Hdu, Kind, about};
@@ -72,10 +72,11 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
         return Ok(None);
     }
 
+    let failed = |error| Error::io(file.path(), &error);
+    let opening = Instant::now();
     let out = OpenOptions::new().read(true).write(true).open(file.path());
-    let out = out.map_err(|error| Error::io(file.path(), &error))?;
-    let now = out.metadata().map_err(|error| Error::io(file.path(), &error))?;
-    if Version::of(&now) != old {
+    let mut edit = Edit::begin(out.map_err(failed)?, None, path, opening)?;
+    if Version::now(edit.disk()).map_err(failed)? != old {
         return Err(Error::File(format!("{path}: another program has just changed it")));
     }
     let begin = hdu.data.start + about.tbcol as u64;
@@ -92,7 +93,8 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
     let has = |name: &[u8]| hdu.header.find(name, 0).is_some();
     let sums = (has(b"DATASUM") || has(b"CHECKSUM")).then(<(Sum, Sum)>::default);
     let threads = threads.min(there.count * size / BYTES_PER_THREAD + 1);
-    there.in_pieces(size, threads, |from, pixel, count| {
+    let storage = edit.storage();
+    let done = there.in_pieces(size, threads, |from, pixel, count| {
         thread_local! {
             static ROOM: RefCell<[Vec<u8>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
         }
@@ -100,29 +102,28 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
             bytes.resize(count * size, 0);
             work.store(from, count, bytes);
             let at = begin + pixel * size as u64;
-            let failed = |error| Error::io(file.path(), &error);
             if let Some((before, after)) = &sums {
                 was.resize(count * size, 0);
-                out.read_exact_at(was, at).map_err(failed)?;
+                storage.read_shared(at, was).map_err(failed)?;
                 let from = (at - hdu.data.start) as usize;
                 before.add(from, was);
                 after.add(from, bytes);
             }
-            out.write_all_at(bytes, at).map_err(failed)
+            storage.write_over(at, bytes).map_err(failed)
         })
-    })?;
+    });
+    done.map_err(|error| edit.give_up_at(&format!("in HDU {}", hdu.index), error))?;
     let Some((before, after)) = sums else {
         return Ok(None);
     };
-    drop(out);
     let known = hdu.string(b"DATASUM").and_then(|text| stated(&text));
     // There are two zeros, and only all of the data can tell which one is right.
     let Some(sum) = known.and_then(|known| difference(known, before.get(), after.get())) else {
         return Ok(Some(hdu.index));
     };
-    let mut file = change(path, hdu.index, "to update its checksums")?;
-    set_datasum(&mut file, &sum.to_string())?;
-    super::finish(file, "a box of pixels")?;
+    edit.go_to(hdu.index, "to update its checksums")?;
+    set_datasum(&mut edit, &sum.to_string())?;
+    edit.finish("a box of pixels")?;
     Ok(None)
 }
 

@@ -381,6 +381,14 @@ pub fn grow(file: &mut File, rows: i64) -> Done {
     insert_rows(file, last, more).inspect_err(|_| push(format!("Failed to add space for {more} new rows in table.")))
 }
 
+/// Take back what [`grow`] has done to a table with nothing behind it, because the new rows could not be written.
+pub fn shrink(file: &mut File, rows: i64) -> Done {
+    let bytes = (file.layout.numrows - rows) * file.layout.rowlength;
+    file.layout.numrows = rows;
+    move_heap(file, -bytes);
+    file.cut()
+}
+
 /// Insert rows behind the row number `after` (`ffirow`). Their bytes are 0, or blank in an ASCII table.
 pub fn insert_rows(file: &mut File, after: i64, count: i64) -> Done {
     file.define()?;
@@ -417,6 +425,12 @@ pub fn insert_rows(file: &mut File, after: i64, count: i64) -> Done {
 
 /// Delete rows, of which the first one has the number `first`, and what they had in the heap (`ffdrow`).
 pub fn delete_rows(file: &mut File, first: i64, count: i64) -> Done {
+    remove_rows(file, first, count)?;
+    if count > 0 { heap::compact(file, true) } else { Ok(()) }
+}
+
+/// The same without a change to the heap.
+pub fn remove_rows(file: &mut File, first: i64, count: i64) -> Done {
     file.define()?;
     let layout = &file.layout;
     let (row, rows) = (layout.rowlength, layout.numrows);
@@ -447,7 +461,7 @@ pub fn delete_rows(file: &mut File, first: i64, count: i64) -> Done {
     move_heap(file, -bytes);
     set_rows(file, rows - count)?;
     file.layout.origrows -= count;
-    heap::compact(file)
+    Ok(())
 }
 
 /// Nothing moves in a table of which a part is missing in the file, or whose heap does not come behind its rows.
@@ -489,13 +503,31 @@ pub fn delete_column(file: &mut File, number: c_int) -> Done {
         let message = "Can only delete column from TABLE or BINTABLE extension (ffdcol)";
         return fail(status::NOT_TABLE, message);
     }
+    column(file, number)?;
+    check(file)?;
+    let (at, width) = cells(file, number)?;
+    let layout = &file.layout;
+    let bytes = width * layout.numrows;
+    let end = layout.heapstart.saturating_add(layout.heapsize);
+    let blocks = (whole_records(end) - end).saturating_add(bytes) / RECORD;
+
+    narrow_rows(file, at, width)?;
+    let layout = &file.layout;
+    if layout.heapsize > 0 {
+        let heap = layout.datastart.saturating_add(layout.heapstart);
+        file.shift(heap, layout.heapsize, -bytes)?;
+    }
+    file.remove_blocks(blocks)?;
+    forget_column(file, number)
+}
+
+/// Where the cells of a column begin in the rows, and how many bytes of each row go away with it.
+fn cells(file: &mut File, number: c_int) -> Done<(i64, i64)> {
     let (mut at, mut width) = {
         let column = column(file, number)?;
         (column.tbcol, column.twidth)
     };
-    check(file)?;
-    let (index, count) = (number as usize - 1, file.columns.len());
-    let layout = &file.layout;
+    let (index, layout) = (number as usize - 1, &file.layout);
     let next = file.columns.get(index + 1);
     if layout.hdutype != ASCII_TBL {
         width = next.map_or(layout.rowlength, |next| next.tbcol) - at;
@@ -510,23 +542,18 @@ pub fn delete_column(file: &mut File, number: c_int) -> Done {
     if at < 0 || at.saturating_add(width) > layout.rowlength {
         return Err(Fail(status::BAD_ROW_WIDTH));
     }
-    let bytes = width * layout.numrows;
-    let end = layout.heapstart.saturating_add(layout.heapsize);
-    let blocks = (whole_records(end) - end).saturating_add(bytes) / RECORD;
-    let row = layout.rowlength - width;
+    Ok((at, width))
+}
 
-    narrow_rows(file, at, width)?;
-    let layout = &file.layout;
-    if layout.heapsize > 0 {
-        let heap = layout.datastart.saturating_add(layout.heapstart);
-        file.shift(heap, layout.heapsize, -bytes)?;
-    }
-    file.remove_blocks(blocks)?;
-    move_heap(file, -bytes);
+/// Take a column out of the header, with everything that says so. This is the last step of [`delete_column`].
+pub fn forget_column(file: &mut File, number: c_int) -> Done {
+    let ((at, width), count) = (cells(file, number)?, file.columns.len());
+    let row = file.layout.rowlength - width;
+    move_heap(file, -width * file.layout.numrows);
     move_starts(file, at, width)?;
     file.change_key(b"TFIELDS", Value::Integer(count as i64 - 1), None)?;
     file.change_key(b"NAXIS1", Value::Integer(row), None)?;
-    renumber(file, index + 1, count)?;
+    renumber(file, number as usize, count)?;
     file.redefine()
 }
 

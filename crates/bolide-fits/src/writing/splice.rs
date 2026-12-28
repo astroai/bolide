@@ -5,6 +5,7 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
+use bolide_base::publish::Draft;
 use bolide_base::{Error, Result, copying, file, pool};
 
 use super::check_source;
@@ -72,19 +73,20 @@ pub fn places(fits: &Fits) -> Result<Vec<Place>> {
     (0..count).map(place).collect()
 }
 
-/// Create a file of these pieces, or put them behind what a file has already.
+/// Create a file of these pieces, or put them behind what a file has already. After an error, nothing is left of them.
 pub fn assemble(path: &str, pieces: &[Piece], at_end: bool) -> Result<()> {
     let failed = |error: io::Error| Error::io(path.as_ref(), &error);
-    let file = OpenOptions::new().write(true).create_new(!at_end).open(path);
-    let file = file.map_err(failed)?;
+    if !at_end {
+        let (draft, file) = Draft::with_its_name(path.as_ref()).map_err(failed)?;
+        Out { file, path, at: 0 }.write_all(pieces)?;
+        return draft.publish(false).map_err(failed);
+    }
+    let file = OpenOptions::new().write(true).open(path).map_err(failed)?;
     let at = file.metadata().map_err(failed)?.len();
-    let out = Out { file, path, at };
-    pieces.iter().try_fold(out, |out, piece| match piece {
-        Piece::Bytes(bytes) => out.write(bytes),
-        Piece::Part { path, from, to } => out.copy(path, *from, *to),
-        Piece::Rows { count, tables, cells } => out.write_rows(*count, tables, cells),
-    })?;
-    Ok(())
+    let mut out = Out { file, path, at };
+    out.write_all(pieces).inspect_err(|_| {
+        let _ = out.file.set_len(at);
+    })
 }
 
 /// A file that grows.
@@ -99,15 +101,23 @@ impl Out<'_> {
         Error::io(self.path.as_ref(), error)
     }
 
-    fn write(mut self, bytes: &[u8]) -> Result<Self> {
+    fn write_all(&mut self, pieces: &[Piece]) -> Result<()> {
+        pieces.iter().try_for_each(|piece| match piece {
+            Piece::Bytes(bytes) => self.write(bytes),
+            Piece::Part { path, from, to } => self.copy(path, *from, *to),
+            Piece::Rows { count, tables, cells } => self.write_rows(*count, tables, cells),
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.file
             .write_all_at(bytes, self.at)
             .map_err(|error| self.failed(&error))?;
         self.at += bytes.len() as u64;
-        Ok(self)
+        Ok(())
     }
 
-    fn copy(mut self, path: &str, from: u64, to: Option<u64>) -> Result<Self> {
+    fn copy(&mut self, path: &str, from: u64, to: Option<u64>) -> Result<()> {
         let fits = Fits::open_path(path)?;
         let source = fits.source();
         let range = from..to.unwrap_or(source.size());
@@ -120,10 +130,10 @@ impl Out<'_> {
             .map_err(|error| self.failed(&error))?;
         check_source(&fits, &self.file)?;
         self.at += range.end - range.start;
-        Ok(self)
+        Ok(())
     }
 
-    fn write_rows(mut self, count: usize, tables: &[Rows], cells: &[Cells]) -> Result<Self> {
+    fn write_rows(&mut self, count: usize, tables: &[Rows], cells: &[Cells]) -> Result<()> {
         let is_inside = |cells: &Cells| {
             let end = cells.start.checked_add(cells.size);
             end.zip(tables.get(cells.table))
@@ -136,23 +146,34 @@ impl Out<'_> {
             .iter()
             .map(|table| Fits::open(&table.path))
             .collect::<Result<_>>()?;
-        // The tables are files, so none of these numbers can get too large.
-        let size: usize = cells.iter().map(|cells| cells.size).sum();
-        let longest = tables.iter().map(|table| table.size).fold(size, usize::max).max(1);
+        for (table, file) in tables.iter().zip(&files) {
+            let bytes = (count as u64).checked_mul(table.size as u64);
+            let end = bytes.and_then(|bytes| bytes.checked_add(table.from));
+            file::check(&(table.from..end.unwrap_or(u64::MAX)), file.source().size())?;
+        }
+        let size = cells
+            .iter()
+            .try_fold(0, |size: usize, cells| size.checked_add(cells.size));
+        let end = size.and_then(|size| (count as u64).checked_mul(size as u64)?.checked_add(self.at));
+        let Some(size) = size.filter(|_| end.is_some()) else {
+            return Err(Error::Argument("no file can hold so many rows of this length".into()));
+        };
+        if size == 0 {
+            return Ok(());
+        }
+        let longest = tables.iter().map(|table| table.size).fold(size, usize::max);
         let (at_once, near) = ((AT_ONCE / longest).max(1), (NEAR / longest).max(1));
-        let mut room: Vec<Vec<u8>> = vec![Vec::new(); tables.len()];
-        let mut out = vec![0; at_once.min(count) * size];
+        let rooms = tables.iter().map(|table| zeros(at_once.min(count) * table.size));
+        let mut room: Vec<Vec<u8>> = rooms.collect::<Result<_>>()?;
+        let mut out = zeros(at_once.min(count) * size)?;
         for first in (0..count).step_by(at_once) {
             let rows = at_once.min(count - first);
             for ((table, file), room) in tables.iter().zip(&files).zip(&mut room) {
-                room.resize(rows * table.size, 0);
-                let at = (first as u64)
-                    .checked_mul(table.size as u64)
-                    .and_then(|at| at.checked_add(table.from));
-                file.source().read_at(room, at.unwrap_or(u64::MAX))?;
+                let at = table.from + (first * table.size) as u64;
+                file.source().read_at(&mut room[..rows * table.size], at)?;
             }
             let out = &mut out[..rows * size];
-            for (block, out) in out.chunks_mut((near * size).max(1)).enumerate() {
+            for (block, out) in out.chunks_mut(near * size).enumerate() {
                 let mut place = 0;
                 for cells in cells {
                     let row = tables[cells.table].size;
@@ -161,11 +182,19 @@ impl Out<'_> {
                     place += cells.size;
                 }
             }
-            self = self.write(out)?;
+            self.write(out)?;
         }
-        files.iter().try_for_each(|fits| check_source(fits, &self.file))?;
-        Ok(self)
+        files.iter().try_for_each(|fits| check_source(fits, &self.file))
     }
+}
+
+/// Memory for so many bytes, if there is any.
+fn zeros(size: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let taken = bytes.try_reserve_exact(size);
+    taken.map_err(|_| Error::Memory(format!("there is no room for rows of {size} bytes")))?;
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -256,6 +285,15 @@ mod tests {
         assert!(std::fs::read(&new).unwrap() == wanted);
         std::fs::remove_file(&new).unwrap();
         assert!(assemble(&new, &[Piece::Bytes(vec![0])], true).is_err());
+        // No row has a byte.
+        let nothing = Piece::Rows {
+            count: usize::MAX,
+            tables: Vec::new(),
+            cells: Vec::new(),
+        };
+        assemble(&new, &[nothing], false).unwrap();
+        assert!(std::fs::read(&new).unwrap().is_empty());
+        std::fs::write(&new, &wanted).unwrap();
         // What the files or their rows do not have.
         for piece in [
             Piece::Rows {
@@ -273,15 +311,29 @@ mod tests {
                 tables: tables(u64::MAX - 5),
                 cells: cells(5),
             },
+            Piece::Rows {
+                count: 1,
+                tables: vec![Rows {
+                    path: a.clone(),
+                    from: 0,
+                    size: 1 << 40,
+                }],
+                cells: Vec::new(),
+            },
             Piece::Part {
                 path: a.clone(),
                 from: 50_000,
                 to: None,
             },
         ] {
-            assert!(assemble(&new, &[piece], false).is_err());
-            std::fs::remove_file(&new).unwrap();
+            let pieces = [Piece::Bytes(vec![1; 9000]), piece];
+            assert!(assemble(&new, &pieces, true).is_err());
+            assert!(std::fs::read(&new).unwrap() == wanted);
+            let other = name("other");
+            assert!(assemble(&other, &pieces, false).is_err());
+            assert!(!std::fs::exists(&other).unwrap());
         }
+        std::fs::remove_file(&new).unwrap();
         assert!(places(&Fits::open(&a).unwrap()).unwrap()[0].header == bytes[..2880]);
         std::fs::remove_file(&a).unwrap();
         std::fs::remove_file(&b).unwrap();

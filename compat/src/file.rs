@@ -12,7 +12,7 @@ use crate::compressed::{Encoding, Request};
 use crate::errors::{Done, Fail, fail, push};
 use crate::header::{Header, matches};
 use crate::status;
-use crate::storage::{Pieces, Storage};
+use crate::storage::{Pieces, Storage, are_all};
 use crate::structure::{
     self, ASCII_TBL, BINARY_TBL, CARD, Cards, Column, DATA_UNDEFINED, Hdu, IMAGE_HDU, Layout, RECORD, whole_records,
 };
@@ -516,12 +516,19 @@ impl File {
             start -= 1;
             there = &mut room[..1];
         }
-        if self.read_at(start, there).is_ok() && (!has_fill || there.iter().all(|&byte| byte == fill)) {
+        if self.read_at(start, there).is_ok() && (!has_fill || are_all(there, fill)) {
             return Ok(());
         }
         there.fill(fill);
         self.put(start, there)
             .inspect_err(|_| push("Error writing Data Unit fill bytes (ffpdfl)."))
+    }
+
+    /// Let the file end with the data of the current HDU, which is the last one.
+    pub(crate) fn cut(&mut self) -> Done {
+        let end = whole_records(self.end_of_data()) as u64;
+        self.storage.truncate(end).map_err(|error| self.unwritable(error))?;
+        self.fill_up()
     }
 
     /// What records are filled up with.
@@ -942,11 +949,78 @@ impl File {
         Ok(sum as u32)
     }
 
+    // ---- a header for itself ----
+
+    /// A copy in memory of the current HDU without its data. What happens to its header changes nothing here before
+    /// [`File::take_header`].
+    pub fn header_alone(&self) -> File {
+        let (start, end) = (self.start(), self.layout.datastart);
+        let mut bytes = self.cards().as_flattened().to_vec();
+        bytes.resize((end - start) as usize, b' ');
+        let mut copy = File::new(&self.name, Storage::memory(bytes), true);
+        // It has the same number, because the first HDU of a file begins in another way than the others.
+        (copy.curhdu, copy.maxhdu) = (self.curhdu, self.curhdu);
+        copy.starts = vec![0; self.curhdu as usize + 1];
+        copy.starts.push(end - start);
+        copy.layout = self.layout.clone();
+        copy.layout.headend -= start;
+        copy.layout.datastart -= start;
+        (copy.columns, copy.axes, copy.bitpix) = (self.columns.clone(), self.axes.clone(), self.bitpix);
+        copy.header = Header::new(self.cards().to_vec());
+        (copy.is_last, copy.is_alone) = (true, true);
+        copy
+    }
+
+    /// Give the current HDU the header of a copy that [`File::header_alone`] has made. What is behind it moves once,
+    /// however many cards are new.
+    pub fn take_header(&mut self, mut copy: File) -> Done {
+        copy.end_header()?;
+        let start = self.start();
+        let more = copy.layout.datastart - (self.layout.datastart - start);
+        self.insert_blocks(more / RECORD, Insert::Header)?;
+        let new = copy.storage.bytes().unwrap_or_default();
+        let mut old = vec![0; new.len()];
+        self.read_at(start as u64, &mut old)?;
+        let differs = |(old, new): (&u8, &u8)| old != new;
+        if let Some(first) = old.iter().zip(new).position(differs) {
+            let last = old.iter().zip(new).rposition(differs).unwrap_or(first);
+            self.put(start as u64 + first as u64, &new[first..=last])?;
+        }
+        self.layout.headend = start + copy.layout.headend;
+        self.header = copy.header;
+        Ok(())
+    }
+
     // ---- the end ----
 
     /// Give everything to the system that is still in memory (`ffflsh`).
     pub fn flush(&mut self) -> Done {
         self.storage.flush().map_err(|error| self.unwritable(error))
+    }
+
+    /// The same after the header knows all rows. How long the longest array is has to wait for [`File::finish`], which
+    /// looks at every one.
+    pub fn save_rows(&mut self) -> Done {
+        self.redefine()?;
+        self.fill_up()?;
+        self.flush()
+    }
+
+    /// Let what comes behind the data of the last HDU take the place of the bytes that fill its last record, as if the
+    /// file ended before them. If all of that is taken back, they are there again.
+    pub fn free_fill(&mut self) -> Done {
+        let end = self.end_of_data();
+        if self.is_last && (0..RECORD).contains(&(self.size() - end)) {
+            self.storage
+                .free_end(end as u64, self.fill())
+                .map_err(|_| Fail(status::READ_ERROR))?;
+        }
+        Ok(())
+    }
+
+    /// The same in the middle of a change, so that everything else comes after it.
+    pub fn settle(&mut self) -> Done {
+        self.storage.settle().map_err(|error| self.unwritable(error))
     }
 
     /// Give up all changes since the last [`File::flush`]. The file is as it was then, unless some of the bytes that it

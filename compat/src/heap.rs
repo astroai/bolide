@@ -211,7 +211,11 @@ fn make_room(file: &mut File, end: i64) -> Done {
 }
 
 /// Remove from the heap what no row points to (`ffcmph`). Then it holds the arrays of one column after the other.
-pub fn compact(file: &mut File) -> Done {
+///
+/// A row can point to a place outside of the heap. If this `is_strict`, that is an error, as in CFITSIO, even if the
+/// array has no element. Otherwise it only means that the heap stays as it is, and arrays without elements can be
+/// anywhere.
+pub fn compact(file: &mut File, is_strict: bool) -> Done {
     file.redefine()?;
     let size = file.layout.heapsize;
     if file.layout.hdutype != BINARY_TBL || size == 0 {
@@ -232,15 +236,18 @@ pub fn compact(file: &mut File) -> Done {
             row += 1;
             let Descriptor { length, offset } = found.unpack(stored);
             match bytes(column.tdatatype, length) {
+                Some(0) if !is_strict => arrays.push((0, 0)),
                 Some(length) if offset >= 0 && offset.checked_add(length).is_some_and(|end| end <= size) => {
                     arrays.push((offset, length));
                 }
                 _ => {
                     is_valid = false;
-                    push(format!(
-                        "Descriptor in row {row}, column {} has invalid heap address",
-                        index + 1
-                    ));
+                    if is_strict {
+                        let column = index + 1;
+                        push(format!(
+                            "Descriptor in row {row}, column {column} has invalid heap address"
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -248,7 +255,11 @@ pub fn compact(file: &mut File) -> Done {
         columns.push(found);
     }
     if !is_valid {
-        return Err(Fail(status::BAD_HEAP_PTR));
+        return if is_strict {
+            Err(Fail(status::BAD_HEAP_PTR))
+        } else {
+            Ok(())
+        };
     }
     // Arrays that share bytes would need more room when each of them gets its own.
     let new_size = arrays

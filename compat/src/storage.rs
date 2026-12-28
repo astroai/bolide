@@ -91,6 +91,9 @@ enum Place {
 struct Old {
     /// So many bytes. What is behind them is new.
     size: u64,
+    /// How long it was. Behind the others, all bytes were the same, and nobody needs them, see [`Storage::free_end`].
+    length: u64,
+    fill: u8,
     /// Where the first and the last one of them are that somebody has written over since then.
     first: AtomicU64,
     end: AtomicU64,
@@ -100,6 +103,8 @@ impl Old {
     fn new(size: u64) -> Old {
         Old {
             size,
+            length: size,
+            fill: 0,
             first: AtomicU64::new(u64::MAX),
             end: AtomicU64::new(0),
         }
@@ -247,7 +252,8 @@ impl Storage {
         if at.checked_add(out.len() as u64).is_none_or(|end| end > self.size) {
             return Err(ErrorKind::UnexpectedEof.into());
         }
-        if out.len() >= DIRECT || self.file().is_none() {
+        // What is in no file yet needs no window.
+        if at >= self.stored || out.len() >= DIRECT || self.file().is_none() {
             return self.read_directly(at, out);
         }
         let mut done = 0;
@@ -264,31 +270,50 @@ impl Storage {
 
     fn read_directly(&mut self, at: u64, out: &mut [u8]) -> io::Result<()> {
         self.load(at, out)?;
+        self.show_changes(at, out);
+        Ok(())
+    }
+
+    /// The same for several threads at once, each of which reads many bytes.
+    pub fn read_shared(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        if at.checked_add(out.len() as u64).is_none_or(|end| end > self.size) {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        self.load_shared(at, out)?;
+        self.show_changes(at, out);
+        Ok(())
+    }
+
+    /// Put in what only the windows have.
+    fn show_changes(&self, at: u64, out: &mut [u8]) {
         for window in &self.windows {
             if let Some((from, to)) = window.shared(at, out.len()) {
                 out[to].copy_from_slice(&window.bytes[from]);
             }
         }
-        Ok(())
     }
 
     /// Read what the file itself has. Behind its end there are zeros.
     fn load(&mut self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        let begin = Instant::now();
+        let there = self.load_shared(at, out)?;
+        if there > 0 && self.file().is_some() {
+            self.adapt(begin, there);
+        }
+        Ok(())
+    }
+
+    /// The same without any thought of the next read. It tells how many bytes the file has.
+    fn load_shared(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
         let there = self.stored.saturating_sub(at).min(out.len() as u64) as usize;
         let (old, new) = out.split_at_mut(there);
         new.fill(0);
-        if there == 0 {
-            return Ok(());
-        }
         match &self.place {
+            _ if there == 0 => {}
             Place::Memory(bytes) => old.copy_from_slice(&bytes[at as usize..][..there]),
-            Place::Disk(file) => {
-                let begin = Instant::now();
-                file.read_exact_at(old, at)?;
-                self.adapt(begin, there);
-            }
+            Place::Disk(file) => file.read_exact_at(old, at)?,
         }
-        Ok(())
+        Ok(there)
     }
 
     /// Tell from the time that a read of so many bytes took how much to read at once from now on.
@@ -344,13 +369,16 @@ impl Storage {
         &mut self.windows[last]
     }
 
-    /// Make room for one more window, and give the memory of the one that was not used for the longest time.
+    /// Make room for one more window, and give the memory of the one that was not used for the longest time. Those that
+    /// change old bytes of the file stay as long as there is another one, so that a change can be taken back.
     fn spare(&mut self) -> io::Result<Vec<u8>> {
         if self.windows.len() < MOST_WINDOWS {
             return Ok(Vec::new());
         }
-        self.save(0)?;
-        let mut bytes = self.windows.remove(0).bytes;
+        let is_old = |window: &Window| window.first_change().is_some_and(|first| first < self.old.size);
+        let index = self.windows.iter().position(|window| !is_old(window)).unwrap_or(0);
+        self.save(index)?;
+        let mut bytes = self.windows.remove(index).bytes;
         bytes.clear();
         Ok(bytes)
     }
@@ -443,6 +471,13 @@ impl Storage {
         }
         self.size = self.size.max(end);
         Ok(())
+    }
+
+    /// Write over old bytes of the file that no window has. Several threads can do that at once.
+    pub fn write_over(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        self.file().map_or(Err(ErrorKind::Unsupported.into()), |file| {
+            self.old.write(file, bytes, at)
+        })
     }
 
     /// Write many bytes, of which `make` makes one piece after the other. It gets the distance of a piece from `at`, and
@@ -740,10 +775,29 @@ impl Storage {
         self.take_memory(size)
     }
 
-    /// Hand everything that is not in the file yet to the system. If there is no room for that, nothing that the file
-    /// had has changed by then, and it can be tried again.
+    /// Say that nobody needs the last bytes of the file, from this place on, if all of them are `fill`. So others can
+    /// take their place as if they made the file longer, and [`Storage::undo`] brings them back. This has to come
+    /// before anything else changes.
+    pub fn free_end(&mut self, at: u64, fill: u8) -> io::Result<()> {
+        if self.file().is_some() && at < self.old.size && self.lost().is_none() {
+            let mut there = vec![0; (self.old.size - at) as usize];
+            self.read(at, &mut there)?;
+            if are_all(&there, fill) {
+                (self.old.size, self.old.fill, self.stored) = (at, fill, at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand everything that is not in the file yet to the system, before anything else changes.
+    pub fn settle(&mut self) -> io::Result<()> {
+        self.save_from(0)
+    }
+
+    /// The same when a change is complete. If there is no room for it, nothing that the file had has changed by then,
+    /// and it can be tried again.
     pub fn flush(&mut self) -> io::Result<()> {
-        self.save_from(0)?;
+        self.settle()?;
         if let Place::Disk(file) = &self.place {
             if self.length > self.size {
                 file.set_len(self.size)?;
@@ -763,18 +817,34 @@ impl Storage {
 
     /// Take back everything since the last [`Storage::flush`], unless old bytes of the file are [lost](Storage::lost).
     pub fn undo(&mut self) {
-        let size = self.old.size;
-        if let Place::Disk(file) = &self.place
-            && self.lost().is_none()
-        {
-            // A file that nobody has written to keeps the time of its last change.
-            if file.metadata().is_ok_and(|about| about.len() != size) {
-                let _ = file.set_len(size);
-            }
-            self.windows.clear();
-            (self.stored, self.size, self.length) = (size, size, size);
+        let Place::Disk(file) = &self.place else { return };
+        if self.lost().is_some() {
+            return;
         }
+        let (at, length) = (self.old.size, self.old.length);
+        let fill = vec![self.old.fill; (length - at) as usize];
+        let mut there = vec![0; fill.len()];
+        let is_same = file.metadata().is_ok_and(|about| about.len() == length)
+            && file.read_exact_at(&mut there, at).is_ok()
+            && there == fill;
+        // A file that nobody has written to keeps the time of its last change.
+        if !is_same && file.set_len(at).and_then(|()| file.write_all_at(&fill, at)).is_err() {
+            self.old.lose(at..length);
+            return;
+        }
+        self.windows.clear();
+        (self.stored, self.size, self.length) = (length, length, length);
+        self.old = Old::new(length);
     }
+}
+
+/// Whether every one of these bytes is `byte`. If each is like the one before it, that takes hardly any time to find
+/// out.
+pub fn are_all(bytes: &[u8], byte: u8) -> bool {
+    let Some((first, rest)) = bytes.split_first() else {
+        return true;
+    };
+    *first == byte && *rest == bytes[..rest.len()]
 }
 
 #[cfg(test)]
@@ -788,6 +858,20 @@ mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*state >> 33) % most
+    }
+
+    #[test]
+    fn bytes_that_are_all_the_same() {
+        for length in [0, 1, 2, 31, 32, 33, 2880] {
+            let mut bytes = vec![b' '; length];
+            assert!(are_all(&bytes, b' '));
+            assert_eq!(are_all(&bytes, 0), length == 0);
+            for at in 0..length.min(40) {
+                bytes[at] = 0;
+                assert!(!are_all(&bytes, b' '));
+                bytes[at] = b' ';
+            }
+        }
     }
 
     /// Several threads move bytes to the same place as one.
@@ -830,10 +914,15 @@ mod tests {
         let mut lost_some = 0;
         for seed in 0..80 {
             let mut state = seed;
-            let old: Vec<u8> = (0..next(&mut state, 200_000)).map(|i| i as u8).collect();
+            let fill = next(&mut state, 5000) as usize * (seed % 2) as usize;
+            let mut old: Vec<u8> = (0..next(&mut state, 200_000)).map(|i| i as u8).collect();
+            let needed = old.len();
+            old.resize(needed + fill, 7);
             std::fs::write(&path, &old).unwrap();
             let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
             let mut storage = Storage::disk(file, Instant::now()).unwrap();
+            storage.free_end(needed as u64, 7).unwrap();
+            let needed = &old[..needed];
             for step in 0..next(&mut state, 12) {
                 let at = next(&mut state, old.len() as u64 + 50_000);
                 let length = [1, 80, 5000, 40_000, 700_000][next(&mut state, 5) as usize];
@@ -859,9 +948,12 @@ mod tests {
             match storage.lost() {
                 None => assert!(found == old, "seed {seed}"),
                 Some(lost) => {
-                    let (first, end) = (lost.start as usize, (lost.end as usize).min(old.len()));
-                    assert!(found[..first] == old[..first], "seed {seed}");
-                    assert!(end == old.len() || found[end..old.len()] == old[end..], "seed {seed}");
+                    let (first, end) = (lost.start as usize, (lost.end as usize).min(needed.len()));
+                    assert!(found[..first] == needed[..first], "seed {seed}");
+                    assert!(
+                        end == needed.len() || found[end..needed.len()] == needed[end..],
+                        "seed {seed}"
+                    );
                     lost_some += 1;
                 }
             }
@@ -895,7 +987,11 @@ mod tests {
                         4..20 => storage.write(at as u64, &bytes).unwrap(),
                         _ => {
                             let mut bytes = vec![0; length];
-                            let done = storage.read(at as u64, &mut bytes);
+                            let done = if what.is_multiple_of(4) {
+                                storage.read_shared(at as u64, &mut bytes)
+                            } else {
+                                storage.read(at as u64, &mut bytes)
+                            };
                             assert_eq!(done.is_ok(), at + length <= all.len());
                             if done.is_ok() {
                                 assert!(bytes == all[at..at + length], "seed {seed}, step {step}");
