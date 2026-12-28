@@ -263,13 +263,12 @@ impl Head {
 
     /// What has to be undone for a block of this length, one after the other.
     fn filters_of(&self, len: usize) -> Result<Vec<Filter>> {
-        let has_bits = |rest: usize| self.size > 0 && len / self.size >= 1 && rest == 0;
-        // Until version 2 of the format, bits were not sorted if the numbers were no multiple of 8.
-        let rest = if self.version <= 2 { len / self.size % 8 } else { 0 };
+        // Until version 2 of the format, bits were not sorted if there was no multiple of 8 numbers.
+        let has_bits = self.version > 2 || (len / self.size).is_multiple_of(8);
         if !self.is_new {
             return Ok(if self.flags & SHUFFLED != 0 && self.size > 1 {
                 vec![Filter::Bytes(self.size)]
-            } else if self.flags & BITS_SHUFFLED != 0 && has_bits(rest) {
+            } else if self.flags & BITS_SHUFFLED != 0 && has_bits {
                 vec![Filter::Bits]
             } else {
                 vec![]
@@ -281,7 +280,7 @@ impl Head {
                 // Filter 4 has made the numbers less precise, which cannot be undone.
                 0 | 4 => {}
                 1 => filters.push(Filter::Bytes(if param == 0 { self.size } else { param.into() })),
-                2 if rest == 0 => filters.push(Filter::Bits),
+                2 if has_bits => filters.push(Filter::Bits),
                 2 => {}
                 3 => filters.push(Filter::Differences),
                 _ => return unsupported(format!("the filter {filter} of blosc2 cannot be undone yet")),
@@ -560,6 +559,166 @@ impl Blocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chunk whose streams are there as they are. `about` is what the longer head of Blosc 2 has more: six filters,
+    /// a number for each, and two bytes of flags.
+    fn chunk(head: [u8; 4], all: usize, block: usize, about: Option<[u8; 16]>, blocks: &[&[&[u8]]]) -> Vec<u8> {
+        let number = |n: usize| (n as u32).to_le_bytes();
+        let mut packed = [&head[..], &number(all), &number(block), &[0; 4]].concat();
+        packed.extend(about.iter().flatten());
+        let (mut at, mut streams) = (packed.len() + 4 * blocks.len(), vec![]);
+        for block in blocks {
+            packed.extend(number(at + streams.len()));
+            for stream in *block {
+                streams.extend(number(stream.len()));
+                streams.extend(*stream);
+            }
+        }
+        at += streams.len();
+        packed.extend(streams);
+        packed[12..16].copy_from_slice(&number(at));
+        packed
+    }
+
+    fn undone(packed: &[u8], room: usize) -> Result<Vec<u8>> {
+        let mut out = vec![9; room];
+        let n = Decoder::default().blosc(packed, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Later versions of Blosc 1 say in a flag that a block is one stream. The first ones only did it by these rules.
+    #[test]
+    fn old_chunks_have_a_stream_for_each_byte_of_a_number_if_they_are_long_enough() {
+        let bytes: Vec<u8> = (0..9000).map(|i| (i * 7 + i / 256) as u8).collect();
+        for (size, block, streams) in [
+            (4, 512, 4),
+            (4, 508, 1),
+            (16, 2048, 16),
+            (16, 2032, 1),
+            (17, 17 * 128, 1),
+            (32, 4096, 1),
+            (1, 128, 1),
+        ] {
+            // Two whole blocks, and a short one, which is always one stream.
+            let all = 2 * block + 24;
+            let whole = |at: usize| bytes[at..at + block].chunks(block / streams).collect::<Vec<_>>();
+            let blocks = [whole(0), whole(block), vec![&bytes[2 * block..all]]];
+            let blocks: Vec<&[&[u8]]> = blocks.iter().map(|streams| &streams[..]).collect();
+            let packed = chunk([2, 1, 0, size], all, block, None, &blocks);
+            assert_eq!(undone(&packed, all).unwrap(), bytes[..all], "{size} {block}");
+            let packed = chunk([2, 1, IS_ONE_STREAM, size], all, block, None, &blocks);
+            assert_eq!(undone(&packed, all).is_ok(), streams == 1, "{size} {block}");
+        }
+    }
+
+    #[test]
+    fn a_head_with_impossible_sizes_is_an_error() {
+        let row = [&[7; 16][..]];
+        assert_eq!(
+            undone(&chunk([2, 1, 0, 1], 16, 16, None, &[&row]), 16).unwrap(),
+            [7; 16]
+        );
+        assert_eq!(undone(&chunk([2, 1, 0, 1], 0, 16, None, &[]), 16).unwrap(), []);
+        assert!(undone(&chunk([2, 1, 0, 1], 16, 17, None, &[&row]), 16).is_err());
+        assert!(undone(&chunk([2, 1, 0, 1], 16, 0, None, &[&row]), 16).is_err());
+        assert!(undone(&chunk([2, 1, 0, 0], 16, 16, None, &[&row]), 16).is_err());
+        assert!(undone(&chunk([2, 1, 0, 1], 16, 16, None, &[&row]), 15).is_err());
+        // In Blosc 2, the one block can be shorter than it says.
+        let about = Some([0; 16]);
+        assert_eq!(
+            undone(&chunk([5, 1, 5, 1], 16, 99, about, &[&row]), 16).unwrap(),
+            [7; 16]
+        );
+    }
+
+    #[test]
+    fn chunks_of_blosc_2_can_say_what_they_have_without_blocks() {
+        let about = |varied: u8, kind: u8| {
+            let mut about = [0; 16];
+            (about[14], about[15]) = (varied, kind);
+            Some(about)
+        };
+        let of = |size: u8, kind: u8, more: &[u8]| {
+            let mut packed = chunk([5, 1, 5, size], 24, 24, about(0, kind << 4), &[]);
+            packed.extend(more);
+            undone(&packed, 30)
+        };
+        assert_eq!(
+            (of(4, 1, &[]).unwrap(), of(4, 4, &[]).unwrap()),
+            (vec![0; 24], vec![0; 24])
+        );
+        assert_eq!(of(4, 2, &[]).unwrap(), f32::NAN.to_le_bytes().repeat(6));
+        assert_eq!(of(8, 2, &[]).unwrap(), f64::NAN.to_le_bytes().repeat(3));
+        assert!(of(3, 2, &[]).is_err());
+        assert_eq!(of(3, 3, &[1, 2, 3]).unwrap(), [1, 2, 3].repeat(8));
+        assert!(of(3, 3, &[1, 2]).is_err());
+        for kind in 5..8 {
+            assert!(
+                matches!(of(4, kind, &[0; 8]), Err(crate::Error::Unsupported(_))),
+                "{kind}"
+            );
+        }
+        // Blocks of several sizes, and a dictionary.
+        for (varied, more) in [(1, 0), (0, 1)] {
+            let packed = chunk([5, 1, 5, 1], 24, 24, about(varied, more), &[&[&[7; 24]]]);
+            assert!(matches!(undone(&packed, 24), Err(crate::Error::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn a_stream_of_blosc_2_can_be_one_byte_that_repeats() {
+        let of = |len: i32, more: &[u8]| {
+            let mut packed = chunk([5, 1, 5, 1], 24, 24, Some([0; 16]), &[&[]]);
+            packed.extend(len.to_le_bytes());
+            packed.extend(more);
+            let len = packed.len() as u32;
+            packed[12..16].copy_from_slice(&len.to_le_bytes());
+            undone(&packed, 24)
+        };
+        assert_eq!(of(0, &[]).unwrap(), [0; 24]);
+        assert_eq!(
+            (of(-7, &[1]).unwrap(), of(-255, &[1]).unwrap()),
+            (vec![7; 24], vec![255; 24])
+        );
+        assert!(of(-7, &[]).is_err() && of(-7, &[2]).is_err() && of(-256, &[1]).is_err());
+    }
+
+    #[test]
+    fn versions_before_the_third_sort_only_the_bits_of_whole_groups() {
+        for (count, is_sorted) in [(16, true), (12, false), (3, false)] {
+            let bytes: Vec<u8> = (0..4 * count).map(|i| (i * 37 + 1) as u8).collect();
+            let mut sorted = vec![0; bytes.len()];
+            shuffle::unshuffle_bits(4, &bytes, &mut sorted).unwrap();
+            let streams = [&bytes[..]];
+            for (version, is_sorted) in [(2, is_sorted), (3, true)] {
+                let old = chunk(
+                    [version, 1, BITS_SHUFFLED | IS_ONE_STREAM, 4],
+                    4 * count,
+                    4 * count,
+                    None,
+                    &[&streams],
+                );
+                let mut about = [0; 16];
+                about[5] = 2;
+                let new = chunk(
+                    [version, 1, 5 | IS_ONE_STREAM, 4],
+                    4 * count,
+                    4 * count,
+                    Some(about),
+                    &[&streams],
+                );
+                for packed in [old, new] {
+                    let right = if is_sorted { &sorted } else { &bytes };
+                    assert_eq!(
+                        &undone(&packed, 4 * count).unwrap(),
+                        right,
+                        "version {version}, {count} numbers"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_block_alone_is_the_same() {
