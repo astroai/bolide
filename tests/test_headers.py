@@ -46,6 +46,40 @@ def test_cards_are_what_astropy_says(start):
             assert repr(cards_of(card)) == repr([expected]), card
 
 
+def any_value(random):
+    """What can be on a card behind the `=`."""
+    digits = "".join(random.choices("0123456789", k=random.choice([1, 2, 5, 17, 25])))
+    point = random.randint(0, len(digits))
+    real = f"{digits[:point]}.{digits[point:]}{random.choice(['', 'E', 'D+', 'e-'])}"
+    real += str(random.choice([1, 5, 30, 310])) if real[-1] in "ED+e-" else ""
+    # Two quotes stand for one. Astropy takes them for the end if a blank or a slash follows them.
+    text = "".join(random.choices(["a", "B", " ", "''x", "/", "&", "=", "(", "1"], k=random.randint(0, 30)))
+    sign = random.choice(["", "", "-", "+"])
+    return random.choice(
+        [sign + digits, sign + real, sign + real, f"'{text}'", f"({real}, {sign}1{digits})", "T", "F", ""]
+    )
+
+
+def test_random_cards_are_what_astropy_says():
+    random, compared = Random(3), 0
+    for _ in range(4000):
+        name = random.choice(["KEY", "LONGNAME", "A-B_1", "HIERARCH ESO DET", "HIERARCH a b"])
+        equals = "= " if len(name) <= 8 else random.choice([" = ", "= ", "="])
+        value = any_value(random).rjust(random.choice([0, 0, 20]))
+        comment = "".join(random.choices("abc /=&(1.", k=random.randint(0, 20)))
+        slash = random.choice(["", " / ", "/", " /", "   /  "])
+        card = f"{name:8}{equals}{value}{slash and slash + comment}"
+        if len(card) > 80:
+            continue
+        try:
+            expected = as_astropy_says(card.ljust(80))
+        except VerifyError:
+            continue
+        assert repr(cards_of(card.ljust(80))) == repr([expected]), card
+        compared += 1
+    assert compared > 3000
+
+
 def test_tables_in_comments_keep_their_form(tmp_path):
     lines = ["step one", "  col1   col2", "     1      2", "", "end"]
     header = fits.Header([("HISTORY", line) for line in lines] + [("COMMENT", line) for line in lines])
