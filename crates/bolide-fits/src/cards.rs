@@ -181,8 +181,8 @@ impl<'a> Cards<'a> {
     }
 }
 
-/// The name of a card with a `=`. That belongs into column 9, but some programs put it right behind the name, and CFITSIO
-/// reads that as well.
+/// The name of a card with a `=`. That belongs into column 9, but some programs put it right behind the name, and
+/// CFITSIO reads that as well.
 fn name_before_value(card: &str) -> Option<&str> {
     let equals = card.bytes().take(9).position(|c| c == b'=')?;
     (equals > 0 && !card.starts_with(' ')).then(|| strip(&card[..equals]))
@@ -277,7 +277,7 @@ impl<'a> Raw<'a> {
             // Blanks before a text can be the form of a table.
             Kind::Text | Kind::Nameless => return entry(strip_end(tail(self.card, 8))),
             Kind::Orphan => {
-                let (mut text, goes_on, comment) = segment(self.card);
+                let (mut text, goes_on, comment) = segment(tail(self.card, 8));
                 if goes_on {
                     text.to_mut().push('&');
                 }
@@ -290,11 +290,19 @@ impl<'a> Raw<'a> {
             Kind::Value | Kind::Long => {}
         }
         let (mut value, mut goes_on) = self.own_value();
-        let mut comment = Cow::from(split(self.field()).1);
+        let mut field = self.field();
+        let mut comment = Cow::from(split(field).1);
         if let Value::Text(text) = &mut value {
             let mut rest = Cards { text: self.more };
             while let Some(card) = rest.card() {
-                let (more, and_on, note) = segment(card);
+                let is_cut = ends_with_half_a_quote(split(field).0);
+                field = tail(card, 8);
+                if is_cut {
+                    // A `&` in front of the half quote is no sign that the string goes on.
+                    text.to_mut().push_str(if goes_on { "&'" } else { "'" });
+                    field = field.split_once('\'').map_or("", |(_, second)| second);
+                }
+                let (more, and_on, note) = segment(field);
                 text.to_mut().push_str(&more);
                 goes_on = and_on;
                 if comment.is_empty() {
@@ -441,9 +449,15 @@ fn marked(text: Cow<'_, str>) -> (Cow<'_, str>, bool) {
     }
 }
 
-/// What a card CONTINUE adds to a string, whether that goes on, and its comment.
-fn segment(card: &str) -> (Cow<'_, str>, bool, &str) {
-    let (value, comment) = split(tail(card, 8));
+/// Whether the two quotes that stand for one are on two cards. Astropy cuts them like that when a string has more than
+/// 64 characters without a blank.
+fn ends_with_half_a_quote(value: &str) -> bool {
+    value.ends_with("'&'") && value.bytes().filter(|&c| c == b'\'').count() % 2 == 1
+}
+
+/// What the text behind CONTINUE adds to a string, whether that goes on, and its comment.
+fn segment(field: &str) -> (Cow<'_, str>, bool, &str) {
+    let (value, comment) = split(field);
     let (text, goes_on) = if value.starts_with('\'') {
         marked(unquoted(value))
     } else {
@@ -544,6 +558,9 @@ mod tests {
             "PADDED  = 'many blanks       &'",
             "CONTINUE  '     &'",
             "CONTINUE  '' / of a program that fills its texts up",
+            "CUT     = 'it'&'",
+            "CONTINUE  ''s / a'''&'",
+            "CONTINUE  ''quote''' / half here, half there",
             "HIERARCH ESO TEL AMBI = 12.5 / C",
             "EXPTIME= 30.0 / s",
             "FILTER='r &'",
@@ -568,6 +585,7 @@ mod tests {
             ("CONTINUE", text("orphan&"), ""),
             ("C", text("open&"), ""),
             ("PADDED", text("many blanks"), "of a program that fills its texts up"),
+            ("CUT", text("it's / a''quote'"), "half here, half there"),
             ("ESO TEL AMBI", Value::Real(12.5), "C"),
             ("EXPTIME", Value::Real(30.0), "s"),
             ("FILTER", text("r band"), ""),

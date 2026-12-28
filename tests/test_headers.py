@@ -97,6 +97,19 @@ def test_random_long_strings_are_what_astropy_says():
         assert repr(cards_of(text)) == repr([as_astropy_says(text)]), cards
 
 
+def test_quotes_that_astropy_cuts_in_two():
+    """A list of names without any blank is such a text: the two quotes that stand for one are on two cards."""
+    random, cut = Random(6), 0
+    quotes = "'", "''", "'''", "'/'", "'&'"
+    texts = ["x" * count + some + "y" * 70 for count in range(55, 75) for some in quotes]
+    texts += ["".join(random.choices(["name", "'", "''", "/", "&", ","], k=100)) + "." for _ in range(1000)]
+    for text in texts:
+        cards = str(fits.Card("KEY", text, "note"))
+        cut += any(cards[start : start + 80].count("'") % 2 for start in range(0, len(cards), 80))
+        assert cards_of(cards) == [("KEY", text, "note")], cards
+    assert cut > 100
+
+
 def test_tables_in_comments_keep_their_form(tmp_path):
     lines = ["step one", "  col1   col2", "     1      2", "", "end"]
     header = fits.Header([("HISTORY", line) for line in lines] + [("COMMENT", line) for line in lines])

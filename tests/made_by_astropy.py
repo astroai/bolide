@@ -68,8 +68,7 @@ def add_cards(random, header):
         value = pick(
             random,
             text(random, 20),
-            # Astropy can cut the `''` of a long text in two, and then no other program finds all of it.
-            text(random, 300).replace("'", ""),
+            text(random, 300),
             int(random.integers(-(2**40), 2**40)),
             10**30,
             bool(random.integers(2)),
