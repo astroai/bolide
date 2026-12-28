@@ -70,11 +70,20 @@ def hdu(first, name, pixels, comments=0):
     return header.ljust(-(-len(header) // 2880) * 2880) + data.ljust(-(-len(data) // 2880) * 2880, b"\\0")
 
 
+# One row with an array, and so many bytes before that. Only a look into the file tells where the next HDU begins.
+def table(gap):
+    cards = ["XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 8", "NAXIS2  = 1", f"PCOUNT  = {gap + 4}"]
+    cards += ["GCOUNT  = 1", "TFIELDS = 1", "TFORM1  = '1PB(4)'", f"THEAP   = {8 + gap}", "END"]
+    data = np.array([4, 0], ">i4").tobytes() + bytes(gap) + b"abcd"
+    return b"".join(map(card, cards)).ljust(2880) + data.ljust(-(-len(data) // 2880) * 2880, b"\\0")
+
+
 path = sys.argv[1]
 images = [np.arange(12 * i).reshape(3, 4 * i) for i in range(5)]
 first = "SIMPLE  =                    T"
 other = "XTENSION= 'IMAGE   '"
 file = hdu(first, "", images[0]) + b"".join(hdu(other, f"E{i}", images[i], 50 * i) for i in range(1, 5))
+file += table(5000) + hdu(other, "behind a gap", images[1])
 if path.endswith(".gz"):
     file = gzip.compress(file, 0)
 with open(path, "wb") as out:
@@ -107,6 +116,7 @@ def answer(question):
 right = {question: answer(question) for question in questions}
 assert "illegal HDU number" in str(right["none"]), right["none"]
 assert not [answer for question, answer in right.items() if isinstance(answer, Exception) and question != "none"], right
+assert right["count"] == right["headers"] == 7, right
 failed = dict.fromkeys(questions, 0)
 places = [0, 1, 5000, *range(0, len(file), 2880)]
 for start in places:

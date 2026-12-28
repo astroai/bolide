@@ -133,8 +133,12 @@ it is complete ([`publish.rs`](../crates/bolide-base/src/publish.rs)), and a cha
 
 1. Look for everything that can be wrong with the new values, and with the file.
 2. Take room on the disk for the whole new file, with `changing::take_room`.
-3. Write what comes behind the old bytes, then what takes the place of others, and last the header, which says what all
-   of it means.
+3. Write what comes behind the old bytes, and hear whether there was room for it. Then write what takes the place of
+   others, and last the header, which says what all of it means.
+
+NFS, SMB, Lustre and FUSE can take bytes that they have no room for, and say so only when the file is closed. To drop a
+`File` hides that. So `Changing::hand_over` asks for it in between, `Draft::publish` closes a new file before that gets
+its name, and [`file::close`](../crates/bolide-base/src/file.rs) is for all others.
 
 So the file has its old bytes and its old length after an error. The exception is a disk that breaks after the first old
 byte has changed. Then the error says that the file is damaged, and where.

@@ -10,7 +10,7 @@ use bolide_compat::numbers::{Meaning, Number};
 use bolide_compat::structure::NULL_UNDEFINED;
 
 use super::columns::{Change, Exact, ForType, becomes_infinite, for_type, in_order, text_of};
-use super::edit::PATIENCE;
+use super::edit::{PATIENCE, incomplete};
 use super::sums::stated;
 use super::{Edit, set_datasum};
 use crate::checksums::{Sum, difference};
@@ -116,6 +116,7 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
             over.write(at, bytes).map_err(failed)
         })
     });
+    let done = done.and_then(|()| edit.hand_over().map_err(|fail| incomplete("a box of pixels", fail)));
     done.map_err(|error| edit.give_up_at(&format!("in HDU {}", hdu.index), error))?;
     let Some((before, after)) = sums else {
         return Ok(None);

@@ -109,7 +109,7 @@ pub fn assemble(path: &str, pieces: &[Piece], at_end: bool) -> Result<()> {
         at: 0,
     };
     end.write_all(pieces)?;
-    draft.publish(false).map_err(failed)
+    draft.publish(file, false).map_err(failed)
 }
 
 /// Where a file grows.

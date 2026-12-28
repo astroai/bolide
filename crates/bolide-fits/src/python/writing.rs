@@ -843,7 +843,7 @@ fn pack_gzip(py: Python<'_>, path: PathBuf, target: PathBuf) -> PyResult<()> {
     let pack = |bytes: &[u8]| {
         let (draft, file) = Draft::with_its_name(&target)?;
         bolide::packed::pack(bytes, &file)?;
-        draft.publish(false)
+        draft.publish(file, false)
     };
     let done = py.detach(|| match std::fs::read(&path) {
         Ok(bytes) => pack(&bytes).map_err(|error| (&target, error)),

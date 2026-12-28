@@ -5,6 +5,8 @@ import gzip
 import os
 import resource
 import signal
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from ctypes import POINTER, byref, c_int, c_longlong, c_void_p
@@ -103,6 +105,53 @@ def test_a_close_tells_that_something_is_missing(tmp_path, size, name):
     assert file.ffpbyt(len(data), data) == file.ffclos() == 0
     found = (tmp_path / f"good-{name}").read_bytes()
     assert (gzip.decompress(found) if name.endswith(".gz") else found) == content
+
+
+# Comes before the library of the system. A server has no room for what it took, and says so when a file is closed.
+SERVER = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+int is_full;
+int close(int file) {
+    int (*close)(int) = dlsym(RTLD_NEXT, "close");
+    int is_new = is_full && (fcntl(file, F_GETFL) & O_ACCMODE) != O_RDONLY;
+    int done = close(file);
+    if (!is_new) return done;
+    errno = EDQUOT;
+    return -1;
+}
+"""
+
+
+def close_on_a_server(path):
+    """A new file, another value in its header, and one more HDU, each on a server without room and on one with room."""
+    is_full = c_int.in_dll(ctypes.CDLL(None), "is_full")
+    empty = "ffcrim", (8, 0, None)
+    for mode, (change, arguments) in [
+        (None, empty),
+        (READWRITE, ("ffuky", (31, b"KEY", byref(c_int(5)), None))),
+        (READWRITE, empty),
+    ]:
+        for is_full.value in 1, 0:
+            if mode is None:
+                path.unlink(missing_ok=True)
+            file = Ours(path, mode)
+            assert getattr(file, change)(*arguments) == 0
+            assert file.ffclos() == 110 * is_full.value, (change, mode, is_full.value)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="it needs LD_PRELOAD")
+def test_a_server_without_room_says_so_at_the_end(tmp_path):
+    (tmp_path / "server.c").write_text(SERVER)
+    library = tmp_path / "server.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", library, tmp_path / "server.c", "-ldl"], check=True)
+    code = "import pathlib, sys, test_trouble as tests; tests.close_on_a_server(pathlib.Path(sys.argv[1]))"
+    environment = os.environ | {"LD_PRELOAD": str(library), "PYTHONPATH": os.pathsep.join(sys.path)}
+    command = [sys.executable, "-c", code, tmp_path / "a.fits"]
+    done = subprocess.run(command, env=environment, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
 
 
 @pytest.mark.parametrize("room", [0, 100, 2879])

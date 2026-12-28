@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int};
 use std::fs;
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +25,6 @@ use crate::storage::Storage;
 const SONAME: c_int = 10;
 
 unsafe extern "C" {
-    fn close(descriptor: c_int) -> c_int;
     fn pthread_atfork(before: extern "C" fn(), parent: extern "C" fn(), child: extern "C" fn()) -> c_int;
 }
 
@@ -227,11 +226,8 @@ impl Handle {
 
 /// Storage behind a network can tell only now that there was no room for something.
 fn close_disk(file: Option<fs::File>) -> Done {
-    // SAFETY: the descriptor is valid, and nobody else has it.
-    match file.map(|file| unsafe { close(file.into_raw_fd()) }) {
-        None | Some(0) => Ok(()),
-        Some(_) => Err(Fail(status::FILE_NOT_CLOSED)),
-    }
+    file.map_or(Ok(()), bolide_base::file::close)
+        .map_err(|_| Fail(status::FILE_NOT_CLOSED))
 }
 
 fn hand_over(to: Out<*mut Handle>, status: Out<c_int>, open: impl FnOnce() -> Done<Handle>) -> c_int {

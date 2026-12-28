@@ -82,6 +82,8 @@ enum Held {
     From(i64, Place),
     /// On the whole file. Readers only have its times, as with every other program.
     All,
+    /// The same within a lock that this process has, and loses as soon as it closes any handle of the file.
+    Within,
 }
 
 impl Deref for Changing {
@@ -135,6 +137,16 @@ impl Changing {
             let _ = set_lock(&self.file, Owner::Handle, IS_NOT_WHOLE, true);
         }
     }
+
+    /// Hear whether everything that was written so far [has a place](file::hand_over). A change that needs new room
+    /// asks for this before it writes over the first old byte, and at its end.
+    pub fn hand_over(&self) -> io::Result<()> {
+        match self.lock {
+            // This does not close any handle. It can take long, and hardly anybody has such a lock.
+            Some(Held::Within) => self.file.sync_data(),
+            _ => file::hand_over(&self.file),
+        }
+    }
 }
 
 /// To close the file is not enough if there is a child process, which has it too.
@@ -151,7 +163,7 @@ impl Drop for Changing {
                 }
                 let _ = set_lock(&self.file, Owner::Handle, byte, false);
             }
-            Some(Held::All) => _ = unlock(&self.file),
+            Some(Held::All | Held::Within) => _ = unlock(&self.file),
             _ => {}
         }
     }
@@ -280,7 +292,7 @@ fn begin_within(file: File) -> Option<Changing> {
         return None;
     }
     // The threads of this process still need one for each of them.
-    let held = lock_all(&file)?;
+    let held = lock_all(&file)?.map(|_| Held::Within);
     let change = Changing::new(file, held);
     // Another program can have let its lock go just now, and then this one is new.
     let is_ours = set_lock(&change, Owner::Process, CHANGES, true).is_ok() && is_on_all(&change);
@@ -594,7 +606,10 @@ mod tests {
         lock(&own, libc::F_SETLK);
         assert!(holds_in_a_child(|| busy(open())));
         let first = open().unwrap();
-        assert!(matches!(first.lock, Some(Held::All)));
+        assert!(matches!(first.lock, Some(Held::Within)));
+        // It does not lose that lock before the change is complete.
+        first.hand_over().unwrap();
+        assert!(holds_in_a_child(|| busy(open())));
         let copy = first.try_clone().unwrap();
         assert!(busy(open()));
         lock(&own, libc::F_SETLK);
@@ -622,7 +637,7 @@ mod tests {
             let next = scope.spawn(|| open(&path, LONGEST));
             sleep(Duration::from_millis(20));
             assert!(!next.is_finished());
-            draft.publish(false).unwrap();
+            draft.publish(file, false).unwrap();
             next.join().unwrap().unwrap();
         });
         fs::remove_file(&path).unwrap();

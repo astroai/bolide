@@ -226,6 +226,7 @@ impl File {
             more: &mut more,
         };
         let hdu = structure::read(cards, index as usize, start)?;
+        let hdu = self.with_next(hdu)?;
         self.encoding = None;
         self.curhdu = index;
         self.maxhdu = self.maxhdu.max(index);
@@ -250,10 +251,15 @@ impl File {
         Ok(())
     }
 
-    fn install(&mut self, mut hdu: Hdu) {
-        if hdu.next_by_standard != hdu.next && self.may_begin(hdu.next_by_standard) {
+    /// Decide where the next HDU begins, if that is not certain.
+    fn with_next(&mut self, mut hdu: Hdu) -> Done<Hdu> {
+        if hdu.next_by_standard != hdu.next && self.may_begin(hdu.next_by_standard)? {
             hdu.next = hdu.next_by_standard;
         }
+        Ok(hdu)
+    }
+
+    fn install(&mut self, hdu: Hdu) {
         self.header = hdu.header;
         self.layout = hdu.layout;
         self.columns = hdu.columns;
@@ -269,10 +275,14 @@ impl File {
         }
     }
 
-    /// Whether an extension begins here, or the file ends.
-    fn may_begin(&mut self, at: i64) -> bool {
+    /// Whether an extension begins here, or the file ends. When the disk fails, nobody knows.
+    fn may_begin(&mut self, at: i64) -> Done<bool> {
         let mut name = [0; 8];
-        at >= self.size() || self.storage.read(at as u64, &mut name).is_ok() && name == *b"XTENSION"
+        let there = self.size().saturating_sub(at);
+        if there >= name.len() as i64 {
+            self.read_at(at as u64, &mut name)?;
+        }
+        Ok(there <= 0 || name == *b"XTENSION")
     }
 
     /// Understand the cards that are in memory once more.
@@ -284,7 +294,9 @@ impl File {
         found.push(END);
         let mut more = |_: &mut Vec<Card>| Err(Fail(status::END_OF_FILE));
         let cards = Cards { found, more: &mut more };
-        self.install(structure::read(cards, self.curhdu as usize, start)?);
+        let hdu = structure::read(cards, self.curhdu as usize, start)?;
+        let hdu = self.with_next(hdu)?;
+        self.install(hdu);
         Ok(())
     }
 
@@ -420,10 +432,10 @@ impl File {
         let end = (self.layout.datastart - RECORD - headend).max(0) / CARD;
         tail[end as usize] = END;
         let mut there = vec![BLANK; tail.len()];
-        let is_done = self.size() >= self.layout.datastart
-            && self.read_at(headend as u64, there.as_flattened_mut()).is_ok()
-            && there.iter().all(|card| *card == BLANK || *card == END)
-            && there[end as usize] == END;
+        if self.size() >= self.layout.datastart {
+            self.read_at(headend as u64, there.as_flattened_mut())?;
+        }
+        let is_done = there.iter().all(|card| *card == BLANK || *card == END) && there[end as usize] == END;
         if !is_done {
             self.put(headend as u64, tail.as_flattened())
                 .inspect_err(|_| push("Error while writing END card (ffwend)."))?;
@@ -1094,6 +1106,11 @@ impl File {
     /// Give everything to the system that is not in the file yet (`ffflsh`).
     pub fn flush(&mut self) -> Done {
         self.storage.flush().map_err(|error| self.unwritable(error))
+    }
+
+    /// Hear whether the system had room for everything, after [`File::settle`] and before [`File::flush`].
+    pub fn hand_over(&mut self) -> Done {
+        self.storage.hand_over().map_err(|error| self.unwritable(error))
     }
 
     /// Whether a new file is [still in memory](Storage::is_small), all of it.

@@ -370,6 +370,9 @@ impl Edit {
             self.file.redefine().map_err(wrong)?;
         }
         if !self.file.is_small().map_err(wrong)? {
+            // As long as this can go wrong, the old bytes may come back.
+            self.file.settle().map_err(wrong)?;
+            self.file.hand_over().map_err(wrong)?;
             self.file.flush().map_err(wrong)?;
         }
         Ok(())
@@ -400,7 +403,7 @@ impl Edit {
         }
         let draft = self.draft.lock().take();
         let done = match (draft, self.storage().bytes()) {
-            (Some(draft), _) => draft.and_then(|draft| draft.publish(lasts)),
+            (Some(draft), _) => draft.and_then(|draft| draft.publish(self.disk().try_clone()?, lasts)),
             (None, Some(bytes)) => {
                 let made = Draft::at_once(self.path.as_ref(), self.replaces == Some(true), ENDING);
                 let (mut draft, file) = made.map_err(|error| self.not_created(error))?;
@@ -408,8 +411,7 @@ impl Edit {
                     let text = format!("Failed to finish {what}, {INCOMPLETE} ({}: {error})", self.path);
                     NoFile::Other(Error::Internal(text))
                 })?;
-                drop(file);
-                draft.publish(lasts)
+                draft.publish(file, lasts)
             }
             (None, None) if lasts => self.disk().try_clone().and_then(|disk| {
                 // The disk can take long, and the file is whole for whoever waits for it.
@@ -497,7 +499,11 @@ impl Out<'_> {
     /// Do something that makes the file longer. `work` gets the byte where it ends, and after an error it still does.
     pub fn grow<T>(&self, work: impl FnOnce(u64) -> Result<T>) -> Result<T> {
         let old = self.file.metadata().map_err(|error| self.failed(&error))?.len();
-        work(old).inspect_err(|_| {
+        let done = work(old).and_then(|done| match self.file.hand_over() {
+            Ok(()) => Ok(done),
+            Err(error) => Err(self.failed(&error)),
+        });
+        done.inspect_err(|_| {
             let _ = self.file.set_len(old);
         })
     }
@@ -586,7 +592,7 @@ fn refuse_short_data(file: &File, At { path, hdu, .. }: At<'_>) -> Result<()> {
 
 const INCOMPLETE: &str = "the file is incomplete: disk full, quota or file-size limit?";
 
-fn incomplete(what: &str, fail: Fail) -> Error {
+pub(super) fn incomplete(what: &str, fail: Fail) -> Error {
     failed(format_args!("Failed to finish {what}, {INCOMPLETE}"), fail)
 }
 

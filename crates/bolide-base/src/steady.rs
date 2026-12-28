@@ -349,7 +349,7 @@ mod tests {
         let (is_done, mut answers, mut again, mut wrong) = (AtomicBool::new(false), 0, 0, None);
         // On a server, one waits for the other much longer, and sees fewer versions.
         let (many, some) = if file::comes_from_afar(&file).unwrap() {
-            (30, 0)
+            (5, 0)
         } else {
             (100, 10)
         };

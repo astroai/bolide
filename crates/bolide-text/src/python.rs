@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use bolide_base::arrow::Lent;
 use bolide_base::python::arrow::LentRows;
 use bolide_base::python::os_error;
-use bolide_base::{Error, pool};
+use bolide_base::{Error, file, pool};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -47,9 +47,14 @@ impl Failure {
     }
 }
 
-fn open(path: &Path) -> PyResult<File> {
-    let file = OpenOptions::new().append(true).create(true).open(path);
-    file.map_err(|error| os_error(path, error))
+/// Let `write` add something to the end of a file.
+fn append(py: Python<'_>, path: &Path, write: impl FnOnce(&mut File) -> Result<(), Failure> + Send) -> PyResult<()> {
+    let done = py.detach(|| {
+        let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+        write(&mut file)?;
+        Ok(file::close(file)?)
+    });
+    done.map_err(|failure: Failure| failure.at(path))
 }
 
 /// Write rows to the end of a file as the text that pyarrow would write, and before them the `names` of the columns, if
@@ -69,16 +74,14 @@ fn append_csv(py: Python<'_>, path: PathBuf, rows: &Bound<'_, PyAny>, delimiter:
     if columns.is_empty() || !columns.iter().all(csv::is_known) {
         return Ok(false);
     }
-    let mut file = open(&path)?;
-    let done = py.detach(|| {
+    append(py, &path, |file| {
         if names {
             file.write_all(&csv::names(&columns, delimiter))?;
         }
-        write_rows(&mut file, count, columns.len(), pool::available(), |out, row| {
+        write_rows(file, count, columns.len(), pool::available(), |out, row| {
             csv::put_row(out, &columns, row, delimiter)
         })
-    });
-    done.map_err(|failure: Failure| failure.at(&path))?;
+    })?;
     Ok(true)
 }
 
@@ -93,9 +96,7 @@ fn append_votable_rows(
 ) -> PyResult<()> {
     let lent = LentRows::of(rows)?;
     let (count, columns) = votable_columns(&lent, &missing)?;
-    let mut file = open(&path)?;
-    let done = py.detach(|| write_votable_rows(&mut file, count, &columns, &missing));
-    done.map_err(|failure| failure.at(&path))
+    append(py, &path, |file| write_votable_rows(file, count, &columns, &missing))
 }
 
 /// The same as bytes.

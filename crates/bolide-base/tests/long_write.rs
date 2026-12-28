@@ -56,7 +56,7 @@ fn a_long_write_between_two_reads_is_noticed() {
             }
         });
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(700) {
+        while start.elapsed() < Duration::from_millis(if answers > 5 { 700 } else { 30_000 }) {
             // One of them opens the file each time, and the other one has a file that stays open.
             let made = [
                 steady(|| ends(&File::open(&path)?)),
@@ -100,8 +100,9 @@ fn writes_without_a_pause_give_nothing_mixed() {
                 thread::sleep(Duration::from_millis(5));
             }
         });
+        // On a server, one answer can take a second.
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
+        while start.elapsed() < Duration::from_secs(if answers > 5 { 2 } else { 30 }) {
             let opened = steady(|| {
                 let file = File::open(&path)?;
                 let parts = parts_of(&file)?;

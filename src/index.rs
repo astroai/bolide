@@ -482,7 +482,7 @@ impl Index {
         let write = || {
             let (draft, mut file) = Draft::new(path, true, ".tmp")?;
             file.write_all(&[head.to_bytes(), found.1].concat())?;
-            draft.publish(false)
+            draft.publish(file, false)
         };
         write().map_err(|error| not_written(path, error))
     }

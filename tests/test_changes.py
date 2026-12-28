@@ -269,21 +269,24 @@ def test_an_image_that_is_not_complete_is_no_file(tmp_path):
 
 
 # It stands before the system. Of all calls that change a file, one fails. If it has many bytes, a half of them is
-# written, and the call after it fails. Or the program ends there, or all others that follow fail as well. It also
-# counts those that come before others can know that the file changes, and how often a file has to be on the disk
-# itself, which nobody has to wait for.
+# written, and the call after it fails. Or the program ends there, or all others that follow fail as well. The first
+# time that somebody closes a file after something was written to it is such a call as well, because only that tells
+# whether a server had room for everything. It also counts the calls that come before others can know that the file
+# changes, and how often a file has to be on the disk itself, which nobody has to wait for.
 HOOK = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 enum { ONE_FAILS, PROGRAM_ENDS, ALL_FAIL };
 static int calls, last, how, secrets, syncs;
-void arm(int number, int what) { calls = secrets = syncs = 0; last = number; how = what; }
+static ino_t written;
+void arm(int number, int what) { calls = secrets = syncs = written = 0; last = number; how = what; }
 int count(void) { return calls; }
 int count_secrets(void) { return secrets; }
 int count_syncs(void) { return syncs; }
@@ -298,10 +301,13 @@ static int is_marked(int file) {
     close(other);
     return is_marked;
 }
-static int is_last(int file) {
-    if (!is_marked(file)) __sync_add_and_fetch(&secrets, 1);
+static int is_next_last(void) {
     int number = __sync_add_and_fetch(&calls, 1);
     return number == last || (how == ALL_FAIL && last && number > last);
+}
+static int is_last(int file) {
+    if (!is_marked(file)) __sync_add_and_fetch(&secrets, 1);
+    return is_next_last();
 }
 static int fail(void) {
     if (how == PROGRAM_ENDS) _exit(9);
@@ -312,6 +318,8 @@ static int fail(void) {
 #define WRITE(name) \
     ssize_t name(int file, const void *bytes, size_t size, off_t at) { \
         ssize_t (*write)(int, const void *, size_t, off_t) = dlsym(RTLD_NEXT, #name); \
+        struct stat about; \
+        if (!fstat(file, &about)) written = about.st_ino; \
         if (!is_last(file)) return write(file, bytes, size, at); \
         size_t half = size / 2 / 4096 * 4096; \
         if (half) write(file, bytes, half, at); \
@@ -331,6 +339,15 @@ TRUNCATE(ftruncate64)
 int fsync(int file) {
     if (!is_marked(file)) syncs++;
     return 0;
+}
+int close(int file) {
+    int (*close)(int) = dlsym(RTLD_NEXT, "close");
+    struct stat about;
+    if (!written || (fcntl(file, F_GETFL) & O_ACCMODE) == O_RDONLY || fstat(file, &about) || about.st_ino != written)
+        return close(file);
+    written = 0;
+    int is_last = is_next_last();
+    return close(file) || is_last ? fail() : 0;
 }
 """
 ONE_FAILS, PROGRAM_ENDS, ALL_FAIL = range(3)
@@ -420,15 +437,19 @@ def fail_everywhere(folder, hook):
             for number in range(1, count + 1):
                 error = disk.run(change, number)
                 what = kind, name, number, error
-                assert disk.check(error, after) or not is_behind_all, what
+                assert error, what
+                # The last one closes the file, and the header is not what it was any more.
+                assert disk.check(error, after) or not is_behind_all or number == count, what
                 if is_behind_all:
                     assert disk.die(change, number), what
                     # If reads take long, the last write has the header together with much that stays as it is, and a
                     # half of that can be all of the change.
-                    assert read_all(disk.path) in ([disk.old, done] if number == count else [disk.old]), what
-                    # What it has left is in the way of nobody.
-                    change(str(disk.path), disk.new)
-                    assert read_all(disk.path) == done, what
+                    now = read_all(disk.path)
+                    assert now in ([disk.old, done] if number > count - 2 else [disk.old]), what
+                    if now == disk.old:
+                        # What it has left is in the way of nobody.
+                        change(str(disk.path), disk.new)
+                        assert read_all(disk.path) == done, what
 
             if not (has_arrays and is_followed) or name == "pixels":
                 continue
@@ -447,12 +468,14 @@ def fail_everywhere(folder, hook):
         batches = [partial(stream, counts=(1, 100, 20)[:count]) for count in range(4)]
         states = [disk.run(batch) or read_all(disk.path) for batch in batches]
         assert disk.secrets == 0, kind
-        for number in range(1, disk.count + 1):
+        count = disk.count
+        for number in range(1, count + 1):
             error = disk.run(batches[-1], number)
             if not error or "is damaged" not in error:
                 assert read_all(disk.path) in (states if error else states[-1:]), (kind, number, error)
             if not (has_arrays or is_followed):
-                assert not error or "is damaged" not in error, (kind, number, error)
+                # The last one closes the file, and the header is not what it was any more.
+                assert not error or "is damaged" not in error or number == count, (kind, number, error)
                 assert disk.die(batches[-1], number), (kind, number)
                 assert read_all(disk.path) in states, (kind, number)
         # When a disk fails for good, whoever closes the stream hears of it, unless the file has all that was written.
@@ -524,7 +547,7 @@ def tell_of_everything(folder, hook):
         for replace in (None, False, True):
             hook.arm(0, 0)
             make_file(str(path), replace=replace)
-            assert (hook.count(), hook.count_secrets()) == (1, 1), (name, replace)
+            assert (hook.count(), hook.count_secrets()) == (2, 1), (name, replace)  # one closes it
             wanted = path.read_bytes()
             assert len(wanted) % 2880 == 0
             if replace:
@@ -537,6 +560,17 @@ def tell_of_everything(folder, hook):
                 with pytest.raises(RuntimeError, match="the file is incomplete: disk full"):
                     make_file(str(path), replace=replace)
                 assert (os.listdir(folder), hook.count_secrets()) == ([], 1), (name, replace)
+            # A server has no room, and says so when the file is closed. An old file stays.
+            for is_there in (False, True) if replace else (False,):
+                if is_there:
+                    path.write_bytes(b"old")
+                hook.arm(2, ONE_FAILS)
+                with pytest.raises((OSError, RuntimeError)):
+                    make_file(str(path), replace=replace)
+                assert os.listdir(folder) == [path.name] * is_there, (name, replace)
+            if replace:
+                assert path.read_bytes() == b"old"
+                path.unlink()
     hook.arm(0, 0)
 
 

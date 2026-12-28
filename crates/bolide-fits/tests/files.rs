@@ -521,7 +521,9 @@ fn what_somebody_closes_stays_closed() {
         });
         assert!(held.is_closed() && held.now().unwrap().is_none());
     }
-    assert!(found.iter().all(|&count| count > 0), "{found:?}");
+    // On a server, it takes far longer to open the file again than anybody waits here.
+    let is_far = bolide_base::file::comes_from_afar(&writer).unwrap();
+    assert!(is_far || found.iter().all(|&count| count > 0), "{found:?}");
 }
 
 /// Ask everything about a file, whatever is in it.

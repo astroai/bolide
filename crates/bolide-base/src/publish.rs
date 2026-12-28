@@ -146,12 +146,22 @@ impl Draft {
         &self.path
     }
 
-    /// Give the file its name, after everything is written. If it `lasts`, it is there after a power failure as well,
-    /// which takes a lot longer.
-    pub fn publish(mut self, lasts: bool) -> io::Result<()> {
+    /// Close the file, after everything is written, and give it its name. If the system had no room for all of that, it
+    /// [says so](file::close) now at the latest, and there is no file. If it `lasts`, it is there after a power failure
+    /// as well, which takes a lot longer.
+    pub fn publish(mut self, file: fs::File, lasts: bool) -> io::Result<()> {
         if self.replaces {
-            take_over(&self.path, &self.target, self.old.as_ref())?;
+            // A stream can take hours, and somebody can have said meanwhile who may read the old file.
+            let old = fs::symlink_metadata(&self.target).ok().filter(fs::Metadata::is_file);
+            let then = self.old.as_ref();
+            if let Some(old) = old.filter(|old| then.is_none_or(|then| access::has_changed(then, old))) {
+                access::take_over(&file, &self.target, &old)?;
+            }
         }
+        if lasts {
+            file.sync_all()?;
+        }
+        file::close(file)?;
         give_name(&self.path, &self.target, self.replaces, lasts)?;
         self.is_published = true;
         // Whoever reads a file soon after its last change has a doubt if it took longer than usual to make it.
@@ -183,42 +193,25 @@ impl Drop for Draft {
 /// Both are in the same folder. Nothing changes for a file that has this name already. The new file is for the same
 /// people as the one that it replaces, as in [`Draft::new`].
 pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Result<()> {
-    if replaces {
-        take_over(path, target, None)?;
+    // Windows does more with it for somebody who may write.
+    let open = || OpenOptions::new().read(true).write(cfg!(windows)).open(path);
+    if replaces
+        && path != target
+        && let Some(old) = fs::symlink_metadata(target).ok().filter(fs::Metadata::is_file)
+        && fs::symlink_metadata(path)?.is_file()
+        // Whoever has made one that we cannot read does not want to have it read.
+        && let Ok(file) = open()
+    {
+        access::take_over(&file, target, &old)?;
+    }
+    if lasts {
+        open()?.sync_all()?;
     }
     give_name(path, target, replaces, lasts)
 }
 
-/// Let the file `path` be for the same people as the one that it is about to replace, if there is one. `seen` is that
-/// one at the time when the new file got all of this from it before, and somebody can have changed it since then.
-fn take_over(path: &Path, target: &Path, seen: Option<&fs::Metadata>) -> io::Result<()> {
-    let is_file = |about: &fs::Metadata| about.is_file();
-    let Some(old) = fs::symlink_metadata(target).ok().filter(is_file) else {
-        return Ok(());
-    };
-    if path == target
-        || seen.is_some_and(|seen| !access::has_changed(seen, &old))
-        || !fs::symlink_metadata(path)?.is_file()
-    {
-        return Ok(());
-    }
-    match open(path) {
-        Ok(file) => access::take_over(&file, target, &old),
-        // Whoever made it does not want to have it read, not even by us.
-        Err(_) => Ok(()),
-    }
-}
-
-/// Open a file that is complete.
-fn open(path: &Path) -> io::Result<fs::File> {
-    // Windows does more with it for somebody who may write.
-    OpenOptions::new().read(true).write(cfg!(windows)).open(path)
-}
-
+/// The same for a file that has everything else.
 fn give_name(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Result<()> {
-    if lasts {
-        open(path)?.sync_all()?;
-    }
     if path != target {
         let done = if replaces {
             replace(path, target)
@@ -419,14 +412,14 @@ mod tests {
         ("once", |target, replaces, text| {
             let (mut draft, file) = Draft::at_once(target, replaces, ".tmp")?;
             draft.fill(&file, text.as_bytes())?;
-            draft.publish(text == "lasts")
+            draft.publish(file, text == "lasts")
         }),
     ];
 
     fn write(target: &Path, replaces: bool, text: &str) -> io::Result<()> {
         let (draft, mut file) = Draft::new(target, replaces, ".tmp")?;
         file.write_all(text.as_bytes())?;
-        draft.publish(text == "lasts")
+        draft.publish(file, text == "lasts")
     }
 
     #[test]
@@ -440,9 +433,12 @@ mod tests {
                 io::ErrorKind::AlreadyExists
             );
             // Somebody was faster.
-            let (draft, _) = Draft::new(&folder.0.join("b"), false, ".tmp").unwrap();
+            let (draft, file) = Draft::new(&folder.0.join("b"), false, ".tmp").unwrap();
             fs::write(folder.0.join("b"), "theirs").unwrap();
-            assert_eq!(draft.publish(false).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(
+                draft.publish(file, false).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
             assert_eq!(fs::read_to_string(folder.0.join("b")).unwrap(), "theirs");
             assert_eq!(fs::read_to_string(&path).unwrap(), "one");
             assert_eq!(folder.names(), ["a", "b"]);
@@ -479,11 +475,14 @@ mod tests {
             let folder = Folder::new(&format!("other-{way}"));
             let path = folder.0.join("a");
             fs::write(&path, "one").unwrap();
-            let (draft, _) = Draft::new(&path, true, ".tmp").unwrap();
+            let (draft, file) = Draft::new(&path, true, ".tmp").unwrap();
             // Somebody puts a folder there before the new file is ready.
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
-            assert_eq!(draft.publish(false).unwrap_err().kind(), io::ErrorKind::IsADirectory);
+            assert_eq!(
+                draft.publish(file, false).unwrap_err().kind(),
+                io::ErrorKind::IsADirectory
+            );
             assert_eq!(
                 write(&path, true, "two").unwrap_err().kind(),
                 io::ErrorKind::IsADirectory
@@ -505,7 +504,8 @@ mod tests {
         let path = folder.0.join("b");
         drop(Draft::with_its_name(&path).unwrap());
         assert!(folder.names().is_empty());
-        Draft::with_its_name(&path).unwrap().0.publish(true).unwrap();
+        let (draft, file) = Draft::with_its_name(&path).unwrap();
+        draft.publish(file, true).unwrap();
         assert!(Draft::with_its_name(&path).is_err());
         assert_eq!(folder.names(), ["b"]);
     }
@@ -539,9 +539,9 @@ mod tests {
                 // Whoever writes it can look at it, and end it in another thread.
                 assert_eq!(read().unwrap(), b"one");
                 file.write_all(b" two").unwrap();
-                scope.spawn(|| {
+                scope.spawn(move || {
                     if is_good {
-                        draft.publish(false).unwrap()
+                        draft.publish(file, false).unwrap()
                     } else {
                         drop(draft)
                     }
@@ -621,7 +621,7 @@ mod tests {
                 for i in 0..3000 {
                     let (mut draft, file) = Draft::at_once(&path(i), i % 2 == 0, ".tmp").unwrap();
                     draft.fill(&file, &bytes(i)).unwrap();
-                    draft.publish(false).unwrap();
+                    draft.publish(file, false).unwrap();
                 }
             });
             for i in 0..3000 {
@@ -648,10 +648,11 @@ mod tests {
             } else {
                 Draft::with_its_name(&path)
             };
-            let mut draft = Some(made.unwrap().0);
+            let (draft, file) = made.unwrap();
+            let mut draft = Some(draft);
             assert!(lock::tests::holds_in_a_child(|| draft.take().map(drop).is_some()));
             assert_eq!(folder.names().len(), 1);
-            draft.unwrap().publish(false).unwrap();
+            draft.unwrap().publish(file, false).unwrap();
             assert_eq!(folder.names(), ["a"]);
             fs::remove_file(&path).unwrap();
         }

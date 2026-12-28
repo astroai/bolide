@@ -756,6 +756,33 @@ pub fn comes_from_afar(file: &std::fs::File) -> io::Result<bool> {
     place_of(file).map(|(_, is_far)| is_far)
 }
 
+/// Close a file, and hear whether everything that was written to it has a place now. A server can take bytes later than
+/// the call that writes them, and tell only whoever closes the file that it had no room for them.
+pub fn close(file: std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::IntoRawFd;
+        // SAFETY: the descriptor is valid, and nobody else has it.
+        if unsafe { libc::close(file.into_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(unix))]
+    drop(file);
+    Ok(())
+}
+
+/// The same for a file that stays open. With files of this machine, this takes less than a microsecond, and with those
+/// of a server as long as it needs to take what it does not have yet. If this process has a lock on the file that is
+/// not one of a handle (`fcntl.lockf`), that is gone then.
+pub fn hand_over(file: &std::fs::File) -> io::Result<()> {
+    match file.try_clone() {
+        Ok(copy) => close(copy),
+        // There are too many open files. This tells the same, and can take a lot longer.
+        Err(_) => file.sync_data(),
+    }
+}
+
 /// The numbers of the file system and of a file there, and whether [it is far away](is_far).
 pub(crate) fn place_of(file: &std::fs::File) -> io::Result<([u64; 2], bool)> {
     let About { version, block, .. } = About::now(file)?;

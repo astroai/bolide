@@ -6,7 +6,7 @@
 //! A disk can be full, and a program can be stopped at any moment. So whatever makes a file longer is written before
 //! one of its old bytes changes, and what the windows have for those follows from the end of the file to its front. The
 //! header, which says what all the rest means, comes last. As long as no old byte has changed, [`Storage::undo`] takes
-//! everything back.
+//! everything back. A server can say later than the call that it has no room, so that somebody asks for it in between.
 
 use std::cmp::Reverse;
 use std::collections::TryReserveError;
@@ -78,6 +78,8 @@ pub struct Storage {
     size: u64,
     /// How long the file on the disk is. It can have room for more than was written, see [`Storage::reserve`].
     length: u64,
+    /// How long it was when the system last [said](Disk::hand_over) that it had room for all of it.
+    taken: u64,
     old: Old,
     /// The one that was used last comes last. They do not overlap.
     windows: Vec<Window>,
@@ -126,6 +128,15 @@ impl Disk {
         }
         self
     }
+
+    /// Hear whether everything that was written so far [has a place](Changing::hand_over). For a file that nobody else
+    /// has seen, that can wait until somebody closes it.
+    fn hand_over(&self) -> io::Result<()> {
+        match self {
+            Disk::Alone(_) => Ok(()),
+            Disk::Shared(change) => change.hand_over(),
+        }
+    }
 }
 
 /// What a file on the disk had when the last change to it was complete.
@@ -152,9 +163,15 @@ impl Old {
     }
 
     /// Write bytes to the file. Those that make it longer come first, because there may be no room for them.
-    fn write(&self, file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
+    fn write(&self, disk: &Disk, bytes: &[u8], at: u64) -> io::Result<()> {
         let (old, new) = bytes.split_at(self.size.saturating_sub(at).min(bytes.len() as u64) as usize);
-        file.write_all_at(new, at + old.len() as u64)?;
+        let file = disk.change();
+        if !new.is_empty() {
+            file.write_all_at(new, at + old.len() as u64)?;
+            if !old.is_empty() {
+                disk.hand_over()?;
+            }
+        }
         let mut done = 0;
         while done < old.len() {
             let place = at + done as u64;
@@ -187,13 +204,13 @@ impl Old {
 /// See [`Storage::over`]. Several threads can use it at once.
 #[derive(Clone, Copy)]
 pub struct Over<'a> {
-    file: &'a File,
+    disk: &'a Disk,
     old: &'a Old,
 }
 
 impl Over<'_> {
     pub fn write(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
-        self.old.write(self.file, bytes, at)
+        self.old.write(self.disk, bytes, at)
     }
 }
 
@@ -281,6 +298,7 @@ impl Storage {
             stored: size,
             size,
             length: size,
+            taken: size,
             old: Old::new(size),
             windows: Vec::new(),
             least: SOURCES[0].2,
@@ -345,7 +363,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Come to an end. What remains is a file that has to be closed, if there is one that nobody else hears about.
+    /// Come to an end. What remains is a file that has to be closed, if there is one. Only that tells whether
+    /// everything [has a place](bolide_base::file::close).
     pub fn finish(mut self) -> io::Result<Option<File>> {
         if let Some(Target::Later(_)) = self.target {
             // Nobody has asked whether it is small, so it becomes a file, like one that is not.
@@ -357,7 +376,8 @@ impl Storage {
         }
         match (self.place, self.target) {
             (Place::Disk(Disk::Alone(file)), _) => Ok(Some(file)),
-            (Place::Disk(Disk::Shared(_)), _) => Ok(None),
+            // Others can go on with the file from here on, so this is another handle.
+            (Place::Disk(Disk::Shared(change)), _) => Ok(change.try_clone().ok()),
             (Place::Memory(bytes), Some(Target::Packed(file))) => packed::pack(&bytes, &file).map(|()| Some(file)),
             (Place::Memory(_), _) => Ok(None),
         }
@@ -529,18 +549,21 @@ impl Storage {
     }
 
     /// Give the file everything that makes it longer, from its end to its front, so that the header of a new HDU comes
-    /// last. This comes before any change to its old bytes.
+    /// last. This comes before any change to its old bytes, so the disk has to have room for all of that now.
     fn save_all_new(&mut self) -> io::Result<()> {
         let mut order: Vec<usize> = (0..self.windows.len()).collect();
         order.sort_unstable_by_key(|&index| Reverse(self.windows[index].start));
         for index in order {
             self.save_new(index)?;
         }
-        if let Place::Disk(disk) = &self.place
-            && self.length < self.size
-        {
+        let Place::Disk(disk) = &self.place else { return Ok(()) };
+        if self.length < self.size {
             disk.change().set_len(self.size)?;
             self.length = self.size;
+        }
+        if self.length > self.taken {
+            disk.hand_over()?;
+            self.taken = self.length;
         }
         Ok(())
     }
@@ -557,8 +580,7 @@ impl Storage {
             .max_by_key(|window| window.start)
         {
             let start = window.start + window.changed.start as u64;
-            self.old
-                .write(disk.change(), &window.bytes[window.changed.clone()], start)?;
+            self.old.write(disk, &window.bytes[window.changed.clone()], start)?;
             window.changed = 0..0;
         }
         Ok(())
@@ -577,7 +599,7 @@ impl Storage {
         match &mut self.place {
             Place::Memory(all) => all[at as usize..end as usize].copy_from_slice(bytes),
             Place::Disk(disk) if bytes.len() >= DIRECT => {
-                self.old.write(disk.change(), bytes, at)?;
+                self.old.write(disk, bytes, at)?;
                 self.stored = self.stored.max(end);
                 self.length = self.length.max(end);
                 for window in &mut self.windows {
@@ -595,13 +617,11 @@ impl Storage {
         Ok(())
     }
 
-    /// To write over old bytes of the file that no window has.
+    /// To write over old bytes of the file that no window has. This is for somebody who has written nothing new.
     pub fn over(&self) -> io::Result<Over<'_>> {
+        debug_assert!(self.length <= self.taken);
         match &self.place {
-            Place::Disk(disk) => Ok(Over {
-                file: disk.change(),
-                old: &self.old,
-            }),
+            Place::Disk(disk) => Ok(Over { disk, old: &self.old }),
             Place::Memory(_) => Err(ErrorKind::Unsupported.into()),
         }
     }
@@ -688,6 +708,7 @@ impl Storage {
             Place::Disk(disk) => {
                 // What was never written is zero, and the file may end before it.
                 let (file, stored, old) = (disk.change(), self.stored, &self.old);
+                let disk = &*disk;
                 let next = AtomicUsize::new(0);
                 let work = |room: &mut [u8]| -> io::Result<bool> {
                     let from = next.fetch_add(piece, Relaxed);
@@ -701,7 +722,7 @@ impl Storage {
                         bytes[there..].fill(0);
                     }
                     make(from, bytes);
-                    old.write(file, bytes, start)?;
+                    old.write(disk, bytes, start)?;
                     Ok(true)
                 };
                 let done = in_parallel(threads, vec![(); threads], |()| {
@@ -775,9 +796,9 @@ impl Storage {
                         rest.start - piece.len() as u64
                     };
                     file.read_exact_at(piece, from)?;
-                    old.write(file, piece, to(from))?;
+                    old.write(disk, piece, to(from))?;
                 }
-                old.write(file, &edge, to(edge_at))
+                old.write(disk, &edge, to(edge_at))
             };
             work().map_err(|error: io::Error| bolide::Error::File(error.to_string()))
         });
@@ -881,6 +902,7 @@ impl Storage {
             }
         }
         self.length = self.length.min(size);
+        self.taken = self.taken.min(size);
         self.stored = self.stored.min(size);
         self.size = self.size.min(size);
         for window in &mut self.windows {
@@ -932,9 +954,20 @@ impl Storage {
             if self.length > self.size {
                 disk.change().set_len(self.size)?;
                 self.length = self.size;
+                self.taken = self.taken.min(self.size);
             }
             self.stored = self.size;
             self.old = Old::new(self.size);
+        }
+        Ok(())
+    }
+
+    /// Hear whether everything that is in the file [has a place](Disk::hand_over). This comes between
+    /// [`Storage::settle`] and [`Storage::flush`], for somebody who does not close the file, but goes away.
+    pub fn hand_over(&mut self) -> io::Result<()> {
+        if let Place::Disk(disk) = &self.place {
+            disk.hand_over()?;
+            self.taken = self.length;
         }
         Ok(())
     }
@@ -965,7 +998,7 @@ impl Storage {
             return;
         }
         self.windows.clear();
-        (self.stored, self.size, self.length) = (length, length, length);
+        (self.stored, self.size, self.length, self.taken) = (length, length, length, length);
         self.old = Old::new(length);
     }
 }

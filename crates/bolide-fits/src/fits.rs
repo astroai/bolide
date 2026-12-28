@@ -889,12 +889,17 @@ impl Fits {
 
     /// Where the next HDU begins. If the heap of a table begins behind a gap, that is where the FITS standard says, or
     /// where CFITSIO writes it, for which PCOUNT does not count the gap.
-    fn end_of(&self, hdu: &structure::Hdu) -> i64 {
+    fn end_of(&self, hdu: &structure::Hdu) -> Done<i64> {
         let (at, mut name) = (hdu.next_by_standard as u64, [0; 8]);
-        let is_there = hdu.next == hdu.next_by_standard
-            || at >= self.source.size()
-            || self.source.read_at(&mut name, at).is_ok() && name == *b"XTENSION";
-        if is_there { hdu.next_by_standard } else { hdu.next }
+        let there = self.source.size().saturating_sub(at);
+        if hdu.next != hdu.next_by_standard && there >= name.len() as u64 {
+            self.source.read_at(&mut name, at).map_err(|error| {
+                errors::push(error.text());
+                Fail(status::READ_ERROR)
+            })?;
+        }
+        let is_there = there == 0 || name == *b"XTENSION";
+        Ok(if is_there { hdu.next_by_standard } else { hdu.next })
     }
 
     /// How many HDUs the file has.
@@ -1069,10 +1074,10 @@ fn understand(
     cards: structure::Cards<'_>,
     index: usize,
     start: u64,
-    end_of: impl FnOnce(&structure::Hdu) -> i64,
+    end_of: impl FnOnce(&structure::Hdu) -> Done<i64>,
 ) -> Done<Hdu> {
     let hdu = structure::read(cards, index, start as i64)?;
-    let end = end_of(&hdu);
+    let end = end_of(&hdu)?;
     let layout = hdu.layout;
     let is_compressed = layout.compressimg != 0;
     let mut hdu = Hdu {
@@ -1277,7 +1282,9 @@ impl Hdu {
         end[..3].copy_from_slice(b"END");
         found.push(end);
         let more = &mut |_: &mut Vec<Card>| Err(Fail(status::END_OF_FILE));
-        let hdu = understand(structure::Cards { found, more }, self.index, self.start, |hdu| hdu.next);
+        let hdu = understand(structure::Cards { found, more }, self.index, self.start, |hdu| {
+            Ok(hdu.next)
+        });
         errors::clear();
         hdu.map_err(|Fail(code)| {
             let what = status::text(code);

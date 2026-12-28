@@ -204,11 +204,11 @@ mod tests {
             let (draft, file) = Draft::new(path, true, ".tmp")?;
             // Nobody else could open it before.
             assert_eq!(about(draft.path()), about(path));
-            fill(draft, &file)
+            fill(draft, file)
         }),
         ("once", |path| {
             let (draft, file) = Draft::at_once(path, true, ".tmp")?;
-            fill(draft, &file)
+            fill(draft, file)
         }),
         ("path", |path| {
             let new = path.with_extension("new");
@@ -217,9 +217,9 @@ mod tests {
         }),
     ];
 
-    fn fill(mut draft: Draft, file: &File) -> io::Result<()> {
-        draft.fill(file, b"new")?;
-        draft.publish(false)
+    fn fill(mut draft: Draft, file: File) -> io::Result<()> {
+        draft.fill(&file, b"new")?;
+        draft.publish(file, false)
     }
 
     fn remove(path: &Path, name: &CStr) {
@@ -308,7 +308,7 @@ mod tests {
                 }
                 change();
                 let old = about(&path);
-                fill(draft, &file).unwrap();
+                fill(draft, file).unwrap();
                 assert_eq!(about(&path), old);
                 assert_eq!(fs::read(&path).unwrap(), b"new");
                 fs::remove_file(&path).unwrap();
@@ -319,7 +319,7 @@ mod tests {
         allow(0o600);
         let (draft, file) = Draft::new(&path, true, ".tmp").unwrap();
         fs::remove_file(&path).unwrap();
-        fill(draft, &file).unwrap();
+        fill(draft, file).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     }
 }

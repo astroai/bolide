@@ -294,7 +294,16 @@ fn zeros_behind_the_end_of_a_file_are_not_from_there() {
             way.read_each(vec![((), vec![5..6 << 20])], threads, |(), _| Ok(())),
         ];
         for error in errors {
-            assert!(error.unwrap_err().text().contains("reading byte 3145728"));
+            // Which one of the reads behind the end comes back first is up to the disk.
+            let text = error.unwrap_err().text().to_string();
+            let byte = text.split_once("reading byte ").unwrap().1;
+            let byte: u64 = byte
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((3 << 20..6 << 20).contains(&byte), "{text}");
         }
         way.read_into(0, &mut out.bytes_mut()[..3 << 20], threads, |_| ())
             .unwrap();
