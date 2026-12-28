@@ -1121,8 +1121,8 @@ impl File {
         self.storage.settle().map_err(|error| self.unwritable(error))
     }
 
-    /// Say that the file is whole now, to those who [wait](Storage::tell_others) for that.
-    pub fn rest(&mut self) {
+    /// Say that the file is whole now, to those who [wait](Storage::shared) for that.
+    pub fn rest(&self) {
         self.storage.rest();
     }
 

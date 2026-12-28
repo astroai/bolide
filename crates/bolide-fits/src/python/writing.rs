@@ -600,7 +600,7 @@ fn begin(py: Python<'_>, path: &str, replaces: Option<bool>) -> PyResult<Edit> {
     let start = Instant::now();
     let draft = py.detach(|| Draft::new(path.as_ref(), replaces, ENDING));
     let (draft, file) = draft.map_err(|error| os_error(path.as_ref(), error))?;
-    away(py, || Edit::begin(file, Some(draft), path, start))
+    away(py, || Edit::begin(draft, file, path, start))
 }
 
 fn finish(py: Python<'_>, mut file: Edit, path: &str, lasts: bool, what: &str) -> PyResult<()> {
@@ -609,10 +609,10 @@ fn finish(py: Python<'_>, mut file: Edit, path: &str, lasts: bool, what: &str) -
         .map_err(|error| os_error(path.as_ref(), error))
 }
 
-/// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the new
-/// one is complete. Without it, nothing may be there. If the file `lasts`, it survives a power failure. With `at_end`, the
-/// HDUs come behind those of a file that exists, whose bytes stay as they are, and which has to end where its last HDU does.
-/// After an error, nothing is left of what is new.
+/// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the
+/// new one is complete. Without it, nothing may be there. If the file `lasts`, it survives a power failure. With
+/// `at_end`, the HDUs come behind those of a file that exists, whose bytes stay as they are, and which has to end where
+/// its last HDU does. After an error, nothing is left of what is new.
 ///
 /// Each has the pixels of an image in `data`, or what its method `to_tensor()` returns, or the columns of a table in
 /// `_raw_data`, with `_schema` and `_logical_nulls`. `header` has its keywords, and `_cards` more of them with their
@@ -828,7 +828,8 @@ fn assemble_file(py: Python<'_>, path: &str, pieces: &Bound<'_, PyAny>, at_end: 
     away(py, || splice::assemble(path, &pieces, at_end))
 }
 
-/// The number of tiles, the rows of each, the bytes of the heap, those of the longest block of every column, and the codecs.
+/// The number of tiles, the rows of each, the bytes of the heap, those of the longest block of every column, and the
+/// codecs.
 type OfPacked = (usize, usize, u64, Vec<usize>, Vec<&'static str>);
 
 /// Pack a whole file with gzip into a new one.
@@ -862,8 +863,8 @@ fn pack_table(
     Ok((made.tiles, made.rows, made.heap, made.longest, made.codecs))
 }
 
-/// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and ends
-/// there. After an error, it still does. Returns where the file ends then.
+/// Write a compressed table as it was before, with its header, from the byte `at` of the file `out`, which exists and
+/// ends there. After an error, it still does. Returns where the file ends then.
 #[pyfunction]
 fn unpack_table(py: Python<'_>, path: &str, hdu: usize, out: &str, at: u64) -> PyResult<u64> {
     away(py, || packed::unpack(path, hdu, out, at))
@@ -878,7 +879,7 @@ fn unpack_table(py: Python<'_>, path: &str, hdu: usize, out: &str, at: u64) -> P
 // reads.
 //
 // Only one of them at a time changes a file, also among all programs that use this. The others wait, as do those who
-// fill a box or put HDUs behind a file, and whoever opens the file to read it between the first write and the last one.
+// fill a box or put HDUs behind a file, and whoever opens the file to read it meanwhile, if it has changed just now.
 // After ten seconds that is an error. On a file system without locks, nobody waits, and it is up to the caller that no
 // two changes meet.
 
@@ -936,8 +937,8 @@ fn way(may_widen: bool, most_heap: u64) -> Way {
     }
 }
 
-/// Add rows to a table. Columns that are not there get no values, and those with None, or with a list of nothing else, get
-/// missing ones: NaN, an empty text or array, or the number that a column of integers has for them, if it has one.
+/// Add rows to a table. Columns that are not there get no values, and those with None, or with a list of nothing else,
+/// get missing ones: NaN, an empty text or array, or the number that a column of integers has for them, if it has one.
 /// `stored` names columns whose values are what the file has, whatever TSCAL and TZERO say.
 ///
 /// A value that its column cannot hold is an error with the number of its row among the new ones, and so is a text with
@@ -1066,8 +1067,8 @@ fn drop_columns(py: Python<'_>, path: &str, hdu: usize, names: Vec<String>, atom
 }
 
 /// Write keywords into the header of an HDU, from cards with a key, a value and a comment. What follows from the data
-/// stays as it is. When `is_alone` is true, the file ends with this header, and its data come later. When they are there,
-/// another call, which can be without cards, does what depends on them.
+/// stays as it is. When `is_alone` is true, the file ends with this header, and its data come later. When they are
+/// there, another call, which can be without cards, does what depends on them.
 ///
 /// A header with room for all of them is written at once. Otherwise everything behind it has to move, and if the
 /// program is stopped meanwhile and the change is not `atomic`, the file is damaged.
@@ -1121,8 +1122,9 @@ fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str, is_alone: bool,
 }
 
 /// Write DATASUM and CHECKSUM of an HDU, or bring them up to date. After a change of nothing but its header, a DATASUM
-/// that is there is believed, and no data are read. When `is_alone` is true, the file ends with this header, and its data
-/// come later. Another call has to follow then, and does not have to move them. This is a change of the header, see
+/// that is there is believed, and no data are read. When `is_alone` is true, the file ends with this header, and its
+/// data come later. Another call has to follow then, and does not have to move them. This is a change of the header,
+/// see
 /// `write_cards`.
 #[pyfunction]
 #[pyo3(signature = (path, hdu, *, only_header=false, is_alone=false, atomic=false))]

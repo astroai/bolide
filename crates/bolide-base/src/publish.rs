@@ -8,7 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::{changing, file, files, lock};
+use crate::changing::Changing;
+use crate::{file, files, lock};
 
 /// How many symbolic links may lead from one to another, as in Linux.
 const MOST_LINKS: usize = 40;
@@ -17,8 +18,8 @@ const SOON: Duration = Duration::from_millis(40);
 /// So many bytes of a name are a part of the hidden one, because most systems allow no more than 255 in all.
 const MOST_OF_NAME: usize = 100;
 
-/// A file that somebody writes for `target`. Without `publish`, it is gone when this is dropped, except in a child process,
-/// whose parent goes on with it.
+/// A file that somebody writes for `target`. Without `publish`, it is gone when this is dropped, except in a child
+/// process, whose parent goes on with it.
 #[derive(Debug)]
 pub struct Draft {
     path: PathBuf,
@@ -28,8 +29,8 @@ pub struct Draft {
     is_published: bool,
     /// The process that has made it.
     process: u32,
-    /// The file, if others can find it already. Until it is complete, it has a [mark](changing::begin).
-    seen: Option<fs::File>,
+    /// The file, if others can find it already. They hear about it that it is not whole.
+    seen: Option<Changing>,
 }
 
 impl Draft {
@@ -70,19 +71,18 @@ impl Draft {
     }
 
     /// Create an empty file that has its name from the beginning. There may be none yet. Whoever finds it before it is
-    /// published waits for that, on a system with [such marks](changing::begin).
+    /// published waits for that, on a system where [they hear about it](crate::changing).
     pub fn with_its_name(target: &Path) -> io::Result<(Draft, fs::File)> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(target)?;
-        let seen = file.try_clone().ok();
-        seen.iter().for_each(changing::begin);
+        let seen = file.try_clone().ok().map(Changing::of_new);
         Ok((Draft::begin(target.to_owned(), target.to_owned(), false, seen), file))
     }
 
-    fn begin(path: PathBuf, target: PathBuf, replaces: bool, seen: Option<fs::File>) -> Draft {
+    fn begin(path: PathBuf, target: PathBuf, replaces: bool, seen: Option<Changing>) -> Draft {
         Draft {
             path,
             target,
@@ -125,7 +125,7 @@ impl Drop for Draft {
                 let _ = fs::remove_file(&self.path);
             }
         }
-        self.seen.iter().for_each(changing::end);
+        self.seen.iter().for_each(Changing::rest);
     }
 }
 
@@ -153,8 +153,9 @@ pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::R
     Ok(())
 }
 
-/// Some file systems (ext4, btrfs) write a file to the disk at once when it is renamed to the name of another one, which
-/// takes longer than everything else. They do not when the two exchange their names, and the old file goes afterwards.
+/// Some file systems (ext4, btrfs) write a file to the disk at once when it is renamed to the name of another one,
+/// which takes longer than everything else. They do not when the two exchange their names, and the old file goes
+/// afterwards.
 fn replace(path: &Path, target: &Path) -> io::Result<()> {
     keep_owner(path, target);
     if exchange(path, target).is_err() {

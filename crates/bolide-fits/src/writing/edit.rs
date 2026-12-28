@@ -6,8 +6,8 @@
 //! program that is stopped while it moves old bytes to another place. A change in a copy is safe from both, see
 //! [`At::is_atomic`].
 //!
-//! Two of them never change a file at the same time, also in different programs, see [`changing::open`]. Whoever opens
-//! the file to read it waits from the first write until all of them are done, see [`changing::begin`].
+//! Two of them never change a file at the same time, also in different programs, and whoever opens the file to read it
+//! waits until it is whole again, see [`Changing`].
 
 use std::fmt::Display;
 use std::fs;
@@ -18,9 +18,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bolide::packed;
+use bolide_base::changing::{self, Changing};
 use bolide_base::lock::{self, Lock};
 use bolide_base::publish::Draft;
-use bolide_base::{Error, Result, Version, changing, copying, pool};
+use bolide_base::{Error, Result, Version, copying, pool};
 use bolide_compat::errors::{Done, Fail};
 use bolide_compat::file::File;
 use bolide_compat::storage::Storage;
@@ -69,7 +70,7 @@ pub struct Edit {
     /// What gets its name or its place in the end: a new file, or a changed copy.
     draft: Option<Draft>,
     /// The file that the draft is a copy of, and what was known about it then.
-    original: Option<(fs::File, Version)>,
+    original: Option<(Changing, Version)>,
     /// What becomes of the checksums of the HDU, if it has some.
     sums: Option<Sums>,
     lacks_sum: bool,
@@ -120,21 +121,24 @@ impl Edit {
         }
         let begin = Instant::now();
         let cannot = |why: &dyn Display| Error::Internal(format!("Could not open FITS file {what}: {path}: {why}"));
-        let mut file = changing::open(name.path.as_ref(), PATIENCE).map_err(|error| cannot(&error))?;
+        let change = changing::open(name.path.as_ref(), PATIENCE).map_err(|error| cannot(&error))?;
         // The change before this one can have moved the HDU with this name.
         let hdu = if name.rest.is_empty() {
             hdu
         } else {
             hdu.saturating_add(Fits::open(path)?.first())
         };
-        let (mut draft, mut original) = (None, None);
-        if is_atomic {
-            let copied = copy_beside(&file, name.path.as_ref());
-            let (new, copy, version) = copied.map_err(|error| cannot(&error))?;
-            (draft, original) = (Some(new), Some((std::mem::replace(&mut file, copy), version)));
-        }
-        let mut edit = Edit::begin(file, draft, path, begin)?;
-        edit.original = original;
+        let mut edit = if is_atomic {
+            // Others can read this one until the copy takes its place.
+            change.rest();
+            let copied = copy_beside(&change, name.path.as_ref());
+            let (draft, copy, version) = copied.map_err(|error| cannot(&error))?;
+            let mut edit = Edit::begin(draft, copy, path, begin)?;
+            edit.original = Some((change, version));
+            edit
+        } else {
+            Edit::in_place(change, path, begin)?
+        };
 
         let mut start = [0; 2];
         if edit.size() >= 2 && edit.read_at(0, &mut start).is_ok() && packed::is_packed(start) {
@@ -165,29 +169,28 @@ impl Edit {
         let made = Draft::with_its_name(path.as_ref());
         let cannot = |error| Error::Internal(format!("Could not create FITS file {path}: {error}"));
         let (draft, file) = made.map_err(cannot)?;
-        Edit::begin(file, Some(draft), path, begin)
+        Edit::begin(draft, file, path, begin)
     }
 
-    /// Write to a file that was opened just now, and is empty if it is a draft. Its name should be one that
-    /// [`names::refuse_programs`] accepts.
-    pub fn begin(file: fs::File, draft: Option<Draft>, path: &str, begin: Instant) -> Result<Edit> {
-        let mut storage = storage(file, path, begin)?;
-        // Nobody knows a draft, or it has told others itself.
-        if draft.is_none() {
-            storage.tell_others();
-        }
-        let file = File::new(path.as_bytes(), storage, true);
-        Ok(Edit::new(file, draft, path))
+    /// Write to a draft. Its name should be one that [`names::refuse_programs`] accepts.
+    pub fn begin(draft: Draft, file: fs::File, path: &str, begin: Instant) -> Result<Edit> {
+        let storage = ready(Storage::disk(file, begin), path)?;
+        Ok(Edit::new(File::new(path.as_bytes(), storage, true), Some(draft), path))
     }
 
-    /// Add HDUs to a file that exists. What it has already does not change. It has to end where its last HDU does: what is
-    /// missing there would come from the first new one, and nobody would find that behind something else.
+    /// Write to a file that was opened just now, in its place.
+    pub fn in_place(change: Changing, path: &str, begin: Instant) -> Result<Edit> {
+        let storage = ready(Storage::shared(change, begin), path)?;
+        Ok(Edit::new(File::new(path.as_bytes(), storage, true), None, path))
+    }
+
+    /// Add HDUs to a file that exists. What it has already does not change. It has to end where its last HDU does: what
+    /// is missing there would come from the first new one, and nobody would find that behind something else.
     pub fn behind(path: &str) -> Result<Edit> {
         let begin = Instant::now();
-        let file = changing::open(path.as_ref(), PATIENCE).map_err(|error| Error::io(path.as_ref(), &error))?;
-        check_end(&file, path)?;
-        let mut storage = storage(file, path, begin)?;
-        storage.tell_others();
+        let change = changing::open(path.as_ref(), PATIENCE).map_err(|error| Error::io(path.as_ref(), &error))?;
+        check_end(&change, path)?;
+        let storage = ready(Storage::shared(change, begin), path)?;
         let mut edit = Edit::new(File::behind(path.as_bytes(), storage), None, path);
         edit.is_behind = true;
         Ok(edit)
@@ -207,8 +210,8 @@ impl Edit {
         }
     }
 
-    /// Whether this process has begun it. A child of that one has it as well, and leaves it alone unless it is told to go on
-    /// with it.
+    /// Whether this process has begun it. A child of that one has it as well, and leaves it alone unless it is told to
+    /// go on with it.
     pub(super) fn is_ours(&self) -> bool {
         self.process == lock::process()
     }
@@ -366,29 +369,16 @@ impl Edit {
 
 impl Drop for Edit {
     fn drop(&mut self) {
-        if !self.is_ours() {
-            return;
-        }
-        if !self.is_finished {
+        if self.is_ours() && !self.is_finished {
             self.file.undo();
         }
-        self.file.rest();
-        let file = self.original.as_ref().map(|(file, _)| file);
-        changing::let_go(file.unwrap_or(self.disk()));
     }
 }
 
 /// A file that exists, to which somebody only adds bytes, past everything else here.
 pub(super) struct Out<'a> {
-    pub file: fs::File,
+    pub file: Changing,
     path: &'a str,
-}
-
-impl Drop for Out<'_> {
-    fn drop(&mut self) {
-        changing::end(&self.file);
-        changing::let_go(&self.file);
-    }
 }
 
 impl Out<'_> {
@@ -401,7 +391,6 @@ impl Out<'_> {
     /// Do something that makes the file longer. `work` gets the byte where it ends, and after an error it still does.
     pub fn grow<T>(&self, work: impl FnOnce(u64) -> Result<T>) -> Result<T> {
         let old = self.file.metadata().map_err(|error| self.failed(&error))?.len();
-        changing::begin(&self.file);
         work(old).inspect_err(|_| {
             let _ = self.file.set_len(old);
         })
@@ -416,8 +405,8 @@ impl Out<'_> {
     }
 }
 
-/// The file that got new HDUs last, as it was then. It ends with them, and whoever adds one after the other does not have
-/// to look at all of them again each time.
+/// The file that got new HDUs last, as it was then. It ends with them, and whoever adds one after the other does not
+/// have to look at all of them again each time.
 static LAST: Lock<Option<Version>> = Lock::new(None);
 
 /// Refuse a file that does not end where its last HDU does.
@@ -452,9 +441,9 @@ fn check_end(file: &fs::File, path: &str) -> Result<()> {
     }
 }
 
-fn storage(file: fs::File, path: &str, begin: Instant) -> Result<Storage> {
+fn ready(storage: io::Result<Storage>, path: &str) -> Result<Storage> {
     errors::clear();
-    let mut storage = Storage::disk(file, begin).map_err(|error| Error::io(path.as_ref(), &error))?;
+    let mut storage = storage.map_err(|error| Error::io(path.as_ref(), &error))?;
     storage.threads = pool::available();
     Ok(storage)
 }

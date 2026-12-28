@@ -35,14 +35,14 @@ enum Way {
     Real { scale: f64, zero: f64 },
 }
 
-/// Write pixels into the box that begins at `start`. If they have fewer axes than the image, the first ones are missing.
-/// If the new checksums do not follow from the old ones, the result is the number of the HDU that needs them.
+/// Write pixels into the box that begins at `start`. If they have fewer axes than the image, the first ones are
+/// missing. If the new checksums do not follow from the old ones, the result is the number of the HDU that needs them.
 pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threads: usize) -> Result<Option<usize>> {
     let failed = |error| Error::io(path.as_ref(), &error);
     let opening = Instant::now();
     // Whatever the file says about the image stays true from here on.
-    let out = changing::open(path.as_ref(), PATIENCE).map_err(failed)?;
-    let mut edit = Edit::begin(out, None, path, opening)?;
+    let change = changing::open(path.as_ref(), PATIENCE).map_err(failed)?;
+    let mut edit = Edit::in_place(change, path, opening)?;
     let fits = Fits::open_path(path)?;
     let hdu = fits.hdu(fits.number(hdu)?, "write_subset")?;
     let wrong = |text: String| Err(Error::Argument(format!("{path}: {text}")));

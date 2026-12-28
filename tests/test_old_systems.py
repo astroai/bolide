@@ -1,6 +1,6 @@
-"""File systems that cannot do what others can: exchange two names, give a file a second one, share blocks, or take room
-ahead, servers that copy only some bytes at once, and overlays, which do not know what is in memory. All changes give the
-same files there, and all reads the same values."""
+"""File systems that cannot do what others can: exchange two names, give a file a second one, share blocks, take room
+ahead, or lock a part of a file, servers that copy only some bytes at once, and overlays, which do not know what is in
+memory. All changes give the same files there, and all reads the same values."""
 
 import hashlib
 import itertools
@@ -94,6 +94,23 @@ ssize_t copy_file_range(int from, off_t *start, int to, off_t *place, size_t siz
     return real(from, start, to, place, size, flags);
 }
 
+/* With k, a handle cannot have a lock on a part of a file (F_OFD_GETLK and the two behind it). */
+int fcntl(int fd, int what, ...) {
+    REAL(fcntl);
+    va_list list;
+    va_start(list, what);
+    void *more = va_arg(list, void *);
+    va_end(list);
+    return what >= 36 && what <= 38 && lacks('k') ? (errno = EINVAL, -1) : real(fd, what, more);
+}
+int fcntl64(int fd, int what, ...) {
+    va_list list;
+    va_start(list, what);
+    void *more = va_arg(list, void *);
+    va_end(list);
+    return fcntl(fd, what, more);
+}
+
 /* With n, all files are on a server (NFS), and with o, on an overlay. */
 int fstatfs(int fd, struct statfs *about) {
     REAL(fstatfs);
@@ -174,7 +191,7 @@ def expected(tmp_path_factory):
     return found
 
 
-@pytest.mark.parametrize("lacking", ["r", "rl", "f", "c", "cn", "qpf", "rlfcnqp"])
+@pytest.mark.parametrize("lacking", ["r", "rl", "f", "k", "c", "cn", "qpf", "rlfcnqpk"])
 def test_an_old_system_gives_the_same_files(tmp_path, shim, expected, lacking):
     code = "import ctypes, json, pathlib, sys, test_old_systems as tests\n"
     code += "found = tests.all_changes(pathlib.Path(sys.argv[1]))\n"
@@ -189,6 +206,25 @@ def test_an_old_system_gives_the_same_files(tmp_path, shim, expected, lacking):
     assert asked or lacking == "c", "nobody has asked for what this system lacks"
     different = [name for name in expected if found.get(name) != expected[name]]
     assert not different, (different, [found.get(name) for name in different][:3])
+
+
+def test_one_change_at_a_time_on_an_old_system(tmp_path, shim):
+    """Where nobody can lock a part of a file, all of it is locked."""
+    path = tmp_path / "a.fits"
+    _native.write_table(str(path), {"N": np.arange(3)})
+    code = "import sys\nimport numpy as np\nfrom bolide import _native\n"
+    code += "_native.append_rows(sys.argv[1], 1, {'N': np.arange(1)})"
+    environment = os.environ | {"LD_PRELOAD": str(shim), "OLD_SYSTEM": "k", "PYTHONPATH": os.pathsep.join(sys.path)}
+    program = [sys.executable, "-W", "ignore", "-P", "-c", code, path]
+    with open(path, "rb") as file:
+        test_changes.fcntl.flock(file, test_changes.fcntl.LOCK_EX)
+        with subprocess.Popen(program, env=environment, stderr=subprocess.PIPE, text=True) as other:
+            with pytest.raises(subprocess.TimeoutExpired):
+                other.wait(1)
+            assert _native.Table(str(path), 1).num_rows == 3
+            test_changes.fcntl.flock(file, test_changes.fcntl.LOCK_UN)
+            assert other.wait(60) == 0, other.stderr.read()
+    assert _native.Table(str(path), 1).num_rows == 4
 
 
 @pytest.mark.parametrize("lacking", ["s", "n", "qpn", "op"])

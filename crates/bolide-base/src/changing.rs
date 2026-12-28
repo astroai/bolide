@@ -1,17 +1,19 @@
-//! What a change to a file needs before the first of its old bytes becomes another one: nobody else who changes it, room
-//! on the disk, and readers who know of it.
+//! What a change to a file needs before the first of its old bytes becomes another one: nobody else who changes it,
+//! room on the disk, and readers who know of it.
 //!
 //! Between two writes of a change, a file is neither the old nor the new one, and its times say nothing about that. So
-//! whoever changes it [says when that begins](begin), and whoever opens a file that somebody has written to just now waits
-//! for the [end]. That is a lock on a byte so far behind that no file has it. It keeps nobody from anything, and is gone
-//! when the program is, whatever has happened to it. Only Linux has such locks, and they work on its own file systems and
-//! on Ceph.
+//! whoever [opens it for a change](open) says so, and whoever opens a file to read it that somebody has written to just
+//! now waits for the end. These are locks on two bytes so far behind that no file has them, and gone when the program
+//! is, whatever has happened to it. Only Linux has such locks, and they work on its own file systems and on Ceph.
+//! There, each question about them goes to a server, and so one lock says both: that nobody else may change the file,
+//! and that readers have to wait. Elsewhere, a lock on the whole file (`flock`) says the first.
 
 use std::cell::Cell;
 use std::fs::{File, TryLockError};
 use std::io;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::{self, ThreadId, sleep};
 use std::time::{Duration, Instant};
 
@@ -25,14 +27,14 @@ const PAUSES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_m
 const FEW: u64 = 16 << 10;
 /// So many zeros are written at once.
 const PIECE: u64 = 1 << 20;
-/// A reader waits so long for the end of a change. The first pause and the longest one are shorter than those for the next
-/// change, because most changes take less than a millisecond.
+/// A reader waits so long for the end of a change. The first pause and the longest one are shorter than those for the
+/// next change, because most changes take less than a millisecond.
 pub(crate) const LONGEST: Duration = Duration::from_secs(10);
 const SHORT_PAUSES: (Duration, Duration) = (Duration::from_micros(50), Duration::from_millis(5));
 
 /// Whoever has waited in vain does not wait for the same file again within this time.
 const AGAIN: Duration = Duration::from_secs(1);
-/// What to say about a file whose change has not come to its [end] by then.
+/// What to say about a file whose change has not come to its end by then.
 pub const UNDER_WAY: &str = "another program or thread is in the middle of a change to this file, and has not come to its \
                              end in 10 s";
 
@@ -51,31 +53,125 @@ thread_local! {
     static IN_VAIN: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
 }
 
-/// Open a file to change it. Whoever else does so here has to wait until this one is closed, or until [`let_go`], and
-/// so does this one if somebody is in the middle of [making the file](crate::publish::Draft::with_its_name). After so
-/// much `patience`, that is an error. Nobody who only reads has to wait before the change [begins](begin), and nobody
-/// at all if the file system has no locks.
-pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
-    let begin = Instant::now();
+/// A file that changes, and who hears about it. For somebody who has [opened](open) it, the change has begun, and
+/// nobody else begins with one before this is dropped. Whoever [opens](crate::File::open) the file to read it, also in
+/// another program, waits as long as it is not whole. Only the thread that says so does not wait, because it may need
+/// to read what it changes.
+#[derive(Debug)]
+pub struct Changing {
+    file: File,
+    /// None if the file system has no locks.
+    lock: Option<Held>,
+    /// Whether the file is not whole now.
+    is_under_way: AtomicBool,
+    /// The process that has begun it. A child of that one has a copy, and leaves the locks to its parent.
+    process: u32,
+}
+
+/// The lock that a change has.
+#[derive(Debug)]
+enum Held {
+    /// On all bytes of the file here from this one on, which is [`CHANGES`] or [`IS_NOT_WHOLE`].
+    From(i64, Place),
+    /// On the whole file. Readers only have its times, as with every other program.
+    All,
+}
+
+impl Deref for Changing {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Changing {
+    fn new(file: File, lock: Option<Held>) -> Changing {
+        if let Some(Held::From(_, place)) = lock {
+            OURS.lock().push((place, this_one()));
+        }
+        Changing {
+            file,
+            lock,
+            is_under_way: AtomicBool::new(true),
+            process: lock::process(),
+        }
+    }
+
+    /// A new file, which has its name already, and is not whole before the first [`rest`](Changing::rest). Nobody else
+    /// has it yet.
+    pub fn of_new(file: File) -> Changing {
+        let place = place_with_marks(&file).filter(|_| set_lock(&file, IS_NOT_WHOLE, true).is_ok());
+        Changing::new(file, place.map(|place| Held::From(IS_NOT_WHOLE, place)))
+    }
+
+    /// Say that the file is whole, although more changes can follow. Any thread can do that, and also a child process
+    /// that goes on with what its parent has begun.
+    pub fn rest(&self) {
+        if self.is_under_way.swap(false, Relaxed)
+            && let Some(Held::From(_, place)) = self.lock
+        {
+            // Before anybody else can begin with it.
+            forget(place);
+            let _ = set_lock(&self.file, IS_NOT_WHOLE, false);
+        }
+    }
+
+    /// Say that the file changes again, before the first write after a [`rest`](Changing::rest). Whoever writes on
+    /// several threads calls this before they begin, because only the thread that has called it can read the file by
+    /// its name meanwhile.
+    pub fn go_on(&self) {
+        if !self.is_under_way.swap(true, Relaxed)
+            && let Some(Held::From(_, place)) = self.lock
+        {
+            OURS.lock().push((place, this_one()));
+            let _ = set_lock(&self.file, IS_NOT_WHOLE, true);
+        }
+    }
+}
+
+/// To close the file is not enough if there is a child process, which has it too.
+impl Drop for Changing {
+    fn drop(&mut self) {
+        if self.process != lock::process() {
+            return;
+        }
+        let is_under_way = *self.is_under_way.get_mut();
+        match self.lock {
+            Some(Held::From(byte, place)) if is_under_way || byte == CHANGES => {
+                if is_under_way {
+                    forget(place);
+                }
+                let _ = set_lock(&self.file, byte, false);
+            }
+            Some(Held::All) => _ = unlock(&self.file),
+            _ => {}
+        }
+    }
+}
+
+fn forget(place: Place) {
+    OURS.lock().retain(|(our, _)| *our != place);
+}
+
+/// Open a file to change it. Whoever else does so here has to wait until this one is dropped, and so does this one if
+/// somebody is in the middle of [making the file](Changing::of_new), or has locked all of it for reasons of their own.
+/// After so much `patience`, that is an error. Nobody waits if the file system has no locks.
+pub fn open(path: &Path, patience: Duration) -> io::Result<Changing> {
+    let start = Instant::now();
     let mut pause = PAUSES.0;
     loop {
         let file = File::options().read(true).write(true).open(path)?;
-        let is_free = match try_lock(&file, false) {
-            Ok(()) => true,
-            Err(TryLockError::WouldBlock) => false,
-            // There are no locks, so everybody goes on without them, unless it was only a signal.
-            Err(TryLockError::Error(error)) => error.kind() != io::ErrorKind::Interrupted,
-        };
-        // Whoever makes a new file has no other lock than the mark.
         let (place, is_far) = file::place_of(&file)?;
-        let is_marked = has_marks(place, is_far) && is_marked(&file);
         // The one before may have put another file in the place of this one, whose changes nobody would ever see.
-        if is_free && !is_marked && file::place_at(path)? == place {
-            return Ok(file);
+        if let Some(change) = begin(file, place, is_far)
+            && file::place_at(path)? == place
+        {
+            return Ok(change);
         }
         // This thread cannot end what it began while it waits.
-        if is_marked && is_ours(place) || begin.elapsed() > patience {
-            let why = "somebody else is changing it: another program, or a stream that is still open";
+        if is_ours(place) || start.elapsed() > patience {
+            let why = "somebody else is changing it, or has locked it: another program, or a stream that is still open";
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
         }
         sleep(pause);
@@ -83,32 +179,9 @@ pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
     }
 }
 
-/// Let the next one change a file. To close it is not enough if there is a child process, which has it too.
-pub fn let_go(file: &File) {
-    // Without locks, there is nothing to do.
-    let _ = unlock(file);
-}
-
-/// Say that this file changes from now on, before the first write. Whoever [opens](crate::File::open) it then, also in
-/// another program, waits for the [end]. Only the thread that says so does not wait, because it may need to read what
-/// it changes.
-pub fn begin(file: &File) {
-    if let Some(place) = place_with_marks(file) {
-        OURS.lock().push((place, this_one()));
-        mark(file, true);
-    }
-}
-
-/// Say that this file is whole. More changes can follow, and each of them needs its own [`begin`]. Any thread can do that.
-pub fn end(file: &File) {
-    if let Some(place) = place_with_marks(file) {
-        mark(file, false);
-        OURS.lock().retain(|(our, _)| *our != place);
-    }
-}
-
-/// Wait until nobody is in the middle of a change to this file, as far as they [say so](begin). The result is false if that
-/// takes more than `patience`. Whoever tries another way to read the file after that does not wait for so long again.
+/// Wait until nobody is in the middle of a change to this file, as far as they [say so](Changing). The result is false
+/// if that takes more than `patience`. Whoever tries another way to read the file after that does not wait for so long
+/// again.
 pub(crate) fn wait_for_end(file: &File, patience: Duration) -> bool {
     if !is_under_way(file) {
         return true;
@@ -128,8 +201,8 @@ pub(crate) fn wait_for_end(file: &File, patience: Duration) -> bool {
     true
 }
 
-/// Whether another thread or another program is in the middle of a change to this file, as far as they [say so](begin).
-/// This takes less than a microsecond on a disk of this machine.
+/// Whether another thread or another program is in the middle of a change to this file, as far as they [say
+/// so](Changing). This takes less than a microsecond on a disk of this machine.
 pub fn is_under_way(file: &File) -> bool {
     is_marked(file) && !place_with_marks(file).is_none_or(is_ours)
 }
@@ -154,45 +227,107 @@ fn has_marks([device, _]: Place, is_far: bool) -> bool {
     !is_far || mounts::kind(device) == mounts::Kind::Ceph
 }
 
-/// The lock on a byte that no file has, for a system call.
+/// Whoever changes a file has a lock on all bytes from this one on. No file has them.
+const CHANGES: i64 = i64::MAX - 2;
+/// Or only from this one on, for somebody who makes a new file. While others can read the file, it does not have it.
+const IS_NOT_WHOLE: i64 = i64::MAX - 1;
+
+/// Lock a file for a change. The result is None if somebody else has it.
+fn begin(file: File, place: Place, is_far: bool) -> Option<Changing> {
+    let held = if !has_marks(place, is_far) {
+        lock_all(&file)?
+    } else {
+        match set_lock(&file, CHANGES, true) {
+            Ok(()) => Some(Held::From(CHANGES, place)),
+            // Two who change a file have to use the same lock. But this program itself can have locked all of the file
+            // (`fcntl.lockf`), to keep others away while it uses this library.
+            Err(error) if is_busy(&error) && !is_locked_here(&file) => return None,
+            Err(_) => lock_all(&file)?,
+        }
+    };
+    Some(Changing::new(file, held))
+}
+
+/// Lock the whole file, unless there are no locks at all. The result is None if somebody else has it.
+fn lock_all(file: &File) -> Option<Option<Held>> {
+    match try_lock(file, false) {
+        Ok(()) => Some(Some(Held::All)),
+        Err(TryLockError::WouldBlock) => None,
+        // It was only a signal, or there are no locks, and everybody goes on without them.
+        Err(TryLockError::Error(error)) => (error.kind() != io::ErrorKind::Interrupted).then_some(None),
+    }
+}
+
+/// Whether the file has the mark of another handle. Somebody can also lock all of a file in this way, for reasons of
+/// their own.
+fn is_marked(file: &File) -> bool {
+    other_lock(file, IS_NOT_WHOLE).is_some_and(|(from, _)| from >= CHANGES)
+}
+
+fn is_locked_here(file: &File) -> bool {
+    other_lock(file, CHANGES).is_some_and(|(_, process)| process == Some(std::process::id()))
+}
+
+/// What a system call needs to know about a lock on all bytes from this one on.
 #[cfg(target_os = "linux")]
-fn far_byte(kind: libc::c_int) -> libc::flock {
+fn from(byte: libc::off_t, kind: libc::c_int) -> libc::flock {
     // SAFETY: zeros are a valid value of this struct.
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
     lock.l_type = kind as libc::c_short;
     lock.l_whence = libc::SEEK_SET as libc::c_short;
-    (lock.l_start, lock.l_len) = (libc::off_t::MAX - 1, 1);
+    (lock.l_start, lock.l_len) = (byte, libc::off_t::MAX - byte);
     lock
 }
 
+/// Lock all bytes from this one on, or let them go. It is an error if somebody else has one of them, or if there are no
+/// such locks. They belong to the handle, and not to the process.
 #[cfg(target_os = "linux")]
-fn mark(file: &File, is_new: bool) {
+fn set_lock(file: &File, byte: i64, is_new: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let lock = far_byte(if is_new { libc::F_WRLCK } else { libc::F_UNLCK });
-    // SAFETY: the file is open, and the struct is what this call needs.
-    let ask = || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
-    // Without such locks, readers only have the times of the file, as with every other program.
-    while ask() != 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+    let lock = from(byte, if is_new { libc::F_WRLCK } else { libc::F_UNLCK });
+    loop {
+        // SAFETY: the file is open, and the struct is what this call needs.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
-/// Whether the file has the mark of another handle.
+/// Whether this error means that somebody else has the lock.
 #[cfg(target_os = "linux")]
-fn is_marked(file: &File) -> bool {
+fn is_busy(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES))
+}
+
+/// Where the lock begins that another handle has on one of the bytes from this one on, and the process that has it.
+/// Only for locks that belong to a process is that known.
+#[cfg(target_os = "linux")]
+fn other_lock(file: &File, byte: i64) -> Option<(i64, Option<u32>)> {
     use std::os::fd::AsRawFd;
-    let mut lock = far_byte(libc::F_RDLCK);
-    let asked = (lock.l_start, lock.l_len);
+    let mut lock = from(byte, libc::F_RDLCK);
     // SAFETY: the file is open, and the struct is there to be filled.
     let is_known = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) } == 0;
-    // Somebody can also lock all of a file in this way, for reasons of their own.
-    is_known && lock.l_type != libc::F_UNLCK as libc::c_short && (lock.l_start, lock.l_len) == asked
+    let is_there = is_known && lock.l_type != libc::F_UNLCK as libc::c_short;
+    is_there.then(|| (lock.l_start, u32::try_from(lock.l_pid).ok()))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn mark(_file: &File, _is_new: bool) {}
+fn set_lock(_file: &File, _byte: i64, _is_new: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(not(target_os = "linux"))]
-fn is_marked(_file: &File) -> bool {
+fn is_busy(_error: &io::Error) -> bool {
     false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn other_lock(_file: &File, _byte: i64) -> Option<(i64, Option<u32>)> {
+    None
 }
 
 /// Take room on the disk for these bytes, which begin where a file ends. They are zero from then on. Unless there is
@@ -238,8 +373,8 @@ fn ask_for_room(file: &File, range: Range<u64>) -> io::Result<()> {
     write_zeros(file, range)
 }
 
-/// Whoever writes zeros until a disk is full takes the last room from everybody else, and needs hours for that on a large
-/// one. A damaged header can ask for as much.
+/// Whoever writes zeros until a disk is full takes the last room from everybody else, and needs hours for that on a
+/// large one. A damaged header can ask for as much.
 #[cfg(unix)]
 fn write_if_there_is_room(file: &File, range: Range<u64>) -> io::Result<()> {
     if free_room(file).is_some_and(|free| range.end - range.start > free) {
@@ -273,19 +408,45 @@ fn write_zeros(file: &File, range: Range<u64>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use super::*;
 
-    #[test]
-    fn whoever_only_reads_a_file_does_not_wait() {
-        let path = std::env::temp_dir().join(format!("bolide-changing-read-{}", std::process::id()));
+    fn made(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("bolide-changing-{name}-{}", std::process::id()));
         fs::write(&path, b"old").unwrap();
+        path
+    }
+
+    fn busy(result: io::Result<Changing>) -> bool {
+        result.is_err_and(|error| error.kind() == io::ErrorKind::ResourceBusy)
+    }
+
+    #[test]
+    fn one_at_a_time_changes_a_file() {
+        let path = made("one");
         let first = open(&path, Duration::ZERO).unwrap();
-        let error = open(&path, Duration::from_millis(3)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        assert!(busy(open(&path, Duration::from_millis(3))));
+        // Nobody who does not ask has to wait.
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        let_go(&first);
-        drop((open(&path, Duration::ZERO).unwrap(), first));
+        // It is still open here, as it would be in a child process.
+        let copy = first.try_clone().unwrap();
+        drop(first);
+        drop((open(&path, Duration::ZERO).unwrap(), copy));
+
+        let inside = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for turn in 0..50 {
+                        let change = open(&path, Duration::from_secs(60)).unwrap();
+                        assert!(!inside.swap(true, Relaxed));
+                        change.write_all_at(&[turn], 0).unwrap();
+                        inside.store(false, Relaxed);
+                    }
+                });
+            }
+        });
         fs::remove_file(&path).unwrap();
         assert_eq!(open(&path, Duration::ZERO).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
@@ -294,20 +455,18 @@ mod tests {
     #[test]
     fn whoever_opens_a_file_waits_for_the_end_of_a_change() {
         use crate::Source;
-        let path = std::env::temp_dir().join(format!("bolide-changing-mark-{}", std::process::id()));
-        fs::write(&path, b"old").unwrap();
+        let path = made("mark");
         let (file, other) = (open(&path, Duration::ZERO).unwrap(), File::open(&path).unwrap());
         let waits = || !wait_for_end(&other, Duration::from_millis(2));
         let read = || crate::File::open(&path).unwrap().read_range(0..3).unwrap();
         for turn in 0..3 {
             std::thread::scope(|scope| {
-                // Nobody waits because the file can change.
-                assert!(!scope.spawn(waits).join().unwrap());
-                assert_eq!(
-                    scope.spawn(read).join().unwrap(),
-                    if turn == 0 { *b"old" } else { *b"new" }
-                );
-                begin(&file);
+                if turn > 0 {
+                    // Nobody waits because the file can change.
+                    assert!(!scope.spawn(waits).join().unwrap());
+                    assert_eq!(scope.spawn(read).join().unwrap(), b"new");
+                    file.go_on();
+                }
                 file.write_all_at(b"n", 0).unwrap();
                 assert!(scope.spawn(waits).join().unwrap());
                 let reader = scope.spawn(read);
@@ -316,7 +475,7 @@ mod tests {
                 // Whoever changes the file would wait for ever.
                 assert!(!waits() && read()[0] == b'n');
                 file.write_all_at(b"new", 0).unwrap();
-                end(&file);
+                file.rest();
                 assert_eq!(reader.join().unwrap(), b"new");
             });
         }
@@ -327,37 +486,82 @@ mod tests {
             (!wait_for_end(&other, patience)).then(|| start.elapsed())
         };
         let (short, long) = (Duration::from_millis(20), Duration::from_secs(5));
-        begin(&file);
+        file.go_on();
         std::thread::scope(|scope| {
             let twice = scope.spawn(|| [waits(short), waits(long)]);
             let [first, second] = twice.join().unwrap().map(Option::unwrap);
             assert!(first >= short && second < long / 5);
             assert!(scope.spawn(|| waits(short)).join().unwrap() >= Some(short));
+            // Without a `rest`, the end is when it is dropped.
+            drop(file);
+            assert!(scope.spawn(|| waits(short)).join().unwrap().is_none());
         });
-        end(&file);
-        assert!(waits(short).is_none());
-
-        // Somebody has a lock of the same kind on all of the file, for reasons of their own.
-        let mut all = far_byte(libc::F_WRLCK);
-        (all.l_start, all.l_len) = (0, 0);
-        // SAFETY: the file is open, and the struct is what this call needs.
-        assert!(unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_OFD_SETLK, &all) } == 0);
-        assert!(!is_marked(&File::open(&path).unwrap()));
         fs::remove_file(&path).unwrap();
     }
 
-    /// A child has a copy of everything, also of the note that its only thread changes the file.
+    /// A child has a copy of everything, also of the note that its only thread changes the file, and of the change
+    /// itself.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_child_waits_for_the_end_of_a_change_of_its_parent() {
-        let path = std::env::temp_dir().join(format!("bolide-changing-child-{}", std::process::id()));
-        fs::write(&path, b"old").unwrap();
-        let (file, other) = (open(&path, Duration::ZERO).unwrap(), File::open(&path).unwrap());
+        use lock::tests::holds_in_a_child;
+        let path = made("child");
+        let (file, other) = (
+            Cell::new(Some(open(&path, Duration::ZERO).unwrap())),
+            File::open(&path).unwrap(),
+        );
         let waits = || !wait_for_end(&other, Duration::from_millis(2));
-        begin(&file);
-        assert!(!waits() && lock::tests::holds_in_a_child(waits));
-        end(&file);
-        assert!(!waits() && lock::tests::holds_in_a_child(|| !waits()));
+        assert!(holds_in_a_child(|| {
+            drop(file.take());
+            true
+        }));
+        assert!(!waits() && holds_in_a_child(waits));
+        let file = file.take().unwrap();
+        file.rest();
+        assert!(!waits() && holds_in_a_child(|| !waits()));
+        assert!(holds_in_a_child(|| busy(open(&path, Duration::ZERO))));
+        drop(file);
+        assert!(holds_in_a_child(|| open(&path, Duration::ZERO).is_ok()));
+        fs::remove_file(&path).unwrap();
+    }
+
+    /// Somebody has a lock of the same kind on all of the file, for reasons of their own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn who_has_locked_a_file_changes_it_alone() {
+        use std::os::fd::AsRawFd;
+
+        use lock::tests::holds_in_a_child;
+        let path = made("other");
+        let mut all = from(0, libc::F_WRLCK);
+        all.l_len = 0;
+        let lock = |file: &File, kind| {
+            // SAFETY: the file is open, and the struct is what this call needs.
+            assert!(unsafe { libc::fcntl(file.as_raw_fd(), kind, &all) } == 0);
+        };
+        let open = || open(&path, Duration::ZERO);
+
+        let other = File::options().write(true).open(&path).unwrap();
+        lock(&other, libc::F_OFD_SETLK);
+        assert!(busy(open()));
+        // Readers do not know what it is for.
+        assert!(!is_marked(&File::open(&path).unwrap()));
+        drop(other);
+
+        // The other kind belongs to the process, and it can go on. The system takes it away as soon as the process
+        // closes any handle of this file.
+        let own = File::options().write(true).open(&path).unwrap();
+        lock(&own, libc::F_SETLK);
+        assert!(holds_in_a_child(|| busy(open())));
+        let first = open().unwrap();
+        assert!(matches!(first.lock, Some(Held::All)));
+        let copy = first.try_clone().unwrap();
+        assert!(busy(open()));
+        lock(&own, libc::F_SETLK);
+        drop(first);
+        lock(&own, libc::F_SETLK);
+        drop((open().unwrap(), copy, own));
+        assert!(matches!(open().unwrap().lock, Some(Held::From(CHANGES, _))));
         fs::remove_file(&path).unwrap();
     }
 
@@ -369,14 +573,13 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bolide-changing-made-{}", std::process::id()));
         let (draft, file) = Draft::with_its_name(&path).unwrap();
         file.write_all_at(b"a part", 0).unwrap();
-        let change = |patience| open(&path, patience).map_err(|error| error.kind());
-        let (start, busy) = (Instant::now(), io::ErrorKind::ResourceBusy);
-        assert_eq!(change(LONGEST).unwrap_err(), busy, "this thread would wait for itself");
+        let start = Instant::now();
+        assert!(busy(open(&path, LONGEST)), "this thread would wait for itself");
         assert!(start.elapsed() < LONGEST / 2);
         std::thread::scope(|scope| {
-            let short = scope.spawn(|| change(Duration::from_millis(3)));
-            assert_eq!(short.join().unwrap().unwrap_err(), busy);
-            let next = scope.spawn(|| change(LONGEST));
+            let short = scope.spawn(|| open(&path, Duration::from_millis(3)));
+            assert!(busy(short.join().unwrap()));
+            let next = scope.spawn(|| open(&path, LONGEST));
             sleep(Duration::from_millis(20));
             assert!(!next.is_finished());
             draft.publish(false).unwrap();
@@ -389,19 +592,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn one_after_the_other_changes_a_file() {
-        let name = |name: &str| std::env::temp_dir().join(format!("bolide-changing-{name}-{}", std::process::id()));
-        let (path, new) = (name("old"), name("new"));
-        fs::write(&path, b"old").unwrap();
+        let (path, new) = (made("old"), made("new"));
         fs::write(&new, b"new").unwrap();
         let first = open(&path, Duration::ZERO).unwrap();
         std::thread::scope(|scope| {
             let next = scope.spawn(|| open(&path, Duration::from_secs(60)).unwrap());
             sleep(Duration::from_millis(3));
             fs::rename(&new, &path).unwrap();
-            // It is still open here, as it would be in a child process.
-            let_go(&first);
+            drop(first);
             let next = next.join().unwrap();
-            assert_eq!(io::read_to_string(&next).unwrap(), "new");
+            assert_eq!(io::read_to_string(&*next).unwrap(), "new");
         });
         fs::remove_file(&path).unwrap();
     }

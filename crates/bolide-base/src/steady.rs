@@ -1,15 +1,16 @@
 //! Results that are right although another program writes to a file at the same time.
 //!
-//! While a program cuts a file off, the system can give zeros for its last bytes, and no error. While one writes over old
-//! bytes, others can get some of the old and some of the new ones. Only the times of the file tell, and only if somebody
-//! looks at them once more when everything is read. [`File::check`](crate::File::check) does that, and [says here](note)
-//! if the file is not the version any more that was opened. Whoever makes something of a file does all of it within
-//! [`steady`], from opening the file to this last look, and that does it again then.
+//! While a program cuts a file off, the system can give zeros for its last bytes, and no error. While one writes over
+//! old bytes, others can get some of the old and some of the new ones. Only the times of the file tell, and only if
+//! somebody looks at them once more when everything is read. [`File::check`](crate::File::check) does that, and [says
+//! here](note) if the file is not the version any more that was opened. Whoever makes something of a file does all of
+//! it within [`steady`], from opening the file to this last look, and that does it again then.
 //!
-//! Two ways to change a file do not always show in its times, and nobody can wait for them: writes to the memory in which a
-//! program has mapped the file, as astropy does with `mode="update"`, and writes to old bytes that go around the memory of the
-//! system (`O_DIRECT`). Readers can get some of the old and some of the new bytes then, and nobody notices. So a program
-//! that changes files in such a way while others read them has to write a new file and give it the old name.
+//! Two ways to change a file do not always show in its times, and nobody can wait for them: writes to the memory in
+//! which a program has mapped the file, as astropy does with `mode="update"`, and writes to old bytes that go around
+//! the memory of the system (`O_DIRECT`). Readers can get some of the old and some of the new bytes then, and nobody
+//! notices. So a program that changes files in such a way while others read them has to write a new file and give it
+//! the old name.
 
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
@@ -19,11 +20,11 @@ use std::time::{Duration, Instant};
 use crate::hash::Mixer;
 use crate::{Error, Result, Version, clock, file};
 
-/// The same has to come out so often, one time after the other, to be right although the file has changed each time. Nobody
-/// waits for a moment without a change if a program writes to another part of the file all the time.
+/// The same has to come out so often, one time after the other, to be right although the file has changed each time.
+/// Nobody waits for a moment without a change if a program writes to another part of the file all the time.
 ///
-/// A program can also write over the same bytes again and again. Then its writes and these reads can wait for each other, so
-/// that several tries in a row see the same half of a write.
+/// A program can also write over the same bytes again and again. Then its writes and these reads can wait for each
+/// other, so that several tries in a row see the same half of a write.
 const TIMES: usize = 12;
 /// And for so long.
 const SPAN: Duration = Duration::from_millis(20);
@@ -32,8 +33,8 @@ const FEWEST: usize = 3;
 const LONG: Duration = Duration::from_secs(1);
 /// How long to wait for a moment without a change or for the same result.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// Before the next try, wait for this part of the time that all have taken. So a program that is about to write a file has
-/// time to do it.
+/// Before the next try, wait for this part of the time that all have taken. So a program that is about to write a file
+/// has time to do it.
 const PAUSE: u32 = 16;
 /// And wait for any time up to this, so that the tries do not keep step with the writes.
 const STEP: Duration = Duration::from_millis(2);
@@ -47,32 +48,33 @@ thread_local! {
     static OUT_OF_STEP: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
-/// Wait until the call is complete with which another program writes to this file now, if there is one. The time of the file
-/// only tells when that began. [`File::open`](crate::File::open) does this if the last change was not long ago, and
-/// [`File::check`](crate::File::check) before somebody reads the file again. Whoever reads a file that stays open has to do it
-/// before they [say](note) that it has changed, because two quick tries would see the same half of a long write.
+/// Wait until the call is complete with which another program writes to this file now, if there is one. The time of the
+/// file only tells when that began. [`File::open`](crate::File::open) does this if the last change was not long ago,
+/// and [`File::check`](crate::File::check) before somebody reads the file again. Whoever reads a file that stays open
+/// has to do it before they [say](note) that it has changed, because two quick tries would see the same half of a long
+/// write.
 ///
 /// It takes less than a microsecond if nobody writes to the file. Files on other machines may not tell.
 pub fn wait_for_write(file: &std::fs::File) {
     clock::wait_for_write(file);
 }
 
-/// Say that a file is not the version any more that was opened, or that nobody can know whether it is. This counts for the
-/// thread that says it. If that works for another one, in the [pool](crate::pool) or in
+/// Say that a file is not the version any more that was opened, or that nobody can know whether it is. This counts for
+/// the thread that says it. If that works for another one, in the [pool](crate::pool) or in
 /// [`wait_for_all`](crate::slow::wait_for_all), it counts for the one that waits.
 pub fn note() {
     NOTED.set(true);
 }
 
-/// Whether this thread has [said so](note) since the last time. Whoever does a part of the work of another thread asks this
-/// after each part, and then the other one has to say it.
+/// Whether this thread has [said so](note) since the last time. Whoever does a part of the work of another thread asks
+/// this after each part, and then the other one has to say it.
 pub(crate) fn take_note() -> bool {
     NOTED.replace(false)
 }
 
-/// Do something that waits until a write to a file is complete. If this is not the first try, and if there was such a write,
-/// wait for some more time then. A program that writes all the time begins with the next one at once, and otherwise each try
-/// would see the same part of it.
+/// Do something that waits until a write to a file is complete. If this is not the first try, and if there was such a
+/// write, wait for some more time then. A program that writes all the time begins with the next one at once, and
+/// otherwise each try would see the same part of it.
 pub(crate) fn lose_step<T>(wait: impl FnOnce() -> T) -> T {
     let most = OUT_OF_STEP.get();
     if most.is_zero() {
@@ -92,18 +94,19 @@ fn any(took: Duration, most: Duration) -> Duration {
     Duration::from_nanos(print(&took.subsec_nanos()) % most.as_nanos().max(1) as u64)
 }
 
-/// The version of an open file when nobody writes to it, after a write or a [change](crate::changing::begin) that is under
-/// way. None if another program could change it now and leave it with the same version, or if one writes to it all the time.
+/// The version of an open file when nobody writes to it, after a write or a [change](crate::changing::Changing) that is
+/// under way. None if another program could change it now and leave it with the same version, or if one writes to it
+/// all the time.
 ///
-/// What somebody reads then is of this version if the file still has it afterwards. This is for whoever keeps something of a
-/// file that stays open. [`watch`] is simpler for a single answer.
+/// What somebody reads then is of this version if the file still has it afterwards. This is for whoever keeps something
+/// of a file that stays open. [`watch`] is simpler for a single answer.
 pub fn version_at_rest(file: &std::fs::File) -> Option<Version> {
     file::version_at_rest(file)
 }
 
-/// Do something with files that stay open, and [say](note) if another program may have written to one of them meanwhile.
-/// First, this waits for writes that are under way. It belongs into the work of [`steady`], and is for whoever cannot open
-/// the files for each try.
+/// Do something with files that stay open, and [say](note) if another program may have written to one of them
+/// meanwhile. First, this waits for writes that are under way. It belongs into the work of [`steady`], and is for
+/// whoever cannot open the files for each try.
 pub fn watch<T>(files: &[&std::fs::File], work: impl FnOnce() -> T) -> T {
     // None if the next change could go unnoticed.
     let before: Vec<_> = files.iter().map(|file| version_at_rest(file)).collect();
@@ -117,20 +120,20 @@ pub fn watch<T>(files: &[&std::fs::File], work: impl FnOnce() -> T) -> T {
     made
 }
 
-/// Make something of files that stay open, once. None if another program may have written to one of them meanwhile. This is
-/// for a quick way, and whoever gets None goes a longer one.
+/// Make something of files that stay open, once. None if another program may have written to one of them meanwhile.
+/// This is for a quick way, and whoever gets None goes a longer one.
 pub fn once<T>(work: impl FnOnce() -> T) -> Option<T> {
     let before = NOTED.replace(false);
     let made = work();
     (!NOTED.replace(before)).then_some(made)
 }
 
-/// Make something of files, and make it again for as long as another program writes to one of them meanwhile. The result is
-/// right if no file has changed until the end, or if the same comes out many times. If other results come in between, that
-/// has to be twice as often and for twice as long after each of them.
+/// Make something of files, and make it again for as long as another program writes to one of them meanwhile. The
+/// result is right if no file has changed until the end, or if the same comes out many times. If other results come in
+/// between, that has to be twice as often and for twice as long after each of them.
 ///
-/// `work` has to open the files itself, because the next try needs their new versions. Without a change, there is one try,
-/// also if it fails.
+/// `work` has to open the files itself, because the next try needs their new versions. Without a change, there is one
+/// try, also if it fails.
 pub fn steady<T: Hash>(work: impl FnMut() -> Result<T>) -> Result<T> {
     steady_by(work, print)
 }
@@ -226,8 +229,8 @@ mod tests {
         assert!(take_note());
     }
 
-    /// Tries that give these numbers, one after the other, and the last one again and again. For negative ones, the file has
-    /// changed.
+    /// Tries that give these numbers, one after the other, and the last one again and again. For negative ones, the
+    /// file has changed.
     fn results(numbers: &[i32]) -> (Result<i32>, usize) {
         let mut tries = 0;
         let made = steady(|| {

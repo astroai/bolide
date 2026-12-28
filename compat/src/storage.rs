@@ -14,12 +14,12 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use bolide::disk::in_parallel;
 use bolide::packed;
-use bolide_base::changing::{self, take_room};
+use bolide_base::changing::{Changing, take_room};
 use bolide_base::direct::write_new;
 
 /// Windows at the same time.
@@ -35,8 +35,8 @@ const GROWTH: usize = 16;
 const PIECE: usize = 1 << 19;
 /// Another thread helps when there are so many bytes to write.
 const BYTES_PER_THREAD: usize = 1 << 22;
-/// Only one thread at a time can write to a file that others read. More threads than these get into each other's way when
-/// they move bytes in it, and do nothing else.
+/// Only one thread at a time can write to a file that others read. More threads than these get into each other's way
+/// when they move bytes in it, and do nothing else.
 const MOST_MOVERS: usize = 4;
 
 /// How much to read at once from storage that needs up to so many microseconds for any read, and up to so many
@@ -90,30 +90,30 @@ enum Place {
 }
 
 /// A file on the disk. Whoever writes to it gets it from [`Disk::change`].
-struct Disk {
-    file: File,
-    /// Whether others who read the file wait until a change is complete, see [`Storage::tell_others`].
-    tells: bool,
-    /// Whether a change has begun.
-    is_changing: AtomicBool,
+enum Disk {
+    Alone(File),
+    /// Others hear about its changes.
+    Shared(Changing),
 }
 
 impl Deref for Disk {
     type Target = File;
 
     fn deref(&self) -> &File {
-        &self.file
+        match self {
+            Disk::Alone(file) => file,
+            Disk::Shared(change) => change,
+        }
     }
 }
 
 impl Disk {
-    /// The file, now that others can know that it changes. Whoever writes on several threads calls this before they begin,
-    /// because only the thread that has called it can read the file by its name meanwhile.
+    /// The file, now that others can [know that it changes](Changing::go_on).
     fn change(&self) -> &File {
-        if self.tells && !self.is_changing.swap(true, Relaxed) {
-            changing::begin(&self.file);
+        if let Disk::Shared(change) = self {
+            change.go_on();
         }
-        &self.file
+        self
     }
 }
 
@@ -224,12 +224,16 @@ impl Window {
 impl Storage {
     /// A file on disk, and when somebody began to open it.
     pub fn disk(file: File, begin: Instant) -> io::Result<Storage> {
-        let size = file.metadata()?.len();
-        let disk = Disk {
-            file,
-            tells: false,
-            is_changing: AtomicBool::new(false),
-        };
+        Storage::on_disk(Disk::Alone(file), begin)
+    }
+
+    /// The same for a file that others can read meanwhile, in this program or another one. They hear about its changes.
+    pub fn shared(change: Changing, begin: Instant) -> io::Result<Storage> {
+        Storage::on_disk(Disk::Shared(change), begin)
+    }
+
+    fn on_disk(disk: Disk, begin: Instant) -> io::Result<Storage> {
+        let size = disk.metadata()?.len();
         let mut storage = Storage::new(Place::Disk(disk), size);
         storage.adapt(begin, 0);
         Ok(storage)
@@ -271,25 +275,15 @@ impl Storage {
     /// The file, unless everything is in memory.
     pub fn file(&self) -> Option<&File> {
         match &self.place {
-            Place::Disk(disk) => Some(&disk.file),
+            Place::Disk(disk) => Some(disk),
             Place::Memory(_) => None,
         }
     }
 
-    /// Whoever [opens](bolide_base::File::open) the file from now on, also in other programs, waits while it is in the middle
-    /// of a change. That begins with the first write, and lasts until the change is [complete](Storage::rest).
-    pub fn tell_others(&mut self) {
-        if let Place::Disk(disk) = &mut self.place {
-            disk.tells = true;
-        }
-    }
-
-    /// Say that the file is whole now, although more changes can follow.
-    pub fn rest(&mut self) {
-        if let Place::Disk(disk) = &mut self.place
-            && std::mem::take(disk.is_changing.get_mut())
-        {
-            changing::end(&disk.file);
+    /// Say that the file is [whole now](Changing::rest), although more changes can follow.
+    pub fn rest(&self) {
+        if let Place::Disk(Disk::Shared(change)) = &self.place {
+            change.rest();
         }
     }
 
@@ -301,13 +295,14 @@ impl Storage {
         }
     }
 
-    /// Come to an end. What remains is a file that has to be closed, if there is one.
+    /// Come to an end. What remains is a file that has to be closed, if there is one that nobody else hears about.
     pub fn finish(mut self) -> io::Result<Option<File>> {
         if self.target.is_some() {
             self.fill(self.size)?;
         }
         match (self.place, self.target) {
-            (Place::Disk(disk), _) => Ok(Some(disk.file)),
+            (Place::Disk(Disk::Alone(file)), _) => Ok(Some(file)),
+            (Place::Disk(Disk::Shared(_)), _) => Ok(None),
             (Place::Memory(bytes), Some(target)) => packed::pack(&bytes, &target).map(|()| Some(target)),
             (Place::Memory(_), None) => Ok(None),
         }
@@ -478,8 +473,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Give the file everything that makes it longer, from its end to its front, so that the header of a new HDU comes last.
-    /// This comes before any change to its old bytes.
+    /// Give the file everything that makes it longer, from its end to its front, so that the header of a new HDU comes
+    /// last. This comes before any change to its old bytes.
     fn save_all_new(&mut self) -> io::Result<()> {
         let mut order: Vec<usize> = (0..self.windows.len()).collect();
         order.sort_unstable_by_key(|&index| Reverse(self.windows[index].start));
@@ -555,9 +550,9 @@ impl Storage {
         }
     }
 
-    /// Write many bytes, of which `make` makes one piece after the other. It gets the distance of a piece from `at`, and
-    /// runs on up to `threads` threads. A piece is a multiple of `unit` long, except for the last one. When `keeps` is
-    /// true, it holds what is there now, and `make` changes only a part of it. After an error, the file does not get
+    /// Write many bytes, of which `make` makes one piece after the other. It gets the distance of a piece from `at`,
+    /// and runs on up to `threads` threads. A piece is a multiple of `unit` long, except for the last one. When `keeps`
+    /// is true, it holds what is there now, and `make` changes only a part of it. After an error, the file does not get
     /// longer.
     pub fn write_pieces(
         &mut self,

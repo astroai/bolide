@@ -13,14 +13,15 @@ use crate::{Version, changing, files, steady};
 /// How old the last change has to be. File systems count time in steps, some of them of 2 s, and a second change
 /// within one step looks like none.
 const SETTLED_NS: i64 = 3_000_000_000;
-/// The same if another machine serves the file, whose clock gives the time and can be behind ours. Such clocks are seldom
-/// apart by more than some seconds.
+/// The same if another machine serves the file, whose clock gives the time and can be behind ours. Such clocks are
+/// seldom apart by more than some seconds.
 #[cfg(unix)]
 const SETTLED_FROM_AFAR_NS: i64 = 60_000_000_000;
 /// The clock went back if it lost more than this. To adjust it slowly takes far less.
 const LOST_NS: i64 = 1_000_000_000;
 
-/// The clock for the times of files goes on in steps, and these are not longer. Some file systems only have whole seconds.
+/// The clock for the times of files goes on in steps, and these are not longer. Some file systems only have whole
+/// seconds.
 const STEP_NS: i64 = 10_000_000;
 const SECOND_NS: i64 = 1_000_000_000;
 /// One call can write so many bytes, and that takes about a nanosecond for each.
@@ -125,8 +126,8 @@ impl Seen {
         let before = self.ahead.fetch_max(time - steady, Ordering::Relaxed);
         let has_lost = |time: i64, steady: i64| time - steady < before.saturating_sub(LOST_NS);
         if has_lost(time, steady) {
-            // It looks the same if this thread had to stop for a while between the two questions, and that is rare. This
-            // answer counts for as long as the process lives, so ask again.
+            // It looks the same if this thread had to stop for a while between the two questions, and that is rare.
+            // This answer counts for as long as the process lives, so ask again.
             (time, steady) = look()?;
             if has_lost(time, steady) {
                 self.went_back.store(true, Ordering::Relaxed);
@@ -158,20 +159,21 @@ pub(crate) fn is_settled(version: &Version, now: Option<i64>, file: &File) -> bo
             .is_some_and(|least| age >= least)
 }
 
-/// Whether the call that made the last change of a file could still be under way. A program can write much of a file with one
-/// call, and the file gets the time when that begins. `now` is from the moment before the file was opened, and this is about
-/// the clock of this machine.
+/// Whether the call that made the last change of a file could still be under way. A program can write much of a file
+/// with one call, and the file gets the time when that begins. `now` is from the moment before the file was opened, and
+/// this is about the clock of this machine.
 pub(crate) fn is_recent(version: &Version, now: Option<i64>) -> bool {
     let writing = SLOW_NS + SLOW_NS_EACH * version.size.min(MOST_AT_ONCE) as i64;
     now.is_none_or(|now| now.saturating_sub(version.changed_ns) < writing)
 }
 
-/// Wait until the call is complete with which another program writes to the file now, if there is one. Otherwise this takes
-/// less than a microsecond.
+/// Wait until the call is complete with which another program writes to the file now, if there is one. Otherwise this
+/// takes less than a microsecond.
 pub(crate) fn wait_for_write(file: &File) {
-    // Linux does one write to a file after the other. Whoever asks where the next byte is that is no hole has to wait for it
-    // as well on ext4, btrfs and tmpfs, and whoever reads on XFS and on file systems that come from other machines. No file
-    // has a byte there, so this fails and leaves the position in the file where it is. It can be somebody else's.
+    // Linux does one write to a file after the other. Whoever asks where the next byte is that is no hole has to wait
+    // for it as well on ext4, btrfs and tmpfs, and whoever reads on XFS and on file systems that come from other
+    // machines. No file has a byte there, so this fails and leaves the position in the file where it is. It can be
+    // somebody else's.
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -186,8 +188,8 @@ pub(crate) fn wait_for_write(file: &File) {
 }
 
 /// Wait until nobody writes to the file, which had this version, and until nobody is [in the middle of a
-/// change](changing::begin). The result is the version that it has then, and whether it is [young](is_young). If it is not,
-/// every change from now on gives it another version. It is None if a change takes too long.
+/// change](changing::Changing). The result is the version that it has then, and whether it is [young](is_young). If it
+/// is not, every change from now on gives it another version. It is None if a change takes too long.
 ///
 /// If a server has the file, which `is_far` away, only such changes count, and it is never young.
 pub(crate) fn after_change(file: &File, version: Version, is_far: bool) -> Option<(Version, bool)> {
@@ -226,8 +228,8 @@ fn clock_of_files() -> Option<i64> {
     usual_clock()
 }
 
-/// Whether the next change of a file could have the same time as its last one, because the clock has not gone on since then.
-/// For nearly all files, it takes no time to know this.
+/// Whether the next change of a file could have the same time as its last one, because the clock has not gone on since
+/// then. For nearly all files, it takes no time to know this.
 fn is_young(version: &Version, clock: Option<i64>, file: &File) -> bool {
     let is_close = |now| could_be_the_same(version, now, Times::Unknown);
     let is_so = |now| could_be_the_same(version, now, mounts::times(version.device));
@@ -247,8 +249,8 @@ fn could_be_the_same(version: &Version, now: i64, times: Times) -> bool {
     (-STEP_NS..=most).contains(&now.saturating_sub(last))
 }
 
-/// Whether somebody has made this file just before its last change. Then it has most likely been written once and from the
-/// beginning to the end, and to see that before the end, its size is enough.
+/// Whether somebody has made this file just before its last change. Then it has most likely been written once and from
+/// the beginning to the end, and to see that before the end, its size is enough.
 fn is_new(version: &Version, file: &File) -> bool {
     let made = file.metadata().and_then(|about| about.created()).ok();
     let made = made.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
@@ -258,8 +260,9 @@ fn is_new(version: &Version, file: &File) -> bool {
     })
 }
 
-/// Windows only gives a file its times when somebody who writes to it closes it, so a change can go unnoticed until then. And as
-/// long as somebody has a file open, others may not be able to put another one in its place. So no file stays open.
+/// Windows only gives a file its times when somebody who writes to it closes it, so a change can go unnoticed until
+/// then. And as long as somebody has a file open, others may not be able to put another one in its place. So no file
+/// stays open.
 #[cfg(windows)]
 fn settles_after(_file: &File) -> Option<i64> {
     None
@@ -297,9 +300,9 @@ fn settles_after(file: &File) -> Option<i64> {
 fn settles_after_on(kind: u32) -> Option<i64> {
     /// Programs that serve files with FUSE may not know the time of the last change, and FAT and exFAT have none.
     const WITHOUT_TIMES: [u32; 3] = [0x6573_5546, 0x4d44, 0x2011_bab0];
-    /// Those that take the times from the clock of this machine: ext2 to ext4, XFS, btrfs, tmpfs, ramfs, overlayfs, ZFS,
-    /// F2FS, bcachefs, NTFS, SquashFS, EROFS and ISO 9660. Any other one can be a server. If it is not, some files only
-    /// begin to stay open a little later.
+    /// Those that take the times from the clock of this machine: ext2 to ext4, XFS, btrfs, tmpfs, ramfs, overlayfs,
+    /// ZFS, F2FS, bcachefs, NTFS, SquashFS, EROFS and ISO 9660. Any other one can be a server. If it is not, some files
+    /// only begin to stay open a little later.
     const LOCAL: [u32; 13] = [
         0xef53,
         0x5846_5342,

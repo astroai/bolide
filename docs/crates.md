@@ -141,22 +141,23 @@ copy, which then takes the place of the file. The functions of `bolide._native` 
 that with `atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and
 ZFS, where a full disk can refuse new bytes in the place of old ones.
 
-`changing::open` gives a file to one change at a time, also among several programs. The others wait, and it is an error
-if that takes too long. They also wait for a new file that is not complete, if it has the mark that the next part is
-about. Look at the file again once you have it, because the one before may have changed it: also which HDU has a name,
-and where the file ends. All of this rests on `flock`, so programs that do not ask for that lock, such as CFITSIO,
-change the file whenever they want to.
+`changing::open` gives a file to one change at a time, also among several programs, until the `Changing` that it returns
+is dropped. The others wait, and it is an error if that takes too long. They also wait for a new file that is not
+complete, and for somebody who has locked all of the file for reasons of their own. Look at the file again once you have
+it, because the one before may have changed it: also which HDU has a name, and where the file ends.
 
-**Tell the readers.** `changing::begin(&file)` comes before the first write, and `changing::end(&file)` after the last
-one, also after an error. Whoever opens the file meanwhile, in any thread or program, waits for the end. Nobody waits
-before the first write, so `begin` belongs behind everything that can take long. The mark is a lock on a byte so far
-behind that no file has it. So it stops nobody who does not ask, and it is gone when the program is, whatever has happened
-to that. The thread that has set it can open the file, and does not wait for itself. A new file that has its name from
-the beginning, from `Draft::with_its_name`, gets the mark without a word, up to `publish`.
+**Readers wait for the end** of a change as well, if they open a file that has changed just now, in any thread or
+program. Only the thread that changes the file does not wait for itself. If the change has a part that takes long and
+writes nothing, `rest()` says that the file is whole meanwhile, and `go_on()` comes before the next write. A stream of
+rows does so between two of its blocks. A new file that has its name from the beginning, from `Draft::with_its_name`, is
+not whole before `publish`.
 
-Only Linux has such locks, and only its own file systems and Ceph are asked for them. Elsewhere, or when a program writes
-without a mark, whoever reads a file between two writes can get a part of both versions, without an error. When only rows
-or HDUs come behind the last ones, that is no more than a header with the new checksums and the old number of rows.
+Both are locks on bytes so far behind that no file has them. They stop nobody who does not ask, such as CFITSIO, and they
+are gone when the program is, whatever has happened to that. One system call takes both, because on Ceph each of them is
+a question to a server, which takes longer than a small change. Only Linux has such locks, and only its own file systems
+and Ceph are asked for them. Elsewhere, `flock` keeps two changes apart, and whoever reads a file between two writes can
+get a part of both versions, without an error. The same goes for programs that write without a lock. When only rows or
+HDUs come behind the last ones, that is no more than a header with the new checksums and the old number of rows.
 `atomic=True` helps in all of these cases.
 
 **HDUs that come behind others** need a file that ends where its last HDU does. In one that is cut off, the first new

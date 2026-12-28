@@ -605,8 +605,8 @@ fn moves(file: &File, first: usize, old: usize, new: usize) -> What {
     moves().map_or(What::Anything, What::Rows)
 }
 
-/// Add rows behind the last one. It is false, and nothing has changed, when the descriptors have to get longer first and
-/// that is not allowed.
+/// Add rows behind the last one. It is false, and nothing has changed, when the descriptors have to get longer first
+/// and that is not allowed.
 pub fn append(at: At<'_>, batch: Batch<'_>, way: Way) -> Result<bool> {
     let (edit, first) = table(at)?;
     edit.change_if("appending rows", |file| append_to(file, first, batch, way))
@@ -806,7 +806,8 @@ pub struct Stream {
 const STREAM: &str = "write_rows";
 
 impl Stream {
-    /// Open the table in this HDU, to add rows behind those that it has. That happens in the file itself, not in a copy.
+    /// Open the table in this HDU, to add rows behind those that it has. That happens in the file itself, not in a
+    /// copy.
     pub fn open(at: At<'_>) -> Result<Stream> {
         if at.is_atomic {
             return Err(Error::Argument(
@@ -814,6 +815,8 @@ impl Stream {
             ));
         }
         let (mut file, rows) = table(at)?;
+        // Others can read the file until the first rows come.
+        file.rest();
         let moves = moves(&file, rows, 0, 0);
         file.keep_sums(moves)?;
         Ok(Stream {
@@ -837,7 +840,6 @@ impl Stream {
     /// Add rows at the end.
     pub fn append(&mut self, batch: Batch<'_>, way: Way) -> Result<()> {
         let done = self.append_columns(batch, way);
-        // Others can read the file until the next rows come.
         self.file.rest();
         done
     }

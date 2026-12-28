@@ -21,6 +21,9 @@ fcntl = pytest.importorskip("fcntl")
 resource = pytest.importorskip("resource")
 
 OFD_GETLK, OFD_SETLK = 36, 37  # in Linux, as F_OFD_GETLK and F_OFD_SETLK, which not every Python has
+# No file has these bytes. Whoever changes a file has a lock on the first one, and as long as the file is not whole, or
+# is a new one, also on the second one.
+CHANGES_IT, IS_NOT_WHOLE = 2**63 - 3, 2**63 - 2
 ROWS = 300
 FORMATS = {"I": "1J", "X": "1D", "W": "40E", "T": "10A", "V": "1PI", "U": "1PD"}
 # What a file has: whether its table has arrays of different lengths, whether an HDU follows it, whether there are
@@ -64,15 +67,24 @@ def without_sums(content):
     return re.sub(rb"(CHECKSUM|DATASUM )= .{70}", b"", content)
 
 
-def far_byte(kind):
-    """The lock that is the mark of a file, for a call to the system."""
-    return struct.pack("hhqqi", kind, os.SEEK_SET, 2**63 - 2, 1, 0)
+def lock(kind, byte):
+    """A lock on one of these bytes, for a call to the system."""
+    return struct.pack("hhqqi", kind, os.SEEK_SET, byte, 1, 0)
 
 
 def is_marked(path):
     """Whether somebody is in the middle of a change to this file, as far as they say so."""
     with open(path, "rb") as file:
-        return struct.unpack("hhqqi", fcntl.fcntl(file, OFD_GETLK, far_byte(fcntl.F_RDLCK)))[0] != fcntl.F_UNLCK
+        found = fcntl.fcntl(file, OFD_GETLK, lock(fcntl.F_RDLCK, IS_NOT_WHOLE))
+        return struct.unpack("hhqqi", found)[0] != fcntl.F_UNLCK
+
+
+def hold(file, is_new=True):
+    """Let nobody else change this open file, as bolide does it, or let it go. The file is whole meanwhile."""
+    if sys.platform == "linux":
+        fcntl.fcntl(file, OFD_SETLK, lock(fcntl.F_WRLCK if is_new else fcntl.F_UNLCK, CHANGES_IT))
+    else:
+        fcntl.flock(file, fcntl.LOCK_EX if is_new else fcntl.LOCK_UN)
 
 
 def read_all(path):
@@ -320,13 +332,6 @@ int fsync(int file) {
     if (!is_marked(file)) syncs++;
     return 0;
 }
-
-/* No file system has to know this. Nobody waits then, and everything else is the same. */
-int flock(int file, int how) {
-    (void)file, (void)how;
-    errno = ENOLCK;
-    return -1;
-}
 """
 ONE_FAILS, PROGRAM_ENDS, ALL_FAIL = range(3)
 
@@ -533,13 +538,13 @@ def test_every_change_waits_for_others_and_no_reader_does(tmp_path, is_atomic):
             change(str(path), new, **options)
             after = path.read_bytes()
             path.write_bytes(before)
-            with open(path, "rb") as file:
-                fcntl.flock(file, fcntl.LOCK_EX)
+            with open(path, "r+b") as file:
+                hold(file)
                 done = pool.submit(change, str(path), new, **options)
                 with pytest.raises(TimeoutError):
                     done.result(0.003)
                 assert read_all(path) == old, name
-                fcntl.flock(file, fcntl.LOCK_UN)
+                hold(file, False)
                 done.result(60)
             assert without_sums(path.read_bytes()) == without_sums(after), name
 
@@ -558,13 +563,13 @@ def test_every_change_waits_for_whoever_makes_the_file(tmp_path):
             after = path.read_bytes()
             path.write_bytes(b"")
             with open(path, "r+b", 0) as file:
-                fcntl.fcntl(file, OFD_SETLK, far_byte(fcntl.F_WRLCK))
+                fcntl.fcntl(file, OFD_SETLK, lock(fcntl.F_WRLCK, IS_NOT_WHOLE))
                 file.write(before[: len(before) // 2])
                 done = pool.submit(change, str(path), new)
                 with pytest.raises(TimeoutError):
                     done.result(0.003)
                 file.write(before[len(before) // 2 :])
-                fcntl.fcntl(file, OFD_SETLK, far_byte(fcntl.F_UNLCK))
+                fcntl.fcntl(file, OFD_SETLK, lock(fcntl.F_UNLCK, IS_NOT_WHOLE))
                 done.result(60)
             assert without_sums(path.read_bytes()) == without_sums(after), name
 
@@ -579,12 +584,12 @@ def test_a_change_finds_the_hdu_that_has_the_name_when_its_turn_comes(tmp_path, 
     path = tmp_path / "a.fits"
     path.write_bytes(tables("A", "B"))
     with ThreadPoolExecutor(1) as pool, open(path, "r+b", 0) as file:
-        fcntl.flock(file, fcntl.LOCK_EX)
+        hold(file)
         done = pool.submit(_native.write_cards, f"{path}[B]", 0, [("NOTE", 1)], atomic=is_atomic)
         with pytest.raises(TimeoutError):
             done.result(0.05)
         file.write(tables("B", "A"))
-        fcntl.flock(file, fcntl.LOCK_UN)
+        hold(file, False)
         done.result(60)
     with fits.open(path) as hdus:
         assert [(hdu.name, hdu.header.get("NOTE")) for hdu in hdus[1:]] == [("B", 1), ("A", None)]
