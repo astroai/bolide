@@ -493,8 +493,78 @@ pub(super) fn for_type(dtype: DType, work: impl ForType) -> bool {
     }
 }
 
+/// Whether some finite number becomes an infinite one when it is scaled, or rounded to a float with 4 bytes.
+pub(super) fn becomes_infinite(dtype: DType, from: &[u8], meaning: Meaning, is_double: bool) -> bool {
+    struct Growth<'a>(&'a [u8], Meaning, f64);
+
+    impl ForType for Growth<'_> {
+        fn run<T: numbers::Number + Exact>(self, read: impl Fn(&[u8]) -> T) -> bool {
+            let Growth(from, meaning, limit) = self;
+            with_wide_vectors(Grows {
+                from,
+                read,
+                meaning,
+                limit,
+            })
+        }
+    }
+
+    // The smallest number that a `f32` has not.
+    const TOO_LARGE: f64 = f64::from_bits(0x47ef_ffff_f000_0000);
+    let limit = if is_double { f64::INFINITY } else { TOO_LARGE };
+    for_type(dtype, Growth(from, meaning, limit))
+}
+
+struct Grows<'a, F> {
+    from: &'a [u8],
+    read: F,
+    meaning: Meaning,
+    limit: f64,
+}
+
+impl<T: numbers::Number, F: Fn(&[u8]) -> T> Work for Grows<'_, F> {
+    type Result = bool;
+
+    #[inline(always)]
+    fn run(self) -> bool {
+        let Grows {
+            from,
+            read,
+            meaning: Meaning { scale, zero },
+            limit,
+        } = self;
+        let values = from.chunks_exact(size_of::<T>()).map(|bytes| read(bytes).to_f64());
+        let grows = |value: f64, number: f64| {
+            let fits = number.abs() < limit;
+            value.is_finite() & !fits
+        };
+        // A division takes longer than all of the rest.
+        if (scale, zero) == (1.0, 0.0) {
+            values.fold(false, |any, value| any | grows(value, value))
+        } else {
+            values.fold(false, |any, value| any | grows(value, (value - zero) / scale))
+        }
+    }
+}
+
+/// The number that these bytes are, for the text of an error.
+pub(super) fn text_of(dtype: DType, bytes: &[u8]) -> String {
+    struct Show<'a>(&'a [u8], &'a mut String);
+
+    impl ForType for Show<'_> {
+        fn run<T: numbers::Number + Exact>(self, read: impl Fn(&[u8]) -> T) -> bool {
+            *self.1 = format!("{:?}", read(self.0));
+            false
+        }
+    }
+
+    let mut text = String::new();
+    for_type(dtype, Show(bytes, &mut text));
+    text
+}
+
 /// Integers whose digits a `f64` may lack.
-pub(super) trait Exact {
+pub(super) trait Exact: std::fmt::Debug {
     fn digits(self) -> Option<i128>;
 }
 

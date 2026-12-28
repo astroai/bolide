@@ -1,15 +1,16 @@
 //! New values for a box of pixels of an image that a file has already. They take the place of the old ones, and nothing
 //! else in the file changes except for its checksums.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::time::Instant;
 
 use bolide_base::{DType, Error, Numbers, Result, Version, pool};
-use bolide_compat::numbers::Number;
+use bolide_compat::numbers::{Meaning, Number};
 use bolide_compat::structure::NULL_UNDEFINED;
 
-use super::columns::{Change, Exact, ForType, for_type};
+use super::columns::{Change, Exact, ForType, becomes_infinite, for_type, text_of};
 use super::sums::stated;
 use super::{Edit, set_datasum};
 use crate::checksums::{Sum, difference};
@@ -26,10 +27,10 @@ const BYTES_PER_THREAD: usize = 1 << 22;
 enum Way {
     /// With the same bits.
     Same(Change),
-    /// Integers, which are less than their values by this.
+    /// The closest integers to the values, minus this. A `f64` has no digits for both of them if this is 2^63.
     Whole { zero: i128 },
-    /// The closest integers, or `blank` for NaN.
-    Rounded { scale: f64, zero: f64, blank: Option<i64> },
+    /// The closest integers after scaling.
+    Rounded { scale: f64, zero: f64 },
     /// Floats.
     Real { scale: f64, zero: f64 },
 }
@@ -64,10 +65,12 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
     let size = (hdu.bitpix.unsigned_abs() / 8) as usize;
     let work = Work {
         pixels,
-        way: way(pixels, &hdu, about.tscale, about.tzero, about.tnull)?,
+        way: way(pixels, &hdu, about.tscale, about.tzero)?,
         bitpix: hdu.bitpix,
+        blank: Some(about.tnull).filter(|&blank| blank != NULL_UNDEFINED),
     };
-    work.check(about.tscale, about.tzero)?;
+    let threads = threads.min(there.count * size / BYTES_PER_THREAD + 1);
+    work.check(about.tscale, about.tzero, threads)?;
     if there.count == 0 {
         return Ok(None);
     }
@@ -92,7 +95,6 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
 
     let has = |name: &[u8]| hdu.header.find(name, 0).is_some();
     let sums = (has(b"DATASUM") || has(b"CHECKSUM")).then(<(Sum, Sum)>::default);
-    let threads = threads.min(there.count * size / BYTES_PER_THREAD + 1);
     let storage = edit.storage();
     let done = there.in_pieces(size, threads, |from, pixel, count| {
         thread_local! {
@@ -127,7 +129,7 @@ pub fn write(path: &str, hdu: &Which, start: &[i64], pixels: &dyn Numbers, threa
     Ok(None)
 }
 
-fn way(pixels: &dyn Numbers, hdu: &Hdu, scale: f64, zero: f64, blank: i64) -> Result<Way> {
+fn way(pixels: &dyn Numbers, hdu: &Hdu, scale: f64, zero: f64) -> Result<Way> {
     let (dtype, is_swapped) = (pixels.dtype(), pixels.is_swapped());
     let dtype = if dtype == DType::Bool { DType::UInt8 } else { dtype };
     // The types that are stored with all of their bits, but a different first one, and the BZERO that says so.
@@ -144,20 +146,12 @@ fn way(pixels: &dyn Numbers, hdu: &Hdu, scale: f64, zero: f64, blank: i64) -> Re
             "BSCALE is 0: every pixel of this image reads as BZERO, so no value can be written".into(),
         ));
     }
-    let is_float = matches!(
-        dtype,
-        DType::Float16 | DType::BFloat16 | DType::Float32 | DType::Float64
-    );
     Ok(match (scale, zero) {
         (1.0, 0.0) if dtype == stored => Way::Same(Change::swap(dtype, false, is_swapped)),
         (1.0, zero) if zero == shift && dtype == shifted => Way::Same(Change::swap(dtype, true, is_swapped)),
         _ if hdu.bitpix < 0 => Way::Real { scale, zero },
-        (1.0, zero) if !is_float && zero.fract() == 0.0 => Way::Whole { zero: zero as i128 },
-        _ => Way::Rounded {
-            scale,
-            zero,
-            blank: Some(blank).filter(|&blank| blank != NULL_UNDEFINED),
-        },
+        (1.0, zero) if zero.fract() == 0.0 => Way::Whole { zero: zero as i128 },
+        _ => Way::Rounded { scale, zero },
     })
 }
 
@@ -262,40 +256,70 @@ struct Work<'a> {
     pixels: &'a dyn Numbers,
     way: Way,
     bitpix: i32,
+    /// The number that stands for a missing value.
+    blank: Option<i64>,
 }
 
 impl Work<'_> {
     /// Whether all values fit into the file. That has to be known before the first one is written.
-    fn check(&self, scale: f64, zero: f64) -> Result<()> {
-        const AT_ONCE: usize = 4096;
-        if let Way::Same(_) | Way::Real { .. } = self.way {
+    fn check(&self, scale: f64, zero: f64, threads: usize) -> Result<()> {
+        const AT_ONCE: usize = 1 << 14;
+        let always_fits = match self.way {
+            Way::Same(_) => true,
+            // Only a `f64` can be larger than every other float.
+            Way::Real { scale, zero } => (scale, zero) == (1.0, 0.0) && self.pixels.dtype() != DType::Float64,
+            _ => false,
+        };
+        if always_fits {
             return Ok(());
         }
-        let (mut found, mut room) = (Found::default(), vec![0; AT_ONCE * 8]);
         let count = self.pixels.count();
-        for first in (0..count).step_by(AT_ONCE) {
-            let count = AT_ONCE.min(count - first);
-            let part = self.convert(first, count, &mut room[..count * self.size()]);
-            found.has_nan |= part.has_nan;
-            found.is_outside |= part.is_outside;
-        }
-        let bitpix = self.bitpix;
-        if found.has_nan {
-            let why = match self.way {
-                Way::Rounded { blank: Some(blank), .. } => {
-                    format!("this HDU's BLANK = {blank} is outside its stored range")
-                }
-                _ => "this HDU has none".into(),
+        pool::try_run(count.div_ceil(AT_ONCE), threads, |i| {
+            let (first, end) = (i * AT_ONCE, ((i + 1) * AT_ONCE).min(count));
+            let found = self.look(first, end - first);
+            if found.has_nan {
+                let why = match self.blank {
+                    Some(blank) => format!("this HDU's BLANK = {blank} is outside its stored range"),
+                    None => "this HDU has none".into(),
+                };
+                return Err(Error::Argument(format!(
+                    "NaN values need a BLANK card to be stored in an integer image; {why}"
+                )));
+            } else if found.is_outside {
+                let is_it = |&pixel: &usize| self.look(pixel, 1).is_outside;
+                return Err(self.does_not_fit((first..end).find(is_it), scale, zero));
+            }
+            Ok(())
+        })
+    }
+
+    /// What is wrong with some pixels.
+    fn look(&self, first: usize, count: usize) -> Found {
+        if let Way::Real { scale, zero } = self.way {
+            let mut room = Vec::new();
+            let (dtype, from) = self.numbers(first, count, &mut room);
+            return Found {
+                has_nan: false,
+                is_outside: becomes_infinite(dtype, &from, Meaning { scale, zero }, self.size() == 8),
             };
-            return Err(Error::Argument(format!(
-                "NaN values need a BLANK card to be stored in an integer image; {why}"
-            )));
-        } else if found.is_outside {
-            return Err(Error::Argument(format!(
-                "values do not fit this image's stored range (BITPIX = {bitpix}, BSCALE = {scale}, BZERO = {zero})"
-            )));
         }
-        Ok(())
+        self.convert(first, count, &mut vec![0; count * self.size()])
+    }
+
+    fn does_not_fit(&self, pixel: Option<usize>, scale: f64, zero: f64) -> Error {
+        let (mut rest, mut place, mut room) = (pixel.unwrap_or(0), Vec::new(), Vec::new());
+        let (dtype, number) = self.numbers(rest, 1, &mut room);
+        for side in self.pixels.shape().iter().rev() {
+            place.insert(0, rest % side);
+            rest /= side;
+        }
+        let blank = self.blank.map_or(String::new(), |blank| format!(", BLANK = {blank}"));
+        Error::Argument(format!(
+            "the value {} at {place:?} does not fit this image's stored range (BITPIX = {}, BSCALE = {scale}, BZERO = \
+             {zero}{blank})",
+            text_of(dtype, &number),
+            self.bitpix
+        ))
     }
 
     fn size(&self) -> usize {
@@ -311,36 +335,34 @@ impl Work<'_> {
         }
     }
 
+    /// Pixels in the order of bytes of this machine, with a type that [`for_type`] knows.
+    fn numbers<'b>(&'b self, first: usize, count: usize, room: &'b mut Vec<u8>) -> (DType, Cow<'b, [u8]>) {
+        let dtype = self.pixels.dtype();
+        let mut bytes = Cow::Borrowed(self.pixels.part(first, count, room));
+        if self.pixels.is_swapped() {
+            bytes.to_mut().chunks_exact_mut(dtype.size()).for_each(<[u8]>::reverse);
+        }
+        let number = match dtype {
+            DType::Bool => return (DType::UInt8, bytes),
+            DType::Float16 => from_half,
+            DType::BFloat16 => |half| f32::from_bits(u32::from(half) << 16),
+            _ => return (dtype, bytes),
+        };
+        let halves = bytes.as_chunks().0.iter().map(|&half| u16::from_ne_bytes(half));
+        let wide = halves.flat_map(|half| number(half).to_ne_bytes()).collect();
+        (DType::Float32, Cow::Owned(wide))
+    }
+
     fn convert(&self, first: usize, count: usize, out: &mut [u8]) -> Found {
         let (mut room, mut found) = (Vec::new(), Found::default());
-        let (mut dtype, mut bytes) = (self.pixels.dtype(), self.pixels.part(first, count, &mut room));
-        let mut turned;
-        if self.pixels.is_swapped() {
-            turned = bytes.to_vec();
-            turned.chunks_exact_mut(dtype.size()).for_each(<[u8]>::reverse);
-            bytes = &turned;
-        }
-        let wide: Vec<u8>;
-        match dtype {
-            DType::Bool => dtype = DType::UInt8,
-            DType::Float16 | DType::BFloat16 => {
-                let halves = bytes.as_chunks().0.iter().map(|&half| u16::from_ne_bytes(half));
-                let number = if dtype == DType::Float16 {
-                    from_half
-                } else {
-                    |half| f32::from_bits(u32::from(half) << 16)
-                };
-                wide = halves.flat_map(|half| number(half).to_ne_bytes()).collect();
-                (dtype, bytes) = (DType::Float32, &wide);
-            }
-            _ => {}
-        }
+        let (dtype, from) = self.numbers(first, count, &mut room);
         for_type(
             dtype,
             Convert {
-                from: bytes,
+                from: &from,
                 way: self.way,
                 bitpix: self.bitpix,
+                blank: self.blank,
                 out,
                 found: &mut found,
             },
@@ -349,9 +371,12 @@ impl Work<'_> {
     }
 }
 
+/// What is wrong with some values.
 #[derive(Default)]
 struct Found {
+    /// One is NaN, and there is no number for that.
     has_nan: bool,
+    /// One is too large, or a reader would take it for a missing one.
     is_outside: bool,
 }
 
@@ -359,6 +384,7 @@ struct Convert<'a> {
     from: &'a [u8],
     way: Way,
     bitpix: i32,
+    blank: Option<i64>,
     out: &'a mut [u8],
     found: &'a mut Found,
 }
@@ -369,6 +395,7 @@ impl ForType for Convert<'_> {
             from,
             way,
             bitpix,
+            blank,
             out,
             found,
         } = self;
@@ -381,26 +408,20 @@ impl ForType for Convert<'_> {
                 (1i128 << (bits.unsigned_abs() - 1)) - 1,
             ),
         };
+        let blank = blank.map(i128::from).filter(|blank| (low..=high).contains(blank));
         for (from, out) in from.chunks_exact(size_of::<T>()).zip(out.chunks_exact_mut(size)) {
             let value = read(from);
+            let real = value.to_f64();
+            // Whatever is too large becomes the largest integer, which no file can have.
             let number = match way {
-                Way::Whole { zero } => value.digits().unwrap_or(0) - zero,
-                Way::Rounded { scale, zero, blank } => {
-                    let number = ((value.to_f64() - zero) / scale).round_ties_even();
-                    let blank = blank.map(i128::from).filter(|blank| (low..=high).contains(blank));
-                    if number.is_nan() {
-                        found.has_nan |= blank.is_none();
-                        blank.unwrap_or(0)
-                    } else if number < low as f64 || number >= (high + 1) as f64 {
-                        found.is_outside = true;
-                        0
-                    } else {
-                        number as i128
-                    }
+                Way::Whole { zero } => {
+                    let whole = value.digits().unwrap_or_else(|| real.round_ties_even() as i128);
+                    whole.saturating_sub(zero)
                 }
+                Way::Rounded { scale, zero } => ((real - zero) / scale).round_ties_even() as i128,
                 Way::Real { scale, zero } => {
                     let is_plain = (scale, zero) == (1.0, 0.0);
-                    let number = (value.to_f64() - zero) / scale;
+                    let number = (real - zero) / scale;
                     match (bitpix, value.digits()) {
                         (-64, _) => out.copy_from_slice(&number.to_be_bytes()),
                         // An integer with many digits is rounded only once.
@@ -411,7 +432,15 @@ impl ForType for Convert<'_> {
                 }
                 Way::Same(_) => unreachable!("that way needs no numbers"),
             };
-            found.is_outside |= !(low..=high).contains(&number);
+            let number = if real.is_nan() {
+                found.has_nan |= blank.is_none();
+                blank.unwrap_or(0)
+            } else {
+                // Integers have no NaN, so who writes the number for a missing value means that.
+                let is_hidden = T::IS_REAL && Some(number) == blank;
+                found.is_outside |= is_hidden || !(low..=high).contains(&number);
+                number
+            };
             out.copy_from_slice(&number.to_be_bytes()[16 - size..]);
         }
         false
