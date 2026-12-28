@@ -1129,7 +1129,7 @@ impl Target<'_> {
                 self.what, self.name
             )));
         }
-        if nulls.is_some() && code != TLOGICAL {
+        if nulls.is_some() && code == TBIT {
             let why = "a bit (X) column has no null value; fill the nulls or write a fixed-width logical (L) column";
             return Err(Error::Argument(format!("column '{}': {why}", self.name)));
         }
@@ -1174,10 +1174,7 @@ impl Target<'_> {
         };
         if from.count() == 0 {
             // No row has a character.
-            return Ok(Texts::List {
-                bytes: Vec::new(),
-                ends: vec![0; rows],
-            });
+            return Ok(Texts::empty(rows));
         }
         if from.dtype() != DType::UInt8 {
             return Err(self.wrong("string ndarray must be uint8"));
@@ -1374,16 +1371,23 @@ impl Arrays<'_> {
 
     /// The row of the first number that the column cannot hold, and its text.
     fn find_wrong(&self) -> Option<(usize, String)> {
-        let arrays = self.lists.whole().iter().zip(&self.changes).enumerate();
-        let mut arrays = arrays.filter(|(_, (_, change))| !change.always_fits());
-        arrays.find_map(|(row, (array, change))| {
-            let (index, value) = change.find_wrong(&array.bytes)?;
-            let row = match &self.lists {
-                Lists::Each(_) => row,
-                Lists::Joined(_, starts) => starts.partition_point(|&start| start <= index) - 1,
-            };
-            Some((row, value))
-        })
+        let find = |change: &Change, numbers: &[u8]| match change.always_fits() {
+            true => None,
+            false => change.find_wrong(numbers),
+        };
+        match &self.lists {
+            Lists::Each(rows) => {
+                let mut rows = rows.iter().zip(&self.changes).enumerate();
+                rows.find_map(|(row, (array, change))| Some((row, find(change, &array.bytes)?.1)))
+            }
+            Lists::Joined(all, starts) => {
+                // What comes before the first row or after the last one is not for this column.
+                let (size, first) = (all.dtype.size(), *starts.first()?);
+                let numbers = &all.bytes[first * size..starts.last()? * size];
+                let (index, value) = find(self.changes.first()?, numbers)?;
+                Some((starts.partition_point(|&start| start <= first + index) - 1, value))
+            }
+        }
     }
 }
 

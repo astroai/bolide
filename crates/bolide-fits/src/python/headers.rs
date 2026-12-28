@@ -193,9 +193,9 @@ fn parse_header<'py>(
 /// Keywords with their values, and all cards.
 type Contents = (Py<PyDict>, Py<PyTuple>);
 
-/// The headers of a file that somebody asked for, as objects of Python.
+/// The headers of a file that somebody asked for, as objects of Python, with the class of the cards.
 #[derive(Default)]
-struct Parsed(Lock<HashMap<usize, Contents>>);
+struct Parsed(Lock<HashMap<usize, (Py<PyType>, Contents)>>);
 
 impl Fact for Parsed {
     fn memory(&self) -> usize {
@@ -287,7 +287,7 @@ impl<'a, 'py> Headers<'a, 'py> {
         let parsed = fits.file().map(|file| file.known::<Parsed>());
         let kept = parsed.as_ref().and_then(|parsed| {
             let parsed = parsed.0.lock();
-            let (mapping, cards) = parsed.get(&hdu.index)?;
+            let (_, (mapping, cards)) = parsed.get(&hdu.index).filter(|(card, _)| card.is(self.card))?;
             Some((mapping.clone_ref(py).into_bound(py), cards.clone_ref(py).into_bound(py)))
         });
         let (mapping, cards) = match kept {
@@ -297,7 +297,7 @@ impl<'a, 'py> Headers<'a, 'py> {
                 let cards = fill(&cards::text(hdu.header.cards()), self.card.clone(), &mapping)?.to_tuple();
                 if let Some(parsed) = parsed {
                     let kept = (mapping.clone().unbind(), cards.clone().unbind());
-                    let old = parsed.0.lock().insert(hdu.index, kept);
+                    let old = parsed.0.lock().insert(hdu.index, (self.card.clone().unbind(), kept));
                     drop(old);
                 }
                 (mapping, cards)

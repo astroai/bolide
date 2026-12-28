@@ -148,6 +148,13 @@ def test_block_sums(image, keep):
         sums, counts = _native.block_sums(image, block, keep)
         assert torch.equal(sums, blocks.nansum(dim=(2, 4)).float())
         assert torch.equal(counts, blocks.isfinite().sum(dim=(2, 4)).float())
+    for block in itertools.product(range(1, 10), repeat=2):
+        rows, columns = 4 * block[0], 5 * block[1]
+        part, there = image[:, :rows, :columns], None if keep is None else keep[:, :rows, :columns].clone()
+        blocks = without(part, there).double().reshape(3, 4, block[0], 5, block[1])
+        sums, counts = _native.block_sums(part.clone(), block, there)
+        assert torch.equal(sums, blocks.nansum(dim=(2, 4)).float()), block
+        assert torch.equal(counts, blocks.isfinite().sum(dim=(2, 4)).float()), block
     for block in ((3, 2), (0, 1), (1400, 1)):
         with pytest.raises(ValueError, match="whole number of blocks"):
             _native.block_sums(image, block)

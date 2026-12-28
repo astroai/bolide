@@ -338,13 +338,17 @@ fn stored_columns(hdu: &Hdu, row: usize) -> Result<Vec<Stored>> {
 }
 
 /// A length and a place. Those of `P` have 32 bits without a sign, as CFITSIO writes them, and those of `Q` have a sign.
+/// Some programs leave anything in the place of an array without values.
 fn place(bytes: &[u8]) -> Option<(usize, usize)> {
     let number = |bytes: &[u8]| match bytes.try_into() {
         Ok(half) => Some(u32::from_be_bytes(half) as usize),
         Err(_) => usize::try_from(i64::from_be_bytes(bytes.try_into().ok()?)).ok(),
     };
     let (length, start) = bytes.split_at(bytes.len() / 2);
-    Some((number(length)?, number(start)?))
+    match number(length)? {
+        0 => Some((0, 0)),
+        length => Some((length, number(start)?)),
+    }
 }
 
 /// The most that so many compressed bytes can become. Deflate ends at 1032 to 1, and RICE_1 at about 205 to 1.

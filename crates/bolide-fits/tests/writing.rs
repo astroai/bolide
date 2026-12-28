@@ -1,6 +1,6 @@
 //! Changes in files, and what happens when these are damaged.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 
 use bolide_base::numbers::Plain;
@@ -160,7 +160,7 @@ fn rows_of_a_table() {
     assert_eq!(shorts(name), wanted);
     assert!(rows::delete(At::new(name, 1), 80, 1).is_err());
     rows::drop(At::new(name, 1), &["PAIR".into()]).unwrap();
-    rows::rename(At::new(name, 1), &HashMap::from([("SHORT".into(), "LONG".into())])).unwrap();
+    rows::rename(At::new(name, 1), &BTreeMap::from([("SHORT".into(), "LONG".into())])).unwrap();
     let fits = Fits::open_path(name).unwrap();
     let table = fits.table(1).unwrap();
     assert!(table.index("PAIR").is_err());
@@ -289,7 +289,7 @@ fn checksums_follow_from_what_changes() {
             _ => {
                 let new = if round % 2 == 0 { "name" } else { "other" };
                 let old = Fits::open_path(name).unwrap().table(1).unwrap().columns[4].name.clone();
-                rows::rename(At::new(name, 1), &HashMap::from([(old, new.into())])).unwrap();
+                rows::rename(At::new(name, 1), &BTreeMap::from([(old, new.into())])).unwrap();
             }
         }
         assert!(sums_are_right(name, 1) && sums_are_right(name, 2), "round {round}");

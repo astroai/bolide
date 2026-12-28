@@ -386,6 +386,36 @@ mod tests {
     }
 
     #[test]
+    fn a_sample_that_misleads_costs_time_and_nothing_else() {
+        for (count, outlier, weight) in [
+            (5000, 1e9, 1.0),
+            (5000, -1e9, 1e3),
+            (4099, 0.0, 1e-3),
+            (5000, 7.0, 0.0),
+            (300_000, 1e9, 1e-9),
+            (300_000, -1e9, 1e4),
+        ] {
+            let (mut numbers, mut weights, keep) = many(count);
+            for place in any_places(count) {
+                (numbers[place], weights[place]) = (outlier, weight);
+            }
+            let sorted = sorted(&numbers, &weights, &keep);
+            let parts = [1e-6, 0.05, 0.3, 0.5, 0.95, 0.999_999];
+            let some = Weighted::new(Partial::new(&numbers[..], Some(&keep)), Some(&weights[..]));
+            for (part, found) in parts.iter().zip(some.quantiles(&parts)) {
+                let total: f64 = sorted.iter().map(|pair| pair.1).sum();
+                // Sums in another order have other last digits, so any number with the sum close to the part is right.
+                let near = |part: f64| slowly(&sorted, part);
+                let (least, most) = (near(part - 1e-12), near(part + 1e-12));
+                assert!(
+                    (least..=most).contains(&found),
+                    "{part} of {total} in {count}: {found}, not {least}..{most}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_quantile_is_where_the_weights_reach_it() {
         for count in [1, 5, 1000, 50_000, 2 * PIECE + 1234] {
             let (numbers, weights, keep) = many(count);

@@ -185,8 +185,8 @@ impl Place {
             ));
         };
         let shape = [&vec![1; missing], shape].concat();
-        for (axis, ((&start, &side), &most)) in start.iter().zip(&shape).zip(image).enumerate() {
-            let end = usize::try_from(start).ok().and_then(|start| start.checked_add(side));
+        for (axis, ((&first, &side), &most)) in start.iter().zip(&shape).zip(image).enumerate() {
+            let end = usize::try_from(first).ok().and_then(|first| first.checked_add(side));
             if end.is_none_or(|end| end > most) {
                 return wrong(format!(
                     "data of shape {shape:?} at {start:?} does not fit the image {image:?} (axis {axis})"

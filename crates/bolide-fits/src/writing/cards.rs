@@ -307,6 +307,12 @@ pub(super) fn put_keys<'a>(file: &mut File, header: Header<'a>) -> Result<Vec<&'
             (card, Some(card))
         } else {
             let Some(entry) = keys.next() else { break };
+            if is_text(&entry.key) {
+                // A mapping has one text of several, and the cards have all of them.
+                let is_known = header.cards.iter().any(|card| card.key == entry.key);
+                left.extend((!is_known).then_some(entry));
+                continue;
+            }
             (entry, cards.next_if(|card| card.key == entry.key))
         };
         if is_fixed(file, entry) {
@@ -350,13 +356,6 @@ fn may_be_of_column(key: &str) -> bool {
 /// behind the others. What follows from the data stays as it is.
 pub fn put_all<'a>(file: &mut File, entries: impl IntoIterator<Item = &'a Entry>) -> Result<()> {
     for Entry { key, value, comment } in entries {
-        if key.is_empty() {
-            let Value::Text(text) = value else {
-                return Err(Error::Internal("a blank-keyword card holds text".into()));
-            };
-            put_comment(file, " ", text)?;
-            continue;
-        }
         if is_structural(key) {
             continue;
         }
@@ -366,7 +365,7 @@ pub fn put_all<'a>(file: &mut File, entries: impl IntoIterator<Item = &'a Entry>
             continue;
         }
         match key.as_str() {
-            "HISTORY" | "COMMENT" => match value {
+            "" | "HISTORY" | "COMMENT" => match value {
                 Value::Text(text) => put_comment(file, key, text)?,
                 Value::Nothing => put_comment(file, key, comment)?,
                 _ => return Err(Error::Internal(format!("{key} text must be a str"))),
@@ -384,7 +383,8 @@ fn put_comment(file: &mut File, key: &str, text: &str) -> Result<()> {
         let done = file.append(format!("{key:8}").as_bytes());
         return done.map_err(|fail| cannot_put(key, fail));
     }
-    file.add_comment(key, text.as_bytes())
+    let name = if key.is_empty() { " " } else { key };
+    file.add_comment(name, text.as_bytes())
         .map_err(|fail| cannot_put(key, fail))
 }
 

@@ -52,6 +52,7 @@ crash, or read memory that is not its own.
 | a header that points backwards to the next HDU | can go in circles | the next HDU always starts behind the header of this one |
 | a header without END, because the file was cut | sometimes accepts it once, without its last card | an error every time |
 | more than 2^20 cards in a header | writes and reads them | no search for END goes on that far, so `ffhdef` and all that adds a card or a block there give 203 (KEY_OUT_BOUNDS) |
+| bytes behind the last HDU that are none, when blocks are inserted before them | 252 | they move like all others |
 | rows that are cut off, or a heap that starts within the rows | clears bytes of these rows whenever it closes the table | the table gets no new rows and loses neither rows nor columns. The error comes before any change |
 | a new array for a row whose old one is not wholly inside of the heap | writes over the old one | gets a new place |
 | arrays in the heap that share bytes, when it is packed again | get their own copies, for which there may be no room | stay as they are |
@@ -66,6 +67,8 @@ crash, or read memory that is not its own.
 | rows written behind the end, then `ffirow`, then more rows behind the end | leaves the last ones out of NAXIS2 | counts all of them |
 | a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
 | a scale that `ffpscl` or `fftscl` has set, when a call needs more than one new block | is forgotten, and the next numbers are stored without it | stays until the header is read again |
+| a column that has room for no descriptor, such as `0PJ` | takes the bytes of the next column for one | 308 (BAD_ELEM_NUM) |
+| `ffpcn` for less than 0 elements | does nothing, or gives 306 | 306 (NEG_BYTES) |
 | what nobody has written, in new rows and arrays | can be what was there before | is 0 |
 | integers with 64 bits that do not fit into 32 | lose their upper bits, without an error | become the limit, with 412 (NUM_OVERFLOW), as other types do in both |
 | numbers in a column of bits with variable length (`PX`) | the descriptor counts bytes | the descriptor counts bits, as the FITS standard wants |

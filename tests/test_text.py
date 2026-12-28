@@ -1,6 +1,8 @@
 """Rows as text: CSV as pyarrow writes it, and the rows of a VOTable."""
 
+import errno
 import io
+import os
 
 import pytest
 import torch
@@ -81,6 +83,47 @@ def test_what_csv_cannot_have(tmp_path):
         _native.append_csv(tmp_path / "none" / "a.csv", pa.record_batch({"A": [1]}))
 
 
+class Rows:
+    """Rows of the schema of one table and the data of another one."""
+
+    def __init__(self, schema, data):
+        self.answer = schema.__arrow_c_array__()[0], data.__arrow_c_array__()[1]
+
+    def __arrow_c_array__(self, requested_schema=None):
+        return self.answer
+
+
+def test_rows_that_are_none():
+    """Whatever an object gives in place of rows is an error, as far as somebody can see it."""
+    numbers, texts, lists, two = (
+        pa.record_batch(columns) for columns in ({"A": [1]}, {"A": ["a"]}, {"A": pa.array([[1]])}, {"A": [1], "B": [2]})
+    )
+    longer = pa.StructArray.from_arrays([pa.array([1, 2, 3])], ["A"])
+    good, swapped, taken, no_tuple, no_capsules = (Rows(numbers, numbers) for _ in range(5))
+    assert _native.votable_rows(good, [None]) == b"<TR><TD>1</TD></TR>\n"
+    swapped.answer = swapped.answer[::-1]
+    pa.RecordBatch._import_from_c_capsule(*taken.answer)
+    no_tuple.answer, no_capsules.answer = list(good.answer), (1, 2)
+    for rows, kind, text in (
+        (swapped, ValueError, "incorrect name"),
+        (taken, ValueError, "somebody has taken these rows already"),
+        (no_tuple, TypeError, "tuple"),
+        (no_capsules, ValueError, "invalid PyCapsule"),
+        (object(), TypeError, "object has no rows for Arrow"),
+        (pa.array([1]), TypeError, "this is one column, and no table"),
+        (Rows(two, numbers), ValueError, "the columns do not fit to their names"),
+        (Rows(numbers, two), ValueError, "the columns do not fit to their names"),
+        (Rows(texts, numbers), ValueError, "a column has not what Arrow says that it has"),
+        (Rows(lists, numbers), ValueError, "a column has not what Arrow says that it has"),
+        (Rows(lists, texts), ValueError, "a column has not what Arrow says that it has"),
+    ):
+        for write in (_native.votable_rows, lambda rows, _: _native.append_csv("/dev/null", rows)):
+            with pytest.raises(kind, match=text):
+                write(rows, [None])
+    # What nobody asks for does not matter.
+    assert _native.votable_rows(longer.slice(1, 1), [None]) == b"<TR><TD>2</TD></TR>\n"
+
+
 def cells(column, missing=None):
     """The cells of a column in a VOTable."""
     rows = _native.votable_rows(pa.record_batch({"A": column}), [missing]).decode()
@@ -130,6 +173,19 @@ def test_rows_go_to_the_end_of_a_file(tmp_path):
     rows = pa.record_batch({"A": np.arange(100_000)})
     _native.append_votable_rows(path, rows, [None])
     assert path.read_bytes() == b"before\n" + _native.votable_rows(rows, [None])
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="this system has no file that is always full")
+@pytest.mark.parametrize("rows", [1, 100_000])
+@pytest.mark.parametrize("write", ["the names", "csv", "votable"])
+def test_a_full_disk_is_an_error_with_the_name_of_the_file(write, rows):
+    rows = pa.record_batch({"A": np.arange(rows)})
+    with pytest.raises(OSError) as caught:
+        if write == "votable":
+            _native.append_votable_rows("/dev/full", rows, [None])
+        else:
+            _native.append_csv("/dev/full", rows, names=write != "csv")
+    assert (caught.value.errno, str(caught.value.filename)) == (errno.ENOSPC, "/dev/full")
 
 
 def test_rows_of_bytes_as_a_list_of_texts():

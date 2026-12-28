@@ -54,6 +54,9 @@ pub struct File {
     pub is_last: bool,
     /// Whether some data of the current HDU were missing in the file when it was loaded.
     pub is_cut_off: bool,
+    /// Whether the next HDU may be where the FITS standard says, if CFITSIO would look for it behind a gap too much.
+    /// That is for whoever does not have to do as CFITSIO does.
+    pub follows_standard: bool,
     /// Whether the file ends with the header of the current HDU for now, and its data come later. Then closing the HDU
     /// leaves out everything that belongs to the data.
     pub is_alone: bool,
@@ -98,6 +101,7 @@ impl File {
             header: Header::default(),
             is_last: false,
             is_cut_off: false,
+            follows_standard: false,
             is_alone: false,
             name: name.to_vec(),
             request: Request::default(),
@@ -238,7 +242,10 @@ impl File {
         Ok(())
     }
 
-    fn install(&mut self, hdu: Hdu) {
+    fn install(&mut self, mut hdu: Hdu) {
+        if self.follows_standard && hdu.next_by_standard != hdu.next && self.may_begin(hdu.next_by_standard) {
+            hdu.next = hdu.next_by_standard;
+        }
         self.header = hdu.header;
         self.layout = hdu.layout;
         self.columns = hdu.columns;
@@ -252,6 +259,12 @@ impl File {
         if self.storage.is_scratch && hdu.next <= i64::MAX - RECORD {
             self.storage.grow(hdu.next as u64);
         }
+    }
+
+    /// Whether an extension begins here, or the file ends.
+    fn may_begin(&mut self, at: i64) -> bool {
+        let mut name = [0; 8];
+        at >= self.size() || self.storage.read(at as u64, &mut name).is_ok() && name == *b"XTENSION"
     }
 
     /// Understand the cards that are in memory once more.
@@ -614,6 +627,7 @@ impl File {
             axes: Vec::new(),
             bitpix: 0,
             next: start,
+            next_by_standard: start,
         });
         self.is_cut_off = false;
         Ok(())
@@ -675,7 +689,12 @@ impl File {
         }
         let from = whole_records(self.end_of_data());
         let bytes = count.saturating_mul(RECORD);
-        let end = self.whole_end(from)?;
+        let end = match self.mark() {
+            // Whatever this byte is, it goes away. The caller has moved the data of this HDU by now, and an error would
+            // leave them under the old header.
+            Some(mark) if from >= 0 => mark as i64,
+            _ => self.whole_end(from)?,
+        };
         if end > from {
             self.move_bytes(from, end - from, -bytes)
                 .inspect_err(|_| push("Error deleting FITS blocks (ffdblk)"))?;
@@ -849,7 +868,13 @@ impl File {
         let layout = &self.layout;
         let end = layout.heapstart.saturating_add(layout.heapsize);
         let rows = layout.rowlength.saturating_mul(layout.numrows);
-        layout.datastart.saturating_add(end.max(rows))
+        let end = layout.datastart.saturating_add(end.max(rows));
+        // With a gap before the heap, this can be too far.
+        if self.follows_standard && layout.gap() > 0 {
+            end.min(self.next_start())
+        } else {
+            end
+        }
     }
 
     /// Write bytes anywhere, also behind the end of the file.
