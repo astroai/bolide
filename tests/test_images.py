@@ -402,5 +402,6 @@ def test_mistakes_have_clear_errors(tmp_path):
         image.read(dtype="float32", raw=True)
     with pytest.raises(ValueError, match="out should be"):
         image.read(out=np.empty((3, 4, 5), "f4"))
-    with pytest.raises(OSError):
-        open_image(path, 0, header=2880)
+    for start in 2880, path.stat().st_size, 1 << 40:
+        with pytest.raises(OSError, match=f"there is no FITS header at byte {start}"):
+            open_image(path, 0, header=start)

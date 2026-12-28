@@ -452,6 +452,9 @@ impl Layout {
                 _ => {}
             }
         }
+        if start > 0 && count == first {
+            return Err(file_error!("there is no FITS header at byte {start}"));
+        }
         let wanted = wanted.map_or("an image".to_owned(), |wanted| format!("HDU {wanted}"));
         let listed = listed(disk);
         Err(file_error!(
