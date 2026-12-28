@@ -193,7 +193,7 @@ def test_conditions_on_tensors_of_every_type():
                 _native.matching_rows({"A": torch.ones(3, dtype=kind)}, test)
 
 
-def test_a_text_where_a_scale_should_be(tmp_path):
+def test_a_text_where_a_number_should_be(tmp_path):
     def read(**cards):
         return table(tmp_path / "a.fits", [("A", "J", cards)], cut(np.array([1, 5], ">i4"))).read()["A"]
 
@@ -206,6 +206,8 @@ def test_a_text_where_a_scale_should_be(tmp_path):
     for cards in ({"TSCAL": "junk"}, {"TZERO": "2x"}):
         with pytest.raises(ValueError, match="is not a number"):
             read(**cards)
+    made = table(tmp_path / "a.fits", [("A", "J", {"TNULL": ""}), ("B", "J", {"TNULL": "0"})], [bytes(8)])
+    assert pa.record_batch(made.read_arrow()).to_pydict() == {"A": [0], "B": [None]}
 
 
 def test_numbers_that_a_column_cannot_hold(tmp_path):

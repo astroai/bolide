@@ -6,6 +6,7 @@ use std::sync::Arc;
 use bolide_base::direct::Direct;
 use bolide_base::{DType, Error, Result};
 use bolide_compat::cards::{self, Card};
+use bolide_compat::errors::Done;
 use bolide_compat::formats::{
     TBIT, TBYTE, TCOMPLEX, TDBLCOMPLEX, TDOUBLE, TFLOAT, TINT, TLOGICAL, TLONG, TLONGLONG, TSBYTE, TSHORT, TSTRING,
     TUINT, TULONG, TULONGLONG, TUSHORT,
@@ -258,7 +259,7 @@ fn cards_of(hdu: &Hdu) -> Vec<Cards<'_>> {
     all
 }
 
-fn value<T>(card: Option<&Card>, read: impl Fn(&[u8]) -> bolide_compat::errors::Done<T>) -> Option<T> {
+fn value<T>(card: Option<&Card>, read: impl Fn(&[u8]) -> Done<T>) -> Option<T> {
     let (value, _) = cards::parse(cards::text(card?)).ok()?;
     read(&value).ok()
 }
@@ -465,16 +466,16 @@ fn text_column(name: &str, stored: &structure::Column) -> Result<Column> {
 }
 
 /// The number in a card, which can stand in quotes. There is none in an empty text, where C finds a 0.
-fn number(card: Option<&Card>) -> Option<f64> {
+fn number<T>(card: Option<&Card>, read: impl Fn(&[u8]) -> Done<T>) -> Option<T> {
     value(card, |value| {
         let is_empty = value.starts_with(b"'") && cards::string(value)?.trim_ascii().is_empty();
-        Ok((!is_empty).then_some(cards::real(value)?))
+        Ok((!is_empty).then_some(read(value)?))
     })?
 }
 
 /// The text in a card that should have a number. CFITSIO ignores such a card, and then the numbers can be wrong.
 fn no_number(card: Option<&Card>) -> Option<String> {
-    if number(card).is_some() {
+    if number(card, cards::real).is_some() {
         return None;
     }
     let text = value(card, cards::string)?;
@@ -499,17 +500,17 @@ fn find_meaning(column: &mut Column, cards: &Cards<'_>) {
         // The bits of a column can be scaled in theory. All others have no numbers.
         return;
     };
-    let (scale, zero) = (number(cards.scale), number(cards.zero));
+    let (scale, zero) = (number(cards.scale, cards::real), number(cards.zero, cards::real));
     let has_scale = scale.is_some() || zero.is_some();
     let (scale, zero) = (scale.unwrap_or(1.0), zero.unwrap_or(0.0));
     let is_text = matches!(column.form, Form::Text { .. });
     if is_text {
         column.null = text_null(dtype, cards.null);
     }
-    let mut null = value(cards.null, cards::integer).map(i128::from);
+    let mut null = number(cards.null, cards::integer).map(i128::from);
     // Only what torchfits 1.3 has written can be so large, see below.
     null = null
-        .or_else(|| value(cards.null, cards::unsigned).map(i128::from))
+        .or_else(|| number(cards.null, cards::unsigned).map(i128::from))
         .filter(|_| !is_text);
     let is_scaled = scale != 1.0 || zero != 0.0;
     column.meaning = match shifted(dtype, zero).filter(|_| scale == 1.0 && !is_text) {
