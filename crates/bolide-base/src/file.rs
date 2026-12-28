@@ -742,6 +742,16 @@ pub(crate) fn place_of(file: &std::fs::File) -> io::Result<([u64; 2], bool)> {
     Ok(([version.device, version.inode], is_far_away(block, version.device)))
 }
 
+/// Whether a path leads to this file, and not to one that has taken its name since then.
+pub(crate) fn is_at(file: &std::fs::File, path: &Path) -> bool {
+    place_of(file).is_ok_and(|(place, _)| place_at(path).is_ok_and(|there| there == place))
+}
+
+/// The first part of [`place_of`] for a path.
+pub(crate) fn place_at(path: &Path) -> io::Result<[u64; 2]> {
+    Version::at_path(path).map(|version| [version.device, version.inode])
+}
+
 fn is_far_away(block: u64, device: u64) -> bool {
     mounts::kind(device) == Kind::Program || block >= LARGE_BLOCKS && !mounts::is_near(device)
 }

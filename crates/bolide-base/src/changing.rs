@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::lock::Lock;
 use crate::system::{FileExt, try_lock, unlock};
-use crate::{Version, file, lock, mounts};
+use crate::{file, lock, mounts};
 
 /// The first pause of somebody who waits for a file, and the longest one. Each is twice as long as the one before.
 const PAUSES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(10));
@@ -70,8 +70,7 @@ pub fn open(path: &Path, patience: Duration) -> io::Result<File> {
         let (place, is_far) = file::place_of(&file)?;
         let is_marked = has_marks(place, is_far) && is_marked(&file);
         // The one before may have put another file in the place of this one, whose changes nobody would ever see.
-        let is_still_there = || Version::at_path(path).map(|there| place == [there.device, there.inode]);
-        if is_free && !is_marked && is_still_there()? {
+        if is_free && !is_marked && file::place_at(path)? == place {
             return Ok(file);
         }
         // This thread cannot end what it began while it waits.

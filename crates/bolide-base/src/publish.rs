@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::{changing, files, lock};
+use crate::{changing, file, files, lock};
 
 /// How many symbolic links may lead from one to another, as in Linux.
 const MOST_LINKS: usize = 40;
@@ -77,11 +77,7 @@ impl Draft {
             .write(true)
             .create_new(true)
             .open(target)?;
-        let seen = if cfg!(target_os = "linux") {
-            file.try_clone().ok()
-        } else {
-            None
-        };
+        let seen = file.try_clone().ok();
         seen.iter().for_each(changing::begin);
         Ok((Draft::begin(target.to_owned(), target.to_owned(), false, seen), file))
     }
@@ -124,7 +120,10 @@ impl Drop for Draft {
             }
             // Somebody may have opened it already. They find nothing in it then, and not a part.
             let _ = self.seen.as_ref().map(|file| file.set_len(0));
-            let _ = fs::remove_file(&self.path);
+            // Others can have put a file of their own there.
+            if self.seen.as_ref().is_none_or(|file| file::is_at(file, &self.path)) {
+                let _ = fs::remove_file(&self.path);
+            }
         }
         self.seen.iter().for_each(changing::end);
     }
@@ -424,6 +423,16 @@ mod tests {
         Draft::with_its_name(&path).unwrap().0.publish(true).unwrap();
         assert!(Draft::with_its_name(&path).is_err());
         assert_eq!(folder.names(), ["b"]);
+    }
+
+    #[test]
+    fn a_draft_that_is_given_up_leaves_the_file_of_somebody_else() {
+        let folder = Folder::new("theirs");
+        let path = folder.0.join("a");
+        let (draft, _) = Draft::with_its_name(&path).unwrap();
+        write(&path, true, "theirs").unwrap();
+        drop(draft);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "theirs");
     }
 
     /// Whoever sees a new file before it is complete waits for that.
