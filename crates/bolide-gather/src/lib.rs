@@ -762,6 +762,7 @@ pub fn unpack_bits(bytes: &[u8], first: u32, out: &mut [u8]) -> Option<()> {
 mod tests {
     use std::sync::Mutex;
 
+    use bolide_base::file::File;
     use bolide_base::slow::{expect_very_slow, timed};
 
     use super::*;
@@ -1020,7 +1021,11 @@ mod tests {
         let path = std::env::temp_dir().join(format!("gather-{}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let disk: Arc<dyn Origin> = Arc::new(Disk::open(&path).unwrap());
-        assert!(disk.look(0..disk.size()).is_some());
+        let is_far = File::open(&path).unwrap().is_far();
+        assert!(
+            is_far || disk.look(0..disk.size()).is_some(),
+            "it was written just now, so it is in memory"
+        );
         let encodings = [
             Encoding::Bits,
             Encoding::Plain { size: 1, swapped: None },
