@@ -356,3 +356,19 @@ def test_the_tiles_of_a_compressed_hdu_are_no_rows(tmp_path, what):
         with pytest.raises(RuntimeError, match=f"HDU 1 of .*a.fits is a compressed {what}. Its rows are tiles"):
             getattr(_native, change)(path, 1, *arguments)
     assert (tmp_path / "a.fits").read_bytes() == before
+
+
+def test_a_dropped_column_takes_its_long_unit_with_it(tmp_path):
+    """Cards CONTINUE that stay would lengthen the text of the card before them, whatever that belongs to."""
+    path, unit = str(tmp_path / "a.fits"), "a long unit " * 9 + "end"
+    schema = {"A": {"format": "J", "unit": unit}, "B": {"format": "J", "unit": unit + "!"}, "C": {"format": "J"}}
+    cards = [("NOTE", unit, ""), ("LAST", 5, "")]
+    _native.write_table(path, {name: np.arange(3) for name in schema}, schema=schema, cards=cards)
+    _native.write_cards(path, 1, [("TUNIT3", unit + "?", "a comment")])
+    _native.drop_columns(path, 1, ["C", "A"])
+    with fits.open(path) as file:
+        file.verify("exception")
+        header = file[1].header
+        assert (header["TUNIT1"], header["NOTE"], header["LAST"]) == (unit + "!", unit, 5)
+        assert "TUNIT2" not in header
+        assert header.tostring().count("CONTINUE") == 2

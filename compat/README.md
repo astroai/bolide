@@ -65,6 +65,7 @@ crash, or read memory that is not its own.
 | **Tables** | | |
 | rows written behind the end, then `ffirow`, then more rows behind the end | leaves the last ones out of NAXIS2 | counts all of them |
 | a gap between the rows and the heap, which the standard counts in PCOUNT | counts it twice, so that it does not find the HDUs behind, and writes over them | counts it once. Where ZTABLE is T, PCOUNT is that of CFITSIO, which writes the heap alone there |
+| a column goes away whose unit is a text of several cards | leaves the cards CONTINUE, which then belong to the text of the card before | removes them, too |
 | a new row, when the heap is empty and there is a THEAP | leaves THEAP, and the first array overwrites the row | THEAP follows |
 | a scale that `ffpscl` or `fftscl` has set, when a call needs more than one new block | is forgotten, and the next numbers are stored without it | stays until the header is read again |
 | what nobody has written, in new rows and arrays | can be what was there before | is 0 |

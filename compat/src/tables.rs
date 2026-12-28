@@ -629,7 +629,10 @@ fn renumber(file: &mut File, gone: usize, last: usize) -> Done {
             continue;
         };
         if number == gone as i64 {
+            let value = cards::parse(cards::text(card)).map_or(Vec::new(), |(value, _)| value);
             file.remove(at)?;
+            // CFITSIO leaves the cards CONTINUE of a long text. Then they belong to the card before.
+            file.remove_rest(&value, true)?;
             continue;
         }
         if (gone as i64..=last as i64).contains(&number) {

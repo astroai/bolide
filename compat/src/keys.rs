@@ -168,7 +168,7 @@ impl File {
 
     /// Remove the cards that went on with a value, from the next one in line. With `sees_comments`, that includes cards
     /// which have only a comment.
-    fn remove_rest(&mut self, value: &[u8], sees_comments: bool) -> Done {
+    pub(crate) fn remove_rest(&mut self, value: &[u8], sees_comments: bool) -> Done {
         if value.is_empty() {
             return Ok(());
         }
