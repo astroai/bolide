@@ -131,9 +131,10 @@ byte has changed. Then the error says that the file is damaged, and where.
 
 A program that is stopped does no harm while it adds rows behind the last ones of a file. Where old bytes have to move,
 such as those of the rows behind a new one, it leaves a damaged file. In the same time, whoever reads the file between
-two writes can get a part of both versions, without an error. Whoever cannot risk that makes the change in a copy, which
-then takes the place of the file. The functions of `bolide._native` that change rows, columns and headers do that with
-`atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and ZFS,
+two writes can get a part of both versions, without an error. When only rows come behind the last ones, that is no more
+than a header with the new checksums and the old number of rows. Whoever cannot risk that makes the change in a copy,
+which then takes the place of the file. The functions of `bolide._native` that change rows, columns and headers do that
+with `atomic=True`. It is also the way for file systems that never write to the same place twice, such as Btrfs and ZFS,
 where a full disk can refuse new bytes in the place of old ones.
 
 `changing::open` gives a file to one change at a time, also among several programs. The others wait, and it is an error

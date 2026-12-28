@@ -1518,9 +1518,14 @@ class Watched(Story):
             self.states.append({(name, number): ask(self.path, name, number) for name in CALLS for number in range(4)})
 
     def stream(self):
-        """Batches change the file itself. Nobody sees that behind the last row, if no heap has to move."""
+        """Batches change the file itself. Nobody sees that behind the last row, if no heap has to move, and if all that
+        changes in the header is on one page, because pages are written one after the other."""
         last = len(self.hdus) - 1
-        if isinstance(self.hdus[last], Table) and _native.read_keys(self.path, last, ["PCOUNT"])["PCOUNT"] == 0:
+        start, _, _, header = _native.read_places(self.path)[last]
+        places = [header.find(name) for name in (b"NAXIS2  =", b"CHECKSUM=", b"DATASUM =")]
+        pages = {(start + place) // 4096 for place in places if place >= 0}
+        is_table = isinstance(self.hdus[last], Table) and _native.read_keys(self.path, last, ["PCOUNT"])["PCOUNT"] == 0
+        if is_table and len(pages) == 1:
             hdus = self.hdus
             self.any_of = lambda kind: (last, hdus[last])
             super().stream()
