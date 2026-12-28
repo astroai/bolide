@@ -318,6 +318,23 @@ def test_a_gap_before_the_heap(tmp_path, gap, change):
         file.verify("exception")
 
 
+@pytest.mark.parametrize("heap", [b"", bytes(10)], ids=["no heap", "a heap"])
+@pytest.mark.parametrize("theap", [-5, 0, 3, 5000])
+def test_rows_belong_to_their_table_whatever_theap_says(tmp_path, theap, heap):
+    """If it points into them, the table seemed to end there. So nobody found the HDUs behind it, and whoever wanted to add
+    one got the advice to cut off the last rows."""
+    path, last = tmp_path / "a.fits", np.arange(9, dtype="i2").reshape(3, 3)
+    with_heap(path, np.zeros((300, 2, 2), int), heap, gap=theap - 300 * ROW.itemsize)
+    before = path.read_bytes()
+    for _ in range(2):
+        _native.write_file(str(path), [{"data": last}], at_end=True)
+    assert path.read_bytes().startswith(before)
+    assert _native.read_num_hdus(str(path)) == 4
+    assert np.array_equal(_native.read_image(str(path), 3), last)
+    with fits.open(path) as file:
+        assert len(file) == 4 and np.array_equal(file[3].data, last)
+
+
 def test_arrays_that_share_bytes_or_are_nowhere(tmp_path):
     path = tmp_path / "a.fits"
     for seed in range(60):

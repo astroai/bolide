@@ -379,7 +379,7 @@ EXTENSIONS = {
     "no form": table().replace(b"TFORM2", b"TFORMX"),
     "form number": table().replace(b"'3E'", b"12.0"),
     "theap": table(3, cards=[("THEAP", 500)]),
-    "heap before the data": table(3, cards=[("THEAP", -5000)]),
+    "heap before the data": table(3, cards=[("THEAP", -10)]),
     "tfields 0": header(
         "XTENSION= 'BINTABLE'",
         ("BITPIX", 8),

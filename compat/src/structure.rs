@@ -175,7 +175,8 @@ pub struct Hdu {
     /// Where the next HDU starts.
     pub next: i64,
     /// The same as the FITS standard says it. It counts the gap between the rows of a table and a heap that THEAP puts
-    /// further back in PCOUNT, and CFITSIO adds the gap once more.
+    /// further back in PCOUNT, and CFITSIO adds the gap once more. If THEAP points into the rows, CFITSIO looks for the
+    /// next HDU among them.
     pub next_by_standard: i64,
 }
 
@@ -297,21 +298,16 @@ pub fn whole_records(bytes: i64) -> i64 {
 }
 
 impl Hdu {
-    /// The card END is number `end`, counted from 0, and `blanks` cards before it are empty.
+    /// The card END is number `end`, counted from 0, and `blanks` cards before it are empty. Behind them are so many
+    /// `bytes` of rows and heap.
     fn ends_at(&mut self, start: i64, end: usize, blanks: usize, bytes: i64) {
         let end = start + end as i64 * CARD;
         self.layout.headend = end - blanks as i64 * CARD;
         self.layout.datastart = (end / RECORD + 1) * RECORD;
         // Negative numbers must not lead back to an HDU that was there before.
-        self.next = self.layout.datastart.saturating_add(whole_records(bytes.max(0)));
-        let gap = self.layout.gap();
-        self.next_by_standard = if gap > 0 {
-            self.layout
-                .datastart
-                .saturating_add(whole_records((bytes - gap).max(0)))
-        } else {
-            self.next
-        };
+        let behind = |bytes: i64| self.layout.datastart.saturating_add(whole_records(bytes.max(0)));
+        self.next_by_standard = behind(bytes);
+        self.next = behind(bytes.saturating_add(self.layout.gap()));
     }
 }
 
@@ -669,12 +665,8 @@ fn table(cards: &mut Cards, kind: c_int, hdu: &mut Hdu) -> Done {
             return fail_line(status::COL_TOO_WIDE, message);
         }
     }
-    hdu.ends_at(
-        start,
-        end,
-        blanks,
-        hdu.layout.heapstart.saturating_add(hdu.layout.heapsize),
-    );
+    let rows = sizes.row.saturating_mul(sizes.rows);
+    hdu.ends_at(start, end, blanks, rows.saturating_add(hdu.layout.heapsize));
     if kind == BINARY_TBL {
         let mut width: i64 = 0;
         let done = hdu.columns.iter_mut().try_for_each(|column| {

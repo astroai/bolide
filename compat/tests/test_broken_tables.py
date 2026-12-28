@@ -99,7 +99,7 @@ def test_reading(tmp_path, name):
         both.ffmahd(2, None)
         if both.status:
             return
-        if name != "heap at 2^40":  # That is where CFITSIO expects the next HDU, which we find.
+        if name not in ("heap at 2^40", "heap before the table"):  # CFITSIO expects the next HDU there, and we find it.
             both.members()
         [rows] = both.ffgnrw(Out(c_long))
         [columns] = both.ffgncl(Out(c_int))
