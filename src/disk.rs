@@ -734,7 +734,13 @@ impl Disk {
         } else {
             least
         };
-        let known = window.as_ref().and_then(|last| last.from(range.start));
+        let all = self.read_after(window.as_ref(), &range, least, soon)?;
+        Ok(window.insert(all).part(&range).expect("it was just read"))
+    }
+
+    /// The same without a look at what is there already, which is the `last` read.
+    fn read_after(&self, last: Option<&Piece>, range: &Range<u64>, least: u64, soon: u64) -> Result<Piece> {
+        let known = last.and_then(|last| last.from(range.start));
         let count = known.as_ref().map_or(0, |known| known.len() as u64);
         let from = range.start + count;
         let after = |bytes| range.end.max(from.saturating_add(bytes).min(self.size));
@@ -751,17 +757,20 @@ impl Disk {
         {
             file::begin(file, self.size, &[from..end, end..after(soon)]);
         }
-        let effort = self.read_exact(&mut [(from, rest)])?;
+        let effort = match self.read_exact(&mut [(from, rest)]) {
+            // It can be in what follows, and nobody has asked for that.
+            Err(_) if end > range.end => return self.read_after(None, range, 0, 0),
+            done => done?,
+        };
         // The system reads ahead. So when it has what follows the last read, that says nothing about the rest.
         if effort.source() > NEAR || known.is_none() {
             self.remember(&effort);
         }
-        let all = window.insert(Piece {
+        Ok(Piece {
             part: 0..data.len(),
             data: Arc::new(data),
             start: range.start,
-        });
-        Ok(all.part(&range).expect("it was just read"))
+        })
     }
 
     /// Let go of what was read last. That is for a file that stays open for long, maybe with thousands of others. All
@@ -1593,6 +1602,28 @@ mod tests {
     }
 
     #[test]
+    fn what_a_disk_cannot_read_only_concerns_those_who_want_it() {
+        let path = std::env::temp_dir().join(format!("bolide-bad-place-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..=255).cycle().take(300_000).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for is_remote in [false, true] {
+            // It cannot read what is behind the end of the file.
+            let disk = Disk {
+                size: 400_000,
+                is_remote,
+                ..Disk::open(&path, Reading::default()).unwrap()
+            };
+            let read = |range: Range<u64>| disk.read(range).map(|piece| piece.to_vec());
+            for range in [0..5, 5..9000, 299_000..300_000, 3..100_000, 299_999..300_000] {
+                let wanted = &bytes[range.start as usize..range.end as usize];
+                assert_eq!(read(range.clone()).unwrap(), wanted, "{range:?}");
+                assert!(read(range.start..300_001).is_err());
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn the_end_of_a_request_shows_what_other_programs_have_done() {
         let path = std::env::temp_dir().join(format!("bolide-changes-{}", std::process::id()));
         std::fs::write(&path, [7; 10_000]).unwrap();
@@ -1783,12 +1814,11 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bolide-pieces-{}", std::process::id()));
         std::fs::write(&path, vec![7; 4 << 20]).unwrap();
         let open = || {
-            Store::new(
-                Disk::open(&path, Reading::default()).unwrap(),
-                0..3 << 20,
-                Keep::Mapped,
-                true,
-            )
+            let disk = Disk {
+                is_remote: false,
+                ..Disk::open(&path, Reading::default()).unwrap()
+            };
+            Store::new(disk, 0..3 << 20, Keep::Mapped, true)
         };
         let mapped = |size: u64| {
             let (store, span) = (open(), 0..1 << 19);

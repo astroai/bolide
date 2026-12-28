@@ -493,7 +493,11 @@ mod tests {
             readers,
             ..Reading::default()
         };
-        Disk::from_file(Arc::new(file.try_clone().unwrap()), reading).unwrap()
+        let disk = Disk::from_file(Arc::new(file.try_clone().unwrap()), reading).unwrap();
+        Disk {
+            is_remote: false,
+            ..disk
+        }
     }
 
     fn random(state: &mut u64, below: u64) -> u64 {
