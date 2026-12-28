@@ -32,8 +32,8 @@ const SLOW_NS: i64 = 10_000_000_000;
 const SLOW_NS_EACH: i64 = 100;
 /// How often to look at a file to which another program writes all the time.
 const LOOKS: usize = 5;
-/// How long to wait for somebody who has made a file and is about to write [all of it](crate::publish::write). The
-/// first pause is the shortest one, and each is twice as long as the one before.
+/// How long to wait for somebody who has made a file and is about to write [all of it](crate::publish::Draft::at_once).
+/// The first pause is the shortest one, and each is twice as long as the one before.
 const PAUSES: [Duration; 2] = [Duration::from_millis(1), Duration::from_millis(32)];
 /// A file is new if its last change came so soon after somebody made it. Whoever has a doubt about another one loses no
 /// more time than this.

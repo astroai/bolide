@@ -83,6 +83,40 @@ impl Draft {
         Ok((Draft::begin(target.to_owned(), target.to_owned(), false, seen), file))
     }
 
+    /// Create an empty file for somebody who has all of its bytes already, and hands them to [`Draft::fill`] now.
+    ///
+    /// If nothing has the name yet, the file has it from the beginning, and gets all of its bytes with one call to the
+    /// system. So whoever opens it finds nothing or all of it, and waits for a moment as long as there is nothing.
+    /// Where a server has the files, that takes a third of the time that [`Draft::new`] and [`Draft::publish`] take,
+    /// and half of what [`Draft::with_its_name`] does.
+    pub fn at_once(target: &Path, replaces: bool, ending: &str) -> io::Result<(Draft, fs::File)> {
+        let is_new = OpenOptions::new().read(true).write(true).create_new(true).open(target);
+        match is_new {
+            Ok(file) => Ok((Draft::begin(target.to_owned(), target.to_owned(), false, None), file)),
+            // Something has the name, or no file can be here. This finds out what it is.
+            Err(_) => Draft::new(target, replaces, ending),
+        }
+    }
+
+    /// Write all bytes of a file that is [made at once](Draft::at_once).
+    pub fn fill(&mut self, file: &fs::File, bytes: &[u8]) -> io::Result<()> {
+        let done = loop {
+            match file.write_at(bytes, 0) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                done => break done,
+            }
+        };
+        if matches!(done, Ok(done) if done == bytes.len()) {
+            return Ok(());
+        }
+        if self.path == self.target {
+            // Others may see a part of it from here on.
+            self.seen = file.try_clone().ok().map(Changing::of_new);
+        }
+        let done = done?;
+        file.write_all_at(&bytes[done..], done as u64)
+    }
+
     fn begin(path: PathBuf, target: PathBuf, replaces: bool, seen: Option<Changing>) -> Draft {
         Draft {
             path,
@@ -128,38 +162,6 @@ impl Drop for Draft {
         }
         self.seen.iter().for_each(Changing::rest);
     }
-}
-
-/// Write all of a file that is not large. It takes the place of another one if it may [replace](Draft::new) that.
-///
-/// If nothing has the name yet, the file has it from the beginning, and gets all of its bytes with one call to the
-/// system. So whoever opens it finds nothing or all of it, and waits for a moment as long as there is nothing. Where a
-/// server has the files, that takes a third of the time that [`Draft::new`] and [`Draft::publish`] take, and half of
-/// what [`Draft::with_its_name`] does.
-pub fn write(target: &Path, replaces: bool, ending: &str, bytes: &[u8], lasts: bool) -> io::Result<()> {
-    let is_new = OpenOptions::new().read(true).write(true).create_new(true).open(target);
-    let Ok(file) = is_new else {
-        // Something has the name, or no file can be here. This finds out what it is.
-        let (draft, file) = Draft::new(target, replaces, ending)?;
-        file.write_all_at(bytes, 0)?;
-        return draft.publish(lasts);
-    };
-    let done = loop {
-        match file.write_at(bytes, 0) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            done => break done,
-        }
-    };
-    if !matches!(done, Ok(done) if done == bytes.len()) {
-        // Others may see a part of it from here on.
-        let seen = file.try_clone().ok().map(Changing::of_new);
-        let draft = Draft::begin(target.to_owned(), target.to_owned(), false, seen);
-        let done = done?;
-        file.write_all_at(&bytes[done..], done as u64)?;
-        return draft.publish(lasts);
-    }
-    drop(file);
-    publish(target, target, false, lasts)
 }
 
 /// Give the file `path` the name `target` in one step, in place of the file that has it, or only if there is none.
@@ -384,7 +386,9 @@ mod tests {
     const WAYS: [(&str, Way); 2] = [
         ("draft", write),
         ("once", |target, replaces, text| {
-            super::write(target, replaces, ".tmp", text.as_bytes(), text == "lasts")
+            let (mut draft, file) = Draft::at_once(target, replaces, ".tmp")?;
+            draft.fill(&file, text.as_bytes())?;
+            draft.publish(text == "lasts")
         }),
     ];
 
@@ -570,7 +574,9 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for i in 0..3000 {
-                    super::write(&path(i), i % 2 == 0, ".tmp", &bytes(i), false).unwrap();
+                    let (mut draft, file) = Draft::at_once(&path(i), i % 2 == 0, ".tmp").unwrap();
+                    draft.fill(&file, &bytes(i)).unwrap();
+                    draft.publish(false).unwrap();
                 }
             });
             for i in 0..3000 {

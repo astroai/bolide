@@ -156,7 +156,7 @@ writes nothing, `rest()` says that the file is whole meanwhile, and `go_on()` co
 rows does so between two of its blocks. A new file that has its name from the beginning, from `Draft::with_its_name`, is
 not whole before `publish`.
 
-**A small new file** needs none of that, and no hidden name either. `publish::write` creates it under its name and gives
+**A small new file** needs none of that, and no hidden name either. `Draft::at_once` creates it under its name and gives
 it all of its bytes with one call to the system. Whoever opens it finds nothing or all of it, and looks again for some
 milliseconds as long as it is empty. On Ceph, this takes a third of the time. `Edit::create` keeps a new file in memory
 until it is complete, or too long for that: 64 KB, or 1 MB where the disk is at the other end of a network.

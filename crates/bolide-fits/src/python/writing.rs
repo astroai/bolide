@@ -24,6 +24,7 @@ use crate::checksums::{self, Answer};
 use crate::writing::boxes;
 use crate::writing::cards::{self, Entry, Header, Value};
 use crate::writing::columns::{Lists, Payload, Row};
+use crate::writing::edit::NoFile;
 use crate::writing::images::Stream;
 use crate::writing::images::{self, Compression};
 use crate::writing::packed;
@@ -596,13 +597,20 @@ fn into_new<T: Send>(
     work: impl FnOnce(&mut Edit) -> bolide_base::Result<T> + Send,
 ) -> PyResult<T> {
     let done = away(py, || work(&mut *file));
-    done.map_err(|error| file.no_file().map_or(error, |why| os_error(path.as_ref(), why)))
+    done.map_err(|error| file.no_file().map_or(error, |why| no_file(path, why)))
+}
+
+fn no_file(path: &str, why: NoFile) -> PyErr {
+    match why {
+        NoFile::System(error) => os_error(path.as_ref(), error),
+        NoFile::Other(error) => raised(error),
+    }
 }
 
 fn finish(py: Python<'_>, mut file: Edit, path: &str, lasts: bool, what: &str) -> PyResult<()> {
     into_new(py, &mut file, path, |file| file.complete(what))?;
-    py.detach(|| file.publish(lasts))
-        .map_err(|error| os_error(path.as_ref(), error))
+    py.detach(|| file.publish(what, lasts))
+        .map_err(|why| no_file(path, why))
 }
 
 /// Create a file with these HDUs. `replace` says whether it may replace another file, which stays as it is until the

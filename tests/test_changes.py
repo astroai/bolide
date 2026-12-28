@@ -473,12 +473,15 @@ BEHIND = {
 }
 # New files that have their name from the beginning.
 NEW = {
-    "a file": lambda path: _native.write_file(path, [{"data": np.ones((300, 200)), "header": {}}]),
-    "a compressed image": lambda path: _native.write_file(
-        path, [{"data": np.random.default_rng(1).integers(0, 9999, (300, 200), "i2"), "header": {}}], algorithm="RICE_1"
+    "a file": lambda path, **how: _native.write_file(path, [{"data": np.ones((300, 200)), "header": {}}], **how),
+    "a compressed image": lambda path, **how: _native.write_file(
+        path,
+        [{"data": np.random.default_rng(1).integers(0, 9999, (300, 200), "i2"), "header": {}}],
+        algorithm="RICE_1",
+        **how,
     ),
-    "a table": lambda path: _native.write_table(
-        path, columns(0, 3000, True), schema={name: {"format": form} for name, form in FORMATS.items()}
+    "a table": lambda path, **how: _native.write_table(
+        path, columns(0, 3000, True), schema={name: {"format": form} for name, form in FORMATS.items()}, **how
     ),
     "pieces": lambda path: _native.assemble_file(path, [b"END".ljust(2880), bytes(1 << 20)]),
 }
@@ -527,14 +530,11 @@ def tell_of_everything(folder, hook):
             if replace:
                 make_file(str(path), replace=True)
                 assert (path.read_bytes(), os.listdir(folder)) == (wanted, [path.name]), name
-            else:
-                with pytest.raises(FileExistsError):
-                    make_file(str(path), replace=replace)
             path.unlink()
             # The disk is full after a half of it, and at once.
             for how in (ONE_FAILS, ALL_FAIL):
                 hook.arm(1, how)
-                with pytest.raises(OSError):
+                with pytest.raises(RuntimeError, match="the file is incomplete: disk full"):
                     make_file(str(path), replace=replace)
                 assert (os.listdir(folder), hook.count_secrets()) == ([], 1), (name, replace)
     hook.arm(0, 0)
@@ -554,6 +554,42 @@ def test_a_write_that_fails_and_a_program_that_dies(tmp_path, what):
     program = [sys.executable, "-c", code, tmp_path / "files", hook]
     done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no limit for the length of a file")
+@pytest.mark.parametrize("name", ["a file", "a compressed image", "a table"])
+@pytest.mark.parametrize("replace", [None, False, True])
+def test_a_small_new_file_fails_as_a_long_one_does(tmp_path, name, replace):
+    """The kind of an error says whether somebody can do something about it, and not how long the file would be."""
+    import resource
+
+    def fail(make_file, path):
+        with pytest.raises((OSError, RuntimeError)) as failed:
+            make_file(str(path), replace=replace)
+        return failed.type, str(failed.value)
+
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    taken = tmp_path / "a.fits"
+    for make_file in (SMALL[name], NEW[name]):
+        # Without `replace`, all errors are of one kind, and otherwise the system says what is wrong with the name.
+        for path, wanted in [
+            (tmp_path / "none" / "a.fits", FileNotFoundError),
+            (tmp_path, IsADirectoryError if replace else FileExistsError),
+            *([] if replace else [(taken, FileExistsError)]),
+        ]:
+            taken.write_text("somebody's")
+            kind, text = fail(make_file, path)
+            assert kind is (RuntimeError if replace is None else wanted), text
+            assert taken.read_text() == "somebody's"
+            assert ("exists" in text) == (wanted is FileExistsError) and str(path) in text
+        taken.unlink()
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4000, limits[1]))
+        try:
+            kind, text = fail(make_file, taken)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+        assert kind is RuntimeError and "File too large" in text and str(taken) in text
+        assert os.listdir(tmp_path) == []
 
 
 @pytest.mark.parametrize("is_atomic", [False, True])

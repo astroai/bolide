@@ -22,7 +22,7 @@ use bolide::packed;
 use bolide_base::changing::{self, Changing};
 use bolide_base::file::is_folder_far;
 use bolide_base::lock::{self, Lock};
-use bolide_base::publish::{self, Draft};
+use bolide_base::publish::Draft;
 use bolide_base::{Error, Result, Version, copying, pool};
 use bolide_compat::errors::{Done, Fail};
 use bolide_compat::file::File;
@@ -76,8 +76,8 @@ pub struct Edit {
     path: String,
     /// What gets its name or its place in the end: a new file, or a changed copy.
     draft: Place,
-    /// Whether a new file that is [still in memory](Edit::create) may take the place of another one.
-    replaces: bool,
+    /// What somebody has said about whether a [new file](Edit::create) may take the place of another one.
+    replaces: Option<bool>,
     /// The file that the draft is a copy of, and what was known about it then.
     original: Option<(Changing, Version)>,
     /// What becomes of the checksums of the HDU, if it has some.
@@ -88,6 +88,15 @@ pub struct Edit {
     is_finished: bool,
     /// The process that has begun it.
     process: u32,
+}
+
+/// Why something new did not become a file.
+#[derive(Debug)]
+pub enum NoFile {
+    /// What the system says about its name.
+    System(io::Error),
+    /// Everything else.
+    Other(Error),
 }
 
 /// Where a draft is once there is one, or why there is none although there should be.
@@ -177,14 +186,14 @@ impl Edit {
     /// Write a new file. `replaces` says whether it may take the place of another one, which stays as it is until this
     /// one is complete. Without it, nothing may have the name, and the new file gets it as soon as there is one.
     ///
-    /// As long as it is small, it is only in memory, and [`Edit::publish`] makes it with [`publish::write`]. So it can
-    /// turn out late that there cannot be such a file, and [`Edit::no_file`] knows why.
+    /// As long as it is small, it is only in memory, and [`Edit::publish`] makes it [at once](Draft::at_once). So it
+    /// can turn out late that there cannot be such a file, and [`Edit::no_file`] knows why.
     pub fn create(path: &str, replaces: Option<bool>) -> Result<Edit> {
         names::refuse_programs(path)?;
         let draft = Place::default();
         let storage = Storage::until(once_long(path.into(), replaces, draft.clone()));
         let mut edit = Edit::with(Ok(storage), path)?;
-        (edit.draft, edit.replaces) = (draft, replaces.unwrap_or(false));
+        (edit.draft, edit.replaces) = (draft, replaces);
         Ok(edit)
     }
 
@@ -193,8 +202,7 @@ impl Edit {
         names::refuse_programs(path)?;
         let begin = Instant::now();
         let made = Draft::with_its_name(path.as_ref());
-        let cannot = |error| Error::Internal(format!("Could not create FITS file {path}: {error}"));
-        let (draft, file) = made.map_err(cannot)?;
+        let (draft, file) = made.map_err(|error| not_created(path, &error))?;
         Edit::begin(draft, file, path, begin)
     }
 
@@ -232,7 +240,7 @@ impl Edit {
             file,
             path: path.to_owned(),
             draft: Place::default(),
-            replaces: false,
+            replaces: None,
             original: None,
             sums: None,
             lacks_sum: false,
@@ -332,7 +340,10 @@ impl Edit {
     pub fn finish(mut self, what: &str) -> Result<()> {
         self.complete(what)?;
         let path = self.path.clone();
-        self.publish(false).map_err(|error| Error::io(path.as_ref(), &error))
+        self.publish(what, false).map_err(|why| match why {
+            NoFile::System(error) => Error::io(path.as_ref(), &error),
+            NoFile::Other(error) => error,
+        })
     }
 
     /// The same without the name.
@@ -365,30 +376,49 @@ impl Edit {
     }
 
     /// Why there is no file for something new that got long, if that is what went wrong.
-    pub fn no_file(&self) -> Option<io::Error> {
-        self.draft.lock().take_if(|draft| draft.is_err())?.err()
+    pub fn no_file(&self) -> Option<NoFile> {
+        let error = self.draft.lock().take_if(|draft| draft.is_err())?.err()?;
+        Some(self.not_created(error))
+    }
+
+    /// Whoever has said whether something new may replace a file hears from the system why it cannot be there.
+    fn not_created(&self, error: io::Error) -> NoFile {
+        match self.replaces {
+            Some(_) => NoFile::System(error),
+            None => NoFile::Other(not_created(&self.path, &error)),
+        }
     }
 
     /// Give a draft its name, or the place of the file that it is a copy of. If it `lasts`, it survives a power
-    /// failure, and so does what has become of any other file.
-    pub fn publish(self, lasts: bool) -> io::Result<()> {
+    /// failure, and so does what has become of any other file. `what` is the same as in [`Edit::complete`].
+    pub fn publish(self, what: &str, lasts: bool) -> Result<(), NoFile> {
         if let Some((original, version)) = &self.original
-            && Version::now(original)? != *version
+            && Version::now(original).map_err(NoFile::System)? != *version
         {
-            return Err(io::Error::other("another program has changed it meanwhile"));
+            let changed = io::Error::other("another program has changed it meanwhile");
+            return Err(NoFile::System(changed));
         }
         let draft = self.draft.lock().take();
-        match (draft, self.storage().bytes()) {
-            (Some(draft), _) => draft?.publish(lasts),
-            (None, Some(bytes)) => publish::write(self.path.as_ref(), self.replaces, ENDING, bytes, lasts),
-            (None, None) if lasts => {
-                let disk = self.disk().try_clone()?;
+        let done = match (draft, self.storage().bytes()) {
+            (Some(draft), _) => draft.and_then(|draft| draft.publish(lasts)),
+            (None, Some(bytes)) => {
+                let made = Draft::at_once(self.path.as_ref(), self.replaces == Some(true), ENDING);
+                let (mut draft, file) = made.map_err(|error| self.not_created(error))?;
+                draft.fill(&file, bytes).map_err(|error| {
+                    let text = format!("Failed to finish {what}, {INCOMPLETE} ({}: {error})", self.path);
+                    NoFile::Other(Error::Internal(text))
+                })?;
+                drop(file);
+                draft.publish(lasts)
+            }
+            (None, None) if lasts => self.disk().try_clone().and_then(|disk| {
                 // The disk can take long, and the file is whole for whoever waits for it.
                 drop(self);
                 disk.sync_all()
-            }
+            }),
             (None, None) => Ok(()),
-        }
+        };
+        done.map_err(NoFile::System)
     }
 
     /// Take everything back. The error says so if that is not possible any more.
@@ -554,7 +584,12 @@ fn refuse_short_data(file: &File, At { path, hdu, .. }: At<'_>) -> Result<()> {
     )))
 }
 
+const INCOMPLETE: &str = "the file is incomplete: disk full, quota or file-size limit?";
+
 fn incomplete(what: &str, fail: Fail) -> Error {
-    let why = "the file is incomplete: disk full, quota or file-size limit?";
-    failed(format_args!("Failed to finish {what}, {why}"), fail)
+    failed(format_args!("Failed to finish {what}, {INCOMPLETE}"), fail)
+}
+
+fn not_created(path: &str, error: &io::Error) -> Error {
+    Error::Internal(format!("Could not create FITS file {path}: {error}"))
 }
