@@ -49,21 +49,33 @@ pub fn check(overflow: bool) -> Done {
 /// TUSHORT, TLONG and TULONG (which have 4 bytes there), TLONGLONG, TFLOAT or TDOUBLE. Nothing is missing here: what
 /// stands for a missing value in the file has to be written on its own. Bytes between the elements stay as they are.
 pub fn write<T: Number>(code: i32, values: &[T], meaning: Meaning, stored: &mut [u8], stride: usize) -> Done<bool> {
+    convert(code, values, meaning, Some((stored, stride)))
+}
+
+/// Whether [`write`](fn@write) would tell that one of these numbers does not fit. This is much faster.
+pub fn overflows<T: Number>(code: i32, values: &[T], meaning: Meaning) -> Done<bool> {
+    convert(code, values, meaning, None)
+}
+
+/// Where converted numbers go, and how many bytes apart, if somebody wants them.
+type Place<'a> = Option<(&'a mut [u8], usize)>;
+
+fn convert<T: Number>(code: i32, values: &[T], meaning: Meaning, place: Place) -> Done<bool> {
     Ok(match code {
-        TBYTE => write_as::<u8, T>(values, meaning, stored, stride),
-        TSBYTE => write_as::<i8, T>(values, meaning, stored, stride),
-        TSHORT => write_as::<i16, T>(values, meaning, stored, stride),
-        TUSHORT => write_as::<u16, T>(values, meaning, stored, stride),
-        TLONG => write_as::<i32, T>(values, meaning, stored, stride),
-        TULONG => write_as::<u32, T>(values, meaning, stored, stride),
-        TLONGLONG => write_as::<i64, T>(values, meaning, stored, stride),
-        TFLOAT => write_as::<f32, T>(values, meaning, stored, stride),
-        TDOUBLE => write_as::<f64, T>(values, meaning, stored, stride),
+        TBYTE => convert_to::<u8, T>(values, meaning, place),
+        TSBYTE => convert_to::<i8, T>(values, meaning, place),
+        TSHORT => convert_to::<i16, T>(values, meaning, place),
+        TUSHORT => convert_to::<u16, T>(values, meaning, place),
+        TLONG => convert_to::<i32, T>(values, meaning, place),
+        TULONG => convert_to::<u32, T>(values, meaning, place),
+        TLONGLONG => convert_to::<i64, T>(values, meaning, place),
+        TFLOAT => convert_to::<f32, T>(values, meaning, place),
+        TDOUBLE => convert_to::<f64, T>(values, meaning, place),
         _ => return Err(Fail(status::BAD_DATATYPE)),
     })
 }
 
-fn write_as<S, T>(values: &[T], meaning: Meaning, stored: &mut [u8], stride: usize) -> bool
+fn convert_to<S, T>(values: &[T], meaning: Meaning, place: Place) -> bool
 where
     S: Stored,
     T: Number + Becomes<S> + Becomes<S::Shifted>,
@@ -72,20 +84,21 @@ where
     // Real numbers are rounded when they are scaled. Only into 8 bytes they are not, because doubles lack the digits.
     let shifts = !T::IS_REAL || size_of::<S>() == 8;
     if scale == 1.0 && zero == 0.0 {
-        store::<S, T>(values, stored, stride, T::becomes)
+        store::<S, T>(values, place, T::becomes)
     } else if scale == 1.0 && zero == S::SHIFT && shifts {
-        store(values, stored, stride, |value| {
+        store(values, place, |value| {
             let (shifted, overflow): (S::Shifted, bool) = value.becomes();
             (S::unshifted(shifted), overflow)
         })
     } else {
-        store(values, stored, stride, |value| {
-            S::rounded((value.to_f64() - zero) / scale)
-        })
+        store(values, place, |value| S::rounded((value.to_f64() - zero) / scale))
     }
 }
 
-fn store<S: Stored, T: Copy>(values: &[T], stored: &mut [u8], stride: usize, convert: impl Fn(T) -> (S, bool)) -> bool {
+fn store<S: Stored, T: Copy>(values: &[T], place: Place, convert: impl Fn(T) -> (S, bool)) -> bool {
+    let Some((stored, stride)) = place else {
+        return with_wide_vectors(Check { values, convert });
+    };
     if stride == size_of::<S>() {
         return with_wide_vectors(Store {
             values,
@@ -100,6 +113,23 @@ fn store<S: Stored, T: Copy>(values: &[T], stored: &mut [u8], stride: usize, con
         any_overflow |= overflow;
     }
     any_overflow
+}
+
+/// Only the overflow counts.
+struct Check<'a, T, F> {
+    values: &'a [T],
+    convert: F,
+}
+
+impl<S, T: Copy, F: Fn(T) -> (S, bool)> Work for Check<'_, T, F> {
+    type Result = bool;
+
+    #[inline(always)]
+    fn run(self) -> bool {
+        // To look at all of them is faster than to stop at the first one.
+        let overflows = self.values.iter().map(|&value| (self.convert)(value).1);
+        overflows.fold(false, |any, overflow| any | overflow)
+    }
 }
 
 /// Elements side by side.

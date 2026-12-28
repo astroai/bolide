@@ -251,6 +251,26 @@ def test_wrong_values(tmp_path, is_ascii):
         path.unlink()
 
 
+def test_one_wrong_value_among_many(tmp_path):
+    path, count = tmp_path / "a.fits", 5000
+    cases = [("f8", "J", math.nan), ("f8", "J", 2.0**31), ("f4", "I", -32769), ("f8", "E", 1e300)]
+    cases += [("i8", "J", -(2**31) - 1), ("u8", "K", 2**63), ("i2", "B", 256), ("i1", "B", -1)]
+    for dtype, form, wrong in cases:
+        # The processor cannot read all numbers where these are.
+        size = np.dtype(dtype).itemsize
+        given = np.zeros(1 + count * size, "u1")[1:].view(dtype)
+        given[:] = np.arange(count) % 100
+        _native.write_table(str(path), {"c": given}, schema={"c": {"format": form}}, replace=True)
+        assert np.array_equal(fits.getdata(path, 1)["c"], given)
+        before = path.read_bytes()
+        for row in (0, 13, 4095, 4096, count - 1):
+            right, given[row] = given[row], wrong
+            with pytest.raises(RuntimeError, match=f" of row {row} does not go into .* TFORM = '{form}'"):
+                _native.append_rows(str(path), 1, {"c": given})
+            given[row] = right
+        assert path.read_bytes() == before
+
+
 def test_a_missing_value_is_the_number_of_its_column(tmp_path):
     path, nan = str(tmp_path / "a.fits"), math.nan
     given = {

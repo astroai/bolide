@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 
+use bolide_base::array::typed;
 use bolide_base::numbers::Numbers;
-use bolide_base::{DType, Error, Result};
+use bolide_base::{DType, Element, Error, Result};
 use bolide_compat::file::File;
 use bolide_compat::formats::{
     self, Print, TBIT, TBYTE, TCOMPLEX, TDBLCOMPLEX, TDOUBLE, TFLOAT, TLOGICAL, TLONG, TLONGLONG, TSBYTE, TSHORT,
@@ -332,17 +333,26 @@ impl Change {
     }
 
     fn is_wrong(&self, numbers: &[u8]) -> bool {
-        let (dtype, size) = match *self {
+        match *self {
             Change::Convert {
                 dtype,
                 code: code @ (TFLOAT | TDOUBLE),
                 meaning,
                 ..
-            } => return becomes_infinite(dtype, numbers, meaning, code == TDOUBLE),
-            Change::Convert { dtype, .. } | Change::Print { dtype, .. } => (dtype, self.bytes(1)),
-            _ => return false,
-        };
-        self.run(numbers, 1, &mut vec![0; numbers.len() / dtype.size() * size], size)
+            } => becomes_infinite(dtype, numbers, meaning, code == TDOUBLE),
+            Change::Convert {
+                dtype,
+                code,
+                meaning,
+                null,
+                ..
+            } => for_type(dtype, IsOutside(numbers, code, meaning, null)),
+            Change::Print { dtype, width, .. } => {
+                let mut cells = vec![0; numbers.len() / dtype.size() * width];
+                self.run(numbers, 1, &mut cells, width)
+            }
+            _ => false,
+        }
     }
 
     /// The bytes in the file of so many numbers side by side.
@@ -591,6 +601,44 @@ pub(super) fn for_type(dtype: DType, work: impl ForType) -> bool {
     }
 }
 
+/// Numbers where they are, or a copy if the processor cannot read them there.
+fn numbers_of<T: Element>(from: &[u8], read: impl Fn(&[u8]) -> T) -> Cow<'_, [T]> {
+    match typed(from) {
+        Some(numbers) => Cow::Borrowed(numbers),
+        None => from.chunks_exact(size_of::<T>()).map(read).collect(),
+    }
+}
+
+/// Whether some number does not fit into integers with this code and meaning, or is NaN without a TNULL.
+struct IsOutside<'a>(&'a [u8], i32, Meaning, Option<i64>);
+
+impl ForType for IsOutside<'_> {
+    fn run<T: numbers::Number + Exact>(self, read: impl Fn(&[u8]) -> T) -> bool {
+        let IsOutside(from, code, meaning, null) = self;
+        let values = numbers_of(from, read);
+        if code == TLONGLONG && !T::IS_REAL && has_own_offset(meaning) {
+            return values.iter().any(|&value| less(value, meaning.zero as i128).is_none());
+        }
+        null.is_none() && has_nan(&values) || numbers::overflows(code, &values, meaning).unwrap_or(true)
+    }
+}
+
+fn has_nan<T: numbers::Number>(values: &[T]) -> bool {
+    struct Look<'a, T>(&'a [T]);
+
+    impl<T: numbers::Number> Work for Look<'_, T> {
+        type Result = bool;
+
+        #[inline(always)]
+        fn run(self) -> bool {
+            // To look at all of them is faster than to stop at the first one.
+            self.0.iter().fold(false, |any, value| any | value.to_f64().is_nan())
+        }
+    }
+
+    T::IS_REAL && with_wide_vectors(Look(values))
+}
+
 /// Whether some finite number becomes an infinite one when it is scaled, or rounded to a float with 4 bytes.
 pub(super) fn becomes_infinite(dtype: DType, from: &[u8], meaning: Meaning, is_double: bool) -> bool {
     struct Growth<'a>(&'a [u8], Meaning, f64);
@@ -662,7 +710,7 @@ pub(super) fn text_of(dtype: DType, bytes: &[u8]) -> String {
 }
 
 /// Integers whose digits a `f64` may lack.
-pub(super) trait Exact: Copy + std::fmt::Debug {
+pub(super) trait Exact: Element + std::fmt::Debug {
     fn digits(self) -> Option<i128>;
 }
 
@@ -710,7 +758,7 @@ impl ForType for Convert<'_> {
             meaning,
             null,
         } = self;
-        let values: Vec<T> = from.chunks_exact(size_of::<T>()).map(read).collect();
+        let values = numbers_of(from, read);
         let is_real = matches!(code, TFLOAT | TDOUBLE);
         let mut overflow = false;
         if code == TLONGLONG && !T::IS_REAL && has_own_offset(meaning) {
@@ -722,13 +770,12 @@ impl ForType for Convert<'_> {
                 overflow |= numbers::write(code, values, meaning, out, size).unwrap_or(true);
             }
         }
-        // CFITSIO makes some number of NaN, and does not say so. To look for a single one is much faster than for all.
-        if T::IS_REAL && !is_real && values.iter().fold(false, |any, value| any | value.to_f64().is_nan()) {
+        // CFITSIO makes some number of NaN. Without a TNULL, `is_wrong` lets none come here.
+        if let Some(null) = null.filter(|_| !is_real && has_nan(&values)) {
             let missing = values.iter().enumerate().filter(|(_, value)| value.to_f64().is_nan());
             for (index, _) in missing {
                 let cell = &mut out[index / each * stride + index % each * size..][..size];
-                cell.copy_from_slice(&null.unwrap_or(0).to_be_bytes()[8 - size..]);
-                overflow |= null.is_none();
+                cell.copy_from_slice(&null.to_be_bytes()[8 - size..]);
             }
         }
         overflow
@@ -741,13 +788,18 @@ fn has_own_offset(Meaning { scale, zero }: Meaning) -> bool {
     scale == 1.0 && zero.fract() == 0.0 && zero != 0.0 && zero != 9223372036854775808.0
 }
 
+/// The long integer that is less than this one by `zero`, if there is one.
+fn less(value: impl Exact, zero: i128) -> Option<i64> {
+    i64::try_from(value.digits()?.checked_sub(zero)?).ok()
+}
+
 /// Write long integers, which are less than their values by `zero`. It tells whether one does not fit.
 fn subtract(values: &[impl Exact], zero: i128, each: usize, out: &mut [u8], stride: usize) -> bool {
     let mut overflow = false;
     for (values, out) in values.chunks_exact(each).zip(out.chunks_mut(stride)) {
         for (value, out) in values.iter().zip(out.as_chunks_mut().0) {
-            let number = i64::try_from(value.digits().unwrap_or(0).saturating_sub(zero));
-            overflow |= number.is_err();
+            let number = less(*value, zero);
+            overflow |= number.is_none();
             *out = number.unwrap_or(0).to_be_bytes();
         }
     }

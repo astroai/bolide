@@ -181,6 +181,8 @@ macro_rules! compare_writing {
                 convert(values.as_ptr(), values.len() as c_long, scale, zero, expected.as_mut_ptr(), &mut state);
             }
             let meaning = Meaning { scale, zero };
+            let overflows = numbers::overflows(code::<$s>(), &values, meaning).unwrap();
+            assert_eq!(state == status::OVERFLOW_ERR, overflows, "{} {values:?} {zero:e} {scale:e}", $name);
             for stride in [size_of::<$s>(), size_of::<$s>() + 3] {
                 let mut bytes = vec![0; stride * values.len()];
                 let overflow = numbers::write(code::<$s>(), &values, meaning, &mut bytes, stride).unwrap();
