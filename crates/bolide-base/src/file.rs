@@ -123,7 +123,7 @@ impl About {
     /// has just changed needs a closer look. `now` is from the moment before it was opened.
     fn at_rest(&self, file: &std::fs::File, now: Option<i64>) -> Option<Rest> {
         let version = self.version;
-        if !clock::is_recent(&version, now) {
+        if !clock::is_recent(&version, now) && !changing::was_in_vain([version.device, version.inode]) {
             return Some(Rest::sure(version));
         }
         // Most servers do not tell what others do with a file, and some take long to say so.

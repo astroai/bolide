@@ -230,12 +230,20 @@ pub(crate) fn wait_for_end(file: &File, patience: Duration) -> bool {
 
 /// None is left for a file for which this thread has just waited in vain.
 fn patience_for(place: Option<Place>, patience: Duration) -> Duration {
-    let is_the_same = |(other, when): (_, Instant)| place == Some(other) && when.elapsed() < AGAIN;
-    if IN_VAIN.get().is_some_and(is_the_same) {
+    if place.is_some_and(was_in_vain) {
         Duration::ZERO
     } else {
         patience
     }
+}
+
+/// Whether this thread has just waited in vain for the end of a change to the file at this place. The next look at the
+/// file has to ask for the mark again. The wait was so long that the last write is not recent any more, and nobody
+/// looks for marks on other files.
+pub(crate) fn was_in_vain(place: Place) -> bool {
+    IN_VAIN
+        .get()
+        .is_some_and(|(other, when)| other == place && when.elapsed() < AGAIN)
 }
 
 /// Whether another thread or another program is in the middle of a change to this file, as far as they [say
@@ -506,7 +514,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn whoever_opens_a_file_waits_for_the_end_of_a_change() {
-        use crate::Source;
+        use crate::{Source, clock, steady};
         let path = made("mark");
         let (file, other) = (open(&path, Duration::ZERO).unwrap(), File::open(&path).unwrap());
         let waits = || !wait_for_end(&other, Duration::from_millis(2));
@@ -543,6 +551,13 @@ mod tests {
             let twice = scope.spawn(|| [waits(short), waits(long)]);
             let [first, second] = twice.join().unwrap().map(Option::unwrap);
             assert!(first >= short && second < long / 5);
+            // By then, the last write can be so long ago that nobody else asks whether the file is at rest.
+            let later = scope.spawn(|| {
+                clock::SKEW.set(60_000_000_000);
+                let is_whole = || steady::at_rest(&other).is_some();
+                [is_whole(), waits(short).is_none(), is_whole()]
+            });
+            assert_eq!(later.join().unwrap(), [true, false, false]);
             assert!(scope.spawn(|| waits(short)).join().unwrap() >= Some(short));
             // Without a `rest`, the end is when it is dropped.
             drop(file);
