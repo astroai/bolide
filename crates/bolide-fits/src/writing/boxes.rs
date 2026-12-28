@@ -10,7 +10,7 @@ use bolide_base::{DType, Error, Numbers, Result, Version, pool};
 use bolide_compat::numbers::{Meaning, Number};
 use bolide_compat::structure::NULL_UNDEFINED;
 
-use super::columns::{Change, Exact, ForType, becomes_infinite, for_type, text_of};
+use super::columns::{Change, Exact, ForType, becomes_infinite, for_type, in_order, text_of};
 use super::sums::stated;
 use super::{Edit, set_datasum};
 use crate::checksums::{Sum, difference};
@@ -337,11 +337,7 @@ impl Work<'_> {
 
     /// Pixels in the order of bytes of this machine, with a type that [`for_type`] knows.
     fn numbers<'b>(&'b self, first: usize, count: usize, room: &'b mut Vec<u8>) -> (DType, Cow<'b, [u8]>) {
-        let dtype = self.pixels.dtype();
-        let mut bytes = Cow::Borrowed(self.pixels.part(first, count, room));
-        if self.pixels.is_swapped() {
-            bytes.to_mut().chunks_exact_mut(dtype.size()).for_each(<[u8]>::reverse);
-        }
+        let (dtype, bytes) = (self.pixels.dtype(), in_order(self.pixels, first, count, room));
         let number = match dtype {
             DType::Bool => return (DType::UInt8, bytes),
             DType::Float16 => from_half,

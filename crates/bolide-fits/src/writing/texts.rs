@@ -46,11 +46,14 @@ impl Texts<'_> {
         }
     }
 
-    /// Make sure that all of them are printable ASCII.
-    pub fn check(&self) -> Result<()> {
-        if let Texts::Fixed { bytes, size } = self
-            && (*size == 0 || with_wide_vectors(AreFine { bytes, size: *size }))
-        {
+    /// Make sure that all of them are printable ASCII. They are for the column with this name.
+    pub fn check(&self, column: &str) -> Result<()> {
+        let are_fine = match self {
+            Texts::Fixed { size: 0, .. } => true,
+            Texts::Fixed { bytes, size } => with_wide_vectors(AreFine { bytes, size: *size }),
+            Texts::List { bytes, .. } => bytes.iter().fold(true, |all, c| all & is_printable(c)),
+        };
+        if are_fine {
             return Ok(());
         }
         for row in 0..self.count() {
@@ -59,9 +62,8 @@ impl Texts<'_> {
                 Texts::Fixed { .. } => &text[..text.iter().rposition(|&c| c != 0).map_or(0, |last| last + 1)],
                 Texts::List { .. } => text,
             };
-            if !text.iter().all(is_printable) {
-                check_text(&String::from_utf8_lossy(text), "table string value")?;
-            }
+            let what = format!("column '{column}', row {row}: a text");
+            check_text(text, &what)?;
         }
         Ok(())
     }
@@ -206,7 +208,7 @@ mod tests {
             let fixed = fixed(&texts, size);
             assert_eq!(fixed.longest(), size);
             // The zero in the middle is wrong unless it is at the end.
-            assert_eq!(fixed.check().is_ok(), size / 2 == size - 1, "{size}");
+            assert_eq!(fixed.check("s").is_ok(), size / 2 == size - 1, "{size}");
             for (given, part, stride) in [
                 (size, size, size),
                 (size, size, size + 5),
@@ -233,7 +235,7 @@ mod tests {
         for size in [1, 3, 8, 17] {
             let good = vec![b'~'; size];
             let texts: Vec<&[u8]> = vec![&good; 700 / size];
-            assert!(fixed(&texts, size).check().is_ok());
+            assert!(fixed(&texts, size).check("s").is_ok());
             for at in [0, 254, 255, 256, 509, 510, 511, texts.len() * size - 1] {
                 for wrong in [0, 1, 31, 127, 128, 255] {
                     let Texts::Fixed { bytes, .. } = fixed(&texts, size) else {
@@ -246,7 +248,7 @@ mod tests {
                         bytes: bytes.into(),
                         size,
                     };
-                    assert_eq!(texts.check().is_ok(), is_end, "{wrong} at {at} of {size}");
+                    assert_eq!(texts.check("s").is_ok(), is_end, "{wrong} at {at} of {size}");
                 }
             }
         }

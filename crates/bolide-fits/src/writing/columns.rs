@@ -10,7 +10,7 @@ use bolide_compat::formats::{
     TSTRING, TULONG, TULONGLONG, TUSHORT,
 };
 use bolide_compat::numbers::{self, Meaning};
-use bolide_compat::structure::{ASCII_TBL, Column};
+use bolide_compat::structure::{ASCII_TBL, Column, NULL_UNDEFINED};
 use bolide_compat::{errors, heap, status};
 use bolide_pack::wide::{Work, with_wide_vectors};
 
@@ -131,12 +131,13 @@ pub(super) enum Change {
     Logical,
     /// Every eight truth values become a byte.
     Bits,
-    /// Everything else, with scaling. Complex numbers have two parts.
+    /// Everything else, with scaling. Complex numbers have two parts. In a column of integers, `null` is for NaN.
     Convert {
         dtype: DType,
         code: i32,
         meaning: Meaning,
         parts: usize,
+        null: Option<i64>,
     },
     /// Text in a field of so many bytes.
     Print {
@@ -156,6 +157,8 @@ const LETTERS: [u8; 256] = {
 };
 
 const PLAIN: Meaning = Meaning { scale: 1.0, zero: 0.0 };
+/// So many numbers are checked at once.
+const AT_ONCE: usize = 4096;
 
 /// The type of numbers that a column has.
 fn stored_type(code: i32) -> Option<DType> {
@@ -174,6 +177,20 @@ fn stored_type(code: i32) -> Option<DType> {
         TDBLCOMPLEX => DType::Complex128,
         _ => return None,
     })
+}
+
+/// Whether a column with such integers can have this one.
+fn has(stored: DType, number: i64) -> bool {
+    match stored {
+        DType::UInt8 => u8::try_from(number).is_ok(),
+        DType::Int8 => i8::try_from(number).is_ok(),
+        DType::UInt16 => u16::try_from(number).is_ok(),
+        DType::Int16 => i16::try_from(number).is_ok(),
+        DType::UInt32 => u32::try_from(number).is_ok(),
+        DType::Int32 => i32::try_from(number).is_ok(),
+        DType::UInt64 => u64::try_from(number).is_ok(),
+        _ => true,
+    }
 }
 
 impl Change {
@@ -226,10 +243,6 @@ impl Change {
         if dtype == stored && meaning == PLAIN {
             return same(false);
         }
-        // The bits of a signed byte count, unless the column says that it has signed ones.
-        if dtype == DType::Int8 && stored == DType::UInt8 && meaning == PLAIN {
-            return same(false);
-        }
         let shift = match (dtype, stored) {
             (DType::Int8, DType::UInt8) => -128.0,
             (DType::UInt16, DType::Int16) => 32768.0,
@@ -253,6 +266,7 @@ impl Change {
                     code,
                     meaning,
                     parts: 2,
+                    null: None,
                 }
             }
             // `numbers::write` does not know the last one, which no file should have.
@@ -261,9 +275,59 @@ impl Change {
                 code,
                 meaning,
                 parts: 1,
+                null: Some(column.tnull).filter(|&null| null != NULL_UNDEFINED && has(stored, null)),
             },
             _ => return None,
         })
+    }
+
+    /// Whether nothing can be wrong with the numbers.
+    fn always_fits(&self) -> bool {
+        match *self {
+            Change::Swap { .. } | Change::Logical | Change::Bits => true,
+            // Only a `f64` can be larger than every other float.
+            Change::Convert {
+                dtype, code, meaning, ..
+            } => meaning == PLAIN && (code == TDOUBLE || code == TFLOAT && dtype != DType::Float64),
+            Change::Print {
+                dtype,
+                print,
+                meaning,
+                width,
+            } => always_fits(dtype, print, meaning, width),
+        }
+    }
+
+    /// The place of the first number that the column cannot hold, and its text. They have the order of bytes of this
+    /// machine.
+    fn find_wrong(&self, numbers: &[u8]) -> Option<(usize, String)> {
+        let (dtype, parts) = match *self {
+            Change::Convert { dtype, parts, .. } => (dtype, parts),
+            Change::Print { dtype, .. } => (dtype, 1),
+            _ => return None,
+        };
+        let size = dtype.size();
+        let mut pieces = numbers.chunks(AT_ONCE * size).enumerate();
+        let (piece, numbers) = pieces.find(|(_, numbers)| self.is_wrong(numbers))?;
+        let (index, number) = numbers
+            .chunks_exact(size)
+            .enumerate()
+            .find(|(_, number)| self.is_wrong(number))?;
+        Some(((piece * AT_ONCE + index) / parts, text_of(dtype, number)))
+    }
+
+    fn is_wrong(&self, numbers: &[u8]) -> bool {
+        let (dtype, size) = match *self {
+            Change::Convert {
+                dtype,
+                code: code @ (TFLOAT | TDOUBLE),
+                meaning,
+                ..
+            } => return becomes_infinite(dtype, numbers, meaning, code == TDOUBLE),
+            Change::Convert { dtype, .. } | Change::Print { dtype, .. } => (dtype, self.bytes(1)),
+            _ => return false,
+        };
+        self.run(numbers, 1, &mut vec![0; numbers.len() / dtype.size() * size], size)
     }
 
     /// The bytes in the file of so many numbers side by side.
@@ -336,6 +400,7 @@ impl Change {
                 code,
                 meaning,
                 parts,
+                null,
             } => {
                 let size = stored_type(code).map_or(1, DType::size);
                 let convert = Convert {
@@ -346,6 +411,7 @@ impl Change {
                     size,
                     code,
                     meaning,
+                    null,
                 };
                 return for_type(dtype, convert);
             }
@@ -468,6 +534,23 @@ impl<const SWAPS: bool> Work for Swap<'_, SWAPS> {
     }
 }
 
+/// Numbers of the caller, in the order of bytes of this machine.
+pub(super) fn in_order<'b>(from: &'b dyn Numbers, first: usize, count: usize, room: &'b mut Vec<u8>) -> Cow<'b, [u8]> {
+    let bytes = from.part(first, count, room);
+    if !from.is_swapped() {
+        return Cow::Borrowed(bytes);
+    }
+    let (dtype, mut turned) = (from.dtype(), vec![0; bytes.len()]);
+    let turn = Change::Swap {
+        size: dtype.size(),
+        unit: dtype.unit(),
+        flips: false,
+        swaps: true,
+    };
+    turn.run(bytes, 1, &mut turned, dtype.size());
+    Cow::Owned(turned)
+}
+
 /// Something that works with numbers of any type.
 pub(super) trait ForType {
     fn run<T: numbers::Number + Exact>(self, read: impl Fn(&[u8]) -> T) -> bool;
@@ -564,7 +647,7 @@ pub(super) fn text_of(dtype: DType, bytes: &[u8]) -> String {
 }
 
 /// Integers whose digits a `f64` may lack.
-pub(super) trait Exact: std::fmt::Debug {
+pub(super) trait Exact: Copy + std::fmt::Debug {
     fn digits(self) -> Option<i128>;
 }
 
@@ -597,20 +680,63 @@ struct Convert<'a> {
     size: usize,
     code: i32,
     meaning: Meaning,
+    null: Option<i64>,
 }
 
 impl ForType for Convert<'_> {
     fn run<T: numbers::Number + Exact>(self, read: impl Fn(&[u8]) -> T) -> bool {
+        let Convert {
+            from,
+            each,
+            out,
+            stride,
+            size,
+            code,
+            meaning,
+            null,
+        } = self;
+        let values: Vec<T> = from.chunks_exact(size_of::<T>()).map(read).collect();
+        let is_real = matches!(code, TFLOAT | TDOUBLE);
         let mut overflow = false;
-        let values: Vec<T> = self.from.chunks_exact(size_of::<T>()).map(read).collect();
-        if self.each == 1 {
-            return numbers::write(self.code, &values, self.meaning, self.out, self.stride).unwrap_or(true);
+        if code == TLONGLONG && !T::IS_REAL && has_own_offset(meaning) {
+            overflow = subtract(&values, meaning.zero as i128, each, out, stride);
+        } else if each == 1 {
+            overflow = numbers::write(code, &values, meaning, out, stride).unwrap_or(true);
+        } else {
+            for (values, out) in values.chunks_exact(each).zip(out.chunks_mut(stride)) {
+                overflow |= numbers::write(code, values, meaning, out, size).unwrap_or(true);
+            }
         }
-        for (values, out) in values.chunks_exact(self.each).zip(self.out.chunks_mut(self.stride)) {
-            overflow |= numbers::write(self.code, values, self.meaning, out, self.size).unwrap_or(true);
+        // CFITSIO makes some number of NaN, and does not say so. To look for a single one is much faster than for all.
+        if T::IS_REAL && !is_real && values.iter().fold(false, |any, value| any | value.to_f64().is_nan()) {
+            let missing = values.iter().enumerate().filter(|(_, value)| value.to_f64().is_nan());
+            for (index, _) in missing {
+                let cell = &mut out[index / each * stride + index % each * size..][..size];
+                cell.copy_from_slice(&null.unwrap_or(0).to_be_bytes()[8 - size..]);
+                overflow |= null.is_none();
+            }
         }
         overflow
     }
+}
+
+/// Whether a column of long integers has a whole TZERO of its own. The one of unsigned integers is in good hands with
+/// `numbers::write`, but all others are subtracted from a `f64` there, as in CFITSIO, which lacks digits of the values.
+fn has_own_offset(Meaning { scale, zero }: Meaning) -> bool {
+    scale == 1.0 && zero.fract() == 0.0 && zero != 0.0 && zero != 9223372036854775808.0
+}
+
+/// Write long integers, which are less than their values by `zero`. It tells whether one does not fit.
+fn subtract(values: &[impl Exact], zero: i128, each: usize, out: &mut [u8], stride: usize) -> bool {
+    let mut overflow = false;
+    for (values, out) in values.chunks_exact(each).zip(out.chunks_mut(stride)) {
+        for (value, out) in values.iter().zip(out.as_chunks_mut().0) {
+            let number = i64::try_from(value.digits().unwrap_or(0).saturating_sub(zero));
+            overflow |= number.is_err();
+            *out = number.unwrap_or(0).to_be_bytes();
+        }
+    }
+    overflow
 }
 
 struct PrintAll<'a> {
@@ -685,7 +811,6 @@ pub(super) enum How<'a> {
 pub(super) struct Put<'a> {
     /// The number of the column, counted from 0.
     pub index: usize,
-    pub name: String,
     /// The first byte of its cells in a row, and how many there are.
     pub start: usize,
     pub size: usize,
@@ -705,9 +830,8 @@ impl Put<'_> {
         }
     }
 
-    /// The same for memory that begins with the first cell. It tells whether a number did not fit.
-    fn fill(&self, first: usize, count: usize, out: &mut [u8], row: usize, room: &mut Vec<u8>) -> bool {
-        let mut overflow = false;
+    /// The same for memory that begins with the first cell.
+    fn fill(&self, first: usize, count: usize, out: &mut [u8], row: usize, room: &mut Vec<u8>) {
         match &self.how {
             How::Numbers {
                 from,
@@ -716,22 +840,11 @@ impl Put<'_> {
                 change,
             } => {
                 let (at, numbers) = (first * each, count * each);
-                let mut bytes = from.part(at, numbers, room);
-                let mut turned = Vec::new();
-                if from.is_swapped() && !matches!(change, Change::Swap { .. }) {
-                    // Everything else wants numbers of this machine.
-                    turned.resize(bytes.len(), 0);
-                    let dtype = from.dtype();
-                    let turn = Change::Swap {
-                        size: dtype.size(),
-                        unit: dtype.unit(),
-                        flips: false,
-                        swaps: true,
-                    };
-                    turn.run(bytes, 1, &mut turned, dtype.size());
-                    bytes = &turned;
+                if let Change::Swap { .. } = change {
+                    change.run(from.part(at, numbers, room), *each, out, row);
+                } else {
+                    change.run(&in_order(*from, at, numbers, room), *each, out, row);
                 }
-                overflow = change.run(bytes, *each, out, row);
                 if let Some(nulls) = nulls {
                     let mut room = Vec::new();
                     let nulls = nulls.part(at, numbers, &mut room).chunks_exact(*each);
@@ -766,37 +879,22 @@ impl Put<'_> {
         for index in missing[begin..].iter().take_while(|&&index| index < first + count) {
             out[(index - first) * row..][..self.size].copy_from_slice(text);
         }
-        overflow
     }
 
-    /// Make sure that all numbers fit into the column, before anything is written.
-    fn check(&self, count: usize) -> Result<()> {
-        const AT_ONCE: usize = 4096;
-        match &self.how {
-            How::Numbers {
-                change: Change::Convert { .. },
-                ..
-            } => {}
-            How::Numbers {
-                change:
-                    Change::Print {
-                        dtype,
-                        print,
-                        meaning,
-                        width,
-                    },
-                ..
-            } if !always_fits(*dtype, *print, *meaning, *width) => {}
-            _ => return Ok(()),
+    /// The row of the first number that the column cannot hold, and its text.
+    fn find_wrong(&self) -> Option<(usize, String)> {
+        let How::Numbers { from, each, change, .. } = &self.how else {
+            return None;
+        };
+        if change.always_fits() {
+            return None;
         }
-        let (mut cells, mut room) = (vec![0; AT_ONCE.min(count) * self.size], Vec::new());
-        for first in (0..count).step_by(AT_ONCE) {
-            let rows = AT_ONCE.min(count - first);
-            if self.fill(first, rows, &mut cells[..rows * self.size], self.size, &mut room) {
-                return Err(does_not_fit(&self.name));
-            }
-        }
-        Ok(())
+        let (count, mut room) = (from.count(), Vec::new());
+        (0..count).step_by(AT_ONCE).find_map(|first| {
+            let numbers = in_order(*from, first, AT_ONCE.min(count - first), &mut room);
+            let (index, value) = change.find_wrong(&numbers)?;
+            Some(((first + index) / each, value))
+        })
     }
 }
 
@@ -813,11 +911,6 @@ fn always_fits(dtype: DType, print: Print, meaning: Meaning, width: usize) -> bo
         _ => return false,
     };
     width >= digits && (print.letter == b'E' || (print.decimals == 0 && meaning == PLAIN))
-}
-
-pub(super) fn does_not_fit(name: &str) -> Error {
-    let text = status::text(status::NUM_OVERFLOW);
-    Error::Internal(format!("Failed to write table column '{name}': {text}"))
 }
 
 /// Everything in an ASCII table is text, but not everything is meant to be.
@@ -845,6 +938,18 @@ impl Target<'_> {
         Error::Internal(format!("{} {why} for {}", self.what, self.name))
     }
 
+    /// A column cannot hold a value of a row, which is counted among those that the caller has.
+    fn does_not_fit(&self, column: &Column, (row, value): (usize, String)) -> Error {
+        let (name, format) = (self.name, String::from_utf8_lossy(column.format()));
+        let why = if value == "NaN" { " and no valid TNULL" } else { "" };
+        let overflow = status::text(status::NUM_OVERFLOW);
+        Error::Internal(format!(
+            "Failed to write table column '{name}': {overflow}. The value {value} of row {row} does not go into a \
+             column with TFORM = '{format}', TSCAL = {}, TZERO = {}{why}",
+            column.tscale, column.tzero
+        ))
+    }
+
     /// Bring what the caller has into the form that is needed to write `rows` rows. Arrays have no place yet.
     pub fn prepare<'a>(&self, file: &mut File, payload: Payload<'a>, rows: usize) -> Result<Ready<'a>> {
         let is_ascii = file.layout.hdutype == ASCII_TBL;
@@ -854,7 +959,6 @@ impl Target<'_> {
         let start = usize::try_from(column.tbcol).map_err(|_| self.wrong("found a column that begins nowhere"))?;
         let put = |size: usize, how, missing| Put {
             index: self.index,
-            name: self.name.to_owned(),
             start,
             size,
             how,
@@ -887,7 +991,6 @@ impl Target<'_> {
             let is_long = column.format().contains(&b'Q');
             let arrays = Arrays {
                 index: self.index,
-                name: self.name.to_owned(),
                 start,
                 is_long,
                 code,
@@ -895,8 +998,10 @@ impl Target<'_> {
                 changes,
                 places: Vec::new(),
             };
-            arrays.check()?;
-            return Ok(Ready::Arrays(arrays));
+            return match arrays.find_wrong() {
+                Some(wrong) => Err(self.does_not_fit(&column, wrong)),
+                None => Ok(Ready::Arrays(arrays)),
+            };
         }
         if holds_text(&column, is_ascii) {
             let texts = match payload {
@@ -905,6 +1010,9 @@ impl Target<'_> {
                 _ => return Err(self.wrong("string column expects list/tuple/str")),
             };
             count(texts.count())?;
+            if self.what != CREATE {
+                texts.check(self.name)?;
+            }
             // An ASCII table says how wide its fields are, and a binary one how many characters they have.
             let size = if is_ascii { column.twidth } else { column.trepeat }.max(0) as usize;
             if let Texts::Fixed { size: given, .. } = texts
@@ -963,8 +1071,10 @@ impl Target<'_> {
             },
             missing,
         );
-        put.check(rows)?;
-        Ok(Ready::Cells(put))
+        match put.find_wrong() {
+            Some(wrong) => Err(self.does_not_fit(&column, wrong)),
+            None => Ok(Ready::Cells(put)),
+        }
     }
 
     fn wrong_type(&self, dtype: DType, column: &Column) -> Error {
@@ -1035,6 +1145,14 @@ impl Target<'_> {
                 file.header.next = 0;
                 let null = file.header.integer(name.as_bytes());
                 let null = null.map_err(|_| Error::Internal(format!("No TNULL to fill column {}", self.name)))?;
+                if !has(stored, null) {
+                    return Err(Error::Argument(format!(
+                        "column '{}' has a value that is missing, but its {name} = {null} is no number of its \
+                         format '{}'",
+                        self.name,
+                        String::from_utf8_lossy(column.format())
+                    )));
+                }
                 null.to_be_bytes()[8 - stored.size()..].to_vec()
             }
         };
@@ -1133,7 +1251,6 @@ impl Ready<'_> {
 pub(super) struct Arrays<'a> {
     /// The number of the column, counted from 0.
     pub index: usize,
-    pub name: String,
     pub start: usize,
     pub is_long: bool,
     /// The type of the column, which is negative.
@@ -1177,23 +1294,18 @@ impl Arrays<'_> {
         length
     }
 
-    /// Make sure that all numbers fit into the column.
-    fn check(&self) -> Result<()> {
-        const AT_ONCE: usize = 4096;
-        let mut cell = Vec::new();
-        for (row, change) in self.lists.whole().iter().zip(&self.changes) {
-            if let Change::Convert { .. } = change {
-                for numbers in row.bytes.chunks(AT_ONCE * row.dtype.size()) {
-                    let count = numbers.len() / row.dtype.size();
-                    cell.resize(change.bytes(count), 0);
-                    let stride = cell.len();
-                    if change.run(numbers, count, &mut cell, stride) {
-                        return Err(does_not_fit(&self.name));
-                    }
-                }
-            }
-        }
-        Ok(())
+    /// The row of the first number that the column cannot hold, and its text.
+    fn find_wrong(&self) -> Option<(usize, String)> {
+        let arrays = self.lists.whole().iter().zip(&self.changes).enumerate();
+        let mut arrays = arrays.filter(|(_, (_, change))| !change.always_fits());
+        arrays.find_map(|(row, (array, change))| {
+            let (index, value) = change.find_wrong(&array.bytes)?;
+            let row = match &self.lists {
+                Lists::Each(_) => row,
+                Lists::Joined(_, starts) => starts.partition_point(|&start| start <= index) - 1,
+            };
+            Some((row, value))
+        })
     }
 }
 

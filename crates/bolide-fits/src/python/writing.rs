@@ -695,8 +695,12 @@ fn about_file(error: Error) -> PyErr {
     }
 }
 
-/// Create a file with one table. `replace` and `lasts` are those of `write_file`. `schema` has a mapping for each column, with its `format`, `unit`,
-/// `null`, `bscale`, `bzero` and `dim`.
+/// Create a file with one table. `replace` and `lasts` are those of `write_file`. `schema` has a mapping for each
+/// column, with its `format`, `unit`, `null`, `bscale`, `bzero` and `dim`.
+///
+/// The values are the numbers that the file stores, whatever `bscale` and `bzero` say. Only under the letters S, U, V
+/// and W, which CFITSIO has for types that FITS lacks, they are those that a reader finds. Without any of that, each
+/// type comes back as it is. `append_rows` says what happens to values that the format cannot hold.
 #[pyfunction]
 #[pyo3(signature = (path, columns, header=None, *, schema=None, ascii=false, cards=None, checksum=false,
                     logical_nulls=None, replace=None, lasts=false))]
@@ -890,6 +894,12 @@ fn way(may_widen: bool, most_heap: u64) -> Way {
 
 /// Add rows to a table. Columns that are not there get no values, and those with None get missing ones. `stored` names
 /// columns whose values are what the file has, whatever TSCAL and TZERO say.
+///
+/// A value that its column cannot hold is an error with the number of its row among the new ones, and so is a text with
+/// anything but printable ASCII. NaN becomes the number that a column of integers has for missing values, if it has
+/// one. As in CFITSIO, such a column cuts what is behind the point of a float, or rounds it if there is a scale or an
+/// offset, a column of texts cuts those that are too long, and one of floats with 4 bytes has fewer digits than those
+/// with 8.
 ///
 /// Without `may_widen`, it returns False and changes nothing when a table with arrays of different lengths gets so much
 /// of them that all rows have to become longer.

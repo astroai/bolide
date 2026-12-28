@@ -133,11 +133,15 @@ WRONG = {
     "too large": lambda count: {"I": np.full(count, 2**40)},
     "a row is missing": lambda count: {"I": np.zeros(count - 1, "i4")},
     "too narrow": lambda count: {"W": np.zeros((count, 39), "f4")},
+    "infinite when it is there": lambda count: {"W": np.full((count, 40), 1e300)},
+    "NaN among integers": lambda count: {"I": np.full(count, np.nan)},
+    "a newline in a text": lambda count: {"T": ["a\nb"] * count},
     "no such column": lambda count: {"Z": np.zeros(count)},
     "no numbers": lambda count: {"X": ["a"] * count},
 }
 WRONG_ARRAYS = {
     "too large": lambda count: {"V": [np.array([1, 2**40])] * count},
+    "NaN among integers": lambda count: {"V": [np.array([1, np.nan])] * count},
     "a row is missing": lambda count: {"V": [np.zeros(9, "i2")] * (count - 1)},
 }
 WRITES = {

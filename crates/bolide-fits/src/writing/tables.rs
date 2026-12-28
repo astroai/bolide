@@ -19,7 +19,9 @@ pub struct New<'a> {
 }
 
 /// What the caller says about a column. Everything else follows from its values, which are those that the file stores,
-/// whatever `scale` and `zero` say they mean.
+/// whatever `scale` and `zero` say they mean. Only the formats S, U, V and W, which CFITSIO has for signed bytes and
+/// unsigned integers, are for the values that a reader finds. Without a format, scale and zero, they are taken for such
+/// numbers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Schema {
     /// TFORM.
@@ -70,14 +72,21 @@ impl Format {
     }
 }
 
-fn letter(dtype: DType) -> Result<char> {
+/// The letters of CFITSIO for types that FITS does not have. They mean another type, and a TZERO that is added to it.
+const WITH_OFFSET: [u8; 4] = *b"SUVW";
+
+/// The letter for all numbers of a type. If they are `scaled`, a column has them as they are, and nothing is added.
+fn letter(dtype: DType, is_scaled: bool) -> Result<char> {
     Ok(match dtype {
+        DType::Int8 if !is_scaled => 'S',
+        DType::UInt16 if !is_scaled => 'U',
+        DType::UInt32 if !is_scaled => 'V',
+        DType::UInt64 if !is_scaled => 'W',
         DType::Bool => 'L',
-        // A signed byte is stored with the same bits, and TZERO says how to read them.
-        DType::UInt8 | DType::Int8 => 'B',
-        DType::Int16 => 'I',
-        DType::Int32 => 'J',
-        DType::Int64 => 'K',
+        DType::UInt8 => 'B',
+        DType::Int8 | DType::Int16 => 'I',
+        DType::UInt16 | DType::Int32 => 'J',
+        DType::UInt32 | DType::UInt64 | DType::Int64 => 'K',
         DType::Float32 => 'E',
         DType::Float64 => 'D',
         DType::Complex64 => 'C',
@@ -125,6 +134,7 @@ impl New<'_> {
     fn format(&self, is_ascii: bool) -> Result<String> {
         let wanted = self.schema.format.as_deref();
         let parts = wanted.map(Format::new).transpose()?;
+        let is_scaled = self.schema.scale.is_some() || self.schema.zero.is_some();
         match &self.payload {
             Payload::Numbers(from) | Payload::Logicals(from, _) => {
                 let (rows, each) = match *from.shape() {
@@ -148,7 +158,7 @@ impl New<'_> {
                     return if is_ascii {
                         Ok(ascii_format(dtype)?.into())
                     } else {
-                        Ok(format!("{each}{}", letter(dtype)?))
+                        Ok(format!("{each}{}", letter(dtype, is_scaled)?))
                     };
                 };
                 if !is_ascii && rows > 0 && parts.repeat != each {
@@ -161,7 +171,7 @@ impl New<'_> {
                 Ok(wanted.into())
             }
             Payload::Texts(texts) => {
-                texts.check()?;
+                texts.check(&self.name)?;
                 Ok(match wanted {
                     Some(wanted) => wanted.into(),
                     None if is_ascii => format!("A{}", texts.longest().max(1)),
@@ -178,7 +188,7 @@ impl New<'_> {
                 }
                 match (wanted, dtype.or(rows.first().map(|row| row.dtype))) {
                     (Some(wanted), _) => Ok(wanted.into()),
-                    (None, Some(dtype)) => Ok(format!("1P{}", letter(dtype)?)),
+                    (None, Some(dtype)) => Ok(format!("1P{}", letter(dtype, is_scaled)?)),
                     (None, None) => Err(Error::Argument(format!(
                         "column '{0}': cannot infer a FITS format from an empty sequence; pass an array or \
                          schema={{'{0}': {{'format': ...}}}}",
@@ -239,6 +249,7 @@ pub fn add(
             }
         }
     }
+    let formats: Vec<_> = table.iter().map(|format| Format::new(format)).collect::<Result<_>>()?;
     let table: Vec<_> = table
         .iter()
         .zip(&columns)
@@ -265,7 +276,7 @@ pub fn add(
         let target = Target {
             index,
             name: &column.name,
-            is_stored: true,
+            is_stored: !WITH_OFFSET.contains(&formats[index].letter),
             what: CREATE,
         };
         ready.push(target.prepare(file, column.payload, rows)?);

@@ -444,7 +444,6 @@ fn put_arrays<'a>(
         }
         cells.push(Put {
             index: column.index,
-            name: column.name,
             start: column.start,
             size: if column.is_long { 16 } else { 8 },
             how: How::Places {

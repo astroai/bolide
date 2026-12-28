@@ -29,7 +29,7 @@ impl Entry {
     /// Or the reason why it cannot be.
     pub fn new(key: &str, value: Value<'static>, comment: &str) -> Result<Entry> {
         match &value {
-            Value::Text(text) => check_text(text, "header value")?,
+            Value::Text(text) => check_text(text.as_bytes(), "header value")?,
             Value::Large(digits) if digits.len() > LONGEST => {
                 let text = format!("FITS header integer has too many digits for one card: {key}");
                 return Err(Error::Internal(text));
@@ -59,17 +59,18 @@ impl Entry {
 
 /// FITS has nothing but printable ASCII. What else is in a text is refused, because without it, it would be another
 /// text.
-pub fn check_text(text: &str, what: &str) -> Result<()> {
+pub fn check_text(text: impl AsRef<[u8]>, what: &str) -> Result<()> {
+    let text = text.as_ref();
     let is_good = |c: u8| (b' '..=b'~').contains(&c);
     // Looking at all of them is faster than to stop at the first one.
-    if text.bytes().fold(true, |good, c| good & is_good(c)) {
+    if text.iter().fold(true, |good, &c| good & is_good(c)) {
         return Ok(());
     }
-    match text.bytes().position(|c| !is_good(c)) {
+    match text.iter().position(|&c| !is_good(c)) {
         None => Ok(()),
         Some(index) => Err(Error::Argument(format!(
             "{what} must contain only printable ASCII characters (32..126); unexpected byte {} at index {index}",
-            text.as_bytes()[index]
+            text[index]
         ))),
     }
 }
