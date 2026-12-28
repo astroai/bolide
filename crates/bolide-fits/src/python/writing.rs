@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use bolide::encode::Codec;
+use bolide_base::lock::process;
 use bolide_base::publish::Draft;
 use bolide_base::python::{View, os_error};
 use bolide_base::steady::steady;
@@ -1128,8 +1129,7 @@ fn delete_key(py: Python<'_>, path: &str, hdu: usize, key: &str, is_alone: bool,
 /// Write DATASUM and CHECKSUM of an HDU, or bring them up to date. After a change of nothing but its header, a DATASUM
 /// that is there is believed, and no data are read. When `is_alone` is true, the file ends with this header, and its
 /// data come later. Another call has to follow then, and does not have to move them. This is a change of the header,
-/// see
-/// `write_cards`.
+/// see `write_cards`.
 #[pyfunction]
 #[pyo3(signature = (path, hdu, *, only_header=false, is_alone=false, atomic=false))]
 fn write_checksums(
@@ -1206,17 +1206,28 @@ fn write_datasum(py: Python<'_>, path: &str, hdu: usize, sum: &str, atomic: bool
 
 // ---- streams ----
 
-/// A file that is open until somebody closes it. No two threads can write to it at the same time.
-struct Open<T>(Mutex<Option<T>>);
+/// A file that is open until somebody closes it. No two threads can write to it at the same time, and a child process
+/// not at all: what it writes would be where its parent writes too, and nobody would know of it.
+struct Open<T> {
+    stream: Mutex<Option<T>>,
+    process: u32,
+}
 
 impl<T: Send> Open<T> {
     fn new(stream: T) -> Open<T> {
-        Open(Mutex::new(Some(stream)))
+        Open {
+            stream: Mutex::new(Some(stream)),
+            process: process(),
+        }
     }
 
     fn with<R>(&self, name: &str, work: impl FnOnce(&mut Option<T>) -> PyResult<R>) -> PyResult<R> {
+        if self.process != process() {
+            let text = format!("{name} belongs to the process that has opened it, and this is a child of that one");
+            return Err(PyRuntimeError::new_err(text));
+        }
         // Whoever has it needs Python to come to an end, so nobody waits here.
-        match self.0.try_lock() {
+        match self.stream.try_lock() {
             Ok(mut stream) => work(&mut stream),
             Err(_) => Err(PyRuntimeError::new_err(format!("{name} is in use by another thread"))),
         }

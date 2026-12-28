@@ -716,8 +716,9 @@ def test_a_child_that_has_the_file_too_keeps_nobody_waiting(tmp_path):
 
 
 @pytest.mark.filterwarnings("ignore:This process:DeprecationWarning")
-def test_a_child_that_ends_leaves_the_streams_of_its_parent_alone(tmp_path):
-    """It has a copy of them, and forgets that when it ends as any program does."""
+def test_a_child_leaves_the_streams_of_its_parent_alone(tmp_path):
+    """It has a copy of them, and forgets that when it ends as any program does. To write to them is an error there: its
+    rows would be where those of its parent go as well."""
     rows, image = str(tmp_path / "rows.fits"), str(tmp_path / "image.fits")
     _native.write_table(rows, {"n": np.arange(3)})
     pixels = np.arange(600, dtype="i2").reshape(20, 30)
@@ -727,8 +728,20 @@ def test_a_child_that_ends_leaves_the_streams_of_its_parent_alone(tmp_path):
     before = Path(rows).read_bytes(), Path(image).read_bytes()
     child = os.fork()
     if not child:
-        streams.clear()
-        os._exit(0)
+        try:
+            for do in (
+                lambda: streams[0].write({"n": np.arange(9)}),
+                lambda: streams[0].write_bytes(np.zeros((1, 8), "u1")),
+                lambda: streams[1].write(pixels[10:], 10),
+                *(stream.close for stream in streams),
+            ):
+                with pytest.raises(RuntimeError, match="belongs to the process that has opened it"):
+                    do()
+            assert streams[0].num_rows == 5
+            streams.clear()
+            os._exit(0)
+        finally:
+            os._exit(1)
     assert os.waitpid(child, 0)[1] == 0
     assert (Path(rows).read_bytes(), Path(image).read_bytes()) == before
     streams[0].write({"n": np.arange(5, 7)})
