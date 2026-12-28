@@ -14,6 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 START = """
+import glob
 import os
 import time
 cores = os.sched_getaffinity(0)
@@ -86,9 +87,15 @@ def test_somebody_asks_for_more_threads_than_cores():
 def test_openmp_binds_only_its_own_threads(name, value):
     is_bound, *counts, has_all = run(
         """
+        def numbers(path):
+            ends = [part.split("-") for part in open(path).read().strip().split(",") if part]
+            return {core for part in ends for core in range(int(part[0]), int(part[-1]) + 1)}
+
         print(len(os.sched_getaffinity(0)) < len(cores), _native.threads(), _native.processors())
         found = threads()
-        print(len(found), all(where == cores for where in found))
+        # Threads that work together stay near one memory, if the machine has several.
+        groups = [cores & numbers(path) for path in glob.glob("/sys/devices/system/node/node*/cpulist")]
+        print(len(found), all(where in (cores, *groups) for where in found))
         """,
         **{name: value},
     )
