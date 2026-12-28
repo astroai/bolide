@@ -465,11 +465,22 @@ fn text_column(name: &str, stored: &structure::Column) -> Result<Column> {
     })
 }
 
+/// The number in a card, which can stand in quotes. There is none in an empty text, where C finds a 0.
+fn number(card: Option<&Card>) -> Option<f64> {
+    value(card, |value| {
+        let is_empty = value.starts_with(b"'") && cards::string(value)?.trim_ascii().is_empty();
+        Ok((!is_empty).then_some(cards::real(value)?))
+    })?
+}
+
 /// The text in a card that should have a number. CFITSIO ignores such a card, and then the numbers can be wrong.
 fn no_number(card: Option<&Card>) -> Option<String> {
+    if number(card).is_some() {
+        return None;
+    }
     let text = value(card, cards::string)?;
-    let is_number = text.trim_ascii().is_empty() || value(card, cards::real).is_some();
-    (!is_number).then(|| String::from_utf8_lossy(text.trim_ascii()).into_owned())
+    let text = text.trim_ascii();
+    (!text.is_empty()).then(|| String::from_utf8_lossy(text).into_owned())
 }
 
 /// Offsets that make a column with a sign one without, or the other way round. A header can have rounded them.
@@ -489,7 +500,7 @@ fn find_meaning(column: &mut Column, cards: &Cards<'_>) {
         // The bits of a column can be scaled in theory. All others have no numbers.
         return;
     };
-    let (scale, zero) = (value(cards.scale, cards::real), value(cards.zero, cards::real));
+    let (scale, zero) = (number(cards.scale), number(cards.zero));
     let has_scale = scale.is_some() || zero.is_some();
     let (scale, zero) = (scale.unwrap_or(1.0), zero.unwrap_or(0.0));
     let is_text = matches!(column.form, Form::Text { .. });

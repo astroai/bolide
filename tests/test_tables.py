@@ -193,6 +193,21 @@ def test_conditions_on_tensors_of_every_type():
                 _native.matching_rows({"A": torch.ones(3, dtype=kind)}, test)
 
 
+def test_a_text_where_a_scale_should_be(tmp_path):
+    def read(**cards):
+        return table(tmp_path / "a.fits", [("A", "J", cards)], cut(np.array([1, 5], ">i4"))).read()["A"]
+
+    # An empty text says nothing, as for CFITSIO and Astropy. It is not the number 0.
+    for cards in ({"TSCAL": ""}, {"TZERO": ""}, {"TSCAL": "", "TZERO": "", "TNULL": 5}):
+        assert same(read(**cards), np.array([1, 5], "i4")), cards
+    assert same(read(TSCAL="", TZERO=0.5), np.array([1.5, 5.5]))
+    # A number in quotes is one.
+    assert same(read(TSCAL="2", TZERO="1D1"), np.array([12.0, 20.0]))
+    for cards in ({"TSCAL": "junk"}, {"TZERO": "2x"}):
+        with pytest.raises(ValueError, match="is not a number"):
+            read(**cards)
+
+
 def test_numbers_that_a_column_cannot_hold(tmp_path):
     """None of its values is equal to them, but each is smaller or larger. All others become the closest one it has."""
     exact = {">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le}
