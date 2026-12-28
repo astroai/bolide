@@ -33,7 +33,7 @@ The tests of a library skip what is not installed, so add as much as you like of
 | all other codecs | `crates/bolide-codecs` | `crates/bolide-codecs/tests`, with chunks of the original libraries, and `fuzz` |
 | small pieces of a file | `crates/bolide-gather` | next to the code |
 | files on servers | `crates/bolide-far`. The part in Python is `src/far.py` | next to the code, and `tests/test_far*.py` with a server that makes mistakes |
-| the example for a new format | `examples/npy_reader` | `tests/test_documents.py` |
+| the examples for a new format | `examples/npy_reader`, `examples/netcdf_reader` | `tests/test_documents.py`, `tests/test_netcdf_reader.py` |
 
 Before you change something in `bolide-base`, read [docs/crates.md](docs/crates.md): files, threads, memory, and what a
 `fork` does to them.
@@ -72,7 +72,7 @@ Lines are at most 120 characters. Libraries on bolide work on Windows as well. A
 go wrong, and needs no Windows, only `gcc-mingw-w64-x86-64` for the libraries in C:
 
     rustup target add x86_64-pc-windows-gnu
-    cargo clippy --target x86_64-pc-windows-gnu --workspace --exclude npy_reader --exclude bolide-checks \
+    cargo clippy --target x86_64-pc-windows-gnu --workspace --exclude npy_reader --exclude netcdf_reader --exclude bolide-checks \
         --all-targets -- -D warnings
 
 After a change to a decoder, or to anything else that takes bytes of others, let the fuzzer run for a while: [what must

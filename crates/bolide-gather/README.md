@@ -8,11 +8,12 @@ decides how to read them:
 - Long pieces go straight to their place in the result.
 - A slow disk hears of all pieces before the first one is needed, with as few questions as make sense.
 - Where the system can show the file, and has it in memory, nothing is read into other memory first.
-- A long request on a quick disk can go past the page cache.
+- A long request on a quick disk can go past the page cache, if you ask for that with `past_the_cache`.
 
 A `Block` says where values are: so many in a row, from a place in the file to a place in memory, and how that repeats.
-Every axis of an array adds a `Repeat`, so a box in an array of any shape is one block. `Encoding` says how a value is
-written: as so many bytes, maybe in the other order, or as a bit.
+Every axis of an array adds a `Repeat`, so a box in an array of any shape is one block, and the order of the axes makes
+no difference. `Encoding` says how a value is written: as so many bytes, maybe in the other order, or as a bit. Places
+are counted in values. If the rows of a table are no whole number of them long, count in bytes, as here:
 
 ```rust
 use std::sync::Arc;
@@ -44,7 +45,9 @@ assert!(column.numbers::<u32>().iter().copied().eq(0..1000));
   error.
 - `Goal` says what for: to read, to read past the caches of the processor, to ask a slow disk only, or to make a `Plan`.
 - `past_the_cache` reads such plans past the page cache, if that is the best way.
-- `each_part` reads parts on several threads, and asks for the next ones ahead of time.
+- `each_part` reads parts on several threads, and asks for the next ones ahead of time, with a function that adds the
+  same blocks for `Goal::Ask`. The example [`netcdf_reader`](../../examples/netcdf_reader/src/lib.rs) does that for
+  boxes of large arrays.
 - `Origin` is a source of bytes that can have a way past the page cache, and `Disk` is one for a file. `Kept` keeps it
   open, and does the work again if another program writes to the file meanwhile.
 - `scatter`, `repeat`, `swap` and `unpack_bits` are the loops, for whoever has the bytes already.

@@ -38,5 +38,5 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo clippy --workspace --exclude npy_reader --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude npy_reader --exclude bolide-checks --release
+      - run: cargo clippy --workspace --exclude npy_reader --exclude netcdf_reader --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude npy_reader --exclude netcdf_reader --exclude bolide-checks --release

@@ -15,5 +15,8 @@ bolide-base = { path = "../../crates/bolide-base", features = ["python"] }
 bolide-far = { path = "../../crates/bolide-far", features = ["python"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
 
-# None of those of the workspace, so that this file works outside of it as well.
+# None of those of the workspace, so that this file works outside of it as well. There, these make it quicker:
+# [profile.release]
+# lto = true
+# codegen-units = 1
 [lints]

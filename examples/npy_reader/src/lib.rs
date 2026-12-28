@@ -127,10 +127,7 @@ fn read(source: &Bound<'_, PyAny>, library: Library) -> PyResult<Py<PyAny>> {
     let given = Given::of(source)?;
     // Other threads of Python run meanwhile, and Ctrl-C ends the wait for a server.
     let array = away(py, || match given {
-        Given::Path(path) => load(&path).map_err(|error| match error {
-            Error::Missing(_) | Error::Forbidden(_) => error, // These name the file already.
-            error => error.at(path.display()),
-        }),
+        Given::Path(path) => load(&path).map_err(|error| error.at(path.display())),
         Given::Bytes(bytes) => numbers_of(&Bytes(bytes)),
         Given::Store(store, name) => FarFile::open(store)
             .and_then(|file| numbers_of(&file))

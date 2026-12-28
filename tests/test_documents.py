@@ -65,9 +65,10 @@ def test_the_names_on_a_page_are_there(page):
         assert is_file or last in known, call
 
 
-def test_the_steps_to_a_reader_are_those_of_the_example():
+def test_the_steps_to_a_reader_are_those_of_the_examples():
     page = ROOT / "docs" / "a-reader-for-your-format.md"
-    code, cargo = (EXAMPLE / "src" / "lib.rs").read_text(), (EXAMPLE / "Cargo.toml").read_text()
+    code = "".join(path.read_text() for path in ROOT.glob("examples/*/src/lib.rs"))
+    cargo = (EXAMPLE / "Cargo.toml").read_text()
     steps = blocks(page, "rust")
     assert len(steps) >= 5
     for step in steps:
@@ -77,6 +78,12 @@ def test_the_steps_to_a_reader_are_those_of_the_example():
 
 
 # The example.
+
+
+def saved(numbers):
+    content = io.BytesIO()
+    np.save(content, numbers)
+    return content.getvalue()
 
 
 @pytest.fixture(scope="module")
@@ -112,11 +119,6 @@ def test_the_example_reads_from_anywhere(npy_reader, tmp_path, way):
         fsspec.filesystem("memory").pipe("/numbers.npy", content)
         return "memory://numbers.npy"
 
-    def saved(numbers):
-        content = io.BytesIO()
-        np.save(content, numbers)
-        return content.getvalue()
-
     many = np.random.default_rng(3).normal(size=(3, 700, 800))
     for numbers in np.arange(24, dtype="i2").reshape(2, 3, 4), np.zeros((0, 5)), np.array(7, "u1"), many:
         found = npy_reader.read(source(saved(numbers)))
@@ -135,6 +137,11 @@ def test_the_example_says_what_is_missing(npy_reader, tmp_path):
         npy_reader.read(tmp_path / "nothing.npy")
     with pytest.raises(TypeError, match="it takes a path, an address"):
         npy_reader.read(3)
+    (tmp_path / "cut.npy").write_bytes(saved(np.zeros(100))[:300])
+    for name in ".", "cut.npy", "nothing.npy":  # Each error names its file once.
+        with pytest.raises(OSError) as error:
+            npy_reader.read(tmp_path / name)
+        assert str(error.value).count(str(tmp_path / name)) == 1
 
 
 # The core knows no format.
@@ -149,6 +156,7 @@ ALLOWED = {
     "bolide-far/src/far.py": {"Zarr"},
     "bolide-far/README.md": {"Zarr"},
     "bolide-codecs/tests/vectors.py": {"h5py"},
+    "bolide-codecs/tests/cases.py": {"HDF5"},
 }
 
 

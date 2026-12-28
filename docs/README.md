@@ -7,4 +7,5 @@
 | look something up | the front page of each crate, and `cargo doc --open --no-deps` |
 | make bolide better | [AGENTS.md](../AGENTS.md), and [what must hold whatever the bytes are](../fuzz/README.md) |
 
-[`examples/npy_reader`](../examples/npy_reader/src/lib.rs) is a whole reader to copy.
+[`examples/npy_reader`](../examples/npy_reader/src/lib.rs) is a whole reader to copy, and
+[`examples/netcdf_reader`](../examples/netcdf_reader/src/lib.rs) a longer one, for a format of climate and weather.

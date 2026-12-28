@@ -18,10 +18,15 @@ the same from a file that is open: True
 whole versions of a file that changes: True
 ```
 
-To begin your own, copy this folder to a place outside of this repository, and replace `npy_reader` by another name in
-both `.toml` files, in the last function of `src/lib.rs` and in `try_it.py`. Then replace what reads the header. The
-rest of this page goes through it, and [the last part](#what-is-here-for-which-format) says what is here for which
-format.
+To begin your own, copy this folder to a place outside of this repository, and replace `npy_reader` and `npy-reader` by
+another name in both `.toml` files, in the last function of `src/lib.rs` and in `try_it.py`. Then replace what reads the
+header. The rest of this page goes through it, and [the last part](#what-is-here-for-which-format) says what is here for
+which format.
+
+[`examples/netcdf_reader`](../examples/netcdf_reader/src/lib.rs) is a longer one, for netCDF classic files as climate
+models and weather services have them. It has all that the first one lacks: boxes of large arrays, numbers with the
+highest byte first, records, and a header that stays known. Its first version took 23 minutes to write, by somebody who
+had only this page and the crates.
 
 ## 1. `Cargo.toml`
 
@@ -36,6 +41,14 @@ Outside of this repository, these come from a commit of it, and not from a path:
 
 ```toml
 bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features = ["python"] }
+```
+
+A profile makes the module smaller and some loops quicker, but only that of the outermost `Cargo.toml` counts:
+
+```toml
+# [profile.release]
+# lto = true
+# codegen-units = 1
 ```
 
 `pyproject.toml` has all that `pip install .` needs. With `abi3-py311`, one build works for every Python from 3.11 on.
@@ -76,9 +89,9 @@ one from a server many milliseconds, so there, all has to be on its way at the s
 it is, and asks for the next parts only where that helps.
 
 If your numbers are compressed, or in chunks, this is where the work is. `bolide-pack` unpacks DEFLATE and BZIP2,
-`bolide-codecs` has zstd, Blosc and more of them, and `recent` keeps chunks that are wanted again. If somebody wants
-only some of the numbers, `bolide-gather` reads just these. The type of an `Array` is one of the 15 of `DType`, in the
-order of bytes of this machine.
+`bolide-codecs` has zstd, Blosc and more of them, and `recent` keeps chunks that are wanted again. The type of an
+`Array` is one of the 15 of `DType`, in the order of bytes of this machine. If your files have the other one, or if
+somebody wants only a part of an array, go on with [the next step but two](#6-a-part-of-a-large-array).
 
 ## 4. One version of the file
 
@@ -108,10 +121,7 @@ fn read(source: &Bound<'_, PyAny>, library: Library) -> PyResult<Py<PyAny>> {
     let given = Given::of(source)?;
     // Other threads of Python run meanwhile, and Ctrl-C ends the wait for a server.
     let array = away(py, || match given {
-        Given::Path(path) => load(&path).map_err(|error| match error {
-            Error::Missing(_) | Error::Forbidden(_) => error, // These name the file already.
-            error => error.at(path.display()),
-        }),
+        Given::Path(path) => load(&path).map_err(|error| error.at(path.display())),
         Given::Bytes(bytes) => numbers_of(&Bytes(bytes)),
         Given::Store(store, name) => FarFile::open(store)
             .and_then(|file| numbers_of(&file))
@@ -138,7 +148,50 @@ fn npy_reader(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 `gil_used = true` has to be there: the functions for tensors rely on it.
 
-## 6. Test it
+## 6. A part of a large array
+
+A box of an array is many short runs of numbers, with gaps between them. `bolide-gather` reads such runs, and decides
+what is quickest for this file: one long read, many short ones, or none, if the system has the file in memory. You say
+where the numbers are. This is from the example for netCDF, and works for any number of axes:
+
+```rust
+    let swapped = (size > 1 && cfg!(target_endian = "little")).then_some(size);
+    let mut gather = Gather::new(origin, Encoding::Plain { size, swapped }, goal);
+```
+
+The file has the highest byte first, so each number of `size` bytes is turned around on its way. Then comes one number,
+and after that the same again for each index of the last axis, of the one before it, and so on:
+
+```rust
+    let mut block = Block::run(variable.begin + first, 0, 0, 1);
+```
+
+```rust
+        block.repeat(count, stride / size as u64, len);
+        len *= count;
+```
+
+A `Repeat` says how many times, how far apart in the file, and how far apart in memory, both in numbers. The order of
+the repeats makes no difference. Records are only one more axis, whose stride is the length of a record. If that is no
+multiple of the size of a number, count in bytes, with `Encoding::Plain { size: 1, swapped: None }`, or add a block for
+each record.
+
+`origin` is an `Arc<dyn Origin>`. Bytes in memory are one, `Disk::from(file.clone())` makes one of a file from
+`files::open`, and `Timed(file)` one of a `FarFile`.
+
+For a long box, split it into parts of about a megabyte, and let several threads read:
+
+```rust
+    let ask = |i: usize| _ = gather(origin, variable, &strides, &parts[i], Goal::Ask);
+    each_part(jobs, PART, pool::available(), ask, |(part, out)| {
+        let goal = if is_past { Goal::Past(out) } else { Goal::Read(out) };
+        gather(origin, variable, &strides, part, goal)
+    })?;
+```
+
+The same function reads a part, or with `Goal::Ask`, only tells a slow disk or a server what comes next.
+
+## 7. Test it
 
 - Compare it with a slow and simple reader, on files with random numbers of each type.
 - Damage files: cut them at each byte, and change some bytes. Each of them is an error or gives an answer, and none ends
@@ -150,8 +203,21 @@ fn npy_reader(module: &Bound<'_, PyModule>) -> PyResult<()> {
 ## What to decide
 
 **What to keep.** `files::open` keeps the file open for the next call, together with what you have found out about it.
-`file.known::<Facts>()` gives your own struct for this version of the file, for example with the places of all chunks.
-It goes away when the file changes.
+`file.known::<Facts>()` gives your own struct for this version of the file, for example with its header or with the
+places of all chunks. It goes away when the file changes. The struct begins empty, so what is in it is a `Once`:
+
+```rust
+#[derive(Default)]
+struct Facts(Once<Arc<Header>>);
+```
+
+```rust
+            let known = file.known::<Facts>();
+```
+
+```rust
+            let header = known.0.get_or_try_init(|| header_of(&*origin).map(Arc::new));
+```
 
 **Read or map.** `file.look()` shows the bytes of a file without a copy. It is quicker for many small parts, but these
 bytes can change while you look at them.
@@ -184,8 +250,8 @@ So a reader for another field is often only what looks at the headers. For examp
 - **GRIB2**, for weather models: fields that are packed with CCSDS, as those of ECMWF are, come out of
   `bolide_codecs::Szip`. Each is a whole number, to which the header gives a scale and an offset. Those that are packed
   as differences of groups of numbers, as in the HRRR of NOAA, take a loop on `bolide_codecs::bits`.
-- **netCDF**, for climate and oceans: files of version 4 are HDF5, so torchhdf5 reads them. The older kind has numbers
-  in a row with the highest byte first, for which `bolide-gather` is made.
+- **netCDF**, for climate and oceans: files of version 4 are HDF5, so torchhdf5 reads them. For the older kind, the
+  example [`netcdf_reader`](../examples/netcdf_reader/src/lib.rs) is a reader.
 - **Zarr**, for all of them in the cloud: `bolide-codecs` has its codecs, and `bolide-far` asks for many chunks at the
   same time. torchvisibility has a reader for versions 2 and 3.
 

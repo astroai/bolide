@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "examples/npy_reader", "fuzz/checks"]
+members = ["crates/*", "examples/*", "fuzz/checks"]
 exclude = ["fuzz"]
 resolver = "3"
 
