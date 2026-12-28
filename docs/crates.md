@@ -20,6 +20,8 @@ and this page has what a large one needs to know.
   torchfits, and [`_native.pyi`](../python/bolide/_native.pyi) has its functions. `bolide.open` is for everybody.
 - **torchhdf5** compiles `bolide-base` and `bolide-pack` into a module of its own, and **torchvisibility** `bolide-base`
   and the crates of torchhdf5. Neither needs the wheel of bolide.
+- All of it works on Linux and macOS. The first three crates also do on Windows, where torchhdf5 needs them. There,
+  files are read and never mapped, and none stays open, since nobody could replace a file that is open.
 
 A crate is a dependency like any other. None is on crates.io yet, so name a commit:
 

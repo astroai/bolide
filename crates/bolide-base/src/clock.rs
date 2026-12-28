@@ -89,8 +89,9 @@ fn usual_clock() -> Option<i64> {
 fn steady_clock() -> Option<i64> {
     #[cfg(windows)]
     {
-        static BEGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        i64::try_from(BEGIN.get_or_init(std::time::Instant::now).elapsed().as_nanos()).ok()
+        use std::time::Instant;
+        static BEGIN: crate::lock::Once<Instant> = crate::lock::Once::new();
+        i64::try_from(BEGIN.get_or_init(Instant::now).elapsed().as_nanos()).ok()
     }
     #[cfg(target_os = "linux")]
     return read(libc::CLOCK_BOOTTIME);

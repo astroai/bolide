@@ -28,18 +28,22 @@ pub fn open(_file: &File) -> Option<File> {
 pub struct Loaded(Infallible);
 
 impl Loaded {
+    /// The part of the file that was wanted.
     pub fn range(&self) -> &Range<u64> {
         match self.0 {}
     }
 
+    /// The bytes of this part.
     pub fn bytes(&self) -> &[u8] {
         match self.0 {}
     }
 
+    /// The bytes, and what follows them in memory. Those can be anything.
     pub fn and_more(&self) -> &[u8] {
         match self.0 {}
     }
 
+    /// About how much memory they take.
     pub fn room(&self) -> usize {
         match self.0 {}
     }

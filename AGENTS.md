@@ -71,6 +71,12 @@ which GCC has it. `engines/to_float32/zig` shows how.
 | Python 3.11+ | `ruff format` | `ruff check`, `pytest` |
 | C17 | `clang-format` | `-Wall -Wextra -Werror` |
 
+torchhdf5 needs `bolide-map`, `bolide-base` and `bolide-pack` on Windows as well. After a change there, a compiler for it
+sees most of what can go wrong, and needs no Windows:
+
+    rustup target add x86_64-pc-windows-gnu
+    cargo clippy --target x86_64-pc-windows-gnu -p bolide-map -p bolide-base -p bolide-pack --all-targets -- -D warnings
+
 After a change to a docstring of `bolide.open` or what it returns, run `python docs/make_reference.py`. The programs in
 `docs/` and `examples/` are tests, too: `pytest tests/test_documents.py tests/test_examples.py`.
 
