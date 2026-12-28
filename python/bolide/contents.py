@@ -104,7 +104,9 @@ def _sides(file, header, number, keyword):
 
 
 def version(header):
+    """EXTVER as `bolide.open` understands it, which can have a decimal point."""
     try:
-        return int(header.get("EXTVER", 1))
+        number = float(header.get("EXTVER", 1))
     except ValueError:
         return 1
+    return int(number) if number.is_integer() else 1

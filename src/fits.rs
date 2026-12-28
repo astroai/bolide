@@ -143,11 +143,12 @@ impl Header {
     /// The value of a keyword as text, or None when it is absent or empty. When it is there twice, the first one counts.
     pub fn text(&self, name: &str) -> Option<&str> {
         let value = self.values(name).next()?;
-        // Text can hold a quote, written twice. No keyword that matters here does.
-        let text = value
-            .strip_prefix('\'')
-            .map_or(value, |text| text.trim_end_matches('\''));
-        Some(text.trim()).filter(|text| !text.is_empty())
+        Some(unquoted(value).trim()).filter(|text| !text.is_empty())
+    }
+
+    /// The same for text that can hold a quote, which a card has twice.
+    pub(crate) fn text_with_quotes(&self, name: &str) -> Option<String> {
+        self.text(name).map(|text| text.replace("''", "'"))
     }
 
     /// The first number with this name, as CFITSIO reads it for compressed images. None when there is no such card, or
@@ -274,11 +275,14 @@ impl Header {
 /// Whether the first card of a header says that this is one of a table. The name can be without quotes, but a quote only
 /// at its end belongs to the name.
 fn is_table(card: &Card) -> bool {
-    let text = value(card, "XTENSION").unwrap_or_default();
-    let name = text
-        .strip_prefix('\'')
-        .map_or(text, |text| text.strip_suffix('\'').unwrap_or(text));
+    let name = unquoted(value(card, "XTENSION").unwrap_or_default());
     ["BINTABLE", "TABLE", "A3DTABLE", "3DTABLE"].contains(&name.trim_matches(' '))
+}
+
+/// Text without the quotes around it. Its end can be missing.
+fn unquoted(value: &str) -> &str {
+    let text = value.strip_prefix('\'');
+    text.map_or(value, |text| text.strip_suffix('\'').unwrap_or(text))
 }
 
 /// The first 8 bytes as a number. There can be fewer, and it has zeros for the others.
@@ -388,7 +392,7 @@ pub(crate) fn value<'a>(card: &'a Card, name: &str) -> Option<&'a str> {
     let field = equals.map_or(&[][..], |equals| &text[equals + 1..]);
     let field = &field[field.iter().take_while(|&&byte| byte == b' ').count()..];
     let end = match field.first() {
-        Some(b'\'') => field[1..].iter().position(|&byte| byte == b'\'').map(|end| end + 2),
+        Some(b'\'') => end_of_text(field),
         // A complex number, whose end has to be there.
         Some(b'(') => match field.iter().position(|&byte| byte == b')') {
             Some(end) => Some(end + 1),
@@ -398,6 +402,19 @@ pub(crate) fn value<'a>(card: &'a Card, name: &str) -> Option<&'a str> {
     };
     // A value holds nothing but ASCII. Whatever this is instead, it is none that anybody knows.
     Some(std::str::from_utf8(&field[..end.unwrap_or(field.len())]).unwrap_or(UNKNOWN))
+}
+
+/// Where a text ends that this field begins with: behind the next quote, unless that is one of two, which stand for one in
+/// the text.
+fn end_of_text(field: &[u8]) -> Option<usize> {
+    let mut end = 1;
+    loop {
+        end += field[end..].iter().position(|&byte| byte == b'\'')? + 1;
+        if field.get(end) != Some(&b'\'') {
+            return Some(end);
+        }
+        end += 1;
+    }
 }
 
 /// An integer of a card. As in C, there can be tabs and the like in front of it.
@@ -557,6 +574,9 @@ mod tests {
             ("NAXIS 'a\x00' = 2", Some("")),
             ("NAXIS   = 'two\x00three'", Some("'two")),
             ("NAXIS   = 'two'\x00", Some("'two'")),
+            ("NAXIS   = 'two''s' / one", Some("'two''s'")),
+            ("NAXIS   = '''' / one", Some("''''")),
+            ("NAXIS   = 'two''\x00", Some("'two''")),
             ("NAXI\x00   = 2", None),
             ("NAXIS  == 2", Some("2")),
             ("NAXIS =3= 2", Some("2")),

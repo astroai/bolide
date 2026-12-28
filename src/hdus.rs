@@ -59,9 +59,8 @@ impl Name {
 
     pub fn is_of(&self, header: &Header) -> bool {
         let is_same = |key| {
-            header
-                .text(key)
-                .is_some_and(|name| name.eq_ignore_ascii_case(&self.text))
+            let name = header.text_with_quotes(key);
+            name.is_some_and(|name| name.eq_ignore_ascii_case(&self.text))
         };
         let version = || header.integer("EXTVER").ok().flatten().unwrap_or(1);
         (is_same("EXTNAME") || is_same("HDUNAME")) && self.version.is_none_or(|wanted| wanted == version())
@@ -102,9 +101,9 @@ pub fn listed(disk: &Disk) -> String {
             Ok(Some(shape)) => format!("an image of {}", by(&shape)),
             Err(_) => "an image that is damaged".to_owned(),
         };
-        let text = hdu.header.text("EXTNAME").or_else(|| hdu.header.text("HDUNAME"));
+        let text = ["EXTNAME", "HDUNAME"].iter().find_map(|key| hdu.header.text_with_quotes(key));
         let name = text.map(|text| Name {
-            text: text.to_owned(),
+            text,
             version: hdu.header.integer("EXTVER").ok().flatten(),
         });
         let name = name.map_or(String::new(), |name| format!(" {name}"));
