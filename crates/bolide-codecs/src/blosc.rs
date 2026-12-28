@@ -619,7 +619,7 @@ mod tests {
             undone(&chunk([2, 1, 0, 1], 16, 16, None, &[&row]), 16).unwrap(),
             [7; 16]
         );
-        assert_eq!(undone(&chunk([2, 1, 0, 1], 0, 16, None, &[]), 16).unwrap(), []);
+        assert!(undone(&chunk([2, 1, 0, 1], 0, 16, None, &[]), 16).unwrap().is_empty());
         assert!(undone(&chunk([2, 1, 0, 1], 16, 17, None, &[&row]), 16).is_err());
         assert!(undone(&chunk([2, 1, 0, 1], 16, 0, None, &[&row]), 16).is_err());
         assert!(undone(&chunk([2, 1, 0, 0], 16, 16, None, &[&row]), 16).is_err());
