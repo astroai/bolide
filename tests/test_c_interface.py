@@ -137,6 +137,8 @@ def test_null_is_an_error_and_no_crash(run, path):
     CHECK(bl_open_memory(bytes, 100, NULL, NULL), BL_ARGUMENT, "the place for the image is NULL");
     CHECK(bl_open(NULL, NULL, &none), BL_ARGUMENT, "the path is NULL");
     CHECK(bl_open_memory(NULL, 100, NULL, &none), BL_ARGUMENT, "the memory of the file is NULL");
+    CHECK(bl_open_memory(NULL, 0, NULL, &none), BL_FILE, "the file ends after 0 HDUs");
+    CHECK(bl_open_memory(NULL, -1, NULL, &none), BL_ARGUMENT, "the size of the file = -1 is negative");
     CHECK(bl_open_file(-1, NULL, &none), BL_ARGUMENT, "-1 is no descriptor");
     none = image;
     CHECK(bl_open("/no/file", NULL, &none), BL_FILE, "/no/file");
@@ -162,6 +164,8 @@ def test_null_is_an_error_and_no_crash(run, path):
     CHECK(bl_read(image, BL_F32, 0, start, 1, NULL, 1, out), BL_ARGUMENT, "the shape of the boxes is NULL");
     CHECK(bl_read(image, BL_F32, 0, start, 1, shape, 1, NULL), BL_ARGUMENT, "the output is NULL");
     CHECK(bl_read(image, BL_F32, 0, NULL, 0, shape, 1, NULL), BL_OK, "");
+    CHECK(bl_read(image, BL_F32, 0, start, -1, shape, 1, out), BL_ARGUMENT, "n = -1 is negative");
+    CHECK(bl_read(image, BL_F32, 0, start, INT64_MAX, shape, 1, out), BL_ARGUMENT, "could hold the start of the boxes");
     CHECK(bl_read_filled(image, BL_F32, 0, start, 1, shape, 1, NULL, out), BL_ARGUMENT, "the number for pixels");
     CHECK(bl_read_filled(image, BL_F32, 0, start, 1, shape, 1, out, NULL), BL_ARGUMENT, "the output is NULL");
     CHECK(bl_read_filled(NULL, BL_F32, 0, start, 1, shape, 1, out, out), BL_ARGUMENT, "the image is NULL");

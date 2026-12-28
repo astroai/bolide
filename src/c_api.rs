@@ -116,18 +116,17 @@ unsafe fn path<'a>(text: *const c_char) -> Option<&'a Path> {
     (!text.is_null()).then(|| Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(text) }.to_bytes())))
 }
 
-/// So many things of the caller.
+/// So many things of the caller. There may be nothing at a null pointer.
 ///
 /// # Safety
 /// `first` points to `n` of them, which stay as they are for as long as the result is in use.
-unsafe fn list<'a, T>(first: *const T, name: &str, n: i64, what: &str) -> Result<&'a [T]> {
-    let n = size(name, n)?;
+unsafe fn list<'a, T>(first: *const T, n: usize, what: &str) -> Result<&'a [T]> {
     if n == 0 {
         return Ok(&[]);
     }
     given(NonNull::new(first.cast_mut()), what)?;
     if n > isize::MAX as usize / size_of::<T>() {
-        return Err(Error::Argument(format!("no memory could hold {name} = {n}")));
+        return Err(Error::Argument(format!("no memory could hold {what} with {n} numbers")));
     }
     // SAFETY: the caller says so, and no array is larger than this.
     Ok(unsafe { slice::from_raw_parts(first, n) })
@@ -146,16 +145,9 @@ unsafe fn boxes<'a>(layout: &Layout, starts: *const i64, n: i64, shape: *const i
         .iter()
         .map(|&side| size("the side of a box", side))
         .collect::<Result<_>>()?;
-    let count = size("n", n)?
-        .checked_mul(axes)
-        .filter(|&count| count <= isize::MAX as usize / size_of::<i64>());
-    let count = count.ok_or_else(|| Error::Argument(format!("no memory could hold {n} boxes")))?;
-    if count == 0 {
-        return Ok((&[], shape));
-    }
-    given(NonNull::new(starts.cast_mut()), "the start of the boxes")?;
-    // SAFETY: the caller says so, and no array is larger than this.
-    Ok((unsafe { slice::from_raw_parts(starts, count) }, shape))
+    let count = size("n", n)?.saturating_mul(axes);
+    // SAFETY: the caller says so.
+    Ok((unsafe { list(starts, count, "the start of the boxes") }?, shape))
 }
 
 #[unsafe(no_mangle)]
@@ -281,9 +273,8 @@ pub unsafe extern "C" fn bl_open_memory(
     // SAFETY: the caller says so.
     unsafe {
         open(options, image, |hdu, options| {
-            let n = size("the size of the file", n)?;
-            given(NonNull::new(bytes.cast_mut()), "the memory of the file")?;
-            Held::from_memory(Arc::new(Foreign(slice::from_raw_parts(bytes, n))), hdu, options)
+            let bytes = list(bytes, size("the size of the file", n)?, "the memory of the file")?;
+            Held::from_memory(Arc::new(Foreign(bytes)), hdu, options)
         })
     }
 }
@@ -530,9 +521,9 @@ pub unsafe extern "C" fn bl_read_many(
 ) -> i32 {
     run(|| {
         // SAFETY: the caller says so.
-        let images = unsafe { list(images, "n_images", n_images, "the list of images") }?;
+        let images = unsafe { list(images, size("n_images", n_images)?, "the list of images") }?;
         // SAFETY: as above.
-        let which = unsafe { list(which, "n", n, "the image of each box") }?;
+        let which = unsafe { list(which, size("n", n)?, "the image of each box") }?;
         let number = |&image: &i64| {
             let known = usize::try_from(image).ok().filter(|&image| image < images.len());
             known.ok_or_else(|| no_image(image, images.len()))
@@ -664,13 +655,13 @@ pub unsafe extern "C" fn bl_read_tile(image: Option<&Held>, tile: i64, stream: *
     })
 }
 
-/// Memory of the caller. There may be nothing at a null pointer.
+/// Memory of the caller to read from.
 ///
 /// # Safety
-/// `bytes` points to `n` of them, which nobody changes as long as the result is in use.
+/// As for `list`.
 unsafe fn block<'a>(bytes: *const u8, n: i64) -> Result<&'a [u8]> {
     // SAFETY: the caller says so.
-    unsafe { list(bytes, "the number of bytes", n, "the input") }
+    unsafe { list(bytes, size("the number of bytes", n)?, "the input") }
 }
 
 /// Memory of the caller to write to.
