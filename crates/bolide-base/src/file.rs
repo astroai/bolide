@@ -716,7 +716,8 @@ impl<T: Source + ?Sized> Source for Arc<T> {
 
 /// So many times, a file from far away is copied, before anybody looks at it in place.
 const FIRST_COPIES: u32 = 3;
-/// Storage that keeps files in blocks of this size is at the other end of a network.
+/// Storage that keeps files in blocks of this size is at the other end of a network, unless it [is near](mounts::is_near). ZFS
+/// on a disk and memory with large pages can have such blocks as well.
 const LARGE_BLOCKS: u64 = 1 << 20;
 /// A read from there also takes what is around it, so many bytes together, because that takes hardly longer.
 pub const AROUND: u64 = 256 << 10;
@@ -742,7 +743,7 @@ pub(crate) fn place_of(file: &std::fs::File) -> io::Result<([u64; 2], bool)> {
 }
 
 fn is_far_away(block: u64, device: u64) -> bool {
-    block >= LARGE_BLOCKS || mounts::kind(device) == Kind::Program
+    mounts::kind(device) == Kind::Program || block >= LARGE_BLOCKS && !mounts::is_near(device)
 }
 
 /// Tell the system to read only what somebody asks for. From storage that [is far away](is_far), it would bring a whole
@@ -972,6 +973,23 @@ mod tests {
         });
         assert!(wrong.is_empty(), "{wrong:?}");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_blocks_in_this_machine_are_not_far_away() {
+        use std::os::unix::fs::MetadataExt;
+        let device = |path: &str| std::fs::metadata(path).unwrap().dev();
+        // These two have no disk, and only the first one is known to be memory.
+        let (memory, other) = (device("/dev/shm"), device("/proc"));
+        for (block, device, is_far) in [
+            (LARGE_BLOCKS, memory, false),
+            (LARGE_BLOCKS, other, true),
+            (LARGE_BLOCKS - 1, other, false),
+            (LARGE_BLOCKS, 0x801, false),
+        ] {
+            assert_eq!(is_far_away(block, device), is_far, "{block} {device}");
+        }
     }
 
     #[test]

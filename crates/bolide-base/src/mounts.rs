@@ -25,6 +25,9 @@ const LOCAL: [&str; 7] = [
     "fuse.squashfuse_ll",
 ];
 
+/// These have no disk of their own for Linux, and still keep their files in this machine.
+const NEAR: [&str; 4] = ["tmpfs", "ramfs", "btrfs", "zfs"];
+
 /// File systems that need something else than others.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Kind {
@@ -124,6 +127,13 @@ pub(crate) fn kind(device: u64) -> Kind {
     }
     // To ask the file system itself would be a round trip where it is a server.
     KNOWN.get(device, || kind_in(&list(), &number(device)))
+}
+
+/// Whether the files of this device are on a disk or in the memory of this machine. False if nobody can tell.
+pub(crate) fn is_near(device: u64) -> bool {
+    static KNOWN: OfDevices<bool> = OfDevices::new();
+    let is_in_list = || names_in(&list(), &number(device)).any(|name| NEAR.contains(&name));
+    cfg!(target_os = "linux") && (!has_no_disk(device) || KNOWN.get(device, is_in_list))
 }
 
 /// The list of all mounts now.
