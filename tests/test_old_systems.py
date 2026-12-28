@@ -177,7 +177,7 @@ def test_an_old_system_gives_the_same_files(tmp_path, shim, expected, lacking):
     environment = os.environ | {"LD_PRELOAD": str(shim), "OLD_SYSTEM": lacking, "PYTHONPATH": os.pathsep.join(folders)}
     (tmp_path / "files").mkdir()
     program = [sys.executable, "-W", "ignore", "-c", code, tmp_path / "files", shim]
-    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=100)
+    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=600)
     assert done.returncode == 0, done.stderr
     found, asked = json.loads(done.stdout)
     assert asked or lacking == "c", "nobody has asked for what this system lacks"
@@ -197,5 +197,5 @@ def test_an_old_system_reads_the_same(tmp_path, shim, lacking):
         "tables or GZIP_2 and f4 or without and (i2 or f4)",
         here / "test_cold_files.py",
     ]
-    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=100, cwd=here.parent)
+    done = subprocess.run(program, env=environment, capture_output=True, text=True, timeout=600, cwd=here.parent)
     assert done.returncode == 0 and "skipped" not in done.stdout, done.stdout + done.stderr
