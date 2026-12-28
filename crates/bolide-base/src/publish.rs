@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, lchown};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,8 @@ use crate::files;
 const MOST_LINKS: usize = 40;
 /// A file that is made so quickly counts as new.
 const SOON: Duration = Duration::from_millis(40);
+/// So many bytes of a name are a part of the hidden one, because most systems allow no more than 255 in all.
+const MOST_OF_NAME: usize = 100;
 
 /// A file that somebody writes for `target`. Without `publish`, it is gone when this is dropped.
 #[derive(Debug)]
@@ -24,6 +27,7 @@ pub struct Draft {
     target: PathBuf,
     replaces: bool,
     begun: Instant,
+    is_published: bool,
 }
 
 impl Draft {
@@ -40,11 +44,12 @@ impl Draft {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let name = target
-            .file_name()
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .to_string_lossy()
-            .into_owned();
+        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_string_lossy();
+        let mut length = name.len().min(MOST_OF_NAME);
+        while !name.is_char_boundary(length) {
+            length -= 1;
+        }
+        let name = name[..length].to_owned();
         let folder = target.parent().unwrap_or(Path::new(""));
         loop {
             // A child process begins with the same random state, but has another id.
@@ -59,12 +64,30 @@ impl Draft {
                 target,
                 replaces,
                 begun: Instant::now(),
+                is_published: false,
             };
             if let Some(old) = old.filter(|old| file.metadata().is_ok_and(|new| new.permissions() != *old)) {
                 file.set_permissions(old)?;
             }
             return Ok((draft, file));
         }
+    }
+
+    /// Create an empty file that has its name from the beginning. There may be none yet.
+    pub fn with_its_name(target: &Path) -> io::Result<(Draft, fs::File)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(target)?;
+        let draft = Draft {
+            path: target.to_owned(),
+            target: target.to_owned(),
+            replaces: false,
+            begun: Instant::now(),
+            is_published: false,
+        };
+        Ok((draft, file))
     }
 
     /// Where the file is until it is published.
@@ -74,8 +97,9 @@ impl Draft {
 
     /// Give the file its name, after everything is written. If it `lasts`, it is there after a power failure as well,
     /// which takes a lot longer.
-    pub fn publish(self, lasts: bool) -> io::Result<()> {
+    pub fn publish(mut self, lasts: bool) -> io::Result<()> {
         publish(&self.path, &self.target, self.replaces, lasts)?;
+        self.is_published = true;
         // Whoever reads a file soon after its last change has a doubt if it took longer than usual to make it.
         if self.begun.elapsed() > SOON {
             files::changed(&self.target);
@@ -86,22 +110,26 @@ impl Draft {
 
 impl Drop for Draft {
     fn drop(&mut self) {
-        // After it was published, there is nothing.
-        let _ = fs::remove_file(&self.path);
+        if !self.is_published {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
 /// Give the file `path` the name `target` in one step, in place of the file that has it, or only if there is none.
-/// Both are in the same folder.
+/// Both are in the same folder. Nothing changes for a file that has this name already.
 pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::Result<()> {
     if lasts {
         fs::File::open(path)?.sync_all()?;
     }
-    if replaces {
-        replace(path, target)
-    } else {
-        name(path, target)
-    }?;
+    if path != target {
+        let done = if replaces {
+            replace(path, target)
+        } else {
+            name(path, target)
+        };
+        done?;
+    }
     if lasts {
         let folder = target.parent().filter(|folder| !folder.as_os_str().is_empty());
         fs::File::open(folder.unwrap_or(Path::new(".")))?.sync_all()?;
@@ -112,6 +140,7 @@ pub fn publish(path: &Path, target: &Path, replaces: bool, lasts: bool) -> io::R
 /// Some file systems (ext4, btrfs) write a file to the disk at once when it is renamed to the name of another one, which
 /// takes longer than everything else. They do not when the two exchange their names, and the old file goes afterwards.
 fn replace(path: &Path, target: &Path) -> io::Result<()> {
+    keep_owner(path, target);
     if exchange(path, target).is_err() {
         // There is no file yet, or the file system cannot do it.
         if let Ok(old) = fs::symlink_metadata(target) {
@@ -125,6 +154,17 @@ fn replace(path: &Path, target: &Path) -> io::Result<()> {
         return Err(error);
     }
     fs::remove_file(path)
+}
+
+/// Let a file belong to whom the one belongs that it replaces, as far as the system allows that.
+fn keep_owner(path: &Path, target: &Path) {
+    let (Ok(new), Ok(old)) = (fs::symlink_metadata(path), fs::symlink_metadata(target)) else {
+        return;
+    };
+    if (new.uid(), new.gid()) != (old.uid(), old.gid()) && lchown(path, Some(old.uid()), Some(old.gid())).is_err() {
+        // Only root can give a file to somebody else, but everybody can choose among the own groups.
+        let _ = lchown(path, None, Some(old.gid()));
+    }
 }
 
 /// Give a file a name that nothing has.
@@ -333,5 +373,38 @@ mod tests {
         drop(draft);
         assert!(folder.names().is_empty());
         assert!(Draft::new(&folder.0.join("no/such"), false, ".tmp").is_err());
+
+        let path = folder.0.join("b");
+        drop(Draft::with_its_name(&path).unwrap());
+        assert!(folder.names().is_empty());
+        Draft::with_its_name(&path).unwrap().0.publish(true).unwrap();
+        assert!(Draft::with_its_name(&path).is_err());
+        assert_eq!(folder.names(), ["b"]);
+    }
+
+    #[test]
+    fn every_name_that_the_system_allows_can_be_replaced() {
+        let folder = Folder::new("long");
+        for name in ["a".repeat(255), "ä".repeat(127) + "b"] {
+            write(&folder.0.join(&name), false, "one").unwrap();
+            write(&folder.0.join(&name), true, "two").unwrap();
+            assert_eq!(folder.names(), [name.as_str()]);
+            fs::remove_file(folder.0.join(name)).unwrap();
+        }
+        let error = write(&folder.0.join("a".repeat(256)), false, "one").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_its_owner() {
+        let folder = Folder::new("owner");
+        let path = folder.0.join("a");
+        fs::write(&path, "one").unwrap();
+        // Only root can do that.
+        if lchown(&path, Some(1234), Some(2345)).is_ok() {
+            write(&path, true, "two").unwrap();
+            let about = fs::metadata(&path).unwrap();
+            assert_eq!((about.uid(), about.gid()), (1234, 2345));
+        }
     }
 }
