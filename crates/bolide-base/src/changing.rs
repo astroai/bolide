@@ -156,13 +156,15 @@ fn forget(place: Place) {
 
 /// Open a file to change it. Whoever else does so here has to wait until this one is dropped, and so does this one if
 /// somebody is in the middle of [making the file](Changing::of_new), or has locked all of it for reasons of their own.
-/// After so much `patience`, that is an error. Nobody waits if the file system has no locks.
+/// After so much `patience`, that is an error. Whoever tries another way to change the file after that does not wait for
+/// so long again. Nobody waits if the file system has no locks.
 pub fn open(path: &Path, patience: Duration) -> io::Result<Changing> {
     let start = Instant::now();
     let mut pause = PAUSES.0;
     loop {
         let file = File::options().read(true).write(true).open(path)?;
         let (place, is_far) = file::place_of(&file)?;
+        let mut patience_left = patience;
         if let Some(change) = begin(file, place, is_far) {
             // The one before may have put another file in the place of this one, whose changes nobody would ever see.
             let there = Version::at_path(path)?;
@@ -170,9 +172,15 @@ pub fn open(path: &Path, patience: Duration) -> io::Result<Changing> {
             if [there.device, there.inode] == place && (waited >= patience || !clock::may_begin(&there, waited)) {
                 return Ok(change);
             }
+        } else {
+            patience_left = patience_for(Some(place), patience);
+        }
+        let is_over = start.elapsed() > patience_left;
+        if is_over && !patience_left.is_zero() {
+            IN_VAIN.set(Some((place, Instant::now())));
         }
         // This thread cannot end what it began while it waits.
-        if is_ours(place) || start.elapsed() > patience {
+        if is_over || is_ours(place) {
             let why = "somebody else is changing it, or has locked it: another program, or a stream that is still open";
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
         }
@@ -189,9 +197,7 @@ pub(crate) fn wait_for_end(file: &File, patience: Duration) -> bool {
         return true;
     }
     let (start, place) = (Instant::now(), place_with_marks(file));
-    let is_the_same = |(other, when): (_, Instant)| place == Some(other) && when.elapsed() < AGAIN;
-    let was_in_vain = IN_VAIN.get().is_some_and(is_the_same);
-    let (patience, mut pause) = (if was_in_vain { Duration::ZERO } else { patience }, SHORT_PAUSES.0);
+    let (patience, mut pause) = (patience_for(place, patience), SHORT_PAUSES.0);
     while is_under_way(file) {
         if start.elapsed() >= patience {
             IN_VAIN.set(place.map(|place| (place, Instant::now())));
@@ -201,6 +207,16 @@ pub(crate) fn wait_for_end(file: &File, patience: Duration) -> bool {
         pause = (2 * pause).min(SHORT_PAUSES.1);
     }
     true
+}
+
+/// None is left for a file for which this thread has just waited in vain.
+fn patience_for(place: Option<Place>, patience: Duration) -> Duration {
+    let is_the_same = |(other, when): (_, Instant)| place == Some(other) && when.elapsed() < AGAIN;
+    if IN_VAIN.get().is_some_and(is_the_same) {
+        Duration::ZERO
+    } else {
+        patience
+    }
 }
 
 /// Whether another thread or another program is in the middle of a change to this file, as far as they [say
@@ -429,6 +445,9 @@ mod tests {
         let path = made("one");
         let first = open(&path, Duration::ZERO).unwrap();
         assert!(busy(open(&path, Duration::from_millis(3))));
+        // This thread has waited in vain just now, and does not do so again when it tries another way.
+        let (start, patience) = (Instant::now(), Duration::from_secs(5));
+        assert!(busy(open(&path, patience)) && start.elapsed() < patience);
         // Nobody who does not ask has to wait.
         assert_eq!(fs::read(&path).unwrap(), b"old");
         // It is still open here, as it would be in a child process.
