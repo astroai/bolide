@@ -158,7 +158,11 @@ fn scaling<T: Float>(
     } else {
         sum / 2.0
     };
-    Some((scale, zero))
+    // Close to the largest number that there is, a pixel would come back as an infinite one, or as none if the steps
+    // between them are so large. CFITSIO loses such pixels.
+    let (highest, largest): (f64, f64) = (T::HIGHEST.into(), low.abs().max((low + range).abs()));
+    let can_return = largest + scale < highest && zero.is_finite() && (scale * -f64::from(i32::MIN)).is_finite();
+    can_return.then_some((scale, zero))
 }
 
 /// Integers of 64 bits are smaller.
