@@ -524,7 +524,7 @@ pub fn read_into(way: &Way, at: u64, out: &mut [u8], threads: usize, work: impl 
         part
     });
     let parts: Vec<Part> = parts.filter(|part| part.size > 0).collect();
-    let (threads, none) = (threads.min(parts.len()), VecDeque::new());
+    let (threads, none) = (threads.min(parts.len()).max(1), VecDeque::new());
     let finish = |mut part: Part| {
         work(part.finish());
         Ok(())
@@ -597,7 +597,7 @@ pub fn read_each<T: Send, E: From<Error> + Send>(
     threads: usize,
     work: impl Fn(T, Vec<Loaded>) -> Result<(), E> + Sync,
 ) -> Result<(), E> {
-    let (mut users, mut ready, threads) = (Vec::new(), VecDeque::new(), threads.min(jobs.len()));
+    let (mut users, mut ready, threads) = (Vec::new(), VecDeque::new(), threads.min(jobs.len()).max(1));
     let pending = jobs.into_iter().enumerate().map(|(number, (what, ranges))| {
         let missing = ranges.len();
         users.extend(

@@ -76,7 +76,7 @@ fn bytes_are_those_of_the_file() {
         return;
     };
     let all = sample.bytes.len() as u64;
-    for (threads, known) in [1, 3].into_iter().flat_map(|n| ALL.map(|known| (n, known))) {
+    for (threads, known) in [0, 1, 3].into_iter().flat_map(|n| ALL.map(|known| (n, known))) {
         for (start, end) in [
             (0, all),
             (2880, all),
