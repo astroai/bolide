@@ -74,9 +74,7 @@ path = sys.argv[1]
 images = [np.arange(12 * i).reshape(3, 4 * i) for i in range(5)]
 first = "SIMPLE  =                    T"
 other = "XTENSION= 'IMAGE   '"
-file = b"".join(
-    hdu(other if i else first, f"E{i}", image, 50 * i) if i else hdu(first, "", np.zeros(0)) for i, image in enumerate(images)
-)
+file = hdu(first, "", images[0]) + b"".join(hdu(other, f"E{i}", images[i], 50 * i) for i in range(1, 5))
 if path.endswith(".gz"):
     file = gzip.compress(file, 0)
 with open(path, "wb") as out:
@@ -136,7 +134,7 @@ def shim(tmp_path_factory):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="other systems have other ways to put a library first")
-@pytest.mark.parametrize("name", ["failing.fits", "failing.fits.gz"])
+@pytest.mark.parametrize("name", ["failing.fits", f"{'long' * 20}-failing.fits", "failing.fits.gz"])
 def test_an_answer_is_right_or_has_the_error_of_the_system(shim, tmp_path, name):
     command = [sys.executable, "-P", "-c", PROGRAM, tmp_path / name]
     done = subprocess.run(

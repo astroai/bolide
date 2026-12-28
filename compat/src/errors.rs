@@ -10,14 +10,20 @@ pub struct Fail(pub i32);
 
 pub type Done<T = ()> = Result<T, Fail>;
 
-/// The most messages that the stack holds. After that, the oldest one makes room.
+/// The most lines that the stack holds. After that, the oldest one makes room.
 const MOST: usize = 25;
-/// The longest message. A longer one becomes several.
+/// The longest line. A message that is longer becomes several.
 const LONGEST: usize = 80;
 
+struct Line {
+    text: Vec<u8>,
+    /// Whether the message goes on in the next line.
+    goes_on: bool,
+}
+
 thread_local! {
-    /// The oldest message first. `None` is a mark, up to which the stack can be cleared.
-    static MESSAGES: RefCell<Vec<Option<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+    /// The oldest line first. `None` is a mark, up to which the stack can be cleared.
+    static MESSAGES: RefCell<Vec<Option<Line>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Give up, with a message that says what is wrong.
@@ -41,7 +47,7 @@ pub fn push_line(text: impl AsRef<[u8]>) {
 
 /// Work with the stack of this thread. When the thread ends, a file can be closed after the stack is gone, and nobody
 /// can ask for the messages then.
-fn messages<T: Default>(work: impl FnOnce(&mut Vec<Option<Vec<u8>>>) -> T) -> T {
+fn messages<T: Default>(work: impl FnOnce(&mut Vec<Option<Line>>) -> T) -> T {
     let done = MESSAGES.try_with(|messages| work(&mut messages.borrow_mut()));
     done.unwrap_or_default()
 }
@@ -49,8 +55,12 @@ fn messages<T: Default>(work: impl FnOnce(&mut Vec<Option<Vec<u8>>>) -> T) -> T 
 /// Add a message to the stack.
 pub fn push(text: impl AsRef<[u8]>) {
     messages(|messages| {
-        for part in text.as_ref().chunks(LONGEST) {
-            add(messages, Some(part.to_vec()));
+        let mut rest = text.as_ref();
+        while !rest.is_empty() {
+            let (line, more) = rest.split_at(rest.len().min(LONGEST));
+            rest = more;
+            let (text, goes_on) = (line.to_vec(), !rest.is_empty());
+            add(messages, Some(Line { text, goes_on }));
         }
     });
 }
@@ -60,11 +70,11 @@ pub fn mark() {
     messages(|messages| add(messages, None));
 }
 
-fn add(messages: &mut Vec<Option<Vec<u8>>>, message: Option<Vec<u8>>) {
+fn add(messages: &mut Vec<Option<Line>>, line: Option<Line>) {
     if messages.len() == MOST {
         messages.remove(0);
     }
-    messages.push(message);
+    messages.push(line);
 }
 
 pub fn clear_to_mark() {
@@ -75,12 +85,26 @@ pub fn clear() {
     messages(Vec::clear);
 }
 
-/// Take the oldest message off the stack.
+/// Take the oldest line off the stack.
 pub fn pop() -> Option<Vec<u8>> {
+    pop_line().map(|line| line.text)
+}
+
+/// The same with all lines of its message.
+pub fn pop_message() -> Option<Vec<u8>> {
+    let Line { mut text, mut goes_on } = pop_line()?;
+    while goes_on && let Some(line) = pop_line() {
+        text.extend(line.text);
+        goes_on = line.goes_on;
+    }
+    Some(text)
+}
+
+fn pop_line() -> Option<Line> {
     messages(|messages| {
         while !messages.is_empty() {
-            if let Some(text) = messages.remove(0) {
-                return Some(text);
+            if let Some(line) = messages.remove(0) {
+                return Some(line);
             }
         }
         None
@@ -90,6 +114,23 @@ pub fn pop() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_message_has_several_lines() {
+        let long: Vec<u8> = (0..200).map(|i| b'a' + i % 26).collect();
+        for text in [&b"short"[..], &long, &long[..160], b"end"] {
+            push(text);
+        }
+        let lines = [&b"short"[..], &long[..80], &long[80..160], &long[160..], &long[..80]];
+        assert_eq!(lines.map(|_| pop().unwrap()), lines);
+        // This is what is left of the third one.
+        assert_eq!(pop_message().unwrap(), long[80..160]);
+        assert_eq!(pop_message().unwrap(), b"end");
+        push(&long);
+        push("end");
+        assert_eq!(pop_message().unwrap(), long);
+        assert_eq!((pop_message().unwrap(), pop_message()), (b"end".to_vec(), None));
+    }
 
     /// torchfits keeps handles for each thread, and closes them when the thread ends.
     #[test]

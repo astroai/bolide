@@ -193,7 +193,7 @@ impl Hash for Fits {
 /// Why an HDU could not be read, as an exception says it.
 pub(crate) fn error(what: impl std::fmt::Display, Fail(status): Fail) -> Error {
     let mut text = String::new();
-    while let Some(message) = errors::pop() {
+    while let Some(message) = errors::pop_message() {
         // Messages quote cards, and those can hold any byte.
         let message = message.trim_ascii_end();
         if !message.is_empty() {
