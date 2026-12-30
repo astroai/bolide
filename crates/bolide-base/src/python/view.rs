@@ -82,6 +82,26 @@ fn resolved<'py>(object: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny
     Ok(resolved)
 }
 
+/// A tensor of PyTorch or JAX with the same numbers in the memory of the CPU, or None if it is from somebody else.
+fn copied<'py>(object: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = object.py();
+    if let Some(detach) = object.getattr_opt(intern!(py, "detach"))? {
+        return detach.call0()?.call_method0(intern!(py, "cpu")).map(Some);
+    }
+    let module = object.get_type().module()?;
+    if module.to_str()?.starts_with("jax") {
+        let there = PyDict::new(py);
+        there.set_item(intern!(py, "backend"), "cpu")?;
+        let jax = py.import(intern!(py, "jax"))?;
+        let devices = jax.call_method(intern!(py, "local_devices"), (), Some(&there))?;
+        // This also brings the parts together if they are on several devices.
+        return jax
+            .call_method1(intern!(py, "device_put"), (object, devices.get_item(0)?))
+            .map(Some);
+    }
+    Ok(None)
+}
+
 impl View {
     /// The memory of an object. It is a `TypeError` if it has none that we know how to read, and a `BufferError` if it
     /// is on another device. If the numbers of a tensor are not as they are in memory, this is a copy to read from.
@@ -98,10 +118,25 @@ impl View {
         let tensor = resolved.as_ref().unwrap_or(object);
         let mut view = match View::of_exchange(tensor)? {
             Some(view) => view,
-            None => View::of_dlpack(tensor)?,
+            None => View::of_dlpack(tensor, false)?,
         };
         // Nobody would ever see what is written into a copy.
         view.is_read_only |= resolved.is_some();
+        Ok(view)
+    }
+
+    /// The same for a tensor on any device, and for one that PyTorch keeps because it learns: then this is a copy to
+    /// read from.
+    pub fn fetch(object: &Bound<'_, PyAny>) -> PyResult<View> {
+        match View::of(object) {
+            Err(error) if !error.is_instance_of::<PyTypeError>(object.py()) => {}
+            answer => return answer,
+        }
+        let mut view = match copied(object)? {
+            Some(copy) => View::of(&copy)?,
+            None => View::of_dlpack(object, true)?,
+        };
+        view.is_read_only = true;
         Ok(view)
     }
 
@@ -188,7 +223,8 @@ impl View {
         View::of_tensor(owner, tensor, flags & dlpack::READ_ONLY != 0).map(Some)
     }
 
-    fn of_dlpack(object: &Bound<'_, PyAny>) -> PyResult<View> {
+    /// Since DLPack 1.0, one can ask for a copy on the CPU.
+    fn of_dlpack(object: &Bound<'_, PyAny>, is_copy: bool) -> PyResult<View> {
         let py = object.py();
         let Some(ask) = object.getattr_opt(intern!(py, "__dlpack__"))? else {
             let text = format!("{} is no tensor and has no buffer", object.get_type().name()?);
@@ -196,6 +232,9 @@ impl View {
         };
         let options = PyDict::new(py);
         options.set_item(intern!(py, "max_version"), (1, 0))?;
+        if is_copy {
+            options.set_item(intern!(py, "dl_device"), (dlpack::CPU, 0))?;
+        }
         let capsule = match ask.call((), Some(&options)) {
             // It is from before DLPack 1.0.
             Err(error) if error.is_instance_of::<PyTypeError>(py) => ask.call0()?,

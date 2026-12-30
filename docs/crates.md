@@ -35,7 +35,8 @@ bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features
   number, or memory that the size of the file does not explain. Every reader has a test that damages files, and a target
   for a fuzzer, which looks for bytes that break it. [`fuzz`](../fuzz/README.md) shows how we do that.
 - Numbers never change silently. JAX makes int32 of int64 without a word, unless `jax_enable_x64` is on, so
-  `bolide-base` raises an error. A number that a file cannot hold is an error that says where it is.
+  `bolide-base` raises an error. So it does for float64 on the GPU of a Mac, which has none. A number that a file cannot
+  hold is an error that says where it is.
 - `unsafe` is an error, except in modules that say why they need it, and each block says why it is sound.
 
 ## Files

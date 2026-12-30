@@ -4,7 +4,9 @@
 pub mod arrow;
 mod between;
 mod dlpack;
+mod goal;
 pub mod gpu;
+pub mod index;
 mod join;
 mod stack;
 mod view;
@@ -26,6 +28,7 @@ use pyo3::{PyTypeInfo, ffi};
 
 use crate::{Array, DType, Error, intern};
 use dlpack::Exchange;
+pub use goal::{Delivery, Goal};
 pub use gpu::Gpu;
 pub use join::join;
 pub use stack::{mark, pad, room_for, split, stack, take};
@@ -239,12 +242,11 @@ impl Array {
                 if size == dtype.size() {
                     return Ok(made);
                 }
-                Err(PyTypeError::new_err(format!(
-                    "jax made {} of {}, which changes numbers. Let JAX have 64 bits, with \
-                     jax.config.update(\"jax_enable_x64\", True), or ask for 32 if you can",
-                    made.getattr(intern!(py, "dtype"))?.getattr(intern!(py, "name"))?,
-                    dtype.name()
-                )))
+                let made: String = made
+                    .getattr(intern!(py, "dtype"))?
+                    .getattr(intern!(py, "name"))?
+                    .extract()?;
+                Err(goal::changed(&made, dtype))
             }
         }
     }

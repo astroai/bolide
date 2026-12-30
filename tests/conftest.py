@@ -78,3 +78,32 @@ def server(tmp_path):
     yield server
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture(scope="session")
+def base(load):
+    return load("bolide-base", "handoff")
+
+
+@pytest.fixture(params=["torch", "jax", "numpy"])
+def library(request):
+    pytest.importorskip(request.param)
+    return request.param
+
+
+@pytest.fixture
+def module(library):
+    return importlib.import_module("jax.numpy" if library == "jax" else library)
+
+
+@pytest.fixture
+def wide(library):
+    """JAX with 64 bits."""
+    if library != "jax":
+        yield
+        return
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    yield
+    jax.config.update("jax_enable_x64", False)

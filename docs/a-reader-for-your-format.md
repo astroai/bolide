@@ -138,6 +138,10 @@ stay as it is meanwhile. If you do not want any of this, take a `PathBuf`, and l
 `into_python` copies nothing. It gives the memory of the array to the library that `library` names. An `Error` becomes
 the exception of Python that fits, such as `OSError` for `Error::File`.
 
+If your function also has an argument `device`, make a `bolide_base::python::Goal` of both, ask its `check` before you
+read, and let its `give` make the tensor. If one can write `file[100:200, 3]`, `python::index::Selection::of` says which
+parts of the file that is.
+
 ```rust
 #[pymodule(gil_used = true)]
 fn npy_reader(module: &Bound<'_, PyModule>) -> PyResult<()> {
