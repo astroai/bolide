@@ -355,7 +355,7 @@ pub fn changed(path: impl AsRef<Path>) {
     let version = Version::at(path).ok();
     forget_version(path, version);
     if version.is_some() {
-        let mut ours = OURS.lock();
+        let mut ours = ours();
         let next = ours.next;
         ours.versions[next] = version;
         ours.next = (next + 1) % ours.versions.len();
@@ -368,15 +368,31 @@ struct Ours {
     versions: [Option<Version>; 16],
     /// The place of the oldest one.
     next: usize,
+    /// The process that has made them.
+    process: u32,
 }
 
 static OURS: Lock<Ours> = Lock::new(Ours {
     versions: [None; 16],
     next: 0,
+    process: 0,
 });
 
+/// A child begins with an empty list. For a child, its parent is another program, which can already be at work on the
+/// next change, and that can have the same time as the last one.
+fn ours() -> Locked<'static, Ours> {
+    let mut ours = OURS.lock();
+    if ours.process != process() {
+        *ours = Ours {
+            process: process(),
+            ..Ours::default()
+        };
+    }
+    ours
+}
+
 pub(crate) fn is_ours(version: &Version) -> bool {
-    OURS.lock().versions.contains(&Some(*version))
+    ours().versions.contains(&Some(*version))
 }
 
 /// Close all files as soon as nobody uses them any more.
@@ -464,6 +480,25 @@ mod tests {
         let known = file.known::<First>();
         let mut first = known.0.lock();
         *first.get_or_insert_with(|| file.read_range(0..1).unwrap()[0])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_has_not_changed_what_its_parent_has() {
+        use crate::lock::tests::holds_in_a_child;
+
+        let path = std::env::temp_dir().join(format!("bolide-ours-{}", std::process::id()));
+        fs::write(&path, b"a").unwrap();
+        changed(&path);
+        let version = Version::at(&path).unwrap();
+        assert!(is_ours(&version));
+        assert!(holds_in_a_child(|| !is_ours(&version)));
+        assert!(holds_in_a_child(|| {
+            changed(&path);
+            is_ours(&version)
+        }));
+        assert!(is_ours(&version), "the child has a list of its own");
+        fs::remove_file(path).unwrap();
     }
 
     #[cfg(windows)]
