@@ -11,7 +11,7 @@ way.
 | [`bolide-pack`](../crates/bolide-pack/README.md) | DEFLATE and BZIP2 for blocks of numbers, and loops for wide registers | |
 | [`bolide-codecs`](../crates/bolide-codecs/README.md) | the other codecs for chunks of arrays: zstd, LZ4, LZF, Blosc, szip, zfp, JPEG-LS, and sorted bytes and bits | `bolide-base`, `bolide-pack` |
 | [`bolide-gather`](../crates/bolide-gather/README.md) | many small pieces of a file with few and short reads: boxes of arrays, columns of tables | `bolide-base` |
-| [`bolide-far`](../crates/bolide-far/README.md) | parts of files on servers, many at the same time, and files that only Python can read | `bolide-base` |
+| [`bolide-far`](../crates/bolide-far/README.md) | parts of files on servers, many at the same time, whole small files that are new, and files that only Python can read | `bolide-base` |
 
 All of it works on Linux and macOS, and there is code for Windows in all of it, which has only been compiled so far.
 There, files are read and never mapped, and none stays open, since nobody could replace a file that is open.

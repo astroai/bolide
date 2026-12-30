@@ -1,4 +1,4 @@
-"""Files that only Python can read: those on servers, which fsspec gets, and those that somebody has opened."""
+"""Files that only Python can reach: those on servers, which fsspec gets, and those that somebody has opened."""
 
 import asyncio
 import errno
@@ -222,9 +222,34 @@ class Store:
             answers = [OSError(f"{type(error).__name__}: {error}")] * len(wanted)
         return answers
 
-    def size(self):
+    def put(self, files):
+        """Write whole files. The server has one when there is an answer for it."""
+        return self.each(put, put_here, files)
+
+    def delete(self, paths):
+        """Delete files, of which some may be gone already."""
+        for future in self.each(delete, delete_here, zip(paths)):
+            future.result()
+
+    def sizes(self, paths):
+        """How many bytes each file has, or None if it is not there."""
+        return [future.result() for future in self.each(size_of, size_here, zip(paths))]
+
+    def each(self, work, work_here, files):
+        """Do something with all of these files at the same time, or one after the other if the file system can only do
+        that. The answers are futures."""
         self.begin()
-        return self.alone(self.system.size, self.path)
+        files = [(self.join(path), *given) for path, *given in files]
+        if self.worker is None:
+            loop = self.system.loop
+            return [asyncio.run_coroutine_threadsafe(tried(work, self.system, *file), loop) for file in files]
+        return [self.worker.submit(tried_here, work_here, self.system, *file) for file in files]
+
+    def size(self):
+        size = self.sizes([""])[0]
+        if size is None:
+            raise FileNotFoundError(f"there is no file {self.name}")
+        return size
 
     def folders(self, path):
         """The names of the folders in a folder."""
@@ -245,15 +270,92 @@ def is_needed(future):
 
 
 async def get(system, path, start, end):
+    try:
+        return await tried(part_of, system, path, start, end)
+    except NOBODY:
+        return None
+
+
+async def part_of(system, path, start, end):
+    return await system._cat_file(path, start=start, end=end)
+
+
+async def tried(work, *given):
+    """What this gives, or its last error. A server that is busy gets the same question again."""
     for left in reversed(range(TRIES)):
         try:
-            return await system._cat_file(path, start=start, end=end)
-        except NOBODY:
-            return None
+            return await work(*given)
         except Exception as error:
-            if left == 0 or not is_passing(error):
+            if left == 0 or isinstance(error, NOBODY) or not is_passing(error):
                 raise
         await asyncio.sleep(0.25 * 2 ** (TRIES - left))
+
+
+def tried_here(work, *given):
+    """The same in a thread that has nothing else to do."""
+    for left in reversed(range(TRIES)):
+        try:
+            return work(*given)
+        except Exception as error:
+            if left == 0 or isinstance(error, NOBODY) or not is_passing(error):
+                raise
+        time.sleep(0.25 * 2 ** (TRIES - left))
+
+
+async def put(system, path, data):
+    await system._pipe_file(path, data)
+    return b""
+
+
+def put_here(system, path, data):
+    try:
+        system.pipe_file(path, data)
+    except FileNotFoundError:
+        # A folder is only a part of a name on a server with objects. Here somebody has to make it.
+        system.makedirs(path.rstrip("/").rpartition("/")[0], exist_ok=True)
+        system.pipe_file(path, data)
+    return b""
+
+
+async def delete(system, path):
+    try:
+        await system._rm_file(path)
+    except NOBODY:
+        pass
+
+
+def delete_here(system, path):
+    try:
+        system.rm_file(path)
+    except NOBODY:
+        pass
+
+
+async def size_of(system, path):
+    try:
+        return size_in(await system._info(path))
+    except FileNotFoundError as error:
+        # The file system for HTTP says this about whatever goes wrong with a server.
+        why = error.__cause__
+        is_other = type(why).__module__.startswith("aiohttp") or isinstance(why, OSError)
+        if is_other and not isinstance(why, NOBODY) and getattr(why, "status", None) not in (404, 410):
+            raise why from None
+        return None
+
+
+def size_here(system, path):
+    try:
+        return size_in(system.info(path))
+    except NOBODY:
+        return None
+
+
+def size_in(info):
+    if info.get("type") == "directory":
+        return None
+    if info.get("size") is None:
+        raise ValueError("the server does not say how long this file is")
+    return info["size"]
 
 
 def is_passing(error):
@@ -310,6 +412,14 @@ class Single:
 
     def folders(self, path):
         raise NotADirectoryError("this is a file, and not a folder")
+
+    def put(self, files):
+        raise NotImplementedError("this is a file that is open for reading, and nobody can write to it here")
+
+    delete = put
+
+    def sizes(self, paths):
+        return [None if path else self.size() for path in paths]
 
 
 class Opened(Single):

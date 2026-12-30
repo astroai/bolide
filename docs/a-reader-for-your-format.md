@@ -236,7 +236,7 @@ Formats of all fields are made of the same parts, and most of them are here:
 | chunks with zstd, LZ4, LZF, Blosc, szip (CCSDS 121.0), zfp or JPEG-LS | `bolide-codecs` |
 | numbers of any number of bits | `bolide_codecs::bits` |
 | columns for tables, with missing values and texts | `bolide_base::arrow`, for pyarrow, Polars, DuckDB and pandas |
-| a list of parts, or many small files on a server | `bolide-far` |
+| a list of parts, or many small files on a server, to read or to write | `bolide-far` |
 | something to write | `bolide_base::publish` for new files, and `bolide_base::changing` for changes inside of one |
 
 Not here so far are LZW, LERC, JPEG and JPEG 2000, and lengths of runs with dictionaries as in Parquet, for which Arrow

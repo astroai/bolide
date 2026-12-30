@@ -61,6 +61,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    def do_PUT(self):
+        """A whole file, or an end to one."""
+        server, name = self.server, self.path.lstrip("/")
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with server.lock:
+            server.questions.append((self.command, name, None))
+            server.times[self.command, name] += 1
+            times = server.times[self.command, name]
+            server.busy += 1
+            server.most = max(server.most, server.busy)
+        time.sleep(server.delay)
+        status, answer = server.change(name, times, body) or (200, b"")
+        path = server.folder / name
+        if status == 200 and self.command == "PUT":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        elif status == 200:
+            status = 204 if path.exists() else 404
+            path.unlink(missing_ok=True)
+        with server.lock:
+            server.busy -= 1
+        self.send_response(status)
+        if status != 204:
+            self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer if status != 204 else b"")
+
+    do_DELETE = do_PUT
+
     def find(self, path, part):
         if not path.is_file():
             return 404, b""
