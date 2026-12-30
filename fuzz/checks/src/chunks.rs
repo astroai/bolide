@@ -3,7 +3,7 @@
 use bolide_codecs::bits::Writer;
 use bolide_codecs::zfp::Zfp;
 use bolide_codecs::{Blosc, BloscCodec, Buffer, Decoder, Encoder, Result, Sort, Szip, Vbz};
-use bolide_codecs::{jpegls, lz4, lzf, shuffle, shuffle_bits, unshuffle, unshuffle_bits};
+use bolide_codecs::{jpegls, lz4, lz4_frames, lzf, shuffle, shuffle_bits, unshuffle, unshuffle_bits};
 
 use crate::Choices;
 use crate::blocks::{content, damage};
@@ -44,6 +44,7 @@ pub fn chunks(bytes: &[u8]) {
                 None => Ok(0),
             },
             6 | 7 => decoder.blosc_file(packed, out, codec - 5),
+            8 if how % 2 == 1 => lz4_frames(packed, out),
             8 => lz4(packed, out),
             9 => lzf(packed, out),
             10 => unshuffle(size, packed, out),
@@ -89,10 +90,12 @@ pub fn packed_chunks(bytes: &[u8]) {
     let (mut encoder, mut buffer) = (Encoder::default(), Buffer::default());
     let mut sorted = vec![0; bytes.len()];
     let done = match codec {
+        0 if level >= 128 => encoder.gzip(level % 13, &bytes, &mut buffer).map(Some),
         0 => encoder.zlib(level % 13, &bytes, &mut buffer).map(Some),
         1 => encoder.zlib_of_numbers(&bytes, &mut buffer).map(Some),
         2 => encoder.zstd(i32::from(level % 43) - 20, &bytes, &mut buffer).map(Some),
         3 => encoder.bzip2(1 + u32::from(level % 9), &bytes, &mut buffer).map(Some),
+        4 if level >= 128 => encoder.lz4_frame(&bytes, &mut buffer).map(Some),
         4 => encoder.lz4_block(&bytes, &mut buffer).map(Some),
         5 => encoder.lzf(&bytes, &mut buffer),
         6 => {
@@ -121,9 +124,11 @@ pub fn packed_chunks(bytes: &[u8]) {
     };
     let unpack = |packed: &[u8]| {
         twice(bytes.len(), |decoder, out| match codec {
+            0 if level >= 128 => decoder.gzip(packed, out),
             0 | 1 => decoder.zlib(packed, out),
             2 => decoder.zstd(packed, out),
             3 => decoder.bzip2(packed, out),
+            4 if level >= 128 => lz4_frames(packed, out),
             4 => lz4(packed, out),
             5 => lzf(packed, out),
             6 => decoder.blosc(packed, out),

@@ -2,10 +2,10 @@
 
 use bolide_pack::deflate::{Packer, Wrapper};
 use bolide_pack::wide::{Work, with_wide_vectors};
-use libdeflater::{Adler32, CompressionLvl, Compressor};
+use libdeflater::{CompressionLvl, Compressor};
 
 use crate::squares::turn_here;
-use crate::{Buffer, Error, Result};
+use crate::{Buffer, Error, Result, adler32, crc32};
 
 /// Encoders that keep their memory for the next chunk. Each thread should have one.
 ///
@@ -25,6 +25,16 @@ pub struct Encoder {
 impl Encoder {
     /// Deflate with the head and the checksum of zlib. The level is from 0 to 12.
     pub fn zlib(&mut self, level: u8, bytes: &[u8], out: &mut Buffer) -> Result<usize> {
+        self.deflate(level, Wrapper::Zlib, bytes, out)
+    }
+
+    /// The same with those of the program gzip. The head has no name and no time, so the same bytes give the same
+    /// answer.
+    pub fn gzip(&mut self, level: u8, bytes: &[u8], out: &mut Buffer) -> Result<usize> {
+        self.deflate(level, Wrapper::Gzip, bytes, out)
+    }
+
+    fn deflate(&mut self, level: u8, wrapper: Wrapper, bytes: &[u8], out: &mut Buffer) -> Result<usize> {
         let deflate = match &mut self.deflate {
             Some((known, deflate)) if *known == level => deflate,
             other => {
@@ -35,9 +45,14 @@ impl Encoder {
                 &mut other.insert((level, Compressor::new(checked))).1
             }
         };
-        match deflate.zlib_compress(bytes, out.sized(bytes.len().saturating_sub(1))?) {
+        let room = out.sized(bytes.len().saturating_sub(1))?;
+        let packed = match wrapper {
+            Wrapper::Gzip => deflate.gzip_compress(bytes, room),
+            _ => deflate.zlib_compress(bytes, room),
+        };
+        match packed {
             Ok(len) => Ok(len),
-            Err(_) => stored(bytes, out),
+            Err(_) => stored(wrapper, bytes, out),
         }
     }
 
@@ -49,7 +64,7 @@ impl Encoder {
             .pack(bytes, Wrapper::Zlib, out.sized(bytes.len().saturating_sub(1))?)
         {
             Some(len) => Ok(len),
-            None => stored(bytes, out),
+            None => stored(Wrapper::Zlib, bytes, out),
         }
     }
 
@@ -115,14 +130,22 @@ impl Encoder {
     }
 }
 
-/// Bytes as they are, in the form of zlib.
-fn stored(bytes: &[u8], out: &mut Buffer) -> Result<usize> {
+/// Bytes as they are, in the form of zlib or gzip.
+fn stored(wrapper: Wrapper, bytes: &[u8], out: &mut Buffer) -> Result<usize> {
     const BLOCK: usize = 65_535;
+    let (head, end) = match wrapper {
+        // The last two numbers say that this was packed quickly, on a system that nobody knows.
+        Wrapper::Gzip => (
+            &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255][..],
+            [crc32(bytes), bytes.len() as u32].map(u32::to_le_bytes).concat(),
+        ),
+        _ => (&[0x78, 0x01][..], adler32(bytes).to_be_bytes().to_vec()),
+    };
     let blocks = bytes.len().div_ceil(BLOCK).max(1);
-    let len = 2 + 5 * blocks + bytes.len() + 4;
+    let len = head.len() + 5 * blocks + bytes.len() + end.len();
     let out = out.sized(len)?;
-    out[..2].copy_from_slice(&[0x78, 0x01]);
-    let mut at = 2;
+    out[..head.len()].copy_from_slice(head);
+    let mut at = head.len();
     for i in 0..blocks {
         let block = &bytes[i * BLOCK..bytes.len().min((i + 1) * BLOCK)];
         let size = block.len() as u16;
@@ -132,9 +155,7 @@ fn stored(bytes: &[u8], out: &mut Buffer) -> Result<usize> {
         out[at + 5..at + 5 + block.len()].copy_from_slice(block);
         at += 5 + block.len();
     }
-    let mut sum = Adler32::new();
-    sum.update(bytes);
-    out[at..].copy_from_slice(&sum.sum().to_be_bytes());
+    out[at..].copy_from_slice(&end);
     Ok(len)
 }
 
@@ -329,6 +350,13 @@ mod tests {
             let len = encoder.zlib(level, &numbers, &mut packed).unwrap();
             assert_eq!(decoder.zlib(&packed.bytes()[..len], &mut back).unwrap(), numbers.len());
             assert_eq!(std::mem::replace(&mut back, vec![0; numbers.len()]), numbers);
+            let len = encoder.gzip(level, &numbers, &mut packed).unwrap();
+            assert!(
+                len < numbers.len() / 3 && packed.bytes()[4..8] == [0; 4],
+                "it has no time"
+            );
+            assert_eq!(decoder.gzip(&packed.bytes()[..len], &mut back).unwrap(), numbers.len());
+            assert_eq!(std::mem::replace(&mut back, vec![0; numbers.len()]), numbers);
             let len = encoder.zstd(level.into(), &numbers, &mut packed).unwrap();
             assert_eq!(decoder.zstd(&packed.bytes()[..len], &mut back).unwrap(), numbers.len());
             assert_eq!(std::mem::replace(&mut back, vec![0; numbers.len()]), numbers);
@@ -360,7 +388,7 @@ mod tests {
             .map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8)
             .collect();
         for bytes in [&noise[..20], &noise, &[], &noise.repeat(200)[..], &[5; 65_535 * 2]] {
-            let stored = stored(bytes, &mut packed).unwrap();
+            let stored = stored(Wrapper::Zlib, bytes, &mut packed).unwrap();
             let lens = [
                 encoder.zlib(4, bytes, &mut packed).unwrap(),
                 encoder.zlib_of_numbers(bytes, &mut packed).unwrap(),
@@ -368,12 +396,18 @@ mod tests {
             assert!(lens.iter().all(|len| *len <= stored));
             for way in 0..3 {
                 let len = match way {
-                    0 => super::stored(bytes, &mut packed),
+                    0 => super::stored(Wrapper::Zlib, bytes, &mut packed),
                     1 => encoder.zlib(0, bytes, &mut packed),
                     _ => encoder.zlib_of_numbers(bytes, &mut packed),
                 };
                 let (len, mut back) = (len.unwrap(), vec![9; bytes.len()]);
                 assert_eq!(decoder.zlib(&packed.bytes()[..len], &mut back).unwrap(), bytes.len());
+                assert_eq!(back, bytes);
+            }
+            for level in [0, 1, 6] {
+                let (len, mut back) = (encoder.gzip(level, bytes, &mut packed).unwrap(), vec![9; bytes.len()]);
+                assert!(len <= stored + 12);
+                assert_eq!(decoder.gzip(&packed.bytes()[..len], &mut back).unwrap(), bytes.len());
                 assert_eq!(back, bytes);
             }
             let (len, mut back) = (encoder.zstd(3, bytes, &mut packed).unwrap(), vec![9; bytes.len()]);
@@ -387,6 +421,6 @@ mod tests {
         assert_eq!(encoder.lz4(&noise[..20], &mut packed).unwrap(), None);
         assert_eq!(encoder.lzf(&noise[..20], &mut packed).unwrap(), None);
         assert_eq!(encoder.lzf(&[], &mut packed).unwrap(), None);
-        assert!(encoder.zlib(13, &noise, &mut packed).is_err());
+        assert!(encoder.zlib(13, &noise, &mut packed).is_err() && encoder.gzip(13, &noise, &mut packed).is_err());
     }
 }

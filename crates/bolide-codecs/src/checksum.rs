@@ -14,6 +14,25 @@ pub fn fletcher32(bytes: &[u8]) -> u32 {
     (sum_of_sums as u32) << 16 | sum as u32
 }
 
+/// The checksum of gzip, PNG and zip files: CRC-32 as ISO 3309 has it.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut sum = libdeflater::Crc::new();
+    sum.update(bytes);
+    sum.sum()
+}
+
+/// The checksum of zlib.
+pub fn adler32(bytes: &[u8]) -> u32 {
+    let mut sum = libdeflater::Adler32::new();
+    sum.update(bytes);
+    sum.sum()
+}
+
+/// The checksum CRC-32C, with the polynomial of Castagnoli, for which processors have an instruction.
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    ::crc32c::crc32c(bytes)
+}
+
 /// Gives the sum of all words, and the sum of what this was after each word. Both are less than 2^16.
 struct Fletcher<'a>(&'a [u8]);
 
@@ -96,5 +115,18 @@ mod tests {
         // What others say about these, for words with the low byte first.
         assert_eq!(fletcher32(b"abcde").swap_bytes(), 0xc729_f04f);
         assert_eq!(fletcher32(b"abcdefgh").swap_bytes(), 0x9591_ebe1);
+    }
+
+    #[test]
+    fn the_sums_that_everybody_knows() {
+        // What catalogues of such checksums say about these nine bytes.
+        let bytes = b"123456789";
+        assert_eq!(
+            [crc32(bytes), crc32c(bytes), adler32(bytes)],
+            [0xcbf4_3926, 0xe306_9283, 0x091e_01de]
+        );
+        assert_eq!([crc32(&[]), crc32c(&[]), adler32(&[])], [0, 0, 1]);
+        // RFC 3720 has this one.
+        assert_eq!(crc32c(&[0; 32]), 0x8a91_36aa);
     }
 }

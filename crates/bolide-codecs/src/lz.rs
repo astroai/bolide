@@ -8,7 +8,13 @@ use crate::{Result, damaged};
 /// 8 bytes repeat, as weights and masks do all the time. This one is up to 20 times as fast there, and takes short
 /// lengths as that one does.
 pub fn lz4(packed: &[u8], out: &mut [u8]) -> Result<usize> {
-    match with_wide_vectors(Lz4 { packed, out }) {
+    lz4_behind(packed, out, 0)
+}
+
+/// The same for a block that goes to this place in `out`, and can copy from the bytes in front of it. The answer is
+/// where the next one goes.
+pub fn lz4_behind(packed: &[u8], out: &mut [u8], to: usize) -> Result<usize> {
+    match with_wide_vectors(Lz4 { packed, out, to }) {
         Some(n) => Ok(n),
         None => damaged("a chunk is not what lz4 writes, or longer than it should be"),
     }
@@ -18,6 +24,7 @@ pub fn lz4(packed: &[u8], out: &mut [u8]) -> Result<usize> {
 struct Lz4<'a> {
     packed: &'a [u8],
     out: &'a mut [u8],
+    to: usize,
 }
 
 impl Work for Lz4<'_> {
@@ -25,16 +32,16 @@ impl Work for Lz4<'_> {
 
     #[inline(always)]
     fn run(self) -> Option<usize> {
-        unpack(self.packed, self.out)
+        unpack(self.packed, self.out, self.to)
     }
 }
 
 #[inline(always)]
-fn unpack(packed: &[u8], out: &mut [u8]) -> Option<usize> {
+fn unpack(packed: &[u8], out: &mut [u8], mut to: usize) -> Option<usize> {
     /// The first 4 bits of a head say how many bytes come as they are, and the others how many are a copy. Both go on
     /// behind the head if they have this value.
     const LONG: u8 = 15;
-    let (mut rest, mut to) = (packed, 0);
+    let mut rest = packed;
     loop {
         let (&head, after) = rest.split_first()?;
         rest = after;
