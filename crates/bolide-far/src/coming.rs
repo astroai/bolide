@@ -1,14 +1,10 @@
 //! One answer that is on its way, for all who want it.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a child process does not touch what its parent has asked for"
-)]
 
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bolide_base::array::Shared;
-use bolide_base::lock::process;
+use bolide_base::lock::{Awaited, process};
 use bolide_base::{Error, Result};
 
 use crate::{Answer, Part};
@@ -20,8 +16,8 @@ pub struct Coming {
     /// What the question is about.
     part: Part,
     /// Nothing before the store has sent the question, and nothing any more once somebody waits for the bytes.
-    answer: OnceLock<Mutex<Option<Sent>>>,
-    bytes: OnceLock<Result<Option<Shared>>>,
+    answer: Awaited<Mutex<Option<Sent>>>,
+    bytes: Awaited<Result<Option<Shared>>>,
     /// Nobody brings a child process the answers to questions of its parent.
     process: u32,
 }
@@ -32,8 +28,8 @@ impl Coming {
     pub fn new(part: Part) -> Coming {
         Coming {
             part,
-            answer: OnceLock::new(),
-            bytes: OnceLock::new(),
+            answer: Awaited::new(),
+            bytes: Awaited::new(),
             process: process(),
         }
     }
@@ -48,8 +44,8 @@ impl Coming {
     pub fn nothing() -> Coming {
         Coming {
             part: Part::Between(0, 0),
-            answer: OnceLock::new(),
-            bytes: OnceLock::from(Ok(Some(Arc::new([]) as Shared))),
+            answer: Awaited::new(),
+            bytes: Awaited::from(Ok(Some(Arc::new([]) as Shared))),
             process: process(),
         }
     }
@@ -58,8 +54,8 @@ impl Coming {
     pub fn here(range: Range<u64>, bytes: Shared) -> Coming {
         Coming {
             part: Part::Between(range.start, range.end),
-            answer: OnceLock::new(),
-            bytes: OnceLock::from(Ok(Some(bytes))),
+            answer: Awaited::new(),
+            bytes: Awaited::from(Ok(Some(bytes))),
             process: process(),
         }
     }

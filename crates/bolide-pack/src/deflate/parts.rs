@@ -14,7 +14,7 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Range;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use super::codes::{Bits, BlockCodes};
 use super::unpack::{Block, Stop, Stream, Unpack};
@@ -48,10 +48,14 @@ pub struct Parts<'a> {
     /// Whether somebody has begun with a part. Only this one may write to its bytes.
     begun: Vec<AtomicBool>,
     /// The bit at which the first block of each part begins, if there is one.
-    starts: Vec<OnceLock<Option<usize>>>,
+    starts: Vec<Mutex<Option<Option<usize>>>>,
     /// How many bytes come before each part, and before the end of the last one. Then the last ones of them are
     /// written, as far as a match can go back. None if the stream has ended, or something went wrong.
     before: Vec<OnceLock<Option<usize>>>,
+    /// Whoever adds one of these has this lock, and tells those that wait. `OnceLock` can wait itself, but on macOS, a
+    /// child process can end with a signal then, if its parent has waited in the same way.
+    turn: Mutex<()>,
+    come: Condvar,
     /// The checksum of each part, and how many bytes it has.
     sums: Vec<OnceLock<(u32, usize)>>,
     /// The bit at which the stream ends.
@@ -105,6 +109,9 @@ impl<'a> Parts<'a> {
     pub fn of(packed: &'a [u8], size: usize) -> Option<Parts<'a>> {
         let begin = header(packed, Wrapper::Gzip).ok()?;
         let count = (packed.len() - begin) / size;
+        if count == 0 {
+            return None;
+        }
         let mut room = Vec::new();
         room.try_reserve_exact(size_of_all(packed)? + ROOM_BEHIND).ok()?;
         let mut room = ManuallyDrop::new(room);
@@ -116,8 +123,12 @@ impl<'a> Parts<'a> {
             begin,
             size,
             begun: (0..count).map(|_| AtomicBool::new(false)).collect(),
-            starts: some(count),
+            starts: (0..count)
+                .map(|part| Mutex::new((part == 0).then_some(Some(0))))
+                .collect(),
             before: some(count + 1),
+            turn: Mutex::new(()),
+            come: Condvar::new(),
             sums: some(count),
             end: OnceLock::new(),
             room: Room {
@@ -127,7 +138,6 @@ impl<'a> Parts<'a> {
             spare: Mutex::default(),
             is_over: AtomicBool::new(false),
         };
-        parts.starts.first()?.set(Some(0)).ok()?;
         parts.before[0].set(Some(0)).ok()?;
         Some(parts)
     }
@@ -157,7 +167,7 @@ impl<'a> Parts<'a> {
         struct Leave<'r, 'a>(&'r Parts<'a>, usize);
         impl Drop for Leave<'_, '_> {
             fn drop(&mut self) {
-                if self.0.before[self.1].set(None).is_ok() {
+                if self.0.tell(self.1, None) {
                     self.0.is_over.store(true, Relaxed);
                 }
             }
@@ -168,7 +178,7 @@ impl<'a> Parts<'a> {
         }
         let Some(start) = self.start(part) else {
             // The one before goes on until the next one begins.
-            self.before[part + 1].set(*self.before[part].wait()).ok();
+            self.tell(part + 1, self.wait(part));
             return;
         };
         let memory = self.spare.lock().unwrap_or_else(PoisonError::into_inner).pop();
@@ -201,10 +211,31 @@ impl<'a> Parts<'a> {
 
     /// Where the first block of a part begins. The first one that asks has to look for it.
     fn start(&self, part: usize) -> Option<usize> {
-        *self.starts[part].get_or_init(|| {
+        let mut known = self.starts[part].lock().unwrap_or_else(PoisonError::into_inner);
+        *known.get_or_insert_with(|| {
             let (start, end) = (part * self.size, (part + 1) * self.size);
             find(self.stream(), 8 * start..8 * end.min(start + SEARCHED))
         })
+    }
+
+    /// Say how many bytes come before a part. False if somebody has said so already.
+    fn tell(&self, part: usize, before: Option<usize>) -> bool {
+        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_new = self.before[part].set(before).is_ok();
+        drop(turn);
+        self.come.notify_all();
+        is_new
+    }
+
+    /// How many bytes come before a part, once somebody has said so.
+    fn wait(&self, part: usize) -> Option<usize> {
+        let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(before) = self.before[part].get() {
+                return *before;
+            }
+            turn = self.come.wait(turn).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Unpack the blocks from this bit on up to the next part. Returns the checksum and the number of their bytes, or
@@ -228,7 +259,7 @@ impl<'a> Parts<'a> {
         let mut is_within = false;
         let begin = loop {
             if is_within || is_done(&stream) {
-                break (*self.before[part].wait())?;
+                break self.wait(part)?;
             }
             if let Some(&begin) = self.before[part].get() {
                 break begin?;
@@ -281,7 +312,7 @@ impl<'a> Parts<'a> {
         if stream.is_last {
             self.end.set(stream.bits.at()).ok()?;
         } else if stream.bits.at() == stop {
-            self.before[part + 1].set(Some(end)).ok()?;
+            self.tell(part + 1, Some(end)).then_some(())?;
         } else {
             // The next one has begun with something else than a block.
             return None;

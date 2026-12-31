@@ -52,6 +52,7 @@ busy when somebody asks for the size of a file gets the question again, where it
 - A hint is no longer than what the disk takes at once. On disks that take 128 KB, three quarters of what was asked for
   never came ahead.
 - On macOS, a file that this process has just changed does not count as one that somebody else changes.
+- On macOS, a signal could end a forked child when it waited for its threads. `lock::Awaited` can wait there.
 
 ## State
 

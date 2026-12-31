@@ -46,6 +46,7 @@ mod disk;
 struct Readme;
 
 use std::ops::Range;
+use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::thread;
 
@@ -526,8 +527,14 @@ pub fn each_part<T: Send>(
 /// them, even with many questions at once. Without another thread, nobody asks.
 pub fn meanwhile<T>(ask: impl FnOnce() + Send, work: impl FnOnce() -> T) -> T {
     thread::scope(|scope| {
-        let _ = thread::Builder::new().spawn_scoped(scope, ask);
-        work()
+        let other = thread::Builder::new().spawn_scoped(scope, ask);
+        let made = work();
+        // At the end of the scope, this thread would park, which a child process on macOS cannot always do. See
+        // `bolide_base::lock::Awaited`.
+        if let Ok(other) = other {
+            other.join().unwrap_or_else(|panic| resume_unwind(panic));
+        }
+        made
     })
 }
 

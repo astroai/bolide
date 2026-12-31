@@ -23,6 +23,7 @@ dependencies = [
  "bolide-pack",
  "bzip2",
  "flate2",
+ "libc",
 ]
 
 [[package]]

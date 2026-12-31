@@ -192,6 +192,10 @@ about most of this, with the lists in [`clippy.toml`](../clippy.toml), which are
 call at each fork is registered with `at_load!` when the library is loaded, because the first use can come when a fork
 has begun already.
 
+On macOS, a thread that has used `park` in the parent cannot do so in the child: a signal ends it. The waits of a
+`OnceLock` and of a channel use `park`, and so does the end of a `thread::scope` whose threads nobody has joined. A
+`Condvar`, `join` and the `Awaited` of `lock` work in both.
+
 ## Memory
 
 - The system clears every new page, and that costs as much as a copy. So freed memory waits for the next result: up to

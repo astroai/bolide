@@ -11,7 +11,8 @@ use std::any::Any;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::thread::{self, Scope};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::{self, Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::array::Shared;
@@ -282,8 +283,14 @@ impl Run for WithGuests {
             panic: Lock::new(None),
         };
         thread::scope(|scope| {
-            crew.call_guests(scope, expected_guests().min(n - threads.min(n)));
-            pool::run(threads, threads, |_| crew.work(scope, false));
+            let (called, guests) = channel();
+            crew.call_guests(scope, &called, expected_guests().min(n - threads.min(n)));
+            pool::run(threads, threads, |_| crew.work(scope, &called, false));
+            // At the end of the scope, this thread would park, and `Awaited` says why it must not. Whoever has ended
+            // has told of all guests that it has called.
+            while let Ok(guest) = guests.try_recv() {
+                guest.join().unwrap_or_else(|panic| panic::resume_unwind(panic));
+            }
         });
         let last = match crew.guests.into_inner() {
             0 => 0,
@@ -322,8 +329,11 @@ struct Crew<F> {
     panic: Lock<Option<Box<dyn Any + Send>>>,
 }
 
+/// Where to tell of each guest.
+type Called<'scope> = Sender<ScopedJoinHandle<'scope, ()>>;
+
 impl<F: Fn(usize) + Sync> Crew<F> {
-    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, is_guest: bool) {
+    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, called: &Called<'scope>, is_guest: bool) {
         // A guest is new, so it has not waited for a processor yet.
         let mut before = Moment {
             queued: is_guest.then_some(Duration::ZERO),
@@ -351,7 +361,7 @@ impl<F: Fn(usize) + Sync> Crew<F> {
             last = now;
             let guests = self.guests.load(Ordering::Relaxed);
             let left = self.n.saturating_sub(i + 1);
-            self.call_guests(scope, useful.saturating_sub(guests).min(left));
+            self.call_guests(scope, called, useful.saturating_sub(guests).min(left));
             spare = if useful < guests.max(1) { spare + 1 } else { 0 };
         }
         if is_guest && spare > 0 {
@@ -376,15 +386,19 @@ impl<F: Fn(usize) + Sync> Crew<F> {
     }
 
     /// So many, or as many as there is room for.
-    fn call_guests<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, count: usize) {
+    fn call_guests<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, called: &Called<'scope>, count: usize) {
         for _ in 0..count {
             let is_full = self.guests.fetch_add(1, Ordering::Relaxed) >= self.most_guests;
-            let guest = || self.work(scope, true);
+            let theirs = called.clone();
+            let guest = move || self.work(scope, &theirs, true);
+            let begin = || thread::Builder::new().spawn_scoped(scope, guest).ok();
             // Without them, there are fewer answers at the same time.
-            if is_full || thread::Builder::new().spawn_scoped(scope, guest).is_err() {
+            let Some(guest) = (!is_full).then(begin).flatten() else {
                 self.guests.fetch_sub(1, Ordering::Relaxed);
                 break;
-            }
+            };
+            // The one who waits for them is still there.
+            let _ = called.send(guest);
         }
     }
 }

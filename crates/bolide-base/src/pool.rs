@@ -20,8 +20,8 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread::{self, Thread};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::lock::{Once, at_fork, process};
@@ -305,7 +305,9 @@ struct Batch {
     n: usize,
     next: AtomicUsize,
     left: AtomicUsize,
-    caller: Thread,
+    /// Whether the caller sleeps until nothing is left. See [`Awaited`](crate::lock::Awaited) for why it does not park.
+    sleeps: Mutex<bool>,
+    end: Condvar,
     /// Whether a thread has said during a piece that a file has changed. That counts for the caller.
     noted: AtomicBool,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
@@ -338,12 +340,32 @@ impl Batch {
             if steady::take_note() {
                 self.noted.store(true, Ordering::Relaxed);
             }
-            // The caller may be gone as soon as `left` is 0, so whom to wake has to be known before.
-            let caller = self.caller.clone();
-            if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                caller.unpark();
+            // The caller looks at `left` once more before it sleeps, with the same lock.
+            if self.left.fetch_sub(1, Ordering::AcqRel) == 1 && *self.sleeps() {
+                self.end.notify_one();
             }
         }
+    }
+
+    /// Wait until nothing is left. Whether this thread has slept for that.
+    fn wait(&self) -> bool {
+        let is_done = || self.left.load(Ordering::Acquire) == 0;
+        for _ in 0..LOOKS {
+            if is_done() {
+                return false;
+            }
+            thread::yield_now();
+        }
+        let mut sleeps = self.sleeps();
+        while !is_done() {
+            *sleeps = true;
+            sleeps = self.end.wait(sleeps).unwrap_or_else(PoisonError::into_inner);
+        }
+        *sleeps
+    }
+
+    fn sleeps(&self) -> MutexGuard<'_, bool> {
+        self.sleeps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -527,25 +549,14 @@ impl Pool {
             n,
             next: AtomicUsize::new(0),
             left: AtomicUsize::new(n),
-            caller: thread::current(),
+            sleeps: Mutex::new(false),
+            end: Condvar::new(),
             noted: AtomicBool::new(false),
             panic: Mutex::default(),
         });
         self.offer(&batch, helpers.min(self.workers.load(Ordering::Relaxed)));
         batch.take_part();
-        let mut has_slept = false;
-        for look in 0.. {
-            if batch.left.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            if look < LOOKS {
-                thread::yield_now();
-            } else {
-                thread::park();
-                has_slept = true;
-            }
-        }
-        if has_slept {
+        if batch.wait() {
             waits();
         }
         if batch.noted.load(Ordering::Relaxed) {

@@ -11,8 +11,8 @@ use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::at_load;
@@ -302,6 +302,92 @@ impl<T> Drop for Once<T> {
     }
 }
 
+/// Something that one thread finds out while others wait for it, for as long as it takes.
+///
+/// It is used like a [`OnceLock`](std::sync::OnceLock). That one lets threads wait with [`park`](std::thread::park),
+/// and so do a channel and the end of a [`scope`](std::thread::scope). But on macOS, a thread cannot do that in a child
+/// process if it has done it in the parent, and a signal ends the child. A `Condvar` and `join` work there.
+///
+/// Nobody tells a child process what a thread of its parent was about to find out. It can only [`get`](Awaited::get)
+/// what was there before.
+pub struct Awaited<T> {
+    value: Once<T>,
+    /// Whoever has this puts the value there, or looks for it once more before it waits.
+    turn: Mutex<()>,
+    come: Condvar,
+}
+
+impl<T> Awaited<T> {
+    /// One with nothing in it yet.
+    pub const fn new() -> Awaited<T> {
+        Awaited {
+            value: Once::new(),
+            turn: Mutex::new(()),
+            come: Condvar::new(),
+        }
+    }
+
+    /// The value, if it is there.
+    pub fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    /// Put a value there, unless there is one. Then this one comes back.
+    pub fn set(&self, value: T) -> Result<(), T> {
+        let turn = self.turn();
+        let result = self.value.set(value);
+        drop(turn);
+        self.come.notify_all();
+        result
+    }
+
+    /// The value, once somebody has put it there.
+    pub fn wait(&self) -> &T {
+        if let Some(value) = self.get() {
+            return value;
+        }
+        let mut turn = self.turn();
+        loop {
+            if let Some(value) = self.get() {
+                return value;
+            }
+            turn = self.come.wait(turn).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The value, which `make` finds out if nobody has before. If several threads come at the same time, one of them
+    /// does it, and the others wait.
+    pub fn get_or_init(&self, make: impl FnOnce() -> T) -> &T {
+        if let Some(value) = self.get() {
+            return value;
+        }
+        let turn = self.turn();
+        let value = self.value.get_or_init(make);
+        drop(turn);
+        self.come.notify_all();
+        value
+    }
+
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<T> Default for Awaited<T> {
+    fn default() -> Awaited<T> {
+        Awaited::new()
+    }
+}
+
+impl<T> From<T> for Awaited<T> {
+    fn from(value: T) -> Awaited<T> {
+        Awaited {
+            value: Once::from(value),
+            ..Awaited::new()
+        }
+    }
+}
+
 /// An `Arc` that others can take while somebody puts another one in its place.
 ///
 /// It is never half changed. So a child process always finds one that its parent had, and nothing has to begin again.
@@ -408,6 +494,31 @@ pub(crate) mod tests {
         let (first, second) = (|| *LOCKS[0].lock() == 0, || LOCKS[1].try_lock().is_some());
         std::thread::scope(|scope| scope.spawn(|| assert!(holds_in_a_child(|| first() && second()))).join()).unwrap();
         assert_eq!(locked.map(|locked| *locked), [5; 2]);
+    }
+
+    #[test]
+    fn everybody_who_waits_gets_the_value() {
+        let (value, made) = (Awaited::new(), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let waiting: Vec<_> = (0..4).map(|_| scope.spawn(|| *value.wait())).collect();
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(value.get(), None);
+            assert_eq!((value.set(3), value.set(4)), (Ok(()), Err(4)));
+            assert!(waiting.into_iter().all(|waiting| waiting.join().unwrap() == 3));
+        });
+        // One finds it out for all. If it fails, the next one tries.
+        let value = Awaited::new();
+        let make = || {
+            assert!(made.fetch_add(1, Ordering::Relaxed) > 0, "the first one fails");
+            std::thread::sleep(Duration::from_millis(5));
+            5
+        };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *value.get_or_init(make))).is_err());
+        std::thread::scope(|scope| {
+            (0..4).for_each(|_| _ = scope.spawn(|| assert_eq!(*value.get_or_init(make), 5)));
+            assert_eq!(*value.wait(), 5);
+        });
+        assert_eq!((made.into_inner(), Awaited::from(6).get()), (2, Some(&6)));
     }
 
     #[test]
