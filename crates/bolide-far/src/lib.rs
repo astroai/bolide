@@ -8,8 +8,8 @@
 //! [`FarFile`] is for a reader that knows nothing about servers. It is a [`Source`](bolide_base::Source) as a file on a
 //! disk is.
 //!
-//! Such files have no version that would tell whether somebody has changed them. They have to stay as they are for as
-//! long as somebody has them open.
+//! If a server says with each answer which [`Edition`] of a file it is from, all that somebody reads from a `FarFile`
+//! is of the same one, or it is an error. Other files have to stay as they are for as long as somebody has them open.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -54,6 +54,7 @@
 //! ```
 
 mod coming;
+mod edition;
 mod file;
 #[cfg(feature = "python")]
 pub mod python;
@@ -66,6 +67,8 @@ use bolide_base::array::Shared;
 use bolide_base::lock::Lock;
 use bolide_base::{Error, Result};
 use coming::Coming;
+pub use edition::Edition;
+use edition::Pinned;
 pub use file::FarFile;
 
 /// Parts of a file that lie closer together than this come as one, because that costs less than another question.
@@ -82,6 +85,11 @@ pub trait Store: Send + Sync {
 
     /// How many bytes there are, if this is a single file.
     fn size(&self) -> Result<u64>;
+
+    /// The same, with what the server says about the version of the file.
+    fn size_with_edition(&self) -> Result<(u64, Edition)> {
+        Ok((self.size()?, Edition::default()))
+    }
 
     /// The names of all folders in a folder.
     fn folders(&self, _path: &str) -> Result<Vec<String>> {
@@ -111,6 +119,11 @@ pub trait Store: Send + Sync {
 pub trait Answer: Send {
     /// Wait for them. There are none if there is no such file.
     fn wait(self: Box<Self>) -> Result<Option<Shared>>;
+
+    /// The same, with what the server says about the version of the file.
+    fn wait_with_edition(self: Box<Self>) -> Result<Option<(Shared, Edition)>> {
+        Ok(self.wait()?.map(|bytes| (bytes, Edition::default())))
+    }
 }
 
 /// What somebody wants from a [`Store`].
@@ -163,6 +176,8 @@ pub struct Asked {
     coming: Arc<Coming>,
     /// Where the bytes are, if they come with others.
     range: Option<Range<u64>>,
+    /// The version of the file from which they have to be, if somebody has said that.
+    pinned: Option<Arc<Pinned>>,
 }
 
 impl Far {
@@ -196,6 +211,7 @@ impl Far {
             Some(Asked {
                 coming: answer,
                 range: known.range.clone(),
+                pinned: None,
             })
         };
         let mut asked: Vec<_> = wanted.iter().map(known).collect();
@@ -225,6 +241,7 @@ impl Far {
                 asked[i] = Some(Asked {
                     coming: answer.clone(),
                     range,
+                    pinned: None,
                 });
             }
         }
@@ -411,6 +428,7 @@ impl Asked {
         Asked {
             coming: Arc::new(Coming::nothing()),
             range: None,
+            pinned: None,
         }
     }
 
@@ -419,13 +437,22 @@ impl Asked {
     /// What has gone wrong is not asked for again by this, but by the next [`Far::ask`]. That is also the way for a child
     /// process that has this from its parent.
     pub fn wait(&self) -> Result<Option<Piece>> {
-        let Some(bytes) = self.coming.wait()? else {
+        let Some((bytes, edition)) = self.coming.wait()? else {
             return Ok(None);
         };
+        if let Some(pinned) = &self.pinned {
+            pinned.check(&edition)?;
+        }
         let size = (*bytes).as_ref().len();
         let range = self.range.as_ref();
         let range = range.map_or(0..size, |range| range.start as usize..range.end as usize);
         Ok(Some(Piece { bytes, range }))
+    }
+
+    /// Wait for the bytes, and say which version of the file they are from. Whoever reads one part of a file to find
+    /// another one, such as the index at the end of it, can [compare](Edition::is_other) the two. A [`FarFile`] does.
+    pub fn edition(&self) -> Result<Edition> {
+        Ok(self.coming.wait()?.map(|(_, edition)| edition).unwrap_or_default())
     }
 }
 

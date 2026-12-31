@@ -118,8 +118,11 @@ Two kinds of writes do not always change the time of a file, and nobody can noti
 program has mapped the file, and `O_DIRECT` over old bytes. On macOS, there is a third one: a long write over old bytes
 while it is under way, because the file gets its new times when that ends. Until then, whoever reads can get some of the
 old bytes and some of the new ones. A new file that takes the place of the old one is safe everywhere. Say so wherever
-you promise whole versions. An object on a server has no version at all here, and has to stay as it is for as long as
-somebody has it open.
+you promise whole versions.
+
+S3 and most web servers say with each answer which version of the file it is from. `FarFile` compares them, and once
+somebody has replaced the file, it gives an error for whatever it does not have yet. Files on other servers have no
+version here, and have to stay as they are for as long as somebody has them open.
 
 Windows gives a file its new times only when somebody who writes to it closes it. So there, `File::open` asks the system
 to say when somebody writes to the file. It says so to the thread that has opened the file, and only as long as that

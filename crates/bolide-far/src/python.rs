@@ -43,7 +43,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
-use crate::{Answer, Part, Store, Wanted};
+use crate::{Answer, Edition, Part, Store, Wanted};
 
 /// What somebody in Python gives for a file or a folder.
 pub enum Given {
@@ -167,13 +167,20 @@ impl Store for PyStore {
     }
 
     fn size(&self) -> Result<u64> {
+        self.size_with_edition().map(|(size, _)| size)
+    }
+
+    fn size_with_edition(&self) -> Result<(u64, Edition)> {
         go_on()?;
         Python::attach(|py| {
             let size = self.0.bind(py).call_method0(intern!(py, "size"));
-            let size: Option<u64> = size
-                .and_then(|size| size.extract())
-                .map_err(|error| explained(py, error))?;
-            size.ok_or_else(|| Error::File("the server does not say how long this file is".into()))
+            let size = size.map_err(|error| explained(py, error))?;
+            if let Ok((size, edition)) = size.extract() {
+                return Ok((size, edition_of(edition)));
+            }
+            let size: Option<u64> = size.extract().map_err(|error| explained(py, error))?;
+            let size = size.ok_or_else(|| Error::File("the server does not say how long this file is".into()))?;
+            Ok((size, Edition::default()))
         })
     }
 
@@ -228,8 +235,19 @@ fn answers(futures: Bound<'_, PyAny>) -> PyResult<Vec<Box<dyn Answer>>> {
     futures.try_iter()?.map(answer).collect()
 }
 
+/// What `far.py` knows about a version: the size of all of the file, its tag, and the time of its last change.
+type PyEdition = (Option<u64>, Option<String>, Option<String>);
+
+fn edition_of((size, tag, time): PyEdition) -> Edition {
+    Edition { size, tag, time }
+}
+
 impl Answer for PyAnswer {
-    fn wait(mut self: Box<Self>) -> Result<Option<Shared>> {
+    fn wait(self: Box<Self>) -> Result<Option<Shared>> {
+        Ok(self.wait_with_edition()?.map(|(bytes, _)| bytes))
+    }
+
+    fn wait_with_edition(mut self: Box<Self>) -> Result<Option<(Shared, Edition)>> {
         go_on()?;
         let Some(future) = self.future.take() else {
             return Err(Error::Internal("nobody has asked for this".into()));
@@ -239,12 +257,15 @@ impl Answer for PyAnswer {
             if answer.is_none() {
                 return Ok(None);
             }
+            if let Ok((bytes, edition)) = answer.extract::<(PyBackedBytes, PyEdition)>() {
+                return Ok(Some((Arc::new(bytes) as Shared, edition_of(edition))));
+            }
             if let Ok(bytes) = answer.extract::<PyBackedBytes>() {
-                return Ok(Some(Arc::new(bytes) as Shared));
+                return Ok(Some((Arc::new(bytes) as Shared, Edition::default())));
             }
             let view = View::of(&answer).map_err(|error| explained(py, error))?;
             view.bytes()?;
-            Ok(Some(Arc::new(Kept(view)) as Shared))
+            Ok(Some((Arc::new(Kept(view)) as Shared, Edition::default())))
         })
     }
 }

@@ -135,8 +135,9 @@ fn read(source: &Bound<'_, PyAny>, library: Library) -> PyResult<Py<PyAny>> {
 ```
 
 `Given::of` takes a path, an address such as `https://…` or `s3://…`, a file that is open in Python, or bytes. For
-addresses, `fsspec` and what it needs for them have to be installed. A file on a server has no version, so it has to
-stay as it is meanwhile. If you do not want any of this, take a `PathBuf`, and leave out `bolide-far`.
+addresses, `fsspec` and what it needs for them have to be installed. If somebody replaces a file on S3 or on a web
+server while you read it, that is an error, and on other servers nobody would notice. If you do not want any of this,
+take a `PathBuf`, and leave out `bolide-far`.
 
 `into_python` copies nothing. It gives the memory of the array to the library that `library` names. An `Error` becomes
 the exception of Python that fits, such as `OSError` for `Error::File`.

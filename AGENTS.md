@@ -9,11 +9,15 @@ the same way, and this page is for both.
 needs as well comes here, once, and without a word about where it came from. A test refuses the names of formats in the
 code of the crates.
 
-**Bytes and not numbers.** bolide is for I/O on any device, for caches, for readers that scale from one core to a
-cluster, and for robust transfers, with as little math as possible. So it finds, moves, unpacks and keeps bytes, and
-turns them around. It does not change what a number says: scale and offset, other types, missing values,
-statistics, resampling and gradients are for the library of the format, or for whoever uses the numbers. A codec may
-compute, as zfp does, when the bytes in the file mean nothing without that.
+**Bytes and not numbers.** bolide is for I/O that is quick, that adapts to the machine and does not break: files of any
+size, on disks and on servers, caches, and transfers to any device, from one core to a cluster. It has as little math as
+possible. So it finds, moves, unpacks and keeps bytes, and turns them around. It does not change what a number says:
+scale and offset, other types, missing values, statistics, resampling and gradients are for others. A codec may compute,
+as zfp does, when the bytes in the file mean nothing without that.
+
+**For any library of arrays.** NumPy, PyTorch and JAX take the arrays today, and what comes next may be written in Rust.
+So everything works without Python, what is about one of them stays in `src/python`, and nothing else may depend on it.
+What only one of them is good at belongs into a library for that one.
 
 **Others stand on it:** torchfits, torchhdf5 and torchvisibility, each on a commit that it names. So public functions
 keep their names, arguments and results. If one has to change, say in the commit what its users have to do.

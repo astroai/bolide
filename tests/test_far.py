@@ -422,14 +422,9 @@ def test_a_key_stops_it(far, server, key):
 
 def test_nobody_waits_for_what_nobody_wants(far, server):
     far.File(server / "numbers").read(0, 1)
-    server.delay = 2
+    server.delay, server.late = 2, {"GET"}
     begin = time.perf_counter()
-    source = fsspec.open(server / "numbers")
-    source.fs._info = lambda path: asyncio.sleep(0, {"size": len(BYTES)})
-    try:
-        far.ask_and_leave(source)
-    finally:
-        del source.fs._info
+    far.ask_and_leave(server / "numbers")
     assert time.perf_counter() - begin < 1
 
 

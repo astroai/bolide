@@ -11,7 +11,13 @@ late. This crate does the rest:
 - What is on its way is there for everybody who wants the same, and nobody asks twice.
 - An answer of another length than the question is an error. Some servers do not know parts of files and send the whole
   file, whose bytes at the same places are others.
-- A server that is busy gets the same question again, up to three times.
+- A server that is busy gets the same question again, up to three times. If it says how long to wait, that is what this
+  does, but for no more than 90 seconds at a time.
+- Nobody mixes two versions of a file. S3 and most web servers say with each answer which version it is from. Once
+  somebody has replaced a file that is open here, it is an error to read more of it, and whoever opens it again gets the
+  new one. That takes no question of its own.
+- Bytes come as they are in the file. Many web servers say of each `.gz` file that its content is packed, and libraries
+  for HTTP would unpack it, or fail to unpack a part of it.
 - A piece of more than 8 MB comes in parts at the same time, because one connection brings only so many bytes in a
   second. From a server with 40 milliseconds for each round trip and 100 MB in a second, 512 MB take 1.3 seconds like
   that, and more than 5 with one question.
@@ -80,8 +86,15 @@ the places of their parent, so they give an error there. Somebody can close a pl
 
 ## What it does not do
 
-Such a file has no version that would tell whether somebody has changed it, so nobody would notice a mix of two. It has
-to stay as it is for as long as somebody has it open.
+Only S3 and web servers are asked for the version of a file. Of other file systems of `fsspec`, and of files that are
+open in Python, nobody would notice a mix of two versions. They have to stay as they are for as long as somebody has
+them open.
 
-`tests/test_far.py` and `tests/test_far_again.py` try all of this with a server that makes the mistakes that real ones
-make.
+`Far` does not compare the parts of a file, because it has many files and keeps nothing about them. `Asked::edition`
+says which version a part is from, for whoever finds one part of a file with another one.
+
+A file from a server that knows no parts, or does not say how long the file is, gives an error here. Somebody has to
+get all of it first, and give its bytes or its path.
+
+`tests/test_far.py`, `tests/test_far_again.py` and `tests/test_far_editions.py` try all of this with a server that makes
+the mistakes that real ones make.

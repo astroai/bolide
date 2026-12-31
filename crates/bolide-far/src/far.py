@@ -6,6 +6,7 @@ import io
 import os
 import pickle
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,8 @@ from concurrent.futures import wait as wait_for
 
 # So often does a server get the same question, if it has no answer that is worth something.
 TRIES = 4
+# A server can say for how many seconds nobody should ask it. Whoever waits for a file waits for no more than so many.
+PATIENCE = 90
 # So many answers of S3 can come at the same time. Its library allows 10 if nobody says more.
 CONNECTIONS = 64
 
@@ -183,7 +186,7 @@ class Store:
                     raise
             else:
                 # What a server says about an empty file is no reason to ask for the others in another way.
-                if found:
+                if found and (found[0] if isinstance(found, tuple) else found):
                     self.way = max(self.way, way)
                 return found
 
@@ -194,20 +197,21 @@ class Store:
             if not needed:
                 return
             wanted, futures = zip(*needed)
-            again = []
+            again, pause = [], 0
             for part, future, answer in zip(wanted, futures, self.get_these(wanted)):
                 if self.is_nobody(answer, part[0]):
                     future.set_result(None)
                 elif not isinstance(answer, Exception):
                     future.set_result(answer)
-                elif left and is_passing(answer):
+                elif (this := pause_after(answer, left)) is not None:
                     again.append((part, future))
+                    pause = max(pause, this)
                 else:
                     future.set_exception(answer)
             if not again:
                 return
             wanted, futures = zip(*again)
-            time.sleep(0.25 * 2 ** (TRIES - left))
+            time.sleep(pause)
 
     def is_nobody(self, answer, path):
         """Whether there is no file. Windows says of a folder that nobody may read it."""
@@ -239,7 +243,8 @@ class Store:
 
     def sizes(self, paths):
         """How many bytes each file has, or None if it is not there."""
-        return [result_of(future) for future in self.each(size_of, size_here, zip(paths))]
+        found = [result_of(future) for future in self.each(about, about_here, zip(paths))]
+        return [about and about[0] for about in found]
 
     def each(self, work, work_here, files):
         """Do something with all of these files at the same time, or one after the other if the file system can only do
@@ -252,10 +257,12 @@ class Store:
         return [self.worker.submit(tried_here, work_here, self.system, *file) for file in files]
 
     def size(self):
-        size = self.sizes([""])[0]
-        if size is None:
+        """How many bytes there are, and which edition of the file that is."""
+        # What s3fs has seen in a list of files can be old.
+        found = result_of(self.each(about, about_here, [("", {"refresh": True})])[0])
+        if found is None:
             raise FileNotFoundError(f"there is no file {self.name}")
-        return size
+        return found
 
     def folders(self, path):
         """The names of the folders in a folder."""
@@ -283,7 +290,72 @@ async def get(system, path, start, end):
 
 
 async def part_of(system, path, start, end):
+    """Bytes of a file. For S3 and for web servers, also which edition of it they are from."""
+    system, path = inside(system, path)
+    if start is not None and start == end:
+        return b""
+    if is_known(system, "s3fs.core", "S3FileSystem"):
+        return await part_of_object(system, path, start, end)
+    if is_known(system, "fsspec.implementations.http", "HTTPFileSystem"):
+        limits = await limits_of(system, path, start, end)
+        async with await ask_page(system, "GET", path, limits) as answer:
+            data = await answer.read()
+            system._raise_not_found_for_status(answer, path)
+            return data, edition_of_page(answer)
     return await system._cat_file(path, start=start, end=end)
+
+
+def inside(system, path):
+    """The file system in which this file is, and its path there, if this one only stands for a folder of it."""
+    while "dir" in protocols(system):
+        system, path = system.fs, system._join(path)
+    return system, path
+
+
+def is_known(system, module, name):
+    """Whether this reads files in the way of this class of fsspec. A class that somebody has made of it may do that in
+    another way."""
+    its = getattr(sys.modules.get(module), name, None)
+    return its is not None and getattr(type(system), "_cat_file", None) is its._cat_file
+
+
+async def limits_of(system, path, start, end):
+    return {} if start is None and end is None else {"Range": await system._process_limits(path, start, end)}
+
+
+async def part_of_object(system, path, start, end):
+    bucket, key, version = system.split_path(path)
+    wanted = {"Bucket": bucket, "Key": key, **await limits_of(system, path, start, end)}
+    if version:
+        wanted["VersionId"] = version
+    answer = await system._call_s3("get_object", **wanted)
+    async with answer["Body"] as body:
+        data = await body.read()
+    return data, (whole_size(answer.get("ContentRange")), answer.get("ETag"), None)
+
+
+async def ask_page(system, command, url, headers=None):
+    """Ask a web server for a file as it is there. Many say of a file such as `a.gz` that its content is packed, and
+    aiohttp would unpack it, or a part of it. Others would pack a file on its way, and then a part is one of that."""
+    options = dict(system.kwargs)
+    headers = {"Accept-Encoding": "identity", **options.pop("headers", {}), **(headers or {})}
+    options = {"auto_decompress": False, "allow_redirects": True, **options}
+    session = await system.set_session()
+    return await session.request(command, system.encode_url(url), headers=headers, **options)
+
+
+def edition_of_page(answer):
+    """The size of the file, its tag, and the time of its last change, or None for what the server does not say."""
+    head = answer.headers
+    # A weak tag stands for the same bytes, too, if nobody packs them on the way.
+    tag = head.get("ETag", "").removeprefix("W/")
+    return whole_size(head.get("Content-Range")), tag or None, head.get("Last-Modified")
+
+
+def whole_size(content_range):
+    """The size of the file from `bytes 0-99/1234`."""
+    size = (content_range or "").rpartition("/")[2]
+    return int(size) if size.isdecimal() else None
 
 
 async def tried(work, *given):
@@ -292,9 +364,10 @@ async def tried(work, *given):
         try:
             return await work(*given)
         except Exception as error:
-            if left == 0 or isinstance(error, NOBODY) or not is_passing(error):
+            pause = pause_after(error, left)
+            if pause is None:
                 raise
-        await asyncio.sleep(0.25 * 2 ** (TRIES - left))
+        await asyncio.sleep(pause)
 
 
 def tried_here(work, *given):
@@ -303,9 +376,10 @@ def tried_here(work, *given):
         try:
             return work(*given)
         except Exception as error:
-            if left == 0 or isinstance(error, NOBODY) or not is_passing(error):
+            pause = pause_after(error, left)
+            if pause is None:
                 raise
-        time.sleep(0.25 * 2 ** (TRIES - left))
+        time.sleep(pause)
 
 
 async def put(system, path, data):
@@ -337,9 +411,14 @@ def delete_here(system, path):
         pass
 
 
-async def size_of(system, path):
+async def about(system, path, options=None):
+    """The size of a file and its edition, or None without a file."""
+    system, path = inside(system, path)
+    if is_known(system, "fsspec.implementations.http", "HTTPFileSystem"):
+        return await about_page(system, path)
+    options = options if options and is_known(system, "s3fs.core", "S3FileSystem") else {}
     try:
-        return size_in(await system._info(path))
+        return about_in(await system._info(path, **options))
     except FileNotFoundError as error:
         # The file system for HTTP says this about whatever goes wrong with a server.
         why = error.__cause__
@@ -349,19 +428,51 @@ async def size_of(system, path):
         return None
 
 
-def size_here(system, path):
+async def about_page(system, url):
+    """Not every web server knows how to say something about a file without its bytes. So the second question is about
+    the first byte, and whoever sends all of them then is not listened to."""
+    for command, headers in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
+        async with await ask_page(system, command, url, headers) as answer:
+            if answer.status in (404, 410):
+                return None
+            if command == "HEAD" and answer.status >= 400:
+                continue
+            size, tag, time = edition_of_page(answer)
+            if answer.status == 416:
+                # Only an empty file has no first byte.
+                return size or 0, (size or 0, tag, time)
+            answer.raise_for_status()
+            if size is None and answer.status != 206:
+                size = answer.content_length
+            if size is not None:
+                return size, (size, tag, time)
+    raise ValueError("the server does not say how long this file is")
+
+
+def about_here(system, path, options=None):
     try:
-        return size_in(system.info(path))
+        return about_in(system.info(path))
     except NOBODY:
         return None
 
 
-def size_in(info):
+def about_in(info):
     if info.get("type") == "directory":
         return None
-    if info.get("size") is None:
+    size = info.get("size")
+    if size is None:
         raise ValueError("the server does not say how long this file is")
-    return info["size"]
+    return size, (size, info.get("ETag") or None, None)
+
+
+def pause_after(error, left):
+    """How long to wait before the next one of so many tries that are left, or None if there should be none."""
+    if not left or isinstance(error, NOBODY) or not is_passing(error):
+        return None
+    head = getattr(error, "headers", None) or getattr(getattr(error, "response", None), "headers", None)
+    said = head.get("Retry-After", "") if hasattr(head, "get") else ""
+    seconds = int(said) if said.isdecimal() else 0
+    return None if seconds > PATIENCE else max(seconds, 0.25 * 2 ** (TRIES - left))
 
 
 def is_passing(error):

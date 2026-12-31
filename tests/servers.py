@@ -24,6 +24,11 @@ class Server(http.server.ThreadingHTTPServer):
         self.change = lambda path, times, body: None
         # The status and the bytes for a file and a range, or None if this server is like others.
         self.find = lambda path, part: None
+        # What else to say with an answer, or None to say less: from the question, the path and the whole file.
+        self.say = lambda command, path, body: {}
+        self.listen = lambda headers: None
+        # The questions that take as long as `delay`.
+        self.late = {"HEAD", "GET", "PUT", "DELETE"}
         self.times, self.lock = collections.Counter(), threading.Lock()
         super().__init__(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -42,19 +47,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         server, name, part = self.server, self.path.lstrip("/"), self.headers.get("Range")
+        server.listen(self.headers)
         with server.lock:
             server.questions.append((self.command, name, part))
             server.times[name, part] += 1
             times = server.times[name, part]
             server.busy += 1
             server.most = max(server.most, server.busy)
-        time.sleep(server.delay)
-        status, body = server.find(server.folder / name, part) or self.find(server.folder / name, part)
+        time.sleep(server.delay if self.command in server.late else 0)
+        path = server.folder / name
+        whole = path.read_bytes() if path.is_file() else b""
+        status, body = server.find(path, part) or self.find(path, whole, part)
         status, body = server.change(name, times, body) or (status, body)
         with server.lock:
             server.busy -= 1
         self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
+        said = {"Content-Length": len(body)}
+        if part and status == 206:
+            start, end = part.removeprefix("bytes=").split("-")
+            first = int(start) if start else len(whole) - int(end)
+            said["Content-Range"] = f"bytes {first}-{first + len(body) - 1}/{len(whole)}"
+        for head, value in {**said, **server.say(self.command, path, whole)}.items():
+            if value is not None:
+                self.send_header(head, str(value))
         self.end_headers()
         if self.command == "GET":
             self.wfile.write(body)
@@ -71,7 +86,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             times = server.times[self.command, name]
             server.busy += 1
             server.most = max(server.most, server.busy)
-        time.sleep(server.delay)
+        time.sleep(server.delay if self.command in server.late else 0)
         status, answer = server.change(name, times, body) or (200, b"")
         path = server.folder / name
         if status == 200 and self.command == "PUT":
@@ -90,10 +105,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     do_DELETE = do_PUT
 
-    def find(self, path, part):
+    def find(self, path, body, part):
         if not path.is_file():
             return 404, b""
-        body = path.read_bytes()
         if part is None:
             return 200, body
         start, end = part.removeprefix("bytes=").split("-")
