@@ -166,8 +166,8 @@ between two writes can get a part of both versions, without an error. The same g
 lock. A change in a copy helps in all of these cases.
 
 **A small new file** needs none of that, and no hidden name either. `Draft::at_once` creates it under its name and gives
-it all of its bytes with one call to the system. Whoever opens it finds nothing or all of it, and looks again for some
-milliseconds as long as it is empty. On Ceph, this takes a third of the time.
+it all of its bytes with one call to the system. Whoever opens it, to read or to change it, finds nothing or all of it,
+and looks again for some milliseconds as long as it is empty. On Ceph, this takes a third of the time.
 
 ## Threads
 

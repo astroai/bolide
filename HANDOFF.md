@@ -1,6 +1,6 @@
 # Handoff: bolide
 
-State on 30 December 2026. For whoever goes on with it, a person or an agent. [AGENTS.md](AGENTS.md) has the rules,
+State on 31 December 2026. For whoever goes on with it, a person or an agent. [AGENTS.md](AGENTS.md) has the rules,
 [docs/crates.md](docs/crates.md) says how the crates work, and
 [docs/a-reader-for-your-format.md](docs/a-reader-for-your-format.md) how to write a reader on them.
 
@@ -17,8 +17,8 @@ It is public, MIT, and not on PyPI or crates.io.
 
 ## Who stands on it
 
-All of these name commit `8983c4bdd4722bb80947142a97f5ceb53e170dd0`. What has come after it is below, and they take it
-together.
+All of these name commit `0f38c1bb744b532e16ed5fddc1d3b21f0da20462`, torchpulsar and torchvisibility in pull requests
+that are still open. What has come after it is below, and they take it together.
 
 | Library | Reads | Where |
 | --- | --- | --- |
@@ -38,30 +38,25 @@ torchhdf5, which have to name the same bolide.
 
 ## New since that commit
 
-Nothing that was there has another name, other arguments or another result, except for two errors.
-`Array::into_torch_on` itself says that the GPU of a Mac has no float64, and not PyTorch any more. And a server that is
-busy when somebody asks for the size of a file gets the question again, where it was a missing file before.
+Nothing that was there has another name, other arguments or another result.
 
-- `python::Goal` and `python::index` take the place of the code for `library=`, `device=` and `file[...]` that each
-  library has a copy of. A library deletes its `Goal` and most of its `select.rs`. torchpulsar and torchasdf did so in a
-  trial, and all of their tests passed without a change. JAX has devices as well then.
-- `python::View::fetch` takes tensors from any device, for a file that somebody writes.
-- `Far::put`, `Far::delete` and `Store::sizes`, for arrays that go to a server.
-- `lz4_frames`, `Encoder::lz4_frame`, `Encoder::gzip`, `crc32`, `adler32` and `crc32c` in `bolide-codecs`.
-- A forked child begins with an empty list of the files that it has changed.
-- A hint is no longer than what the disk takes at once. On disks that take 128 KB, three quarters of what was asked for
-  never came ahead.
-- On macOS, a file that this process has just changed does not count as one that somebody else changes.
-- On macOS, a signal could end a forked child when it waited for its threads. `lock::Awaited` can wait there.
+- With `OMP_PROC_BIND` or `OMP_PLACES`, OpenMP binds the thread that loads it to one core. The pool asks it for all of
+  its cores then, and only found it if everybody could see its functions. In PyTorch for ARM nobody can, so everything
+  ran on one core there.
+- `changing::open` and `changing::hold` wait for the bytes of a file that `Draft::at_once` has just made. Before, `hold`
+  could give an empty file, and both a file whose first write was still under way.
+- On Windows, a file that another program removes or replaces is not forbidden for a moment any more. A library that
+  removes files itself does it with `system::patiently`.
 
 ## State
 
 All tests pass on Linux with x86-64 and with ARM, and on macOS. On Windows, those in Rust pass, without the two examples
-that are Python modules, and nobody has run those in Python. On overlays and on a shared network disk, they passed
-before what is new. The fuzz targets ran for 16 hours on 16 cores then, so `lz4_frames` has only seen what the tests of
-`fuzz/checks` give it. Only Linux tells that a write of another program is under way, so the tests of that only run
-there, and `docs/crates.md` says what it means for others. torchfits 2.0 is 6.2 times as fast as 1.4.1 on 16 cores,
-torchhdf5 6 times as fast as h5py, and torchvisibility 7.4 times as fast as casacore.
+that are Python modules, and nobody has run those in Python. The tests in Python of torchzarr, torchasdf, torchhdf5 and
+torchvisibility do run there. On overlays and on a shared network disk, they passed before what is new. The fuzz targets
+ran for 16 hours on 16 cores then, so `lz4_frames` has only seen what the tests of `fuzz/checks` give it. Only Linux
+tells that a write of another program is under way, so the tests of that only run there, and `docs/crates.md` says what
+it means for others. torchfits 2.0 is 6.2 times as fast as 1.4.1 on 16 cores, torchhdf5 6 times as fast as h5py, and
+torchvisibility 7.4 times as fast as casacore.
 
 No machine with a GPU has run `Goal`. Its way to CUDA is the one of `into_torch_on`, which has. For JAX, several devices
 of the CPU stood for others.

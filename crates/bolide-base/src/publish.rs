@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::changing::Changing;
-use crate::system::FileExt;
+use crate::system::{FileExt, patiently};
 use crate::{access, file, files, lock};
 
 /// How many symbolic links may lead from one to another, as in Linux.
@@ -44,7 +44,7 @@ impl Draft {
     /// and the permissions of that, and on Linux its access list and the notes of users (`user.*`) as well.
     pub fn new(target: &Path, replaces: bool, ending: &str) -> io::Result<(Draft, fs::File)> {
         let target = follow(target)?;
-        let old = match fs::symlink_metadata(&target) {
+        let old = match patiently(|| fs::symlink_metadata(&target)) {
             Ok(_) if !replaces => return Err(exists()),
             Ok(old) => {
                 refuse_other_things(&old)?;
@@ -85,11 +85,11 @@ impl Draft {
     /// Create an empty file that has its name from the beginning. There may be none yet. Whoever finds it before it is
     /// published waits for that, on a system where [they hear about it](crate::changing).
     pub fn with_its_name(target: &Path) -> io::Result<(Draft, fs::File)> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(target)?;
+        let make = || {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create_new(true).open(target)
+        };
+        let file = patiently(make)?;
         let seen = file.try_clone().ok().map(Changing::of_new);
         Ok((Draft::begin(target.to_owned(), target.to_owned(), false, seen), file))
     }
@@ -243,7 +243,7 @@ fn replace(path: &Path, target: &Path) -> io::Result<()> {
         if let Ok(old) = fs::symlink_metadata(target) {
             refuse_other_things(&old)?;
         }
-        return fs::rename(path, target);
+        return patiently(|| fs::rename(path, target));
     }
     // What had the name was a file before. Somebody may have put another thing there since then.
     if let Err(error) = refuse_other_things(&fs::symlink_metadata(path)?) {
@@ -331,7 +331,7 @@ enum Rename {
 fn rename(from: &Path, to: &Path, how: Rename) -> io::Result<()> {
     match how {
         Rename::Both => Err(io::ErrorKind::Unsupported.into()),
-        Rename::IfNew => crate::system::rename_if_new(from, to),
+        Rename::IfNew => patiently(|| crate::system::rename_if_new(from, to)),
     }
 }
 
@@ -668,6 +668,41 @@ mod tests {
                     }
                 };
                 assert_eq!(file.read_range(0..file.size()).unwrap(), bytes(i));
+            }
+        });
+    }
+
+    /// The same for somebody who wants to change it as soon as it has a name, or to make another file from it.
+    #[test]
+    fn whoever_changes_a_small_file_finds_all_of_it() {
+        use crate::changing::{hold, open};
+        let folder = Folder::new("changed");
+        let path = |i: usize| folder.0.join(i.to_string());
+        let bytes = |i: usize| vec![b'a' + (i % 26) as u8; 1 + i * 37 % 50_000];
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..3000 {
+                    let (mut draft, file) = Draft::at_once(&path(i), i % 2 == 0, ".tmp").unwrap();
+                    draft.fill(&file, &bytes(i)).unwrap();
+                    draft.publish(file, false).unwrap();
+                }
+            });
+            for i in 0..3000 {
+                let way = [open, hold][i / 2 % 2];
+                let file = loop {
+                    match way(&path(i), Duration::from_secs(10)) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => std::hint::spin_loop(),
+                        file => break file.unwrap(),
+                    }
+                };
+                let mut all = vec![0; file.metadata().unwrap().len() as usize];
+                file.read_exact_at(&mut all, 0).unwrap();
+                assert!(
+                    all == bytes(i),
+                    "file {i} has {} of {} bytes",
+                    all.len(),
+                    bytes(i).len()
+                );
             }
         });
     }

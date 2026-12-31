@@ -18,7 +18,7 @@ use std::thread::{self, ThreadId, sleep};
 use std::time::{Duration, Instant};
 
 use crate::lock::Lock;
-use crate::system::{FileExt, try_lock, unlock};
+use crate::system::{FileExt, patiently, try_lock, unlock};
 use crate::{Version, clock, file, lock, mounts};
 
 /// The first pause of somebody who waits for a file, and the longest one. Each is twice as long as the one before.
@@ -177,32 +177,24 @@ fn forget(place: Place) {
 /// somebody is in the middle of [making the file](Changing::of_new), or has locked all of it for reasons of their own.
 /// After so much `patience`, that is an error. Whoever tries another way to change the file after that does not wait
 /// for so long again. Nobody waits if the file system has no locks.
+///
+/// Somebody who makes a file [at once](crate::publish::Draft::at_once) has no lock. So this also waits for a moment if
+/// the file is new and has no bytes yet, and as [`File::open`](crate::File::open) does for a write that is under way.
 pub fn open(path: &Path, patience: Duration) -> io::Result<Changing> {
-    open_when(path, patience, |there, waited| {
-        waited >= patience || !clock::may_begin(there, waited)
-    })
-}
-
-/// Keep others from changing a file as long as the result lives, for somebody who makes a new one from it that takes
-/// its place. Without this, a change that another program makes meanwhile would be gone with the old file. This is the
-/// lock that [`open`] takes, with the same `patience`, but readers do not wait, because this file stays as it is.
-pub fn hold(path: &Path, patience: Duration) -> io::Result<Changing> {
-    let held = open_when(path, patience, |_, _| true)?;
-    held.rest();
-    Ok(held)
-}
-
-fn open_when(path: &Path, patience: Duration, is_time: impl Fn(&Version, Duration) -> bool) -> io::Result<Changing> {
     let start = Instant::now();
     let mut pause = PAUSES.0;
     loop {
-        let file = File::options().read(true).write(true).open(path)?;
+        let file = patiently(|| File::options().read(true).write(true).open(path))?;
         let (place, is_far) = file::place_of(&file)?;
         let mut patience_left = patience;
         if let Some(change) = begin(file, place, is_far) {
             // The one before may have put another file in the place of this one, whose changes nobody would ever see.
             let there = Version::at_path(path)?;
-            if [there.device, there.inode] == place && is_time(&there, start.elapsed()) {
+            let waited = start.elapsed();
+            if [there.device, there.inode] == place && (waited >= patience || !clock::may_begin(&there, waited)) {
+                if clock::is_recent(&there, clock::now()) {
+                    clock::wait_for_write(&change);
+                }
                 return Ok(change);
             }
         } else {
@@ -220,6 +212,15 @@ fn open_when(path: &Path, patience: Duration, is_time: impl Fn(&Version, Duratio
         sleep(pause);
         pause = (2 * pause).min(PAUSES.1);
     }
+}
+
+/// Keep others from changing a file as long as the result lives, for somebody who makes a new one from it that takes
+/// its place. Without this, a change that another program makes meanwhile would be gone with the old file. This is the
+/// lock that [`open`] takes, with the same `patience`, but readers do not wait, because this file stays as it is.
+pub fn hold(path: &Path, patience: Duration) -> io::Result<Changing> {
+    let held = open(path, patience)?;
+    held.rest();
+    Ok(held)
 }
 
 /// Wait until nobody is in the middle of a change to this file, as far as they [say so](Changing). The result is false
