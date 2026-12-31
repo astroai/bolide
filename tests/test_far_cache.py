@@ -311,7 +311,8 @@ def test_several_processes_with_one_folder(far, server, cache, monkeypatch):
         version = version % 255 + 1
         new = server.folder / "new"
         new.write_bytes(bytes([version]) * 1_000_000)
-        os.replace(new, numbers)
+        with server.lock:
+            os.replace(new, numbers)
         try:
             readers[0].wait(0.05)
         except subprocess.TimeoutExpired:

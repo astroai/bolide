@@ -58,7 +58,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             server.most = max(server.most, server.busy)
         time.sleep(server.delay if self.command in server.late else 0)
         path = server.folder / name
-        whole = path.read_bytes() if path.is_file() else b""
+        # Windows replaces no file that somebody reads. A test that does so while others ask takes this lock.
+        with server.lock:
+            whole = path.read_bytes() if path.is_file() else b""
         status, body = server.find(path, part) or self.find(path, whole, part)
         status, body = server.change(name, times, body) or (status, body)
         more = server.say(self.command, path, whole)
