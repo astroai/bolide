@@ -221,13 +221,16 @@ pub fn deflate_parts(bytes: &[u8]) {
     };
     let next = AtomicUsize::new(0);
     thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                while let Some(part) = Some(next.fetch_add(1, Relaxed)).filter(|&part| part < parts.count()) {
-                    parts.unpack(part);
-                }
-            });
-        }
+        let work = || {
+            while let Some(part) = Some(next.fetch_add(1, Relaxed)).filter(|&part| part < parts.count()) {
+                parts.unpack(part);
+            }
+        };
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        // Without this, a thread can still have memory of its own when the sanitizer looks for what is lost.
+        workers
+            .into_iter()
+            .for_each(|worker| worker.join().expect("it does not panic"));
     });
     if let Some((bytes, used)) = parts.finish() {
         assert!(
