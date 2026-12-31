@@ -182,6 +182,11 @@ fn open_again(py: Python<'_>, path: PathBuf, times: usize) -> PyResult<usize> {
 }
 
 #[pyfunction]
+fn processors() -> usize {
+    pool::processors()
+}
+
+#[pyfunction]
 fn set_pool(size: usize) {
     pool::set_size(size);
 }
@@ -217,6 +222,7 @@ fn handoff(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read, module)?)?;
     module.add_function(wrap_pyfunction!(use_pool, module)?)?;
     module.add_function(wrap_pyfunction!(open_again, module)?)?;
+    module.add_function(wrap_pyfunction!(processors, module)?)?;
     module.add_function(wrap_pyfunction!(set_pool, module)?)?;
     module.add_function(wrap_pyfunction!(fail, module)?)
 }

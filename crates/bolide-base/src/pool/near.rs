@@ -2,7 +2,7 @@
 //! far sooner than through the connection between two processors.
 
 #[cfg(target_os = "linux")]
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::ops::RangeInclusive;
 
 #[cfg(target_os = "linux")]
@@ -95,13 +95,18 @@ fn own() -> Option<Vec<usize>> {
 #[cfg(target_os = "linux")]
 pub fn allowed() -> Option<Vec<usize>> {
     let own = own()?;
-    let all = of_openmp().filter(|places| places.contains(&own));
-    Some(all.map_or(own, |places| {
+    let of_places = |places: Vec<Vec<usize>>| {
         let mut cores = places.concat();
         cores.sort_unstable();
         cores.dedup();
         cores
-    }))
+    };
+    let all = of_openmp()
+        .into_iter()
+        .filter(|places| places.contains(&own))
+        .map(of_places);
+    // A second OpenMP that came after the first one has only found the core that was left.
+    Some(all.max_by_key(Vec::len).unwrap_or(own))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -109,16 +114,60 @@ pub fn allowed() -> Option<Vec<usize>> {
     None
 }
 
-/// The groups of cores to which OpenMP binds its threads, if it is there and somebody has told it to do so.
+/// The groups of cores to which OpenMP binds its threads, if somebody has told it to do so. Each OpenMP in this process
+/// has its own.
 #[cfg(target_os = "linux")]
-fn of_openmp() -> Option<Vec<Vec<usize>>> {
+fn of_openmp() -> Vec<Vec<Vec<usize>>> {
     let names = ["OMP_PROC_BIND", "OMP_PLACES", "GOMP_CPU_AFFINITY", "KMP_AFFINITY"];
     if names.iter().all(|name| std::env::var_os(name).is_none()) {
-        return None;
+        return Vec::new();
     }
+    // What everybody sees, and what only those see who know its name. PyTorch for x86-64 shows its OpenMP to all, and
+    // PyTorch for ARM does not.
+    let hidden = libraries_of_openmp();
+    let all = [libc::RTLD_DEFAULT].into_iter().chain(hidden);
+    all.filter_map(places).collect()
+}
+
+/// The libraries in this process that are an OpenMP by their name, such as `libgomp.so.1`, `libgomp-a34b3233.so.1.0.0`,
+/// `libomp.so` and `libiomp5.so`. They stay open, as they are for whoever has loaded them.
+#[cfg(target_os = "linux")]
+fn libraries_of_openmp() -> Vec<*mut c_void> {
+    unsafe extern "C" fn note(library: *mut libc::dl_phdr_info, _: usize, found: *mut c_void) -> c_int {
+        // SAFETY: the system describes a library here, whose name ends with a zero if it has one, and it gives back the
+        // pointer that it got below.
+        let (name, found) = unsafe { ((*library).dlpi_name, &mut *found.cast::<Vec<CString>>()) };
+        if !name.is_null() {
+            // SAFETY: as above.
+            let path = unsafe { CStr::from_ptr(name) };
+            let name = path.to_bytes().rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+            if ["libgomp", "libomp", "libiomp"]
+                .iter()
+                .any(|start| name.starts_with(start.as_bytes()))
+            {
+                found.push(path.to_owned());
+            }
+        }
+        0
+    }
+    let mut found: Vec<CString> = Vec::new();
+    // SAFETY: the function gets a pointer to this list, and nobody calls it later.
+    unsafe { libc::dl_iterate_phdr(Some(note), (&raw mut found).cast()) };
+    // SAFETY: this loads nothing, so no code of a library runs. It is null for one that has gone since.
+    let open = |path: CString| unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD) };
+    found
+        .into_iter()
+        .map(open)
+        .filter(|library| !library.is_null())
+        .collect()
+}
+
+/// The groups of cores that the OpenMP in this library has.
+#[cfg(target_os = "linux")]
+fn places(library: *mut c_void) -> Option<Vec<Vec<usize>>> {
     let function = |name: &CStr| {
-        // SAFETY: this only looks for a name that ends with a zero.
-        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        // SAFETY: this only looks for a name that ends with a zero, in a library that is open.
+        let found = unsafe { libc::dlsym(library, name.as_ptr()) };
         (!found.is_null()).then_some(found)
     };
     let count = function(c"omp_get_num_places")?;
