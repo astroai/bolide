@@ -583,7 +583,9 @@ mod tests {
         fs::write(path(5), [50, 0]).unwrap();
         assert!(first(&open(path(5)).unwrap()) == 50 && first(&open(path(5)).unwrap()) == 50);
         assert_eq!(which(), [3, 5, 6, 8]);
+        // A service of macOS can have touched it meanwhile. Then it is open anew, and nothing is known about it yet.
         let six = open(path(6)).unwrap();
+        assert_eq!(first(&six), 6);
         keep(4, Some(1500));
         assert_eq!(count(), 1);
         assert!(Arc::ptr_eq(&six, &open(path(6)).unwrap()));
