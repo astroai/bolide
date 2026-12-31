@@ -321,7 +321,13 @@ impl Drop for PyAnswer {
 }
 
 /// What Python says is wrong, with the name of the error, because the text alone may say little.
-fn explained(py: Python<'_>, error: PyErr) -> Error {
+fn explained(py: Python<'_>, mut error: PyErr) -> Error {
+    // If somebody presses Ctrl-C while Python takes a lock, it can fail to give the lock back, and says only that.
+    if let Ok(first) = error.value(py).getattr(intern!(py, "__context__"))
+        && first.is_instance_of::<PyKeyboardInterrupt>()
+    {
+        error = PyErr::from_value(first);
+    }
     let text = match error.get_type(py).name() {
         Ok(name) => format!("{name}: {}", error.value(py)),
         Err(_) => error.to_string(),
