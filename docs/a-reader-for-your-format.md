@@ -237,7 +237,7 @@ Formats of all fields are made of the same parts, and most of them are here:
 | --- | --- |
 | numbers in a row, or in records | `Array`, `file.look()` and `bolide-gather`, which also turns around the order of bytes |
 | chunks or tiles with DEFLATE, gzip or bzip2 | `bolide-pack`, which is made for many short streams |
-| chunks with zstd, LZ4, LZF, Blosc, szip (CCSDS 121.0), zfp or JPEG-LS | `bolide-codecs` |
+| chunks with zstd, LZ4 as blocks or frames, LZF, Blosc, szip (CCSDS 121.0), zfp or JPEG-LS, or their checksums | `bolide-codecs` |
 | numbers of any number of bits | `bolide_codecs::bits` |
 | columns for tables, with missing values and texts | `bolide_base::arrow`, for pyarrow, Polars, DuckDB and pandas |
 | a list of parts, or many small files on a server, to read or to write | `bolide-far` |

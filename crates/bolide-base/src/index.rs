@@ -21,6 +21,11 @@ impl Span {
         }
     }
 
+    /// The places, one after the other.
+    pub fn places(self) -> impl DoubleEndedIterator<Item = u64> + ExactSizeIterator {
+        (0..self.count).map(move |i| self.start + i as u64 * self.step)
+    }
+
     fn one(place: u64) -> Span {
         Span {
             start: place,
@@ -130,6 +135,12 @@ mod tests {
 
     fn span(start: u64, count: usize, step: u64) -> Span {
         Span { start, count, step }
+    }
+
+    #[test]
+    fn places_of_a_slice() {
+        assert!(span(3, 4, 5).places().eq([3, 8, 13, 18]) && Span::all(3).places().rev().eq([2, 1, 0]));
+        assert_eq!(span(7, 0, 5).places().len(), 0);
     }
 
     #[test]

@@ -58,7 +58,7 @@ mod file;
 #[cfg(feature = "python")]
 pub mod python;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
@@ -256,8 +256,9 @@ impl Far {
     /// Delete files, and wait until they are gone. It is no error if one was not there.
     pub fn delete(&self, paths: &[String]) -> Result<()> {
         let done = self.store.delete(paths);
+        let gone: HashSet<_> = paths.iter().collect();
         // After an error, some are gone as well.
-        forget(&self.coming, |path| paths.contains(path));
+        forget(&self.coming, |path| gone.contains(path));
         done
     }
 }
