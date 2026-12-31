@@ -38,6 +38,14 @@ class Server(http.server.ThreadingHTTPServer):
     def __truediv__(self, name):
         return f"http://127.0.0.1:{self.server_port}/{name}"
 
+    def replace(self, name, data):
+        """Put another file in the place of one while others ask for it. Nobody gets less than one of both."""
+        new = self.folder / f"new {name}"
+        new.write_bytes(data)
+        # Windows replaces no file that somebody reads.
+        with self.lock:
+            new.replace(self.folder / name)
+
     def take(self):
         """The questions since the last time, without those that only ask for the size of a file."""
         questions, self.questions = self.questions, []
@@ -58,7 +66,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             server.most = max(server.most, server.busy)
         time.sleep(server.delay if self.command in server.late else 0)
         path = server.folder / name
-        # Windows replaces no file that somebody reads. A test that does so while others ask takes this lock.
         with server.lock:
             whole = path.read_bytes() if path.is_file() else b""
         status, body = server.find(path, part) or self.find(path, whole, part)

@@ -302,17 +302,13 @@ print("fine", replaced)
 def test_several_processes_with_one_folder(far, server, cache, monkeypatch):
     """They write the same parts at the same time, there is not enough room, and somebody replaces the file."""
     monkeypatch.setenv("BOLIDE_CACHE_GB", "0.004")
-    numbers = server.folder / "numbers"
-    numbers.write_bytes(bytes(1_000_000))
+    (server.folder / "numbers").write_bytes(bytes(1_000_000))
     command = [sys.executable, "-c", READER, far.__file__, server / "numbers"]
     readers = [subprocess.Popen([*command, str(i)], stdout=subprocess.PIPE, text=True) for i in range(6)]
     version = 0
     while any(reader.poll() is None for reader in readers):
         version = version % 255 + 1
-        new = server.folder / "new"
-        new.write_bytes(bytes([version]) * 1_000_000)
-        with server.lock:
-            os.replace(new, numbers)
+        server.replace("numbers", bytes([version]) * 1_000_000)
         try:
             readers[0].wait(0.05)
         except subprocess.TimeoutExpired:
