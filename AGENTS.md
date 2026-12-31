@@ -9,6 +9,12 @@ the same way, and this page is for both.
 needs as well comes here, once, and without a word about where it came from. A test refuses the names of formats in the
 code of the crates.
 
+**Bytes and not numbers.** bolide is for I/O on any device, for caches, for readers that scale from one core to a
+cluster, and for robust transfers, with as little math as possible. So it finds, moves, unpacks and keeps bytes, and
+turns them around. It does not change what a number says: scale and offset, other types, missing values,
+statistics, resampling and gradients are for the library of the format, or for whoever uses the numbers. A codec may
+compute, as zfp does, when the bytes in the file mean nothing without that.
+
 **Others stand on it:** torchfits, torchhdf5 and torchvisibility, each on a commit that it names. So public functions
 keep their names, arguments and results. If one has to change, say in the commit what its users have to do.
 
