@@ -74,7 +74,9 @@ of the CPU stood for others.
 3. Not there yet, because nobody has asked for them: LZW as in old GeoTIFF files (torchfits has the one of `.Z`), arrays
    of 10 or 12 bits as a whole, and a helper that takes a grid of chunks and a box. For the last one, torchzarr,
    torchhdf5 and torchvisibility each have their own.
-4. Decoding on the GPU is an experiment, in `lab/gpu` of torchfits. It takes a machine with a GPU to go on.
+4. Decoding on the device is the next large step, and [docs/design.md](docs/design.md) says why and in which order. The
+   work is on the branch `claude/project-thread-l1fki7`. What there was before is an experiment, in `lab/gpu` of
+   torchfits. It takes a machine with a GPU to finish it.
 5. On Windows, no file stays open for the next request, because nobody could replace it. An oplock that also has
    `OPLOCK_LEVEL_CACHE_HANDLE` tells when somebody wants to do that, and lets them wait until the file is closed here.
    That takes a thread that listens, and nobody has tried it.
