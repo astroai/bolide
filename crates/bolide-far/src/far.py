@@ -11,6 +11,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_for
 
 # So often does a server get the same question, if it has no answer that is worth something.
 TRIES = 4
@@ -153,7 +154,7 @@ class Store:
         """Call this while a file system does nothing else, if nobody knows that it can."""
         if self.worker is None:
             return call(*given, **named)
-        return self.worker.submit(call, *given, **named).result()
+        return result_of(self.worker.submit(call, *given, **named))
 
     def join(self, path):
         # At the root of some file systems, nothing stands in front of a name.
@@ -195,7 +196,7 @@ class Store:
             wanted, futures = zip(*needed)
             again = []
             for part, future, answer in zip(wanted, futures, self.get_these(wanted)):
-                if isinstance(answer, NOBODY):
+                if self.is_nobody(answer, part[0]):
                     future.set_result(None)
                 elif not isinstance(answer, Exception):
                     future.set_result(answer)
@@ -207,6 +208,11 @@ class Store:
                 return
             wanted, futures = zip(*again)
             time.sleep(0.25 * 2 ** (TRIES - left))
+
+    def is_nobody(self, answer, path):
+        """Whether there is no file. Windows says of a folder that nobody may read it."""
+        is_forbidden = os.name == "nt" and isinstance(answer, PermissionError)
+        return isinstance(answer, NOBODY) or is_forbidden and self.system.isdir(path)
 
     def get_these(self, wanted):
         """An answer or an error for each, whatever happens, because somebody waits for all of them."""
@@ -229,11 +235,11 @@ class Store:
     def delete(self, paths):
         """Delete files, of which some may be gone already."""
         for future in self.each(delete, delete_here, zip(paths)):
-            future.result()
+            result_of(future)
 
     def sizes(self, paths):
         """How many bytes each file has, or None if it is not there."""
-        return [future.result() for future in self.each(size_of, size_here, zip(paths))]
+        return [result_of(future) for future in self.each(size_of, size_here, zip(paths))]
 
     def each(self, work, work_here, files):
         """Do something with all of these files at the same time, or one after the other if the file system can only do
@@ -366,6 +372,14 @@ def is_passing(error):
     return status is None or status >= 500 or status in (408, 429)
 
 
+def result_of(future):
+    """What a future has to say, once it is there. Windows tells nobody of Ctrl-C while they wait, so it is a short wait
+    each time there."""
+    while os.name == "nt" and not future.done():
+        wait_for([future], 0.1)
+    return future.result()
+
+
 def is_refused(error):
     """Whether the server says that the file does not have this part. s3fs makes an error of the system of that."""
     return getattr(error, "status", None) == 416 or getattr(error, "errno", None) == errno.EINVAL
@@ -429,19 +443,24 @@ class Opened(Single):
         self.name = str(getattr(file, "name", None) or f"<{type(file).__name__}>")
         if isinstance(file, tempfile._TemporaryFileWrapper):
             file = file.file
-        if hasattr(file, "seekable") and not file.seekable():
+        kind = os.fstat(file.fileno()).st_mode if has_all(file) else 0
+        # Windows says that it can go to any place of a pipe.
+        if hasattr(file, "seekable") and not file.seekable() or stat.S_ISFIFO(kind):
             raise io.UnsupportedOperation(f"{self.name} is a stream. Read all of it, and give the bytes")
         self.file, self.lock, self.process = file, threading.Lock(), os.getpid()
         self.number, self.bytes = None, 0
         # The system can read at any place of these, so nobody has to wait, and a child process does not move the place
         # of its parent. Others can also have a number, such as gzip.GzipFile, but that is of the file behind them.
-        if hasattr(os, "pread") and has_all(file) and stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        if stat.S_ISREG(kind) and hasattr(os, "pread"):
             # Once somebody closes the file, the next one that they open would get its number.
             self.number = os.dup(file.fileno())
             weakref.finalize(self, os.close, self.number).atexit = False
             self.bytes = os.fstat(self.number).st_size
         else:
-            self.bytes = file.seek(0, io.SEEK_END)
+            if stat.S_ISREG(kind) and (own := once_more(file)):
+                self.file = own
+                weakref.finalize(self, own.close).atexit = False
+            self.bytes = self.file.seek(0, io.SEEK_END)
         OPENED.add(self)
 
     def size(self):
@@ -476,6 +495,22 @@ def has_all(file):
         file.flush()
     is_buffered = type(file) in (io.BufferedReader, io.BufferedRandom)
     return type(file.raw if is_buffered else file) is io.FileIO
+
+
+def once_more(file):
+    """The same file with a place of its own, or None if the system does not allow it. This is for Windows, which moves
+    the place of a file wherever somebody reads, and gives a second number the place of the first one."""
+    import ctypes
+    import msvcrt
+
+    reopen = ctypes.WinDLL("kernel32").ReOpenFile
+    reopen.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    reopen.restype = ctypes.c_void_p
+    # To read from it, while others may read it, write to it and delete it.
+    handle = reopen(msvcrt.get_osfhandle(file.fileno()), 0x80000000, 7, 0)
+    if handle == ctypes.c_void_p(-1).value:
+        return None
+    return open(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT), "rb", buffering=0)
 
 
 class Given(Single):

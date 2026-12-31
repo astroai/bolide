@@ -37,6 +37,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo clippy --workspace --exclude npy_reader --exclude netcdf_reader --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude npy_reader --exclude netcdf_reader --exclude bolide-checks --release --no-fail-fast
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --release --no-fail-fast
+      - run: pip install pytest numpy torch jax pyarrow fsspec aiohttp s3fs
+      - run: pytest

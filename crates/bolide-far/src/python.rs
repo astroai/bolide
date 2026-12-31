@@ -130,6 +130,13 @@ pub fn away<T: Send>(py: Python<'_>, work: impl FnOnce() -> Result<T> + Send) ->
     }
 }
 
+/// Wait for a future.
+fn result_of<'py>(future: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = future.py();
+    let wait = names(py)?.as_any().get_item(intern!(py, "result_of"))?;
+    wait.call1((future,))
+}
+
 /// An object of a class in `far.py`.
 struct PyStore(Py<PyAny>);
 
@@ -228,8 +235,7 @@ impl Answer for PyAnswer {
             return Err(Error::Internal("nobody has asked for this".into()));
         };
         Python::attach(|py| {
-            let answer = future.bind(py).call_method0(intern!(py, "result"));
-            let answer = answer.map_err(|error| explained(py, error))?;
+            let answer = result_of(future.bind(py)).map_err(|error| explained(py, error))?;
             if answer.is_none() {
                 return Ok(None);
             }
