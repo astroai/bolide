@@ -4,6 +4,8 @@
 use std::fs::{File, TryLockError};
 use std::io;
 #[cfg(unix)]
+use std::marker::PhantomData;
+#[cfg(unix)]
 pub use std::os::unix::fs::FileExt;
 
 #[cfg(windows)]
@@ -12,7 +14,7 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{About, FileExt, about, about_at, is_remote, share_lock, try_lock, unlock};
 #[cfg(windows)]
-pub(crate) use windows::{MANY_AT_ONCE, available_memory, busy, rename_if_new};
+pub(crate) use windows::{MANY_AT_ONCE, Watch, available_memory, busy, rename_if_new, wait_for_write};
 
 /// Do something with a file by its name. While another program removes or replaces the file, Windows refuses all others,
 /// as if they were not allowed to use it. So there, this tries again for an eighth of a second before that is an error.
@@ -26,6 +28,26 @@ pub fn patiently<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         }
     }
     work()
+}
+
+/// What hears of writes to a file on Windows. Elsewhere, the times of the file are all that there is.
+#[cfg(unix)]
+pub(crate) struct Watch<F>(PhantomData<F>);
+
+#[cfg(unix)]
+impl<F> Watch<F> {
+    pub(crate) fn begin(_file: &F) -> Watch<F> {
+        Watch(PhantomData)
+    }
+
+    /// Whether it hears of all of them.
+    pub(crate) fn is_sure(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn has_seen_a_write(&self) -> bool {
+        false
+    }
 }
 
 /// Lock a file, unless somebody else has. Everybody can still read and write, also on Windows.

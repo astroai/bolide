@@ -167,9 +167,9 @@ pub(crate) fn is_settled(version: &Version, now: Option<i64>, file: &File) -> bo
 }
 
 /// Until when a file can stay open that somebody has opened at `now`, or None if already the next change could go
-/// unnoticed. Where the clock for the times of files is known, that is only so for one step of it. But whoever writes to
-/// the memory in which a program has mapped the file does not change its times with each write. So somebody has to open
-/// the file once more when it has [settled](is_settled).
+/// unnoticed. Where the clock for the times of files is known, that is only so for one step of it. But whoever writes
+/// to the memory in which a program has mapped the file does not change its times with each write. So somebody has to
+/// open the file once more when it has [settled](is_settled).
 pub(crate) fn stays_until(version: &Version, now: Option<i64>, file: &File) -> Option<i64> {
     if is_settled(version, now, file) {
         return Some(i64::MAX);
@@ -201,11 +201,10 @@ pub(crate) fn wait_for_write(file: &File) {
         // SAFETY: the file is open, and nothing changes.
         unsafe { libc::lseek(file.as_raw_fd(), libc::off_t::MAX, libc::SEEK_DATA) };
     }
-    // On Windows, this would change the position, and nobody waits there.
     #[cfg(unix)]
     let _ = file.read_at(&mut [0], i64::MAX as u64 - 1);
-    #[cfg(not(unix))]
-    let _ = file;
+    #[cfg(windows)]
+    crate::system::wait_for_write(file);
 }
 
 /// A file to which nobody writes.

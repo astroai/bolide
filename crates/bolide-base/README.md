@@ -43,7 +43,7 @@ Files:
 - `changing`: changes inside of a file, one at a time also among several programs. The disk has room for all of it
   before the first byte changes, and on Linux, whoever opens the file meanwhile waits for the end.
 - `steady`: does a piece of work again if another program has written to its files meanwhile, so that no result mixes
-  two versions of a file. Only Linux tells while such a write over old bytes is under way.
+  two versions of a file. macOS does not tell while such a write over old bytes is under way.
 - `lost`: files of which a disk or a server could not show a page to `File::look`. They are opened again, and read for a
   while, so that a short failure does no harm, and a longer one gives an error that names the byte.
 

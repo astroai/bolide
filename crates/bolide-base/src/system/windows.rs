@@ -3,20 +3,29 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::mem::MaybeUninit;
+use std::ops::Deref;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, FILETIME};
+use windows_sys::Win32::Foundation::{
+    ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, FILETIME, STATUS_CANCELLED,
+    STATUS_PENDING, STATUS_SUCCESS,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OVERLAPPED, FILE_REMOTE_PROTOCOL_INFO, FILE_TYPE_DISK, FileBasicInfo, FileRemoteProtocolInfo,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, LOCKFILE_EXCLUSIVE_LOCK,
     LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MoveFileExW, ReadFile, UnlockFileEx, WriteFile,
 };
-use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Ioctl::{
+    FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_READ,
+    REQUEST_OPLOCK_CURRENT_VERSION, REQUEST_OPLOCK_INPUT_BUFFER, REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
+    REQUEST_OPLOCK_OUTPUT_BUFFER,
+};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThread, GetThreadTimes};
 
@@ -244,6 +253,132 @@ pub fn unlock(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Wait until all writes to a file are complete that have begun, and say whether this file system lets anybody wait.
+/// Otherwise this takes about a microsecond.
+///
+/// NTFS lets nobody write while it looks up where a file has its bytes. It also waits for writes when somebody makes a
+/// map of the file, but then others could not cut it off meanwhile.
+pub(crate) fn wait_for_write(file: &File) -> bool {
+    let all = FILE_ALLOCATED_RANGE_BUFFER {
+        FileOffset: 0,
+        Length: i64::MAX,
+    };
+    let mut first = FILE_ALLOCATED_RANGE_BUFFER::default();
+    let size = size_of_val(&all) as u32;
+    let done = at_offset(file, 0, |file, way| {
+        // SAFETY: `at_offset` comes back when the system is done with all of these.
+        unsafe {
+            DeviceIoControl(
+                file,
+                FSCTL_QUERY_ALLOCATED_RANGES,
+                (&raw const all).cast(),
+                size,
+                (&raw mut first).cast(),
+                size,
+                std::ptr::null_mut(),
+                way,
+            )
+        }
+    });
+    // One range is enough.
+    done.map_or_else(|error| error.raw_os_error() == Some(ERROR_MORE_DATA as i32), |_| true)
+}
+
+/// This hears of every write to a file, before it begins. The times of the file only tell of it when somebody who
+/// writes to it closes it.
+///
+/// It is a question to the system that has no answer until then (an oplock). Nobody else has to wait because of it.
+/// Whoever writes to the memory in which they have mapped the file goes unnoticed. When the thread ends that has asked,
+/// so does the question.
+pub(crate) struct Watch<F: Deref<Target = File>> {
+    file: F,
+    asked: *mut Asked,
+    /// See [`Watch::is_sure`].
+    is_sure: bool,
+}
+
+/// What belongs to the system while there is no answer.
+#[derive(Default)]
+struct Asked {
+    way: OVERLAPPED,
+    answer: REQUEST_OPLOCK_OUTPUT_BUFFER,
+}
+
+// SAFETY: nobody here changes what the pointer leads to, and what the system changes is read as one number.
+unsafe impl<F: Deref<Target = File> + Send> Send for Watch<F> {}
+// SAFETY: as above.
+unsafe impl<F: Deref<Target = File> + Sync> Sync for Watch<F> {}
+
+impl<F: Deref<Target = File> + Clone> Watch<F> {
+    /// Listen from now on. When this comes back, no other write is under way any more.
+    pub(crate) fn begin(file: &F) -> Watch<F> {
+        let question = REQUEST_OPLOCK_INPUT_BUFFER {
+            StructureVersion: REQUEST_OPLOCK_CURRENT_VERSION as u16,
+            StructureLength: size_of::<REQUEST_OPLOCK_INPUT_BUFFER>() as u16,
+            RequestedOplockLevel: OPLOCK_LEVEL_CACHE_READ,
+            Flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
+        };
+        let mut watch = Watch {
+            file: file.clone(),
+            asked: Box::into_raw(Box::default()),
+            is_sure: false,
+        };
+        // SAFETY: `drop` waits until the system is done with what `asked` leads to.
+        let done = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_REQUEST_OPLOCK,
+                (&raw const question).cast(),
+                size_of_val(&question) as u32,
+                (&raw mut (*watch.asked).answer).cast(),
+                size_of::<REQUEST_OPLOCK_OUTPUT_BUFFER>() as u32,
+                std::ptr::null_mut(),
+                &raw mut (*watch.asked).way,
+            )
+        };
+        if done == 0 && io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+            watch.is_sure = wait_for_write(file);
+        } else {
+            // SAFETY: the system has nothing to do with it any more, whatever it has written there.
+            unsafe { (&raw mut (*watch.asked).way.Internal).write(STATUS_CANCELLED as u32 as usize) };
+        }
+        watch
+    }
+}
+
+impl<F: Deref<Target = File>> Watch<F> {
+    /// Whether nothing goes unnoticed. That is false for a file that is not opened with [`MANY_AT_ONCE`], on file systems
+    /// without this, and once there is a second question about the same handle.
+    pub(crate) fn is_sure(&self) -> bool {
+        self.is_sure && [STATUS_PENDING, STATUS_SUCCESS].contains(&self.state())
+    }
+
+    /// Whether somebody has written to the file.
+    pub(crate) fn has_seen_a_write(&self) -> bool {
+        self.state() == STATUS_SUCCESS
+    }
+
+    fn state(&self) -> i32 {
+        // SAFETY: the memory is there until `drop`, and the system writes this number at once.
+        unsafe { (&raw const (*self.asked).way.Internal).read_volatile() as i32 }
+    }
+}
+
+impl<F: Deref<Target = File>> Drop for Watch<F> {
+    fn drop(&mut self) {
+        if self.state() == STATUS_PENDING {
+            // SAFETY: the file is open, and this is a question about it.
+            unsafe { CancelIoEx(self.file.as_raw_handle(), &raw const (*self.asked).way) };
+        }
+        // The answer goes through the thread that has asked, which can take a moment.
+        while self.state() == STATUS_PENDING {
+            std::thread::yield_now();
+        }
+        // SAFETY: it comes from a box, and the system is done with it.
+        drop(unsafe { Box::from_raw(self.asked) });
+    }
+}
+
 /// How the system wants to know a place in a file.
 fn place(at: u64) -> OVERLAPPED {
     let mut place = OVERLAPPED::default();
@@ -348,6 +483,50 @@ mod tests {
         drop(file);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(about_at(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_watch_hears_of_every_write_and_of_nothing_else() {
+        let path = std::env::temp_dir().join(format!("bolide-watch-{}", std::process::id()));
+        std::fs::write(&path, b"some").unwrap();
+        assert!(!Watch::begin(&&File::open(&path).unwrap()).is_sure());
+        let mut options = OpenOptions::new();
+        let options = options.read(true).custom_flags(MANY_AT_ONCE);
+        let file = options.open(&path).unwrap();
+        let watch = || Watch::begin(&&file);
+
+        let quiet = watch();
+        let writer = File::options().read(true).write(true).open(&path).unwrap();
+        assert!(wait_for_write(&file) && wait_for_write(&writer));
+        try_lock(&writer, false).unwrap();
+        unlock(&writer).unwrap();
+        writer.read_exact_at(&mut [0; 4], 0).unwrap();
+        assert!(quiet.is_sure() && !quiet.has_seen_a_write());
+        writer.write_all_at(b"m", 0).unwrap();
+        assert!(quiet.has_seen_a_write());
+        // It is the same for the second one of somebody who has the file open.
+        let second = watch();
+        assert!(!second.has_seen_a_write());
+        writer.write_all_at(b"o", 1).unwrap();
+        assert!(second.has_seen_a_write());
+        let shorter = watch();
+        writer.set_len(2).unwrap();
+        assert!(shorter.has_seen_a_write());
+        // Two questions of one handle: either both have an answer, or the first one says that it has none.
+        let (one, other) = (watch(), watch());
+        assert!(!one.has_seen_a_write() && other.is_sure() && !other.has_seen_a_write());
+        writer.write_all_at(b"o", 1).unwrap();
+        assert!(other.has_seen_a_write() && (one.has_seen_a_write() || !one.is_sure()));
+        let closed = watch();
+        drop(writer);
+        assert!(!closed.has_seen_a_write());
+        // Its thread is gone, and nobody can know anything any more.
+        let left = std::thread::scope(|scope| scope.spawn(watch).join().unwrap());
+        std::fs::write(&path, b"other").unwrap();
+        assert!(!left.has_seen_a_write() && !left.is_sure());
+        drop((quiet, second, shorter, one, other, closed, left));
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
