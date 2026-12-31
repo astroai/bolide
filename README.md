@@ -44,8 +44,8 @@ None is on crates.io yet, so name a commit of this repository. Rust has to be 1.
 bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features = ["python"] }
 ```
 
-It is tested on Linux with x86-64 processors, and on macOS with an Apple M2. On Linux with 64-bit ARM it has only run in
-an emulator, and for Windows it has only been compiled.
+It is tested on Linux with x86-64 and 64-bit ARM processors, and on macOS with Apple's own. On Windows, the tests in
+Rust run, and those in Python have not yet.
 
 ## Where to go next
 

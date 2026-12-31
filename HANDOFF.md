@@ -49,12 +49,17 @@ busy when somebody asks for the size of a file gets the question again, where it
 - `Far::put`, `Far::delete` and `Store::sizes`, for arrays that go to a server.
 - `lz4_frames`, `Encoder::lz4_frame`, `Encoder::gzip`, `crc32`, `adler32` and `crc32c` in `bolide-codecs`.
 - A forked child begins with an empty list of the files that it has changed.
+- A hint is no longer than what the disk takes at once. On disks that take 128 KB, three quarters of what was asked for
+  never came ahead.
+- On macOS, a file that this process has just changed does not count as one that somebody else changes.
 
 ## State
 
-All tests pass on Linux with x86-64. Before what is new, they also passed on ARM in an emulator, on overlays and on a
-shared network disk, and on a Mac on 25 December. The fuzz targets ran for 16 hours on 16 cores then, so `lz4_frames`
-has only seen what the tests of `fuzz/checks` give it. torchfits 2.0 is 6.2 times as fast as 1.4.1 on 16 cores,
+All tests pass on Linux with x86-64 and with ARM, and on macOS. On Windows, those in Rust pass, without the two examples
+that are Python modules, and nobody has run those in Python. On overlays and on a shared network disk, they passed
+before what is new. The fuzz targets ran for 16 hours on 16 cores then, so `lz4_frames` has only seen what the tests of
+`fuzz/checks` give it. Only Linux tells that a write of another program is under way, so the tests of that only run
+there, and `docs/crates.md` says what it means for others. torchfits 2.0 is 6.2 times as fast as 1.4.1 on 16 cores,
 torchhdf5 6 times as fast as h5py, and torchvisibility 7.4 times as fast as casacore.
 
 No machine with a GPU has run `Goal`. Its way to CUDA is the one of `into_torch_on`, which has. For JAX, several devices

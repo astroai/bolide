@@ -628,9 +628,9 @@ mod tests {
         fs::remove_file(file.0.get().file().path()).unwrap();
     }
 
-    /// Each part is right on its own, but all of them have to be from the same version. Windows only gives a file its new
-    /// times when somebody who writes to it closes it, so nobody notices this there.
-    #[cfg(unix)]
+    /// Each part is right on its own, but all of them have to be from the same version. Only Linux tells that a write
+    /// is under way.
+    #[cfg(target_os = "linux")]
     #[test]
     fn parts_that_several_threads_read_belong_together() {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
