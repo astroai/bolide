@@ -277,6 +277,7 @@ class Store:
             path = f"{system.client_kwargs.get('endpoint_url') or system.endpoint_url or 's3'}: {path}"
         elif not is_known(system, "fsspec.implementations.http", "HTTPFileSystem"):
             return None
+        folder = os.path.abspath(os.path.expanduser(folder))
         return folder, int(float(os.environ.get("BOLIDE_CACHE_GB") or 50) * 1e9), path.rstrip("/")
 
     def folders(self, path):

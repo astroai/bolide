@@ -608,27 +608,29 @@ impl Answer for Planned {
     }
 
     fn wait_with_edition(self: Box<Self>) -> Result<Option<(Shared, Edition)>> {
-        let news = self
-            .question
-            .map(|(part, answer)| (part, answer.news()))
-            .map(|(part, news)| match news {
-                Err(error) if part == self.plan.wanted.part || self.plan.is_open => Err(error),
-                // Some servers refuse a part that ends behind the end of the file.
-                Err(_) => Ok(None),
-                Ok(news) => Ok(Some((part, news))),
-            });
-        let found = match news.transpose()? {
-            Some(Some((_, News::Gone))) => return Ok(None),
-            Some(None) => None,
-            Some(news) => Planned::find(&self.cache, &self.plan, news),
-            None => Planned::find(&self.cache, &self.plan, None),
+        let Planned {
+            store,
+            cache,
+            plan,
+            question,
+        } = *self;
+        let found = match question {
+            None => Planned::find(&cache, &plan, None),
+            Some((part, answer)) => match answer.news() {
+                Ok(News::Gone) => return Ok(None),
+                Ok(news) => Planned::find(&cache, &plan, Some((part, news))),
+                // Without a cache, the question would have been the same.
+                Err(error) if plan.is_open || plan.known.is_none() && part == plan.wanted.part => return Err(error),
+                // Some servers refuse a part that ends behind the end of the file, or a question about a tag.
+                Err(_) => None,
+            },
         };
         if found.is_some() {
             return Ok(found);
         }
         // Somebody has deleted it from the disk meanwhile, or the server has said too little or something else. Whoever
         // wants this part knows best what is wrong with the answer.
-        let mut answers = self.store.ask(&[self.plan.wanted])?;
+        let mut answers = store.ask(&[plan.wanted])?;
         let answer = answers
             .pop()
             .ok_or_else(|| Error::Internal("a question has no answer".into()))?;

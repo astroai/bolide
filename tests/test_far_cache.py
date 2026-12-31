@@ -148,6 +148,19 @@ def test_a_server_that_knows_only_some_parts(far, server, cache, status, body):
         assert far.File(server / "numbers", 1000).read(290_000, 300_000) == BYTES[290_000:]
 
 
+def test_a_server_that_refuses_a_question_about_a_tag(far, server, cache):
+    """What is on the disk may not make anything fail that works without it."""
+    has_tag = []
+    server.listen = lambda headers: has_tag.append("If-None-Match" in headers)
+    server.find = lambda path, part: (400, b"") if has_tag[-1] else None
+    folder = far.Folder(server / "")
+    for _ in range(2):
+        assert folder.read(["numbers"], 1 << 20) == [BYTES]
+        assert folder.last("numbers", 10) == BYTES[-10:]
+        assert far.File(server / "numbers", 1000).read(0, len(BYTES)) == BYTES
+    assert any(has_tag)
+
+
 def test_files_that_are_too_long(far, server, cache):
     folder = far.Folder(server / "")
     assert folder.read(["numbers"], len(BYTES)) == [BYTES]
@@ -248,6 +261,12 @@ def test_a_folder_that_nobody_can_make(far, server, cache, monkeypatch, tmp_path
         far.File(server / "numbers")
     monkeypatch.setenv("BOLIDE_CACHE", "")
     assert far.File(server / "numbers").read(0, 10) == BYTES[:10]
+    # A folder at home, which a shell would have found.
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("BOLIDE_CACHE", "~/mine")
+    assert far.File(server / "numbers").read(0, 10) == BYTES[:10]
+    assert len(shares(tmp_path / "mine")) == 1
 
 
 @pytest.mark.skipif(os.name == "nt", reason="this is about the permissions of other systems")
