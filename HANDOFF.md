@@ -17,9 +17,9 @@ It is public, MIT, and not on PyPI or crates.io.
 
 ## Who stands on it
 
-The shared commit is `8ca5861c7400232ad6732adb9f7f406a4c88a452`. torchfits and torchzarr name it, and the others are on
-their way to it from `0f38c1bb744b532e16ed5fddc1d3b21f0da20462`. What has come after it is below, and they take it
-together.
+The shared commit is `952abc6b59bba180ff965654535aaaa657ed3999`, and the libraries are on their way to it from
+`8ca5861c7400232ad6732adb9f7f406a4c88a452` or from `0f38c1bb744b532e16ed5fddc1d3b21f0da20462`. What has come after it is
+below, and they take it together. The tests of torchzarr, torchasdf, torchpulsar and torchvisibility pass with it.
 
 | Library | Reads | Where |
 | --- | --- | --- |
@@ -41,26 +41,23 @@ torchhdf5, which have to name the same bolide.
 
 Nothing that was there has another name, other arguments or another result.
 
-- A file that was changed less than 3 seconds ago did not stay open, so each request opened it and parsed it again. On
-  the file systems of Linux whose times are known to be fine, that is only so for 20 ms now, and the file is opened
-  once more after the 3 seconds. A small read by torchasdf took 150 µs before, or 2,500 µs with a large header, and
-  takes 8 to 12 µs now. A library that asks `File::is_settled` for a cache of its own, as torchzarr does, has nothing
-  of it.
-- On Windows, `File` hears of every write by another program, also while it is under way (`Watch` in
-  `system/windows.rs`). Before, nothing told when a program wrote over old bytes and kept the file open, and whoever
-  read it meanwhile could get a part of both versions. It costs about 7 µs for each file.
-- On Windows, `File` and `Folder` of bolide-far read from a file that is open in Python without moving its place there,
-  and go on when somebody closes it. Ctrl-C ends the wait for a server, a pipe is an error, and a folder is no file.
-- Short pieces that are far from each other come 2 to 4 times as quickly from a file in memory, or 4 to 13 times if their
-  bytes are in the other order: a column of a table, two of four polarizations, every second pixel. `scatter` turns
-  words around while it copies them, and of two loops the longer one runs inside. It now does this for whoever has
-  unpacked a chunk, too, with 0.3 to 0.8 ns for each value.
+- A `FarFile` notices when somebody replaces the file on S3 or on a web server while it is open. Before, whoever read on
+  got a mix of two versions, without a word. Now that is an error, and whoever opens the file again gets the new one.
+  The answers bring their version along, so it takes no further question. A `Store` in Rust can say it with
+  `size_with_edition` and `wait_with_edition`, and one that does not works as before.
+- Web servers that say of a `.gz` file that its content is packed, or that pack any file on the way, gave wrong bytes
+  for a part, or no file at all. Now the bytes are those of the file.
+- A server that is busy and says for how long is asked again after that time, if it is no more than 90 seconds.
+
+Tried on real servers: Zenodo (says to wait, and names no length with its parts), Hugging Face (sends on to another
+address) and LIneA. The one of the CDS for catalogues in pieces knows no parts and names no length, which is an error
+here.
 
 ## State
 
 All tests pass on Linux with x86-64 and with ARM, on macOS, and on Windows with x86-64, there without those that need a
 `fork`. On overlays and on a shared network disk, they passed for `0f38c1bb`. The fuzz targets ran for 16 hours on 16
-cores before the frames of LZ4 and the parts of gzip had theirs, and these ran for 1.7 hours on 2 cores, without a find.
+cores before the frames of LZ4 and the parts of gzip had theirs, and these ran for 2.7 hours on 2 cores, without a find.
 macOS does not tell that a write of another program over old bytes is under way, so the tests of that do not run there,
 and `docs/crates.md` says what it means for others. torchfits 2.0 is 6.2 times as fast as 1.4.1 on 16 cores, torchhdf5 6
 times as fast as h5py, and torchvisibility 7.4 times as fast as casacore.

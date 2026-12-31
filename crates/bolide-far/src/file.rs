@@ -10,7 +10,8 @@ use bolide_base::slow::{WINDOW, timed};
 use bolide_base::{Error, Result, Source};
 
 use crate::coming::Coming;
-use crate::{Asked, Far, GAP, LONG, Part, Store, Wanted};
+use crate::edition::Pinned;
+use crate::{Asked, Edition, Far, GAP, LONG, Part, Store, Wanted};
 
 /// Who reads less than this gets it with what is behind it, because a reader often goes through the head of a file in
 /// small steps. A question about so many bytes takes hardly longer than one about a few.
@@ -28,10 +29,14 @@ const PASSING: u64 = 1 << 22;
 /// [`prepare`](Source::prepare) and [`begin`](Source::begin) ask for bytes at once, and [`read_at`](Source::read_at)
 /// waits for them. So a reader that says early what it needs waits for one round trip, and not for one with each read.
 /// Those of `bolide_base::slow` do that by themselves once reads take long, as they do for a slow disk.
+///
+/// All bytes are from one version of the file, if the server says enough about it with each answer, as S3 and most web
+/// servers do. Once somebody has replaced the file, a read of what is not here yet is an error.
 pub struct FarFile {
     far: Far,
     path: String,
     size: u64,
+    pinned: Arc<Pinned>,
     here: Lock<Here>,
 }
 
@@ -168,16 +173,22 @@ impl FarFile {
             part: Part::Between(0, first.min(LONG)),
         };
         let asked = if first > 0 { store.ask(&[wanted]) } else { Ok(vec![]) };
-        let size = store.size()?;
-        let file = FarFile::new(Far::new(store), "", size);
+        let about = store.size_with_edition();
+        let answer = asked.unwrap_or_default().pop();
+        let answer = answer.and_then(|answer| answer.wait_with_edition().ok()?);
+        // Somebody can replace the file between the two answers. Most servers say the size with the bytes, too.
+        let with_bytes = answer
+            .as_ref()
+            .and_then(|(_, edition)| Some((edition.size?, edition.clone())));
+        let (size, edition) = with_bytes.map_or(about, Ok)?;
         let first = first.min(LONG).min(size);
         // A server that does not know parts has sent the whole file.
-        if let Some(answer) = asked.unwrap_or_default().pop()
-            && let Ok(Some(bytes)) = answer.wait()
-            && first > 0
-            && (*bytes).as_ref().len() as u64 == first
-        {
-            let coming = Arc::new(Coming::here(0..first, bytes));
+        let answer = answer.filter(|(bytes, of_bytes)| {
+            first > 0 && (**bytes).as_ref().len() as u64 == first && !edition.is_other(of_bytes)
+        });
+        let file = FarFile::pinned(Far::new(store), "", size, edition);
+        if let Some((bytes, edition)) = answer {
+            let coming = Arc::new(Coming::here(0..first, bytes, edition));
             file.here.lock().keep(coming, first, &mut Vec::new());
         }
         Ok(file)
@@ -185,10 +196,19 @@ impl FarFile {
 
     /// A file of so many bytes, with its path in the store.
     pub fn new(far: Far, path: impl Into<String>, size: u64) -> FarFile {
+        FarFile::pinned(far, path, size, Edition::default())
+    }
+
+    fn pinned(far: Far, path: impl Into<String>, size: u64, edition: Edition) -> FarFile {
+        let edition = Edition {
+            size: Some(size),
+            ..edition
+        };
         FarFile {
             far,
             path: path.into(),
             size,
+            pinned: Arc::new(Pinned::new(edition)),
             here: Lock::default(),
         }
     }
@@ -201,8 +221,11 @@ impl FarFile {
             let (piece, coming) = here.first(range, |left, _| left);
             let coming = coming.filter(|_| piece == *range)?;
             let start = coming.range().start;
-            let range = Some(range.start - start..range.end - start);
-            Some(Asked { coming, range })
+            Some(Asked {
+                coming,
+                range: Some(range.start - start..range.end - start),
+                pinned: Some(self.pinned.clone()),
+            })
         });
         let known: Vec<_> = known.collect();
         drop(here);
@@ -214,7 +237,15 @@ impl FarFile {
                 part: Part::Between(range.start, range.end),
             })
         });
-        let mut asked = self.far.ask(&wanted.collect::<Result<Vec<_>>>()?)?.into_iter();
+        let wanted: Vec<_> = wanted.collect::<Result<_>>()?;
+        if !wanted.is_empty() {
+            self.pinned.check_whether_it_is_there()?;
+        }
+        let asked = self.far.ask(&wanted)?.into_iter();
+        let mut asked = asked.map(|asked| Asked {
+            pinned: Some(self.pinned.clone()),
+            ..asked
+        });
         Ok(known
             .into_iter()
             .filter_map(|known| known.or_else(|| asked.next()))
@@ -355,8 +386,9 @@ impl Source for FarFile {
                     break;
                 };
                 let gone = || Err(Error::Missing("the server does not have this file any more".into()));
-                let bytes = answer.wait().and_then(|bytes| bytes.map_or_else(gone, Ok));
-                let bytes = bytes.inspect_err(|_| self.forget(&answer))?;
+                let found = answer.wait().and_then(|found| found.map_or_else(gone, Ok));
+                let checked = found.and_then(|(bytes, edition)| self.pinned.check(&edition).map(|()| bytes));
+                let bytes = checked.inspect_err(|_| self.forget(&answer))?;
                 let (out, others) = left.split_at_mut((piece.end - piece.start) as usize);
                 out.copy_from_slice(&(*bytes).as_ref()[(piece.start - answer.range().start) as usize..][..out.len()]);
                 left = others;
