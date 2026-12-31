@@ -73,6 +73,9 @@ const GAP: u64 = 1 << 14;
 /// A slow disk is asked for pieces together that are closer than this, until they are so long.
 const FAR_GAP: u64 = 1 << 18;
 const QUESTION: u64 = 1 << 18;
+/// To begin with a loop takes as long as so many steps of it. So a longer loop runs inside of a shorter one, as long as
+/// it stays in the caches of the processor.
+const FEW: usize = 8;
 /// No file is longer. Two places below this can be added to each other without a second thought.
 const END: u64 = 1 << 62;
 /// So many blocks are looked at together, or more if that gives a slow disk enough to do.
@@ -558,15 +561,22 @@ pub fn scatter(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out:
         return Ok(());
     }
     block.place(encoding).ok_or_else(outside)?;
-    let Some((inner, outer)) = block.repeats.split_first() else {
+    if block.repeats.is_empty() {
         return scatter_run(bytes, start, block, encoding, out);
-    };
+    }
+    let mut repeats = block.repeats.clone();
+    if let [first, second, ..] = &mut repeats[..]
+        && first.count < FEW
+        && first.count < second.count
+        && encoding.bytes(0, second.from * second.count as u64).1 <= LONGEST
+    {
+        std::mem::swap(first, second);
+    }
+    let (inner, outer) = (repeats[0], &repeats[1..]);
     // Counts through the outer repeats like an odometer.
     let mut place: SmallVec<[usize; 4]> = smallvec![0; outer.len()];
+    let (mut from, mut to) = (block.from, block.to);
     loop {
-        let steps = || place.iter().zip(outer);
-        let from = block.from + steps().map(|(&i, repeat)| i as u64 * repeat.from).sum::<u64>();
-        let to = block.to + steps().map(|(&i, repeat)| i * repeat.to).sum::<usize>();
         match encoding {
             Encoding::Plain { size, swapped } => {
                 let from = (block.base + from * size as u64)
@@ -575,12 +585,7 @@ pub fn scatter(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out:
                 let bytes = bytes.get(from..).ok_or_else(outside)?;
                 let out = out.get_mut(to * size..).ok_or_else(outside)?;
                 let steps = (inner.count, inner.from as usize * size, inner.to * size);
-                copy(bytes, out, block.run * size, steps).ok_or_else(outside)?;
-                if swapped.is_some() {
-                    for i in 0..inner.count {
-                        swap(&mut out[i * steps.2..][..block.run * size], swapped);
-                    }
-                }
+                copy(bytes, out, block.run * size, swapped, steps).ok_or_else(outside)?;
             }
             Encoding::Bits => {
                 let base = block.base.checked_sub(start);
@@ -601,14 +606,16 @@ pub fn scatter(bytes: &[u8], start: u64, block: &Block, encoding: Encoding, out:
         }
         let mut axis = 0;
         loop {
-            if axis == outer.len() {
+            let Some(repeat) = outer.get(axis) else {
                 return Ok(());
-            }
+            };
             place[axis] += 1;
-            if place[axis] < outer[axis].count {
+            if place[axis] < repeat.count {
+                (from, to) = (from + repeat.from, to + repeat.to);
                 break;
             }
-            place[axis] = 0;
+            let steps = std::mem::take(&mut place[axis]) - 1;
+            (from, to) = (from - steps as u64 * repeat.from, to - steps * repeat.to);
             axis += 1;
         }
     }
@@ -654,33 +661,61 @@ fn copy_past(mut bytes: &[u8], swapped: Option<usize>, out: &mut [u8]) {
     });
 }
 
-/// Copy `count` pieces of `length` bytes that are `from` and `to` bytes apart.
-fn copy(bytes: &[u8], out: &mut [u8], length: usize, steps: (usize, usize, usize)) -> Option<()> {
-    match length {
-        1 => copy_short::<1>(bytes, out, steps),
-        2 => copy_short::<2>(bytes, out, steps),
-        4 => copy_short::<4>(bytes, out, steps),
-        8 => copy_short::<8>(bytes, out, steps),
-        16 => copy_short::<16>(bytes, out, steps),
-        32 => copy_short::<32>(bytes, out, steps),
-        _ => {
-            for i in 0..steps.0 {
-                out.get_mut(i * steps.2..)?
-                    .get_mut(..length)?
-                    .copy_from_slice(bytes.get(i * steps.1..)?.get(..length)?);
+/// Copy `count` pieces of `length` bytes that are `from` and `to` bytes apart, and turn their words around.
+fn copy(
+    bytes: &[u8],
+    out: &mut [u8],
+    length: usize,
+    swapped: Option<usize>,
+    steps: (usize, usize, usize),
+) -> Option<()> {
+    macro_rules! copy {
+        ($($word:literal: $($length:literal)*,)*) => {
+            match (swapped.unwrap_or(1).max(1), length) {
+                $($(($word, $length) => copy_short::<$length, $word>(bytes, out, steps),)*)*
+                _ => {
+                    for i in 0..steps.0 {
+                        let out = out.get_mut(i * steps.2..)?.get_mut(..length)?;
+                        out.copy_from_slice(bytes.get(i * steps.1..)?.get(..length)?);
+                        swap(out, swapped);
+                    }
+                    Some(())
+                }
             }
-            Some(())
-        }
+        };
+    }
+    copy! {
+        1: 1 2 3 4 6 8 12 16 24 32,
+        2: 2 4 6 8,
+        4: 4 8 12 16,
+        8: 8 16 24 32,
+        16: 16 32,
     }
 }
 
-/// The same for a length that the compiler knows, which turns every copy into one or two instructions.
-fn copy_short<const N: usize>(bytes: &[u8], out: &mut [u8], (count, from, to): (usize, usize, usize)) -> Option<()> {
-    for i in 0..count {
-        let piece: &[u8; N] = bytes.get(i * from..)?.first_chunk()?;
-        *out.get_mut(i * to..)?.first_chunk_mut()? = *piece;
+/// The same for lengths that the compiler knows, which turns every copy into a few instructions.
+fn copy_short<const N: usize, const WORD: usize>(
+    bytes: &[u8],
+    out: &mut [u8],
+    (count, from, to): (usize, usize, usize),
+) -> Option<()> {
+    let copy = |bytes: &[u8], out: &mut [u8]| {
+        let mut piece: [u8; N] = *bytes.first_chunk()?;
+        swap(&mut piece, Some(WORD));
+        *out.first_chunk_mut()? = piece;
+        Some(())
+    };
+    if count < FEW || from < N || to < N {
+        return (0..count).try_for_each(|i| copy(bytes.get(i * from..)?, out.get_mut(i * to..)?));
     }
-    Some(())
+    // For many pieces, it pays to cut both into parts that begin with one. Then nobody looks at the length of each.
+    let last = count - 1;
+    let (bytes, last_bytes) = bytes.split_at_checked(last * from)?;
+    let (out, last_out) = out.split_at_mut_checked(last * to)?;
+    for (bytes, out) in bytes.chunks_exact(from).zip(out.chunks_exact_mut(to)) {
+        copy(bytes, out)?;
+    }
+    copy(last_bytes, last_out)
 }
 
 /// Write each piece of `size` bytes `n` times.
@@ -720,6 +755,7 @@ fn repeat_short<const N: usize>(from: &[u8], n: usize, out: &mut [u8]) {
 
 /// Turn the bytes of every word around. A word can have any number of bytes, and what is left behind the last whole one
 /// stays as it is.
+#[inline]
 pub fn swap(bytes: &mut [u8], word: Option<usize>) {
     macro_rules! turn {
         ($type:ty) => {
@@ -1021,6 +1057,41 @@ mod tests {
                 repeat(&from, size, n, &mut out);
                 let wanted = from.chunks(size).flat_map(|piece| piece.repeat(n));
                 assert!(out.into_iter().eq(wanted), "{size} bytes, {n} times");
+            }
+        }
+    }
+
+    /// There is a loop of its own for the usual lengths, for few and for many of them, and for a short and a long axis.
+    #[test]
+    fn pieces_of_any_length_and_distance() {
+        let bytes: Vec<u8> = (0..100_000_usize).map(|i| ((i * i) >> 7) as u8).collect();
+        for (word, words) in [(1, 1..35), (2, 1..6), (3, 1..4), (4, 1..6), (8, 1..6), (16, 1..4)] {
+            for (run, count) in words.flat_map(|n| [1, 7, 8, 30].map(|count| (n * word, count))) {
+                for (gap, gap_in_memory, rows) in [(0, 2, 1), (1, 0, 5), (9, 3, 1), (9, 0, 9), (40, 5, 20)] {
+                    let mut block = Block::run(1, 2, 3, run);
+                    let (from, to) = (run + gap, run + gap_in_memory);
+                    block.repeat(count, from as u64, to);
+                    block.repeat(rows, (count * from + gap) as u64, count * to);
+                    let encoding = Encoding::Plain {
+                        size: 1,
+                        swapped: Some(word),
+                    };
+                    let mut right = vec![0xaa; 3 + rows * count * to];
+                    // The bytes come in the order of the file here, because each is a value.
+                    for pieces in named(&block, encoding, &bytes).chunks(word) {
+                        let place = pieces[0].0;
+                        for (i, (_, byte)) in pieces.iter().rev().enumerate() {
+                            right[place + i] = byte[0];
+                        }
+                    }
+                    // Nobody may need a byte behind the last one.
+                    let end = block.place(encoding).unwrap().1;
+                    let mut out = vec![0xaa; right.len()];
+                    scatter(&bytes[..end as usize], 0, &block, encoding, &mut out).unwrap();
+                    assert!(out == right, "words of {word}, {block:?}");
+                    let less = scatter(&bytes[..end as usize - 1], 0, &block, encoding, &mut out);
+                    assert!(less.is_err(), "words of {word}, {block:?}");
+                }
             }
         }
     }

@@ -51,6 +51,10 @@ Nothing that was there has another name, other arguments or another result.
   read it meanwhile could get a part of both versions. It costs about 7 µs for each file.
 - On Windows, `File` and `Folder` of bolide-far read from a file that is open in Python without moving its place there,
   and go on when somebody closes it. Ctrl-C ends the wait for a server, a pipe is an error, and a folder is no file.
+- Short pieces that are far from each other come 2 to 4 times as quickly from a file in memory, or 4 to 13 times if their
+  bytes are in the other order: a column of a table, two of four polarizations, every second pixel. `scatter` turns
+  words around while it copies them, and of two loops the longer one runs inside. It now does this for whoever has
+  unpacked a chunk, too, with 0.3 to 0.8 ns for each value.
 
 ## State
 
