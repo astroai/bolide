@@ -18,8 +18,8 @@ the same from a file that is open: True
 whole versions of a file that changes: True
 ```
 
-For the last line, another thread writes over the bytes of the file on Linux. Other systems do not tell that such a write
-is under way, so a new file takes the place of the old one there.
+For the last line, another thread writes over the bytes of the file on Linux. Other systems do not tell that such a
+write is under way, so a new file takes the place of the old one there.
 
 To begin your own, copy this folder to a place outside of this repository, and replace `npy_reader` and `npy-reader` by
 another name in both `.toml` files, in the last function of `src/lib.rs` and in `try_it.py`. Then replace what reads the
