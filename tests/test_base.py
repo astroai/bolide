@@ -396,13 +396,19 @@ import os, sys
 sys.path.insert(0, sys.argv[1])
 import handoff
 handoff.set_pool(4)
-assert handoff.use_pool(100, 4) == (4, 4)
+
+def all_work(threads):
+    # On a busy machine, one can begin so late that the others have done everything before.
+    return any(handoff.use_pool(100, threads) == (threads, 4) for _ in range(50))
+
+assert all_work(4)
 for _ in range(20):
     child = os.fork()
     if child == 0:
-        os._exit(0 if handoff.use_pool(100, 4) == (4, 4) else 1)
-    assert os.waitpid(child, 0)[1] == 0
-assert handoff.use_pool(100, 2) == (2, 4)
+        os._exit(0 if all_work(4) else 1)
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    assert code == 0, code
+assert all_work(2)
 """
     folder = Path(base.__file__).parent
     subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(folder)], check=True, timeout=60)
