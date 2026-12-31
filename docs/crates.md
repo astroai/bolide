@@ -11,10 +11,11 @@ way.
 | [`bolide-pack`](../crates/bolide-pack/README.md) | DEFLATE and BZIP2 for blocks of numbers, and loops for wide registers | |
 | [`bolide-codecs`](../crates/bolide-codecs/README.md) | the other codecs for chunks of arrays: zstd, LZ4, LZF, Blosc, szip, zfp, JPEG-LS, and sorted bytes and bits | `bolide-base`, `bolide-pack` |
 | [`bolide-gather`](../crates/bolide-gather/README.md) | many small pieces of a file with few and short reads: boxes of arrays, columns of tables | `bolide-base` |
-| [`bolide-far`](../crates/bolide-far/README.md) | parts of files on servers, many at the same time, and files that only Python can read | `bolide-base` |
+| [`bolide-far`](../crates/bolide-far/README.md) | parts of files on servers, many at the same time, whole small files that are new, and files that only Python can read | `bolide-base` |
 
-All of it works on Linux and macOS, and there is code for Windows in all of it, which has only been compiled so far.
-There, files are read and never mapped, and none stays open, since nobody could replace a file that is open.
+All of it works on Linux and macOS, and on Windows as far as the tests in Rust show, because those in Python have not
+run there. On Windows, files are read and never mapped, and none stays open, since nobody could replace a file that is
+open.
 
 A crate is a dependency like any other. None is on crates.io yet, so name a commit:
 
@@ -35,7 +36,8 @@ bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features
   number, or memory that the size of the file does not explain. Every reader has a test that damages files, and a target
   for a fuzzer, which looks for bytes that break it. [`fuzz`](../fuzz/README.md) shows how we do that.
 - Numbers never change silently. JAX makes int32 of int64 without a word, unless `jax_enable_x64` is on, so
-  `bolide-base` raises an error. A number that a file cannot hold is an error that says where it is.
+  `bolide-base` raises an error. So it does for float64 on the GPU of a Mac, which has none. A number that a file cannot
+  hold is an error that says where it is.
 - `unsafe` is an error, except in modules that say why they need it, and each block says why it is sound.
 
 ## Files
@@ -106,15 +108,18 @@ nothing changes, or until the same comes out often enough. After two seconds it 
   true, opens the file again for each request. `steady::at_rest(file)` says the same about a file of the standard
   library.
 - What threads of the pool notice counts for whoever waits for them. Threads that you start yourself tell nobody.
-- The time of a file says when a write began, and not when it ended. So `File::open` waits for a write that is under
-  way, if the file has changed in the last ten seconds.
+- On Linux, the time of a file says when a write began, and not when it ended. So `File::open` waits for a write that
+  is under way, if the file has changed in the last ten seconds.
 - A change can take many writes, and between two of them the file is neither the old one nor the new one. For that, its
   times say nothing at all. So whoever changes a file says when that begins and when it ends, and `File::open` waits for
   the end. After ten seconds, that is an error. The next part is about those who write.
 - Bytes of a mapped file can change between two looks. Turn them into numbers first, and check these.
 
 Two kinds of writes do not always change the time of a file, and nobody can notice them: those to memory to which a
-program has mapped the file, and `O_DIRECT` over old bytes. Say so wherever you promise whole versions. An object on a
+program has mapped the file, and `O_DIRECT` over old bytes. On macOS and Windows, there is a third one: a long write
+over old bytes while it is under way. macOS gives the file its new times when the write ends, and Windows when somebody
+who writes to it closes it. Until then, whoever reads can get some of the old bytes and some of the new ones. A new file
+that takes the place of the old one is safe everywhere. Say so wherever you promise whole versions. An object on a
 server has no version at all here, and has to stay as it is for as long as somebody has it open.
 
 ## Files that you change
@@ -186,6 +191,10 @@ a file or to an object of Python. A `Mutex` or a `OnceLock` of the standard libr
 about most of this, with the lists in [`clippy.toml`](../clippy.toml), which are worth a copy. What the system has to
 call at each fork is registered with `at_load!` when the library is loaded, because the first use can come when a fork
 has begun already.
+
+On macOS, a thread that has used `park` in the parent cannot do so in the child: a signal ends it. The waits of a
+`OnceLock` and of a channel use `park`, and so does the end of a `thread::scope` whose threads nobody has joined. A
+`Condvar`, `join` and the `Awaited` of `lock` work in both.
 
 ## Memory
 

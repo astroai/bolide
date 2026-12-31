@@ -2,7 +2,7 @@
 
     python vectors.py > vectors.txt
 
-The libraries come as filters for h5py with `pip install h5py hdf5plugin`, and h5py has szip and lzf. Each line has the
+The libraries come as filters for h5py, and h5py has szip and lzf: `pip install h5py hdf5plugin lz4`. Each line has the
 codec, how it was used, the type of the numbers, their bits and their count, what the library wrote, and what comes out
 of that if it is not what went in: a codec may lose something. `numbers` says what went in, and `vectors.rs` has the
 same function.
@@ -13,6 +13,7 @@ import itertools
 
 import h5py
 import hdf5plugin
+import lz4.frame
 import numpy as np
 from h5py import h5d, h5p, h5s, h5t, h5z
 
@@ -112,6 +113,16 @@ def main():
         data = numbers(f"<u{size}", count, 8 * size)
         packed, _, out = pack(data, (count,), h5z.FILTER_LZF, ())
         show("lzf", (), data, 8 * size, packed, out)
+
+    # Blocks that depend on those before them or not, one for each piece, with all checksums or none.
+    data = numbers("<i2", 400, 16)
+    for is_linked, has_sums in itertools.product((0, 1), (0, 1)):
+        how = {"block_linked": bool(is_linked), "block_checksum": bool(has_sums), "content_checksum": bool(has_sums)}
+        with lz4.frame.LZ4FrameCompressor(auto_flush=True, **how) as frame:
+            head = frame.begin(data.nbytes if has_sums else 0)
+            pieces = [frame.compress(piece.tobytes()) for piece in np.split(data, 4)]
+            packed = head + b"".join(pieces) + frame.flush()
+        show("lz4_frames", (is_linked, has_sums), data, 16, packed, data)
 
 
 main()

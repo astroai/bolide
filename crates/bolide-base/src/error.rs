@@ -122,11 +122,22 @@ mod tests {
 
     #[test]
     fn what_the_system_says_has_a_kind() {
-        let path = Path::new("a.data");
-        let of = |number| Error::io(path, &io::Error::from_raw_os_error(number));
-        assert!(matches!(of(libc::ENOENT), Error::Missing(text) if text.starts_with("a.data: ")));
-        assert!(matches!(of(libc::EACCES), Error::Forbidden(_)) && matches!(of(libc::EPERM), Error::Forbidden(_)));
-        assert!(matches!(of(libc::ENOMEM), Error::Memory(_)));
-        assert!(matches!(of(libc::EIO), Error::File(_)) && matches!(of(libc::ENOSPC), Error::File(_)));
+        // Windows has numbers of its own: no such file or folder, access denied, no memory, a bad sector, a full disk.
+        #[cfg(windows)]
+        let (missing, forbidden, memory, file) = ([2, 3], [5, 5], [8, 14], [23, 112]);
+        #[cfg(unix)]
+        let (missing, forbidden, memory, file) = (
+            [libc::ENOENT; 2],
+            [libc::EACCES, libc::EPERM],
+            [libc::ENOMEM; 2],
+            [libc::EIO, libc::ENOSPC],
+        );
+        let of = |number: i32| Error::io(Path::new("a.data"), &io::Error::from_raw_os_error(number));
+        for at in 0..2 {
+            assert!(matches!(of(missing[at]), Error::Missing(text) if text.starts_with("a.data: ")));
+            assert!(matches!(of(forbidden[at]), Error::Forbidden(_)));
+            assert!(matches!(of(memory[at]), Error::Memory(_)));
+            assert!(matches!(of(file[at]), Error::File(_)));
+        }
     }
 }

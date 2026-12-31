@@ -6,8 +6,11 @@ Numbers and memory:
 
 - `Array`: numbers of 15 types in aligned memory. PyTorch, JAX and NumPy take them over without a copy.
 - `arrow::Column`: columns in the memory layout of Apache Arrow, for pyarrow, Polars, DuckDB and pandas.
-- `python::View`: tensors of the caller, to read from and to write into, for example for `out=`.
+- `python::View`: tensors of the caller, to read from and to write into, for example for `out=`. `View::fetch` also
+  takes those on other devices, as a copy to read from.
 - `Numbers`: numbers of somebody else that go into a file, wherever they are in memory.
+- `index`: what somebody wants of each axis of an array, and `Selection`, which makes boxes of that. `python::index` has
+  the way there from what stands in the brackets in Python: numbers, slices, an ellipsis, lists, tensors and masks.
 - `memory`: what was freed waits some seconds for the next array, because the system takes long to clear new pages.
   `Buffer` is for bytes to read into, `keep` sets the limit, and `clear` gives everything back at once.
 - `stores`: writes large results past the caches of the processor, and `pays` knows when that is worth it.
@@ -40,13 +43,16 @@ Files:
 - `changing`: changes inside of a file, one at a time also among several programs. The disk has room for all of it
   before the first byte changes, and on Linux, whoever opens the file meanwhile waits for the end.
 - `steady`: does a piece of work again if another program has written to its files meanwhile, so that no result mixes
-  two versions of a file.
+  two versions of a file. Only Linux tells while such a write over old bytes is under way.
 - `lost`: files of which a disk or a server could not show a page to `File::look`. They are opened again, and read for a
   while, so that a short failure does no harm, and a longer one gives an error that names the byte.
 
 On the way to somebody else:
 
 - `between`: memory for a batch that goes to another process, and that comes back for the next one. Only on Linux.
+- `python::Goal`: whose tensors somebody wants, and on which device, from the arguments `library=` and `device=`. Both
+  PyTorch and JAX have devices. It says before a long read if there are no such numbers there: the GPU of a Mac has no
+  float64, and JAX has no 64 bits unless somebody turns them on.
 - `python::gpu`: numbers go to a GPU in pieces, through pinned memory that is used again and again.
 
 And `Error`: what goes wrong. In Python each kind is the built-in exception that fits.

@@ -11,9 +11,11 @@ repository.workspace = true
 bolide-base.workspace = true
 bolide-pack.workspace = true
 bzip2.workspace = true
+crc32c = "0.6.8"
 libdeflater = "1.27.1"
 lz4_flex = { version = "1.0.0", default-features = false, features = ["std"] }
 snap = "1.1.2"
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash32"] }
 zstd-safe = { version = "8.5.0", default-features = false }
 
 [lints]

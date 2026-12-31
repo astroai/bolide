@@ -435,12 +435,10 @@ pub fn in_order(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
 mod tests {
     use std::cell::Cell;
     use std::io::{Seek, SeekFrom, Write};
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use std::{fs, thread};
 
     use bolide_base::file::Bytes;
-    use bolide_base::pool;
 
     use super::*;
 
@@ -630,15 +628,22 @@ mod tests {
         fs::remove_file(file.0.get().file().path()).unwrap();
     }
 
-    /// Each part is right on its own, but all of them have to be from the same version.
+    /// Each part is right on its own, but all of them have to be from the same version. Only Linux tells that a write
+    /// is under way.
+    #[cfg(target_os = "linux")]
     #[test]
     fn parts_that_several_threads_read_belong_together() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::time::Instant;
+
+        use bolide_base::pool;
+
         const SIZE: usize = 1 << 25;
         let path = std::env::temp_dir().join(format!("gather-long-{}", std::process::id()));
         fs::write(&path, vec![0; SIZE]).unwrap();
         let other = fs::File::options().write(true).open(&path).unwrap();
         let file = Kept::new(Disk::open(&path).unwrap());
-        let (is_done, mut count) = (AtomicBool::new(false), 0);
+        let (is_done, mut count, mut mixed) = (AtomicBool::new(false), 0, 0);
         thread::scope(|scope| {
             scope.spawn(|| {
                 for i in (1..=250).cycle() {
@@ -657,14 +662,14 @@ mod tests {
                     Ok(steady::filled(&out))
                 });
                 if read.is_ok() {
-                    let wrong = out.iter().position(|&byte| byte != out[0]);
-                    assert_eq!(wrong, None, "after {count}");
+                    // Whoever panics here never says that it is done, and the other thread goes on for ever.
+                    mixed += usize::from(out.iter().any(|&byte| byte != out[0]));
                     count += 1;
                 }
             }
             is_done.store(true, Relaxed);
         });
         fs::remove_file(path).unwrap();
-        assert!(count > 3, "{count}");
+        assert!(count > 3 && mixed == 0, "{mixed} of {count}");
     }
 }

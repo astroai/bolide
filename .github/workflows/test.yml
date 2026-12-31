@@ -27,7 +27,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       # The oldest Rust that we promise.
       - run: cargo +1.89 check --workspace --all-targets --all-features
-      - run: cargo test --workspace --release
+      - run: cargo test --workspace --release --no-fail-fast
       - run: pip install pytest ruff numpy torch jax pyarrow fsspec aiohttp s3fs
       - run: ruff format --check && ruff check
       - run: pytest
@@ -39,4 +39,4 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo clippy --workspace --exclude npy_reader --exclude netcdf_reader --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude npy_reader --exclude netcdf_reader --exclude bolide-checks --release
+      - run: cargo test --workspace --exclude npy_reader --exclude netcdf_reader --exclude bolide-checks --release --no-fail-fast

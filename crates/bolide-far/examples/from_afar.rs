@@ -1,4 +1,4 @@
-//! What `tests/test_far.py` needs to read files on servers and files that are open in Python.
+//! What `tests/test_far.py` needs for files on servers and files that are open in Python.
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -150,6 +150,24 @@ impl Folder {
         let part = Part::Last(count);
         let found = away(py, || self.far.ask(&[Wanted { path, part }])?[0].wait())?;
         Ok(found.map(|piece| PyBytes::new(py, piece.get())))
+    }
+
+    /// Write whole files at the same time.
+    fn put(&self, py: Python<'_>, files: Vec<(String, Vec<u8>)>) -> PyResult<()> {
+        away(py, || {
+            let written = self.far.put(files)?;
+            // Each has an answer that somebody has to see, also behind one that has gone wrong.
+            let done: Vec<_> = written.into_iter().map(|written| written.wait()).collect();
+            done.into_iter().collect()
+        })
+    }
+
+    fn delete(&self, py: Python<'_>, paths: Vec<String>) -> PyResult<()> {
+        away(py, || self.far.delete(&paths))
+    }
+
+    fn sizes(&self, py: Python<'_>, paths: Vec<String>) -> PyResult<Vec<Option<u64>>> {
+        away(py, || self.far.store().sizes(&paths))
     }
 
     fn folders(&self, py: Python<'_>, path: &str) -> PyResult<Vec<String>> {

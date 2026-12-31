@@ -18,6 +18,9 @@ the same from a file that is open: True
 whole versions of a file that changes: True
 ```
 
+For the last line, another thread writes over the bytes of the file on Linux. Other systems do not tell that such a
+write is under way, so a new file takes the place of the old one there.
+
 To begin your own, copy this folder to a place outside of this repository, and replace `npy_reader` and `npy-reader` by
 another name in both `.toml` files, in the last function of `src/lib.rs` and in `try_it.py`. Then replace what reads the
 header. The rest of this page goes through it, and [the last part](#what-is-here-for-which-format) says what is here for
@@ -138,6 +141,10 @@ stay as it is meanwhile. If you do not want any of this, take a `PathBuf`, and l
 `into_python` copies nothing. It gives the memory of the array to the library that `library` names. An `Error` becomes
 the exception of Python that fits, such as `OSError` for `Error::File`.
 
+If your function also has an argument `device`, make a `bolide_base::python::Goal` of both, ask its `check` before you
+read, and let its `give` make the tensor. If one can write `file[100:200, 3]`, `python::index::Selection::of` says which
+parts of the file that is.
+
 ```rust
 #[pymodule(gil_used = true)]
 fn npy_reader(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -233,10 +240,10 @@ Formats of all fields are made of the same parts, and most of them are here:
 | --- | --- |
 | numbers in a row, or in records | `Array`, `file.look()` and `bolide-gather`, which also turns around the order of bytes |
 | chunks or tiles with DEFLATE, gzip or bzip2 | `bolide-pack`, which is made for many short streams |
-| chunks with zstd, LZ4, LZF, Blosc, szip (CCSDS 121.0), zfp or JPEG-LS | `bolide-codecs` |
+| chunks with zstd, LZ4 as blocks or frames, LZF, Blosc, szip (CCSDS 121.0), zfp or JPEG-LS, or their checksums | `bolide-codecs` |
 | numbers of any number of bits | `bolide_codecs::bits` |
 | columns for tables, with missing values and texts | `bolide_base::arrow`, for pyarrow, Polars, DuckDB and pandas |
-| a list of parts, or many small files on a server | `bolide-far` |
+| a list of parts, or many small files on a server, to read or to write | `bolide-far` |
 | something to write | `bolide_base::publish` for new files, and `bolide_base::changing` for changes inside of one |
 
 Not here so far are LZW, LERC, JPEG and JPEG 2000, and lengths of runs with dictionaries as in Parquet, for which Arrow

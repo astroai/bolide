@@ -7,13 +7,12 @@
 
 use std::ops::Range;
 
-use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use super::View;
 use crate::lock::Lock;
-use crate::{Array, DType, Error, intern, pool};
+use crate::{DType, Error, intern, pool};
 
 /// The bytes of a piece, or at least so many.
 pub const PIECE: usize = 4 << 20;
@@ -397,22 +396,5 @@ impl<'py> Gpu<'py> {
             pieces.wait(self.device.py(), (pieces.next + count - 1) % count)?;
         }
         Ok(())
-    }
-}
-
-impl Array {
-    /// The numbers as a tensor of PyTorch on this device.
-    pub fn into_torch_on<'py>(self, device: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-        let bytes = self.bytes();
-        if bytes.len() >= LEAST
-            && let Some(mut gpu) = Gpu::for_bytes(device, bytes.len())?
-        {
-            let made = gpu.send(self.dtype(), self.shape(), bytes)?;
-            gpu.finish()?;
-            return Ok(made);
-        }
-        let py = device.py();
-        let tensor = self.into_python(py, super::Library::PyTorch)?;
-        tensor.call_method1(intern!(py, "to"), (device,))?.into_bound_py_any(py)
     }
 }

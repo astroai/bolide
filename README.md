@@ -8,8 +8,9 @@ are in their files writes that part, and gets the rest from here:
 - files on quick disks, on the shared storage of a cluster, and on servers such as S3,
 - codecs from DEFLATE to zstd, Blosc, szip and zfp,
 - many small pieces of a file with few reads, such as a box of an array or a column of a table,
-- answers that never mix two versions of a file that another program writes to, and changes that leave the old file or
-  the new one, even if the program ends in the middle.
+- answers that never mix two versions of a file that another program writes to (only Linux tells while it writes over
+  old bytes, so elsewhere it has to make a new file), and changes that leave the old file or the new one, even if the
+  program ends in the middle.
 
 It is written in Rust, and there is nothing in it about any format or any science. Its name is that of a very bright
 meteor, and in French also of a very fast car.
@@ -36,7 +37,7 @@ numbers. Each of them says how that was measured.
 | [`bolide-pack`](crates/bolide-pack/README.md) | DEFLATE and BZIP2 for blocks of numbers, and loops for wide registers |
 | [`bolide-codecs`](crates/bolide-codecs/README.md) | the other codecs for chunks of arrays |
 | [`bolide-gather`](crates/bolide-gather/README.md) | many small pieces of a file with few and short reads |
-| [`bolide-far`](crates/bolide-far/README.md) | parts of files on servers, many at the same time, and files that only Python can read |
+| [`bolide-far`](crates/bolide-far/README.md) | parts of files on servers, many at the same time, whole small files that are new, and files that only Python can read |
 
 None is on crates.io yet, so name a commit of this repository. Rust has to be 1.89 or later:
 
@@ -44,8 +45,8 @@ None is on crates.io yet, so name a commit of this repository. Rust has to be 1.
 bolide-base = { git = "https://github.com/astroai/bolide", rev = "…", features = ["python"] }
 ```
 
-It is tested on Linux with x86-64 processors, and on macOS with an Apple M2. On Linux with 64-bit ARM it has only run in
-an emulator, and for Windows it has only been compiled.
+It is tested on Linux with x86-64 and 64-bit ARM processors, and on macOS with Apple's own. On Windows, the tests in
+Rust run, and those in Python have not yet.
 
 ## Where to go next
 

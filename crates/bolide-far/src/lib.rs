@@ -58,7 +58,7 @@ mod file;
 #[cfg(feature = "python")]
 pub mod python;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
@@ -87,9 +87,27 @@ pub trait Store: Send + Sync {
     fn folders(&self, _path: &str) -> Result<Vec<String>> {
         Err(Error::Unsupported("nobody lists these files".into()))
     }
+
+    /// How many bytes each of these files has, or None if it is not there. All of them are asked for at the same time.
+    fn sizes(&self, _paths: &[String]) -> Result<Vec<Option<u64>>> {
+        Err(Error::Unsupported("nobody says how long these files are".into()))
+    }
+
+    /// Write whole files at the same time, in the place of those that have these paths, and do not wait for any. There
+    /// is one answer for each, of which only the error means something. [`Far::put`] is for those who also read.
+    fn put(&self, _files: Vec<(String, Vec<u8>)>) -> Result<Vec<Box<dyn Answer>>> {
+        Err(Error::Unsupported("nobody can write these files".into()))
+    }
+
+    /// Delete files, and wait until they are gone. It is no error if one was not there. [`Far::delete`] is for those
+    /// who also read.
+    fn delete(&self, _paths: &[String]) -> Result<()> {
+        Err(Error::Unsupported("nobody can delete these files".into()))
+    }
 }
 
-/// Bytes that are on their way.
+/// Bytes that are on their way, or a file that is on its way to the server. Whoever lets go of it without a wait does
+/// not need it, so it may never arrive.
 pub trait Answer: Send {
     /// Wait for them. There are none if there is no such file.
     fn wait(self: Box<Self>) -> Result<Option<Shared>>;
@@ -131,7 +149,7 @@ impl Part {
 pub struct Far {
     store: Arc<dyn Store>,
     /// What is on its way, and what has come and is still in use.
-    coming: Lock<HashMap<Wanted, Known>>,
+    coming: Arc<Lock<HashMap<Wanted, Known>>>,
 }
 
 struct Known {
@@ -152,7 +170,7 @@ impl Far {
     pub fn new(store: Arc<dyn Store>) -> Far {
         Far {
             store,
-            coming: Lock::default(),
+            coming: Arc::default(),
         }
     }
 
@@ -214,6 +232,57 @@ impl Far {
         drop(coming);
         open.get(self.store.ask(&whole))?;
         Ok(asked.into_iter().flatten().collect())
+    }
+
+    /// Write whole small files at the same time, in the place of those that have these paths, and do not wait for any.
+    ///
+    /// [Wait](Written::wait) for each of them, and before there is another one for the same path. Who asks for such a
+    /// file after that gets the new one. Who asks while it is on its way gets the old one or the new one.
+    pub fn put(&self, files: Vec<(String, Vec<u8>)>) -> Result<Vec<Written>> {
+        let paths: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
+        let answers = self.store.put(files)?;
+        if answers.len() != paths.len() {
+            let text = format!("{} files have {} answers", paths.len(), answers.len());
+            return Err(Error::Internal(text));
+        }
+        let written = |(path, answer)| Written {
+            coming: self.coming.clone(),
+            path,
+            answer,
+        };
+        Ok(paths.into_iter().zip(answers).map(written).collect())
+    }
+
+    /// Delete files, and wait until they are gone. It is no error if one was not there.
+    pub fn delete(&self, paths: &[String]) -> Result<()> {
+        let done = self.store.delete(paths);
+        let gone: HashSet<_> = paths.iter().collect();
+        // After an error, some are gone as well.
+        forget(&self.coming, |path| gone.contains(path));
+        done
+    }
+}
+
+/// Nobody gets an answer about these files any more that somebody else has asked for before.
+fn forget(coming: &Lock<HashMap<Wanted, Known>>, is_old: impl Fn(&String) -> bool) {
+    coming.lock().retain(|wanted, _| !is_old(&wanted.path));
+}
+
+/// A file that is on its way to the server.
+#[must_use = "whoever does not wait for it does not know whether it has arrived"]
+pub struct Written {
+    coming: Arc<Lock<HashMap<Wanted, Known>>>,
+    path: String,
+    answer: Box<dyn Answer>,
+}
+
+impl Written {
+    /// Wait until the server has all of it.
+    pub fn wait(self) -> Result<()> {
+        let done = self.answer.wait();
+        // After an error, nobody knows which one the server has.
+        forget(&self.coming, |path| *path == self.path);
+        done.map(drop)
     }
 }
 
@@ -610,6 +679,89 @@ mod tests {
                 assert!(second.wait().err().unwrap().to_string().contains(says));
                 assert_eq!(first.join().is_err(), panics);
             });
+        }
+    }
+
+    /// Files that somebody can write. A new one is there once somebody waits for it.
+    #[derive(Clone, Default)]
+    struct Shelf(Arc<Lock<HashMap<String, Vec<u8>>>>);
+
+    struct Coming(Shelf, String, Vec<u8>);
+
+    impl Answer for Coming {
+        fn wait(self: Box<Self>) -> Result<Option<Shared>> {
+            let Coming(shelf, path, bytes) = *self;
+            if bytes == b"too much" {
+                return Err(Error::File("the server is full".into()));
+            }
+            shelf.0.lock().insert(path, bytes);
+            Ok(None)
+        }
+    }
+
+    impl Store for Shelf {
+        fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
+            let files = self.0.lock();
+            let answer = |wanted: &Wanted| Box::new(Ready(Ok(files.get(&wanted.path).cloned()))) as Box<dyn Answer>;
+            Ok(wanted.iter().map(answer).collect())
+        }
+
+        fn size(&self) -> Result<u64> {
+            Err(Error::Unsupported("this is no file".into()))
+        }
+
+        fn put(&self, files: Vec<(String, Vec<u8>)>) -> Result<Vec<Box<dyn Answer>>> {
+            let coming = |(path, bytes)| Box::new(Coming(self.clone(), path, bytes)) as Box<dyn Answer>;
+            Ok(files.into_iter().map(coming).collect())
+        }
+
+        fn delete(&self, paths: &[String]) -> Result<()> {
+            self.0.lock().retain(|path, _| !paths.contains(path));
+            match paths.iter().any(|path| path == "locked") {
+                true => Err(Error::File("this one has to stay".into())),
+                false => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_gets_an_old_answer_about_a_new_file() {
+        let far = Far::new(Arc::new(Shelf::default()));
+        let ask = |path: &str| far.ask(&[wanted(path, Part::Whole(100))]).unwrap().remove(0);
+        let get = |asked: &Asked| asked.wait().unwrap().map(|piece| piece.get().to_vec());
+        let put = |path: &str, bytes: &[u8]| {
+            let mut written = far.put(vec![(path.into(), bytes.into())]).unwrap();
+            written.remove(0)
+        };
+        put("a", b"old").wait().unwrap();
+        // Somebody has these all the time, so everybody else would get the same.
+        let (old, other) = (ask("a"), ask("b"));
+        assert_eq!((get(&old), get(&other)), (Some(b"old".into()), None));
+        let written = [put("a", b"new"), put("b", b"b")];
+        let early = ask("a");
+        written.into_iter().for_each(|written| written.wait().unwrap());
+        assert_eq!(
+            (get(&ask("a")), get(&ask("b"))),
+            (Some(b"new".into()), Some(b"b".into()))
+        );
+        assert_eq!((get(&old), get(&early)), (Some(b"old".into()), Some(b"old".into())));
+
+        // After an error, nobody knows what the server has, so it gets the question again.
+        let before = ask("a");
+        put("a", b"too much").wait().unwrap_err();
+        assert!(!Arc::ptr_eq(&before.coming, &ask("a").coming));
+        let (before, stays) = (ask("a"), ask("b"));
+        far.delete(&["a".into(), "locked".into()]).unwrap_err();
+        assert_eq!((get(&before), get(&ask("a"))), (Some(b"new".into()), None));
+        assert!(Arc::ptr_eq(&stays.coming, &ask("b").coming));
+    }
+
+    #[test]
+    fn a_store_only_has_to_read() {
+        let far = Far::new(Server::new(10));
+        let put = far.put(vec![("a".into(), vec![])]).map(drop);
+        for refused in [put, far.delete(&["a".into()]), far.store().sizes(&[]).map(drop)] {
+            assert!(matches!(refused, Err(Error::Unsupported(_))));
         }
     }
 

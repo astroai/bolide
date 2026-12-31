@@ -23,7 +23,7 @@ use crate::system;
 use crate::system::FileExt;
 use crate::{Error, Result, changing, clock, direct, pool, steady};
 
-/// Bytes for each hint. Most devices take as many at once, and nearly all take a quarter of them.
+/// Bytes for each hint, if the disk [takes as many at once](at_once). Most do, and nearly all take a quarter of them.
 const AT_ONCE: usize = 512 << 10;
 /// The same for storage at the other end of a network, where each of them is a request, and for a system with larger
 /// ones.
@@ -885,7 +885,21 @@ impl Ahead {
 /// Tell the system that somebody needs these bytes soon. A disk reads them into the page cache while this thread does
 /// something else, and whoever comes for them later waits less or not at all. It is only a hint.
 pub fn will_need(file: &std::fs::File, range: Range<u64>) {
-    hint(file, range, AT_ONCE);
+    let at_once = at_once(file, range.end.saturating_sub(range.start));
+    hint(file, range, at_once);
+}
+
+/// How long each hint can be for so many bytes from a disk in this machine.
+fn at_once(file: &std::fs::File, bytes: u64) -> usize {
+    #[cfg(target_os = "linux")]
+    if bytes > AT_ONCE as u64 / 4 {
+        let device = Version::now(file).map(|version| version.device);
+        if let Some(most) = device.ok().and_then(mounts::at_once) {
+            return (most / direct::PAGE * direct::PAGE).clamp(direct::PAGE, AT_ONCE);
+        }
+    }
+    let _ = (file, bytes);
+    AT_ONCE
 }
 
 /// Let a disk in this machine bring these ranges of a file with so many bytes, one after the other, if the page cache

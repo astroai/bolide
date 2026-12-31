@@ -112,6 +112,94 @@ def test_everything_that_fsspec_knows(far, tmp_path):
         memory.rm(name, recursive=True)
 
 
+def buckets(server):
+    """The same server for S3, whose only bucket has all of its files."""
+    pytest.importorskip("s3fs")
+    if not (server.folder / "bucket").exists():
+        (server.folder / "bucket").symlink_to(server.folder)
+    # Somebody who has no names of files yet, and forgets what they have learnt about others.
+    options = {"key": "a", "secret": "b", "endpoint_url": server / "", "use_listings_cache": False}
+    return fsspec.filesystem("s3", skip_instance_cache=True, **options)
+
+
+@pytest.mark.parametrize("kind", ["memory", "s3"])
+def test_files_come_and_go(far, server, tmp_path, kind):
+    name = f"bucket/{tmp_path.name}"
+    system = fsspec.filesystem("memory") if kind == "memory" else buckets(server)
+    folder = far.Folder(system.get_mapper(name))
+    files = {"a": b"a" * 10, "inner/b": b"bb", "inner/empty": b"", "long": BYTES}
+    try:
+        folder.put(list(files.items()))
+        assert folder.read([*files, "c"], 1 << 20) == [*files.values(), None]
+        assert folder.sizes([*files, "c", "inner/c"]) == [10, 2, 0, len(BYTES), None, None]
+        # What somebody has read before is no answer any more.
+        folder.put([("a", b"new"), ("c", b"c")])
+        assert folder.read(["a", "c"], 10) == [b"new", b"c"] and folder.last("a", 2) == b"ew"
+        folder.delete(["a", "nothing", "inner/b"])
+        assert folder.read(["a", "c", "inner/b"], 10) == [None, b"c", None]
+        assert folder.sizes(["a", "c", "inner/b"]) == [None, 1, None]
+        folder.delete(["a", "c"])
+        assert folder.read(["c"], 10) == [None]
+        folder.put([])
+        folder.delete([])
+        assert folder.sizes([]) == []
+    finally:
+        if kind == "memory":
+            system.rm(f"/{name}", recursive=True)
+
+
+def test_a_folder_is_no_file(far):
+    memory = fsspec.filesystem("memory")
+    memory.pipe_file("/some/folder/a", b"a")
+    try:
+        assert far.Folder(memory.get_mapper("/some")).sizes(["folder", "folder/a"]) == [None, 1]
+        with pytest.raises(FileNotFoundError, match="there is no file memory:///some/folder"):
+            far.File("memory:///some/folder")
+    finally:
+        memory.rm("/some", recursive=True)
+
+
+def test_folders_that_have_to_be_made(far, tmp_path):
+    """Most file systems that do one thing after the other have real folders."""
+    from fsspec.implementations.local import LocalFileSystem
+
+    class Plain(LocalFileSystem):
+        protocol = "plain"
+
+        def _strip_protocol(self, path):
+            return str(path).removeprefix("plain://")
+
+    folder = far.Folder(fsspec.FSMap(str(tmp_path), Plain()))
+    folder.put([("a/b/c", b"c"), ("a/d", b"d"), ("e", b"e")])
+    assert (tmp_path / "a/b/c").read_bytes() == b"c"
+    assert folder.read(["a/b/c", "a/d", "e", "a/b"], 10) == [b"c", b"d", b"e", None]
+    assert folder.sizes(["a/b/c", "a/b", "f"]) == [1, None, None]
+    folder.delete(["a/b/c", "a/b/c"])
+    assert not (tmp_path / "a/b/c").exists()
+
+
+def test_all_files_are_written_together(far, server):
+    folder, files = far.Folder(server / "folder"), [(str(i), bytes([i]) * i) for i in range(40)]
+    server.delay, server.most = 0.2, 0
+    in_time(server, 3, lambda: folder.put(files))
+    assert server.most > 20 and (server.folder / "folder/39").read_bytes() == files[39][1]
+    paths = [path for path, _ in files]
+    assert in_time(server, 3, lambda: folder.sizes([*paths, "x"])) == [*range(40), None]
+
+
+def test_what_nobody_can_write(far, server):
+    for source in io.BytesIO(BYTES), Own():
+        folder = far.Folder(source)
+        assert folder.sizes(["", "a"]) == [len(BYTES), None]
+        with pytest.raises(NotImplementedError, match="open for reading"):
+            folder.put([("a", b"a")])
+        with pytest.raises(NotImplementedError, match="open for reading"):
+            folder.delete(["a"])
+    # fsspec knows no way to delete a file from such a server.
+    with pytest.raises(NotImplementedError):
+        far.Folder(server / "").delete(["numbers"])
+
+
 def test_a_file_on_a_disk_takes_the_short_way(far, tmp_path):
     path = tmp_path / "numbers"
     path.write_bytes(BYTES)
@@ -224,6 +312,38 @@ def test_a_server_that_is_busy(far, server):
     assert far.File(server / "numbers").read(5, 9) == BYTES[5:9]
 
 
+def test_a_server_that_is_busy_with_files_that_come(far, server):
+    server.change = lambda path, times, body: (503, b"") if times == 1 else None
+    folder = far.Folder(server / "")
+    folder.put([("a", b"a"), ("b", b"b")])
+    assert (server.folder / "a").read_bytes() == b"a"
+    # The size takes two questions if the first one has no answer.
+    server.times.clear()
+    assert folder.sizes(["a", "nothing", "numbers"]) == [1, None, len(BYTES)]
+    server.times.clear()
+    assert far.File(server / "numbers").size == len(BYTES)
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_nobody_says_that_something_was_written_if_it_was_not(far, server, status):
+    folder = far.Folder(server / "")
+    assert folder.read(["b", "numbers"], 1 << 20) == [None, BYTES]
+    server.change = lambda path, times, body: (status, b"") if path in ("b", "numbers") else None
+    changes = [
+        lambda: folder.put([("a", b"a"), ("b", b"b"), ("numbers", b"c")]),
+        lambda: folder.sizes(["a", "numbers"]),
+        lambda: far.File(server / "numbers"),
+    ]
+    for change in changes:
+        with pytest.raises(OSError, match=str(status)) as caught:
+            change()
+        assert not isinstance(caught.value, FileNotFoundError)
+    server.change = lambda path, times, body: None
+    server.take()
+    assert folder.read(["a", "b", "numbers"], 1 << 20) == [b"a", None, BYTES]
+    assert len(server.take()) == 3
+
+
 @pytest.mark.parametrize("status", [401, 403, 500])
 def test_an_error_is_no_missing_file(far, server, status):
     (server.folder / "a").write_bytes(b"a")
@@ -305,11 +425,11 @@ def test_nobody_waits_for_what_nobody_wants(far, server):
     server.delay = 2
     begin = time.perf_counter()
     source = fsspec.open(server / "numbers")
-    source.fs.size = lambda path: len(BYTES)
+    source.fs._info = lambda path: asyncio.sleep(0, {"size": len(BYTES)})
     try:
         far.ask_and_leave(source)
     finally:
-        del source.fs.size
+        del source.fs._info
     assert time.perf_counter() - begin < 1
 
 

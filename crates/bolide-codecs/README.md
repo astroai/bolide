@@ -6,7 +6,8 @@ many bytes come out of it. The crate knows nothing about any format: it gets byt
 | Codec | Unpacks | Packs |
 | --- | --- | --- |
 | zlib, zstd, bzip2, LZ4, LZF | yes | yes |
-| gzip, also with several members | yes | with [`bolide-pack`](../bolide-pack/README.md) |
+| gzip, also with several members | yes | yes |
+| frames of LZ4, as its program writes them, with all checksums. Not: dictionaries, frames of the first versions | yes | yes |
 | Blosc 1 with BloscLZ, LZ4, Snappy, zlib and zstd | yes, and single blocks of a chunk | yes |
 | Blosc 2, also as a file with one chunk. Not: dictionaries, blocks of several sizes, bytedelta and later filters | yes | |
 | szip (CCSDS 121.0) | yes | |
@@ -15,7 +16,7 @@ many bytes come out of it. The crate knows nothing about any format: it gets byt
 | VBZ, for the signals of nanopores | yes | |
 | bytes or bits of numbers, sorted (shuffle, bitshuffle) | yes | yes |
 
-`fletcher32` is a checksum, and `bits` reads and writes numbers of any number of bits.
+`crc32`, `crc32c`, `adler32` and `fletcher32` are checksums, and `bits` reads and writes numbers of any number of bits.
 
 What it unpacks may come from anywhere. Damage gives an error or other numbers, and nobody gets more bytes than `out`
 has room for. After an error, anything can be in `out`.

@@ -7,7 +7,7 @@
 //! the copy that the system keeps. [`memory`] keeps what was freed for the next array, and [`stores`] writes large
 //! results past the processor's caches. [`recent`] has what was unpacked last. [`rows`] shares the rows of arrays among
 //! threads, [`padding`] gives things of different sizes the same room, and [`arrow`] has columns for libraries of
-//! tables. [`numbers`] are those of somebody else that go into a file. [`publish`] gives a new file its name once it is
+//! tables. [`index`] says what somebody wants of an array. [`numbers`] are those of somebody else that go into a file. [`publish`] gives a new file its name once it is
 //! complete, and [`changing`] is about files that change in their place. [`steady`](mod@steady) reads a file again if
 //! another program has written to it meanwhile, and [`lost`] knows those that a disk could not show. [`lock`] is a lock
 //! that a child process can open. On Linux, there is also `between` for memory that goes to another process and comes
@@ -66,6 +66,7 @@ pub mod file;
 #[allow(unsafe_code)]
 pub mod files;
 mod hash;
+pub mod index;
 #[allow(unsafe_code)]
 pub mod lock;
 pub mod lost;

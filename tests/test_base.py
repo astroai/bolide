@@ -2,7 +2,6 @@
 
 import ctypes
 import gc
-import importlib
 import os
 import subprocess
 import sys
@@ -26,35 +25,6 @@ def size_of(dtype):
 def skip_if_missing(dtype, library):
     if dtype == "bfloat16" and library == "numpy":
         pytest.skip("NumPy has no bfloat16")
-
-
-@pytest.fixture(scope="session")
-def base(load):
-    return load("bolide-base", "handoff")
-
-
-@pytest.fixture(params=["torch", "jax", "numpy"])
-def library(request):
-    pytest.importorskip(request.param)
-    return request.param
-
-
-@pytest.fixture
-def module(library):
-    return importlib.import_module("jax.numpy" if library == "jax" else library)
-
-
-@pytest.fixture
-def wide(library):
-    """JAX with 64 bits."""
-    if library != "jax":
-        yield
-        return
-    import jax
-
-    jax.config.update("jax_enable_x64", True)
-    yield
-    jax.config.update("jax_enable_x64", False)
 
 
 def address(tensor):
@@ -319,6 +289,40 @@ def test_tensors_that_pytorch_keeps(base):
     assert base.seen(kept)[3] == kept.numpy().tobytes()
 
 
+class Elsewhere:
+    """A tensor of another library on another device."""
+
+    def __init__(self, numbers):
+        self.numbers = numbers
+
+    def __dlpack__(self, *, max_version=None, dl_device=None):
+        if dl_device != (1, 0):
+            raise BufferError("this is on another device")
+        return self.numbers.__dlpack__(max_version=max_version)
+
+
+def test_a_tensor_from_anywhere(base):
+    """There is no GPU here. What PyTorch does not give away has to come in the same way as from one."""
+    np, torch = pytest.importorskip("numpy"), pytest.importorskip("torch")
+    numbers = np.arange(12, dtype="float32").reshape(3, 4)
+    learns = torch.from_numpy(numbers.copy()).requires_grad_()
+    for tensor, wanted in (Elsewhere(numbers), numbers), (learns, numbers), (learns[:, 1:], numbers[:, 1:]):
+        with pytest.raises(BufferError):
+            base.seen(tensor)
+        assert base.seen(tensor, fetch=True) == ("float32", list(wanted.shape), False, wanted.tobytes())
+    for tensor in Elsewhere(numbers), learns:
+        with pytest.raises(ValueError, match="read-only"):
+            base.count_into(tensor, fetch=True)
+    # Whatever is here already comes without a copy, so somebody can write to it.
+    here = torch.zeros(3)
+    base.count_into(here, fetch=True)
+    assert here.tolist() == [1, 2, 3]
+    with pytest.raises(TypeError, match="no tensor"):
+        base.seen("abc", fetch=True)
+    with pytest.raises((BufferError, NotImplementedError, RuntimeError)):
+        base.seen(torch.ones(3, device="meta"), fetch=True)
+
+
 def test_many_tensors_become_one(base):
     torch = pytest.importorskip("torch")
     if not hasattr(torch.Tensor, "__dlpack_c_exchange_api__"):
@@ -397,7 +401,8 @@ for _ in range(20):
     child = os.fork()
     if child == 0:
         os._exit(0 if handoff.use_pool(100, 4) == (4, 4) else 1)
-    assert os.waitpid(child, 0)[1] == 0
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    assert code == 0, code
 assert handoff.use_pool(100, 2) == (2, 4)
 """
     folder = Path(base.__file__).parent

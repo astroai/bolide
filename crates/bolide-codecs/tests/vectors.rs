@@ -1,7 +1,7 @@
 //! Chunks that the original libraries have packed, as they are and damaged.
 
 use bolide_codecs::zfp::Zfp;
-use bolide_codecs::{Buffer, Decoder, Encoder, Result, Szip, Vbz, jpegls, lzf};
+use bolide_codecs::{Buffer, Decoder, Encoder, Result, Szip, Vbz, jpegls, lz4_frames, lzf};
 
 /// The numbers of `numbers` in `vectors.py`: a walk, then a level, then noise.
 fn numbers(kind: &str, bits: u32, count: usize) -> Vec<u8> {
@@ -92,6 +92,7 @@ impl Vector {
             }
             "jpegls" => jpegls(packed, out),
             "lzf" => lzf(packed, out),
+            "lz4_frames" => lz4_frames(packed, out),
             other => panic!("nobody knows {other}"),
         }
     }
@@ -130,6 +131,25 @@ fn damage_is_an_error_or_other_numbers() {
         if vector.codec != "szip" {
             let done = vector.unpack(packed, &mut decoder, &mut out[1..]);
             assert!(done.is_err(), "{about} has more bytes than there is room for");
+        }
+    }
+}
+
+/// With all checksums, no change goes unnoticed.
+#[test]
+fn a_frame_of_lz4_with_checksums_notices_everything() {
+    let mut decoder = Decoder::default();
+    let all: Vec<_> = vectors()
+        .into_iter()
+        .filter(|vector| vector.codec == "lz4_frames" && vector.how[1] == 1)
+        .collect();
+    assert_eq!(all.len(), 2);
+    for Vector { packed, expected, .. } in &all {
+        for bit in 0..8 * packed.len() {
+            let (mut packed, mut out) = (packed.clone(), vec![0; expected.len()]);
+            packed[bit / 8] ^= 1 << (bit % 8);
+            let vector = &all[0];
+            assert!(vector.unpack(&packed, &mut decoder, &mut out).is_err(), "bit {bit}");
         }
     }
 }

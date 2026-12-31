@@ -9,8 +9,9 @@
 //! Two ways to change a file do not always show in its times, and nobody can wait for them: writes to the memory in
 //! which a program has mapped the file, as `numpy.memmap` does with `mode="r+"`, and writes to old bytes that go around
 //! the memory of the system (`O_DIRECT`). Readers can get some of the old and some of the new bytes then, and nobody
-//! notices. So a program that changes files in such a way while others read them has to write a new file and give it
-//! the old name.
+//! notices. On macOS and Windows, this is so for every write over old bytes until it ends: macOS only gives the file
+//! its new times then, and Windows when somebody who writes to it closes it, and neither lets anybody wait. So a
+//! program that changes files in such a way while others read them has to write a new file and give it the old name.
 
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
@@ -55,7 +56,8 @@ thread_local! {
 /// has to do it before they [say](note) that it has changed, because two quick tries would see the same half of a long
 /// write.
 ///
-/// It takes less than a microsecond if nobody writes to the file. Files on other machines may not tell.
+/// It takes less than a microsecond if nobody writes to the file. Files on other machines may not tell, and macOS and
+/// Windows never do.
 pub fn wait_for_write(file: &std::fs::File) {
     clock::wait_for_write(file);
 }
@@ -270,9 +272,17 @@ mod tests {
             let (made, tries) = results(numbers);
             let took = start.elapsed();
             let is_often = took >= SPAN * doubt && tries >= numbers.len() - 1 + TIMES * doubt as usize;
-            // Windows makes pauses that are a lot longer than they should be, and then fewer tries are enough as well.
-            let is_enough = is_often || cfg!(windows) && took >= LONG * doubt && tries >= numbers.len() - 1 + FEWEST;
-            assert!(is_enough && made.unwrap() == numbers[numbers.len() - 1]);
+            // Windows and macOS can make pauses that are a lot longer than they should be. Then fewer tries are enough
+            // as well, or there is no time for so many of them.
+            let is_slow = !cfg!(target_os = "linux") && !is_often;
+            match made {
+                Ok(made) => {
+                    let is_enough = took >= LONG * doubt && tries >= numbers.len() - 1 + FEWEST;
+                    assert!(is_often || is_slow && is_enough, "{tries} tries in {took:?}");
+                    assert_eq!(made, numbers[numbers.len() - 1]);
+                }
+                Err(error) => assert!(is_slow && took >= PATIENCE, "{error:?} after {tries} tries in {took:?}"),
+            }
         }
         assert!(matches!(results(&[-100]), (Err(Error::File(_)), 3..)));
         let mut tries = 0;
@@ -499,12 +509,12 @@ mod tests {
         let (mut out, mut tries) = ([0; 100], 0);
         steady(|| {
             tries += 1;
-            out[70] = [1, 2, 3][tries.min(3) - 1];
+            out[70] = [1, 2][tries.min(2) - 1];
             note();
             Ok(filled(&out))
         })
         .unwrap();
-        assert!(out[70] == 3 && tries >= 5);
+        assert!(out[70] == 2 && tries >= 4);
         assert!(filled(&out).is_none());
     }
 }

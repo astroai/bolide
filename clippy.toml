@@ -6,6 +6,7 @@ disallowed-types = [
 ]
 disallowed-macros = [{ path = "pyo3::intern", reason = "use bolide_base::intern" }]
 disallowed-methods = [
+    { path = "std::thread::park", reason = "a child process on macOS cannot, use bolide_base::lock::Awaited" },
     { path = "pyo3::sync::PyOnceLock::get_or_init", reason = "it lets other threads run, and fork" },
     { path = "pyo3::sync::PyOnceLock::get_or_try_init", reason = "it lets other threads run, and fork" },
 ]

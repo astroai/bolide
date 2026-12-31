@@ -676,7 +676,13 @@ fn what_was_tried_is_in_memory_afterwards() {
         assert!(out.bytes() == &sample.bytes[..size]);
         let start = Instant::now();
         while seems_cached(&sample.file, &[0..size as u64]) != Some(true) {
-            assert!(start.elapsed() < Duration::from_secs(20));
+            let is_missing = |at: &usize| is_cached(&sample.file, *at as u64) != Some(true);
+            let missing = || (0..size).step_by(PAGE).filter(is_missing).count();
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{} pages are missing",
+                missing()
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }

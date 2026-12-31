@@ -1,8 +1,9 @@
 //! Files that another program writes with one long call. This is a process of its own, because another test sets the
 //! clock.
 //!
-//! Windows only gives a file its new times when somebody who writes to it closes it. So nobody notices this there.
-#![cfg(unix)]
+//! Only Linux tells that such a call is under way. macOS gives a file its new times when the call ends, and Windows
+//! when somebody who writes to the file closes it. Until then, nobody notices anything there.
+#![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
 use std::os::unix::fs::FileExt;
@@ -11,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use bolide_base::file::is_folder_far;
 use bolide_base::steady::{steady, watch};
 use bolide_base::{File, Result, Source};
 
@@ -127,7 +127,6 @@ fn writes_without_a_pause_give_nothing_mixed() {
 
 /// Memory whose last page comes when somebody says so. Until then, the system waits for it in a call that writes from
 /// there, as it would for a slow disk.
-#[cfg(target_os = "linux")]
 mod slow {
     use std::ffi::c_void;
     use std::io;
@@ -264,10 +263,9 @@ mod slow {
 
 /// The disk is so slow that the last change of the file is long ago when somebody opens it. The write is not complete
 /// even so, and whoever opens the file waits for it.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_write_that_is_held_up_is_complete_before_somebody_reads() {
-    if is_folder_far(&std::env::temp_dir()) {
+    if bolide_base::file::is_folder_far(&std::env::temp_dir()) {
         return; // Each read of a file from a server waits itself for such a write.
     }
     let size = SIZE / 4;

@@ -28,8 +28,17 @@ somebody to read them, and of what has been read, the last 64 MB stay. Most read
 `Far` is for a folder with many files, or for a reader that wants to know when each part comes. `ask` takes a list of
 what is `Wanted`, and `wait` gives the bytes of each, or None if there is no such file.
 
-Who gets the bytes is a `Store`: a trait with functions to ask for parts, for the size of a file, and for the folders
-in a folder. The first page of the documentation of the crate has a small one.
+Who gets the bytes is a `Store`: a trait with functions to ask for parts, for the size of a file or of many, and for the
+folders in a folder. The first page of the documentation of the crate has a small one.
+
+## Many small files that are new
+
+`put` of a `Far` writes whole files at the same time, such as chunks of an array, and returns before any has arrived.
+There is a `Written` for each, and `wait` says whether the server has it. Who asks for such a file after that never gets
+an answer about the one before it. Two files for one path are as quick as each other, so wait for the first one before
+you `put` the second one. `delete` takes a list of files, and it is no error if one was not there.
+
+There is nothing here for a file that is too long for the memory, or for a part of one.
 
 ## From Python
 

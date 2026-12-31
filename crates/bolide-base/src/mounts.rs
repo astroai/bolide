@@ -191,6 +191,28 @@ fn times_in(mounts: &str, number: &str, release: &str) -> Times {
     }
 }
 
+/// How many bytes the disk of this device takes at once, if the system tells.
+#[cfg(target_os = "linux")]
+pub(crate) fn at_once(device: u64) -> Option<usize> {
+    static KNOWN: OfDevices<Option<usize>> = OfDevices::new();
+    KNOWN.get(device, || at_once_in("/sys/dev/block".as_ref(), &number(device)))
+}
+
+/// The same for the disk with this number, or with this part, in a folder with one for each of them.
+#[cfg(target_os = "linux")]
+fn at_once_in(disks: &Path, number: &str) -> Option<usize> {
+    let of_disk = |name: &str| {
+        // A part of a disk lies in the folder of the disk.
+        let queues = [disks.join(number).join("queue"), disks.join(number).join("../queue")];
+        let said = queues
+            .iter()
+            .find_map(|queue| std::fs::read_to_string(queue.join(name)).ok())?;
+        said.trim().parse::<usize>().ok()
+    };
+    // Linux takes the larger one of what the disk can do and of what it brings ahead of somebody who reads.
+    Some(of_disk("max_sectors_kb")?.max(of_disk("read_ahead_kb")?) << 10)
+}
+
 /// Whether this is the number of no disk. File systems on a disk have its number, and those of programs and memory, and
 /// of most servers, have one of their own, whose first part is 0. Other systems do not tell.
 fn has_no_disk(device: u64) -> bool {
@@ -237,6 +259,27 @@ fn kind_in(mounts: &str, number: &str) -> Kind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_disk_says_how_many_bytes_it_takes_at_once() {
+        use std::fs::{create_dir_all, remove_dir_all, write};
+        let system = std::env::temp_dir().join(format!("bolide-disks-{}", std::process::id()));
+        let disks = system.join("dev/block");
+        create_dir_all(&disks).unwrap();
+        for (name, number, most, ahead) in [("sda", "8:0", "128\n", "64\n"), ("sdb", "8:16", "1280\n", "8192\n")] {
+            let queue = system.join(name).join("queue");
+            create_dir_all(&queue).unwrap();
+            write(queue.join("max_sectors_kb"), most).unwrap();
+            write(queue.join("read_ahead_kb"), ahead).unwrap();
+            std::os::unix::fs::symlink(system.join(name), disks.join(number)).unwrap();
+        }
+        create_dir_all(system.join("sda/sda1")).unwrap();
+        std::os::unix::fs::symlink(system.join("sda/sda1"), disks.join("8:1")).unwrap();
+        let known = ["8:0", "8:1", "8:16", "0:21"].map(|number| at_once_in(&disks, number));
+        assert_eq!(known, [Some(128 << 10), Some(128 << 10), Some(8 << 20), None]);
+        remove_dir_all(system).unwrap();
+    }
 
     #[test]
     fn file_systems_are_found_in_the_list_of_mounts() {

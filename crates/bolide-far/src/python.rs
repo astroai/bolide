@@ -35,11 +35,13 @@ use bolide_base::array::Shared;
 use bolide_base::lock::process;
 use bolide_base::python::{View, known};
 use bolide_base::{Error, Result, intern};
-use pyo3::exceptions::{PyFileNotFoundError, PyKeyboardInterrupt, PyMemoryError, PyPermissionError};
+use pyo3::exceptions::{
+    PyFileNotFoundError, PyKeyboardInterrupt, PyMemoryError, PyNotImplementedError, PyPermissionError,
+};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyString};
 
 use crate::{Answer, Part, Store, Wanted};
 
@@ -151,18 +153,10 @@ impl Store for PyStore {
             (&*wanted.path, start, end)
         });
         let parts: Vec<_> = parts.collect();
-        let ask = |py: Python<'_>| {
-            let futures = self.0.bind(py).call_method1(intern!(py, "ask"), (parts,))?;
-            let futures = futures.try_iter()?.map(|future| {
-                let answer: Box<dyn Answer> = Box::new(PyAnswer {
-                    future: Some(future?.unbind()),
-                    process: process(),
-                });
-                Ok(answer)
-            });
-            futures.collect::<PyResult<Vec<_>>>()
-        };
-        Python::attach(|py| ask(py).map_err(|error| explained(py, error)))
+        Python::attach(|py| {
+            let futures = self.0.bind(py).call_method1(intern!(py, "ask"), (parts,));
+            futures.and_then(answers).map_err(|error| explained(py, error))
+        })
     }
 
     fn size(&self) -> Result<u64> {
@@ -185,6 +179,46 @@ impl Store for PyStore {
                 .map_err(|error| explained(py, error))
         })
     }
+
+    fn sizes(&self, paths: &[String]) -> Result<Vec<Option<u64>>> {
+        go_on()?;
+        Python::attach(|py| {
+            let sizes = self.0.bind(py).call_method1(intern!(py, "sizes"), (paths,));
+            sizes
+                .and_then(|sizes| sizes.extract())
+                .map_err(|error| explained(py, error))
+        })
+    }
+
+    fn put(&self, files: Vec<(String, Vec<u8>)>) -> Result<Vec<Box<dyn Answer>>> {
+        go_on()?;
+        Python::attach(|py| {
+            let files = files.into_iter().map(|(path, bytes)| (path, PyBytes::new(py, &bytes)));
+            let files: Vec<_> = files.collect();
+            let futures = self.0.bind(py).call_method1(intern!(py, "put"), (files,));
+            futures.and_then(answers).map_err(|error| explained(py, error))
+        })
+    }
+
+    fn delete(&self, paths: &[String]) -> Result<()> {
+        go_on()?;
+        Python::attach(|py| {
+            let done = self.0.bind(py).call_method1(intern!(py, "delete"), (paths,));
+            done.map(drop).map_err(|error| explained(py, error))
+        })
+    }
+}
+
+/// One for each future.
+fn answers(futures: Bound<'_, PyAny>) -> PyResult<Vec<Box<dyn Answer>>> {
+    let answer = |future: PyResult<Bound<'_, PyAny>>| {
+        let answer = PyAnswer {
+            future: Some(future?.unbind()),
+            process: process(),
+        };
+        Ok(Box::new(answer) as Box<dyn Answer>)
+    };
+    futures.try_iter()?.map(answer).collect()
 }
 
 impl Answer for PyAnswer {
@@ -235,6 +269,7 @@ fn explained(py: Python<'_>, error: PyErr) -> Error {
         _ if error.is_instance_of::<PyFileNotFoundError>(py) => Error::Missing(text),
         _ if error.is_instance_of::<PyPermissionError>(py) => Error::Forbidden(text),
         _ if error.is_instance_of::<PyMemoryError>(py) => Error::Memory(text),
+        _ if error.is_instance_of::<PyNotImplementedError>(py) => Error::Unsupported(text),
         _ => Error::File(text),
     }
 }
