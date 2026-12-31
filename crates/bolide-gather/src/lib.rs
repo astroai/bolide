@@ -241,6 +241,10 @@ type Placed = (u64, u64, Block);
 /// Collects blocks, and reads those together that lie close to each other.
 ///
 /// Give it the blocks in the order of the file as far as you can. It sorts them, but only some thousand at a time.
+///
+/// Whoever wants many small boxes of a file should give all of them to one, or about a megabyte to each, and not make
+/// one for each box. Then it counts what all of them take, and asks only once whether the system can show them the
+/// file. For 256 boxes of 16 x 16 x 16 numbers, that took half of the time and 36 reads in place of 1074.
 pub struct Gather<'a> {
     source: &'a Arc<dyn Origin>,
     encoding: Encoding,
