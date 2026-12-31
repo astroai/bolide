@@ -18,7 +18,7 @@ use crate::lock::{Lock, Once};
 use crate::lost::{self, Since};
 use crate::memory::{self, Buffer};
 use crate::mounts::{self, Kind};
-use crate::system::{self, FileExt};
+use crate::system::{self, FileExt, Watch};
 use crate::{Error, Result, changing, clock, direct, pool, steady};
 
 /// Bytes for each hint, if the disk [takes as many at once](at_once). Most do, and nearly all take a quarter of them.
@@ -235,9 +235,13 @@ fn open_with_care(path: &Path) -> io::Result<(About, std::fs::File)> {
     if !look_up(path)?.is_file() {
         return Err(no_file());
     }
+    let mut options = std::fs::File::options();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, system::MANY_AT_ONCE);
+    let options = options.read(true);
     let mut tries = 0;
     loop {
-        let opened = system::patiently(|| std::fs::File::open(path)).and_then(|file| Ok((About::now(&file)?, file)));
+        let opened = system::patiently(|| options.open(path)).and_then(|file| Ok((About::now(&file)?, file)));
         match &opened {
             // [`look_up`] says how a file can be a folder now.
             Ok((about, _)) if about.is_folder && tries < TRIES => std::thread::yield_now(),
@@ -338,8 +342,10 @@ pub struct File {
     opened: Option<i64>,
     /// See [`File::is_fresh`].
     is_fresh: bool,
-    /// See [`File::is_young`].
+    /// Whether it was [young](File::is_young) as far as its times say.
     is_young: bool,
+    /// Before the times of the file do, this tells of a write.
+    watch: Option<Watch<Arc<std::fs::File>>>,
     since: Since,
     pub(crate) known: Known,
     /// All of it, or None if the system has no place for that.
@@ -420,6 +426,8 @@ impl File {
         if is_far {
             read_nothing_else(&file);
         }
+        let file = Arc::new(file);
+        let watch = (!is_far).then(|| Watch::begin(&file));
         let at_rest = about.at_rest(&file, now);
         let Rest {
             version,
@@ -429,8 +437,9 @@ impl File {
         Ok(File {
             is_fresh,
             is_young,
+            watch,
             since: Since::now(),
-            file: Arc::new(file),
+            file,
             path,
             ahead: is_far.then(Lock::default),
             begun: 0,
@@ -485,7 +494,10 @@ impl File {
     /// Whether its path still leads to the version that was opened. This is for whoever keeps the file for the next
     /// request. It is always false for a [fresh](File::is_fresh) one, and for one that was [lost](File::is_lost).
     pub fn is_current(&self) -> bool {
-        !self.is_fresh && !self.is_lost() && Version::at(&self.path).is_ok_and(|version| version == self.version)
+        !self.is_fresh
+            && !self.is_lost()
+            && !self.is_written()
+            && Version::at(&self.path).is_ok_and(|version| version == self.version)
     }
 
     /// Whether the next change could leave the file with the same version, because its last change came just before it
@@ -504,14 +516,24 @@ impl File {
     ///
     /// If the last change was still under way, [`File::open`] has waited for it.
     pub fn is_young(&self) -> bool {
-        self.is_young
+        self.is_young && !self.watch.as_ref().is_some_and(Watch::is_sure)
     }
 
     /// Whether nobody has written to the file since it was opened, whatever its path leads to now. It is always false
     /// for a [young](File::is_young) one, and for one that was [lost](File::is_lost). This is for the end of the request
     /// that has opened the file. Whoever keeps it for the next one also asks whether it was [fresh](File::is_fresh).
     pub fn is_unchanged(&self) -> bool {
-        !self.is_young && !self.is_lost() && Version::now(&self.file).is_ok_and(|now| now == self.version)
+        !self.is_young() && !self.is_lost() && self.has_its_version()
+    }
+
+    /// Whether the system says nothing of a change since this was opened.
+    fn has_its_version(&self) -> bool {
+        !self.is_written() && Version::now(&self.file).is_ok_and(|now| now == self.version)
+    }
+
+    /// Whether somebody has written to it, on a system where the version does not tell at once.
+    fn is_written(&self) -> bool {
+        self.watch.as_ref().is_some_and(Watch::has_seen_a_write)
     }
 
     /// Whether a [map of this file has lost a page](lost) since it was opened, because a disk or a server did not give
@@ -529,7 +551,7 @@ impl File {
     /// so that whoever does all of this within it gets the right numbers.
     pub fn check(&self) -> Result<()> {
         let now = Version::now(&self.file).ok();
-        if self.is_young || now != Some(self.version) {
+        if self.is_young() || now != Some(self.version) || self.is_written() {
             self.wait_for_write();
             steady::note();
         }
@@ -548,7 +570,7 @@ impl File {
 
     /// The same for somebody who has made another file of this one, and cannot do that again. Any change is an error.
     pub fn check_all(&self) -> Result<()> {
-        if Version::now(&self.file).is_ok_and(|now| now == self.version) {
+        if self.has_its_version() {
             return Ok(());
         }
         Err(Error::File(format!(

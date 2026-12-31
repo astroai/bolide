@@ -53,6 +53,8 @@ const PLACES: usize = 1024;
 /// A file that is open.
 struct One {
     file: Arc<File>,
+    /// Whoever wants it later than this has to open it again. See [`clock::stays_until`].
+    until: i64,
     /// The number of its last use.
     used: u64,
     /// So many bytes it took when somebody looked last.
@@ -232,7 +234,8 @@ pub(crate) fn limit() -> Option<libc::rlim_t> {
 ///
 /// A file whose last change is less than some seconds old does not stay open, because another change could go unnoticed
 /// there. Where another machine may give it its times, that is a minute, so that the clocks of the two can differ by
-/// nearly as much. No file stays open on a file system whose times say too little.
+/// nearly as much. No file stays open on a file system whose times say too little. On the usual file systems of Linux,
+/// it takes only some hundredths of a second, and this opens the file once more after some seconds.
 pub fn open(path: impl AsRef<Path>) -> Result<Arc<File>> {
     open_with(path, &[], 0, |_| Vec::new()).map(|(file, _)| file)
 }
@@ -257,7 +260,8 @@ pub fn open_with(
         let uses = open.uses;
         let known = open.files.get_mut(path.as_os_str()).map(|one| {
             one.used = uses;
-            one.file.clone()
+            let is_over = one.until < i64::MAX && now.is_none_or(|now| now >= one.until);
+            (one.file.clone(), is_over)
         });
         let is_time = known.is_some() && uses.is_multiple_of(USES);
         let gone = is_time.then(|| {
@@ -273,9 +277,9 @@ pub fn open_with(
         let_go(&name, &file);
     }
     let was_open = known.is_some();
-    if let Some(file) = known {
+    if let Some((file, is_over)) = known {
         let now = Version::at(path);
-        if now.as_ref().is_ok_and(|now| *now == file.version) && !file.is_lost() {
+        if now.as_ref().is_ok_and(|now| *now == file.version) && !file.is_lost() && !is_over {
             return Ok((file, None));
         }
         let_go(path.as_os_str(), &file);
@@ -285,10 +289,12 @@ pub fn open_with(
     let (file, start) = File::open_with(path.into(), first, start, more)?;
     let is_small = begin.elapsed() < SLOW && file.version.size < LARGE && !was_open;
     let file = Arc::new(file);
-    if clock::is_settled(&file.version, now, &file.file) {
+    let until = clock::stays_until(&file.version, now, &file.file);
+    if let Some(until) = until.filter(|_| !file.is_fresh()) {
         let name = Arc::from(path.as_os_str());
         let mut one = One {
             file: file.clone(),
+            until,
             used: 0,
             memory: 0,
         };
@@ -461,6 +467,8 @@ mod tests {
     #[cfg(unix)]
     use crate::Error;
     use crate::Source;
+    #[cfg(unix)]
+    use crate::mounts;
     use std::fs;
     #[cfg(unix)]
     use std::sync::Weak;
@@ -520,10 +528,17 @@ mod tests {
         let path = |i: usize| folder.join(format!("{i}"));
         fs::write(path(0), b"a").unwrap();
 
-        // It is too young.
+        // It is too young, as if it were from this moment.
+        clock::SKEW.set(-1_000_000_000);
         let young = open(path(0)).unwrap();
         assert!(first(&young) == b'a' && !young.is_settled());
         assert_eq!(count(), 0);
+        // After a while, it stays open if the times of files are known well. But this ends when it has settled.
+        clock::SKEW.set(500_000_000);
+        let young = open(path(0)).unwrap();
+        let is_known = mounts::times(young.version.device) != mounts::Times::Unknown;
+        assert_eq!((young.is_settled(), count()), (false, usize::from(is_known)));
+        assert_eq!(Arc::ptr_eq(&young, &open(path(0)).unwrap()), is_known);
 
         // While another thread makes room for more of them, a file with a high number does not stay.
         list().room = Room::Large;
@@ -531,6 +546,7 @@ mod tests {
         // than the files of a server need.
         clock::SKEW.set(100_000_000_000);
         let one = open(path(0)).unwrap();
+        assert!(!Arc::ptr_eq(&young, &one));
         assert!(one.is_settled() && Arc::ptr_eq(&one, &open(path(0)).unwrap()));
         assert!(Arc::ptr_eq(
             &one.known::<First>(),

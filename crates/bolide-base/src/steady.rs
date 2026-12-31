@@ -9,9 +9,12 @@
 //! Two ways to change a file do not always show in its times, and nobody can wait for them: writes to the memory in
 //! which a program has mapped the file, as `numpy.memmap` does with `mode="r+"`, and writes to old bytes that go around
 //! the memory of the system (`O_DIRECT`). Readers can get some of the old and some of the new bytes then, and nobody
-//! notices. On macOS and Windows, this is so for every write over old bytes until it ends: macOS only gives the file
-//! its new times then, and Windows when somebody who writes to it closes it, and neither lets anybody wait. So a
-//! program that changes files in such a way while others read them has to write a new file and give it the old name.
+//! notices. On macOS, this is so for every write over old bytes until it ends, because the file only gets its new
+//! times then, and nobody can wait for that. So a program that changes files in such a way while others read them has
+//! to write a new file and give it the old name.
+//!
+//! Windows gives a file its new times when somebody who writes to it closes it. There, [`File`](crate::File) and
+//! [`watch`] ask the system to tell of every write.
 
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
@@ -20,6 +23,7 @@ use std::time::{Duration, Instant};
 
 pub use crate::clock::Rest;
 use crate::hash::Mixer;
+use crate::system::Watch;
 use crate::{Error, Result, Version, clock, file};
 
 /// The same has to come out so often, one time after the other, to be right although the file has changed each time.
@@ -56,8 +60,8 @@ thread_local! {
 /// has to do it before they [say](note) that it has changed, because two quick tries would see the same half of a long
 /// write.
 ///
-/// It takes less than a microsecond if nobody writes to the file. Files on other machines may not tell, and macOS and
-/// Windows never do.
+/// It takes about a microsecond if nobody writes to the file. Files on other machines may not tell, and macOS never
+/// does.
 pub fn wait_for_write(file: &std::fs::File) {
     clock::wait_for_write(file);
 }
@@ -116,15 +120,22 @@ pub fn at_rest(file: &std::fs::File) -> Option<Rest> {
 
 /// Do something with files that stay open, and [say](note) if another program may have written to one of them
 /// meanwhile. First, this waits for writes that are under way. It belongs into the work of [`steady`], and is for
-/// whoever cannot open the files for each try.
+/// whoever cannot open the files for each try. On Windows, the files have to be open for several requests at the same
+/// time (`FILE_FLAG_OVERLAPPED`), as those of [`File`](crate::File) are.
 pub fn watch<T>(files: &[&std::fs::File], work: impl FnOnce() -> T) -> T {
     // None if a change could go unnoticed now. Somebody who has just made a file is not about to do that, and what is
     // read here has to be right only now.
-    let quiet = |file| at_rest(file).filter(|rest| !rest.is_young).map(|rest| rest.version);
-    let before: Vec<_> = files.iter().map(|file| quiet(file)).collect();
+    fn quiet<'a>(file: &&'a std::fs::File) -> Option<(Version, Watch<&'a std::fs::File>)> {
+        let watch = Watch::begin(file);
+        let rest = at_rest(file).filter(|rest| !rest.is_young || watch.is_sure())?;
+        Some((rest.version, watch))
+    }
+    let before: Vec<_> = files.iter().map(quiet).collect();
     let made = work();
-    let is_same = |(file, before): (&&std::fs::File, Option<Version>)| {
-        before.is_some_and(|before| Version::now(file).is_ok_and(|now| now == before))
+    let is_same = |(file, before): (&&std::fs::File, Option<(Version, Watch<_>)>)| {
+        before.is_some_and(|(before, watch)| {
+            !watch.has_seen_a_write() && Version::now(file).is_ok_and(|now| now == before)
+        })
     };
     if !files.iter().zip(before).all(is_same) {
         note();
@@ -420,6 +431,44 @@ mod tests {
             answers > many && again >= some,
             "{answers} answers, and {again} of them not at once"
         );
+    }
+
+    /// One call writes all of a version over the one before, and readers come in the middle of it. The times of the
+    /// file do not tell, because the last change that they know of was long ago.
+    #[cfg(windows)]
+    #[test]
+    fn nobody_gets_a_half_of_a_long_write() {
+        let path = std::env::temp_dir().join(format!("bolide-steady-long-{}", std::process::id()));
+        let versions = [vec![1_u8; 3_000_000], vec![2; 3_000_000]];
+        fs::write(&path, &versions[1]).unwrap();
+        let (is_done, mut tries) = (AtomicBool::new(false), 0);
+        let mut found = vec![0; versions[0].len()];
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                while !is_done.load(Relaxed) {
+                    for version in &versions {
+                        file.write_all_at(version, 0).unwrap();
+                        thread::sleep(Duration::from_millis(3));
+                    }
+                }
+            });
+            clock::SKEW.set(100_000_000_000);
+            let is_right = (0..300).all(|_| {
+                steady(|| {
+                    tries += 1;
+                    let file = File::open(&path)?;
+                    file.read_at(&mut found, 0)?;
+                    file.check()?;
+                    Ok(filled(&found))
+                })
+                .unwrap();
+                versions.contains(&found)
+            });
+            is_done.store(true, Relaxed);
+            assert!(is_right && tries > 310, "{tries}");
+        });
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

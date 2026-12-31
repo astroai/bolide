@@ -13,9 +13,8 @@ way.
 | [`bolide-gather`](../crates/bolide-gather/README.md) | many small pieces of a file with few and short reads: boxes of arrays, columns of tables | `bolide-base` |
 | [`bolide-far`](../crates/bolide-far/README.md) | parts of files on servers, many at the same time, whole small files that are new, and files that only Python can read | `bolide-base` |
 
-All of it works on Linux and macOS, and on Windows as far as the tests in Rust show, because those in Python have not
-run there. On Windows, files are read and never mapped, and none stays open, since nobody could replace a file that is
-open.
+All of it works on Linux, macOS and Windows. On Windows, files are read and never mapped, and none stays open, since
+nobody could replace a file that is open.
 
 A crate is a dependency like any other. None is on crates.io yet, so name a commit:
 
@@ -116,11 +115,16 @@ nothing changes, or until the same comes out often enough. After two seconds it 
 - Bytes of a mapped file can change between two looks. Turn them into numbers first, and check these.
 
 Two kinds of writes do not always change the time of a file, and nobody can notice them: those to memory to which a
-program has mapped the file, and `O_DIRECT` over old bytes. On macOS and Windows, there is a third one: a long write
-over old bytes while it is under way. macOS gives the file its new times when the write ends, and Windows when somebody
-who writes to it closes it. Until then, whoever reads can get some of the old bytes and some of the new ones. A new file
-that takes the place of the old one is safe everywhere. Say so wherever you promise whole versions. An object on a
-server has no version at all here, and has to stay as it is for as long as somebody has it open.
+program has mapped the file, and `O_DIRECT` over old bytes. On macOS, there is a third one: a long write over old bytes
+while it is under way, because the file gets its new times when that ends. Until then, whoever reads can get some of the
+old bytes and some of the new ones. A new file that takes the place of the old one is safe everywhere. Say so wherever
+you promise whole versions. An object on a server has no version at all here, and has to stay as it is for as long as
+somebody has it open.
+
+Windows gives a file its new times only when somebody who writes to it closes it. So there, `File::open` asks the system
+to say when somebody writes to the file. It says so to the thread that has opened the file, and only as long as that
+lives. For files of the standard library, `steady::watch` can ask only if they are open for several requests at the same
+time (`FILE_FLAG_OVERLAPPED`), and FAT and most servers have no answer. Then it is as on macOS.
 
 ## Files that you change
 

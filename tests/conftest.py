@@ -26,7 +26,8 @@ def build(tmp_path_factory):
     env = dict(os.environ)
     if platform.system() == "Darwin":  # Python itself has the functions that a module needs, but only once it runs
         env["RUSTFLAGS"] = "-C link-arg=-undefined -C link-arg=dynamic_lookup"
-    library = "lib{}.dylib" if platform.system() == "Darwin" else "lib{}.so"
+    library = {"Darwin": "lib{}.dylib", "Windows": "{}.dll"}.get(platform.system(), "lib{}.so")
+    ending = ".pyd" if platform.system() == "Windows" else ".abi3.so"
 
     def build(package, example=None):
         # Without `--release`, Rust sees whether each unsafe slice is one that there can be.
@@ -35,7 +36,7 @@ def build(tmp_path_factory):
         subprocess.run(command, cwd=ROOT, env=env, check=True)
         folder = tmp_path_factory.mktemp(example or package)
         made = TARGET / "debug" / ("examples" if example else ".") / library.format(example or package)
-        shutil.copy(made, folder / f"{example or package}.abi3.so")
+        shutil.copy(made, folder / f"{example or package}{ending}")
         return folder
 
     return build
@@ -61,7 +62,9 @@ def load(build):
 def key():
     """Presses Ctrl-C after so many seconds. A shell that starts something in the background makes it deaf for that."""
     before = signal.signal(signal.SIGINT, signal.default_int_handler)
-    yield lambda seconds: threading.Timer(seconds, os.kill, (os.getpid(), signal.SIGINT)).start()
+    # `os.kill` ends a process of Windows, whatever the signal is.
+    press = signal.raise_signal if platform.system() == "Windows" else lambda key: os.kill(os.getpid(), key)
+    yield lambda seconds: threading.Timer(seconds, press, (signal.SIGINT,)).start()
     signal.signal(signal.SIGINT, before)
 
 

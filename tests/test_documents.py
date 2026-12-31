@@ -19,11 +19,11 @@ PAGES = [page for page in PAGES if "target" not in page.relative_to(ROOT).parts]
 
 
 def blocks(page, language):
-    return re.findall(rf"^```{language}\n(.*?)^```$", page.read_text(), re.M | re.S)
+    return re.findall(rf"^```{language}\n(.*?)^```$", page.read_text("utf-8"), re.M | re.S)
 
 
 def without_code(page):
-    return re.sub(r"^```.*?^```", "", page.read_text(), flags=re.M | re.S)
+    return re.sub(r"^```.*?^```", "", page.read_text("utf-8"), flags=re.M | re.S)
 
 
 def anchors(page):
@@ -46,13 +46,13 @@ def test_links_lead_somewhere(page):
 def test_every_crate_is_on_the_pages():
     crates = {path.parent.name for path in ROOT.glob("crates/*/Cargo.toml")}
     for page in ROOT / "README.md", ROOT / "docs" / "crates.md":
-        rows = set(re.findall(r"^\| \[`(bolide-\w+)`\]", page.read_text(), re.M))
+        rows = set(re.findall(r"^\| \[`(bolide-\w+)`\]", page.read_text("utf-8"), re.M))
         assert rows == crates, page
 
 
 def names_in(crate):
     """What a crate has, one name after the other, as far as a look at its text says it."""
-    return set(re.findall(r"\b\w+\b", " ".join(path.read_text() for path in crate.glob("src/**/*.rs"))))
+    return set(re.findall(r"\b\w+\b", " ".join(path.read_text("utf-8") for path in crate.glob("src/**/*.rs"))))
 
 
 @pytest.mark.parametrize("page", ["docs/crates.md", "docs/a-reader-for-your-format.md", "README.md"])
@@ -67,8 +67,8 @@ def test_the_names_on_a_page_are_there(page):
 
 def test_the_steps_to_a_reader_are_those_of_the_examples():
     page = ROOT / "docs" / "a-reader-for-your-format.md"
-    code = "".join(path.read_text() for path in ROOT.glob("examples/*/src/lib.rs"))
-    cargo = (EXAMPLE / "Cargo.toml").read_text()
+    code = "".join(path.read_text("utf-8") for path in ROOT.glob("examples/*/src/lib.rs"))
+    cargo = (EXAMPLE / "Cargo.toml").read_text("utf-8")
     steps = blocks(page, "rust")
     assert len(steps) >= 5
     for step in steps:
@@ -141,7 +141,8 @@ def test_the_example_says_what_is_missing(npy_reader, tmp_path):
     for name in ".", "cut.npy", "nothing.npy":  # Each error names its file once.
         with pytest.raises(OSError) as error:
             npy_reader.read(tmp_path / name)
-        assert str(error.value).count(str(tmp_path / name)) == 1
+        # Python writes the backslashes of Windows twice.
+        assert str(error.value).replace("\\\\", "\\").count(str(tmp_path / name)) == 1
 
 
 # The core knows no format.
@@ -165,6 +166,6 @@ def test_no_code_names_a_format():
     files = [path for path in ROOT.glob("crates/**/*") if path.suffix in (".rs", ".py", ".md", ".toml")]
     assert len(files) > 50
     for path in files:
-        name = str(path.relative_to(ROOT / "crates"))
-        found = set(word.findall(path.read_text())) - ALLOWED.get(name, set())
+        name = path.relative_to(ROOT / "crates").as_posix()
+        found = set(word.findall(path.read_text("utf-8"))) - ALLOWED.get(name, set())
         assert not found, f"{name} names {found}"

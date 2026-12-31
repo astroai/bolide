@@ -35,8 +35,8 @@ def are_whole_versions(path):
         versions.append(file.getvalue())
     with open(path, "wb") as file:
         file.write(versions[0])
-    # Only Linux tells that somebody writes over old bytes at this moment. A new file is safe everywhere.
-    change = write_over if sys.platform == "linux" else replace
+    # macOS does not tell that somebody writes over old bytes at this moment. A new file is safe everywhere.
+    change = replace if sys.platform == "darwin" else write_over
     is_done = threading.Event()
 
     def write():

@@ -390,6 +390,7 @@ def test_errors_are_those_of_python(base):
         base.counted((1 << 40, 1 << 40), "int8")
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
 def test_a_child_process_has_threads_of_its_own(base):
     code = """
 import os, sys

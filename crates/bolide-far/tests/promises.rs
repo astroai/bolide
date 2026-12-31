@@ -204,7 +204,7 @@ fn many_small_parts_take_no_time_to_find() {
         ..Zeros::default()
     });
     let file = FarFile::open(server).unwrap();
-    let time = |count: u64| {
+    let once = |count: u64| {
         let parts: Vec<_> = (0..count).map(|i| i * 1000..i * 1000 + 500).collect();
         file.begin(&parts);
         let start = Instant::now();
@@ -214,6 +214,8 @@ fn many_small_parts_take_no_time_to_find() {
             .for_each(|part| file.read_at(&mut out, part.start).unwrap());
         start.elapsed().as_secs_f64() * 1e6 / count as f64
     };
+    // Other programs need the processor as well.
+    let time = |count| (0..3).map(|_| once(count)).fold(f64::INFINITY, f64::min);
     let (few, many) = (time(1000), time(50_000));
     assert!(
         many < 5.0 * few.max(0.2),

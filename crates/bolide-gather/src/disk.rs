@@ -628,9 +628,9 @@ mod tests {
         fs::remove_file(file.0.get().file().path()).unwrap();
     }
 
-    /// Each part is right on its own, but all of them have to be from the same version. Only Linux tells that a write
-    /// is under way.
-    #[cfg(target_os = "linux")]
+    /// Each part is right on its own, but all of them have to be from the same version. macOS does not tell that a
+    /// write is under way.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn parts_that_several_threads_read_belong_together() {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
