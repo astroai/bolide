@@ -293,8 +293,9 @@ fn look(system: &impl Questions, mut version: Version) -> Option<Rest> {
         match system.version() {
             Ok(now) if now != version => version = now,
             Ok(_) if !system.is_fresh(&version, clock) => return Some(Rest::sure(version)),
-            // The clock has gone on during the wait, so the next look can know more.
-            Ok(_) if clock != system.clock() => (),
+            // The clock has gone on far enough during the wait, so the next look knows more. A clock that shows each
+            // microsecond is always another one, and that alone says nothing.
+            Ok(_) if !system.is_fresh(&version, system.clock()) => (),
             Ok(_) => {
                 return Some(Rest {
                     version,
@@ -462,14 +463,17 @@ mod tests {
         assert!(!rest().is_young || file.metadata().unwrap().created().is_err());
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(rest(), Rest::sure(version()));
-        // Until the clock goes on, another change could have the same time.
-        let has_steps = mounts::times(version().device) != Times::Fine;
+        // Until the clock goes on, another change could have the same time. Where nobody knows how it does that, this
+        // is so for a while.
+        let times = mounts::times(version().device);
+        let has_steps = times != Times::Fine;
+        let steps = if has_steps { times } else { Times::Steps };
         let after = |change: &dyn Fn()| {
             (0..100).find_map(|_| {
                 file.write_all_at(b"more", 0).unwrap();
                 change();
                 let rest = rest();
-                let is_same = could_be_the_same(&rest.version, clock_of_files().unwrap(), Times::Steps, 0);
+                let is_same = could_be_the_same(&rest.version, clock_of_files().unwrap(), steps, 0);
                 is_same.then_some((rest.is_fresh, rest.is_young))
             })
         };
@@ -600,6 +604,38 @@ mod tests {
             }
         }
         assert!(sure > 100 && fresh > 100, "{sure} {fresh}");
+    }
+
+    #[test]
+    fn a_clock_that_goes_on_all_the_time_makes_no_file_young() {
+        /// A file that this process has just changed, on a system with a clock that shows every microsecond.
+        struct Ours(Cell<i64>);
+        impl Questions for Ours {
+            fn clock(&self) -> Option<i64> {
+                self.0.set(self.0.get() + 1000);
+                Some(self.0.get())
+            }
+
+            fn wait(&self) -> bool {
+                true
+            }
+
+            fn version(&self) -> io::Result<Version> {
+                Ok(changed_at(1, 0))
+            }
+
+            fn is_fresh(&self, version: &Version, clock: Option<i64>) -> bool {
+                could_be_the_same(version, clock.unwrap(), Times::Unknown, 0)
+            }
+
+            fn is_young(&self, _: &Version) -> bool {
+                false
+            }
+        }
+        let rest = |now| look(&Ours(Cell::new(now)), changed_at(1, 0)).unwrap();
+        assert_eq!((rest(1).is_fresh, rest(1).is_young), (true, false));
+        // The next look knows more if the clock has gone on for long enough meanwhile.
+        assert_eq!(rest(STEP_NS - 1500), Rest::sure(changed_at(1, 0)));
     }
 
     #[test]
