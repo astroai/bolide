@@ -8,8 +8,9 @@ are in their files writes that part, and gets the rest from here:
 - files on quick disks, on the shared storage of a cluster, and on servers such as S3,
 - codecs from DEFLATE to zstd, Blosc, szip and zfp,
 - many small pieces of a file with few reads, such as a box of an array or a column of a table,
-- answers that never mix two versions of a file that another program writes to, and changes that leave the old file or
-  the new one, even if the program ends in the middle.
+- answers that never mix two versions of a file that another program writes to (only Linux tells while it writes over old
+  bytes, so elsewhere it has to make a new file), and changes that leave the old file or the new one, even if the program
+  ends in the middle.
 
 It is written in Rust, and there is nothing in it about any format or any science. Its name is that of a very bright
 meteor, and in French also of a very fast car.

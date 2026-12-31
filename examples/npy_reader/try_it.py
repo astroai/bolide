@@ -6,12 +6,24 @@ python try_it.py numbers.npy     # yours, also from a server: https://… or s3:
 """
 
 import io
+import os
 import sys
 import threading
 import time
 
 import npy_reader
 import numpy as np
+
+
+def write_over(path, content):
+    with open(path, "r+b", buffering=0) as file:
+        file.write(content)
+
+
+def replace(path, content):
+    with open(f"{path}.new", "wb") as file:
+        file.write(content)
+    os.replace(f"{path}.new", path)
 
 
 def are_whole_versions(path):
@@ -23,15 +35,15 @@ def are_whole_versions(path):
         versions.append(file.getvalue())
     with open(path, "wb") as file:
         file.write(versions[0])
+    # Only Linux tells that somebody writes over old bytes at this moment. A new file is safe everywhere.
+    change = write_over if sys.platform == "linux" else replace
     is_done = threading.Event()
 
     def write():
-        with open(path, "r+b", buffering=0) as file:
-            while not is_done.is_set():
-                for version in versions:
-                    file.seek(0)
-                    file.write(version)
-                    time.sleep(0.003)
+        while not is_done.is_set():
+            for version in versions:
+                change(path, version)
+                time.sleep(0.003)
 
     writer = threading.Thread(target=write)
     writer.start()
