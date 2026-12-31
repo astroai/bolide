@@ -47,6 +47,9 @@ Nothing that was there has another name, other arguments or another result.
   `size_with_edition` and `wait_with_edition`, and one that does not works as before.
 - Web servers that say of a `.gz` file that its content is packed, or that pack any file on the way, gave wrong bytes
   for a part, or no file at all. Now the bytes are those of the file.
+- Numbers whose bytes are in the other order come about 2 to 5 times as quickly from memory on processors with AVX2 if 20
+  or more bytes of them lie side by side, and `swap` is up to 8 times as quick. `bolide-gather` now stands on
+  `bolide-pack` as well, which has the loops for that.
 - A server that is busy and says for how long is asked again after that time, if it is no more than 90 seconds.
 
 Tried on real servers: Zenodo (says to wait, and names no length with its parts), Hugging Face (sends on to another
