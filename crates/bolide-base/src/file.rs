@@ -18,9 +18,7 @@ use crate::lock::{Lock, Once};
 use crate::lost::{self, Since};
 use crate::memory::{self, Buffer};
 use crate::mounts::{self, Kind};
-#[cfg(windows)]
-use crate::system;
-use crate::system::FileExt;
+use crate::system::{self, FileExt};
 use crate::{Error, Result, changing, clock, direct, pool, steady};
 
 /// Bytes for each hint, if the disk [takes as many at once](at_once). Most do, and nearly all take a quarter of them.
@@ -96,7 +94,7 @@ impl Version {
     /// The same with the error of the system.
     pub(crate) fn at_path(path: &Path) -> io::Result<Version> {
         #[cfg(windows)]
-        let about = system::about_at(path)?;
+        let about = system::patiently(|| system::about_at(path))?;
         #[cfg(unix)]
         let about = look_up(path)?;
         Ok(Version::of(&about))
@@ -185,7 +183,7 @@ impl About {
 /// What a path leads to.
 pub fn look_up(path: &Path) -> io::Result<Metadata> {
     let is_link = || path.symlink_metadata().is_ok_and(|about| about.is_symlink());
-    let mut about = std::fs::metadata(path)?;
+    let mut about = system::patiently(|| std::fs::metadata(path))?;
     // With some versions of Linux, such as 5.14, a link leads to its own folder while another program replaces it.
     for _ in 0..TRIES {
         if !about.is_dir() || !is_link() {
@@ -239,7 +237,7 @@ fn open_with_care(path: &Path) -> io::Result<(About, std::fs::File)> {
     }
     let mut tries = 0;
     loop {
-        let opened = std::fs::File::open(path).and_then(|file| Ok((About::now(&file)?, file)));
+        let opened = system::patiently(|| std::fs::File::open(path)).and_then(|file| Ok((About::now(&file)?, file)));
         match &opened {
             // [`look_up`] says how a file can be a folder now.
             Ok((about, _)) if about.is_folder && tries < TRIES => std::thread::yield_now(),

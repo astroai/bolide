@@ -409,6 +409,34 @@ assert handoff.use_pool(100, 2) == (2, 4)
     subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(folder)], check=True, timeout=60)
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 2, reason="needs Linux and two cores"
+)
+@pytest.mark.parametrize("mode", ["RTLD_LOCAL", "RTLD_GLOBAL"])
+@pytest.mark.parametrize("name, value", [("OMP_PROC_BIND", "close"), ("OMP_PLACES", "cores")])
+def test_openmp_binds_only_its_own_threads(base, mode, name, value):
+    # PyTorch for x86-64 loads its OpenMP for all to see, and the one for ARM does not.
+    code = """
+import ctypes, os, sys
+sys.path.insert(0, sys.argv[1])
+import handoff
+all = handoff.processors()
+try:
+    ctypes.CDLL("libgomp.so.1", mode=getattr(ctypes, sys.argv[2]))
+except OSError:
+    sys.exit(3)
+if len(os.sched_getaffinity(0)) > 1:
+    sys.exit(3)
+assert handoff.processors() == all, (handoff.processors(), all)
+assert handoff.use_pool(200, all) == (all, all)
+"""
+    command = [sys.executable, "-W", "ignore", "-c", code, str(Path(base.__file__).parent), mode]
+    code = subprocess.run(command, env={**os.environ, name: value}, timeout=60).returncode
+    if code == 3:
+        pytest.skip("there is no OpenMP of GCC that binds the thread that loads it")
+    assert code == 0
+
+
 def test_pytorch_works_without_numpy(base):
     pytest.importorskip("torch")
     code = """
