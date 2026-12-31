@@ -17,8 +17,9 @@ It is public, MIT, and not on PyPI or crates.io.
 
 ## Who stands on it
 
-All of these name commit `0f38c1bb744b532e16ed5fddc1d3b21f0da20462`, torchpulsar and torchvisibility in pull requests
-that are still open. What has come after it is below, and they take it together.
+The shared commit is `8ca5861c7400232ad6732adb9f7f406a4c88a452`. torchfits and torchzarr name it, and the others are on
+their way to it from `0f38c1bb744b532e16ed5fddc1d3b21f0da20462`. What has come after it is below, and they take it
+together.
 
 | Library | Reads | Where |
 | --- | --- | --- |
@@ -40,23 +41,25 @@ torchhdf5, which have to name the same bolide.
 
 Nothing that was there has another name, other arguments or another result.
 
-- With `OMP_PROC_BIND` or `OMP_PLACES`, OpenMP binds the thread that loads it to one core. The pool asks it for all of
-  its cores then, and only found it if everybody could see its functions. In PyTorch for ARM nobody can, so everything
-  ran on one core there.
-- `changing::open` and `changing::hold` wait for the bytes of a file that `Draft::at_once` has just made. Before, `hold`
-  could give an empty file, and both a file whose first write was still under way.
-- On Windows, a file that another program removes or replaces is not forbidden for a moment any more. A library that
-  removes files itself does it with `system::patiently`.
+- A file that was changed less than 3 seconds ago did not stay open, so each request opened it and parsed it again. On
+  the file systems of Linux whose times are known to be fine, that is only so for 20 ms now, and the file is opened
+  once more after the 3 seconds. A small read by torchasdf took 150 µs before, or 2,500 µs with a large header, and
+  takes 8 to 12 µs now. A library that asks `File::is_settled` for a cache of its own, as torchzarr does, has nothing
+  of it.
+- On Windows, `File` hears of every write by another program, also while it is under way (`Watch` in
+  `system/windows.rs`). Before, nothing told when a program wrote over old bytes and kept the file open, and whoever
+  read it meanwhile could get a part of both versions. It costs about 7 µs for each file.
+- On Windows, `File` and `Folder` of bolide-far read from a file that is open in Python without moving its place there,
+  and go on when somebody closes it. Ctrl-C ends the wait for a server, a pipe is an error, and a folder is no file.
 
 ## State
 
-All tests pass on Linux with x86-64 and with ARM, and on macOS. On Windows, those in Rust pass, without the two examples
-that are Python modules, and nobody has run those in Python. The tests in Python of torchzarr, torchasdf, torchhdf5 and
-torchvisibility do run there. On overlays and on a shared network disk, they passed before what is new. The fuzz targets
-ran for 16 hours on 16 cores then, so `lz4_frames` has only seen what the tests of `fuzz/checks` give it. Only Linux
-tells that a write of another program is under way, so the tests of that only run there, and `docs/crates.md` says what
-it means for others. torchfits 2.0 is 6.2 times as fast as 1.4.1 on 16 cores, torchhdf5 6 times as fast as h5py, and
-torchvisibility 7.4 times as fast as casacore.
+All tests pass on Linux with x86-64 and with ARM, on macOS, and on Windows with x86-64, there without those that need a
+`fork`. On overlays and on a shared network disk, they passed for `0f38c1bb`. The fuzz targets ran for 16 hours on 16
+cores before the frames of LZ4 and the parts of gzip had theirs, and these ran for 1.7 hours on 2 cores, without a find.
+macOS does not tell that a write of another program over old bytes is under way, so the tests of that do not run there,
+and `docs/crates.md` says what it means for others. torchfits 2.0 is 6.2 times as fast as 1.4.1 on 16 cores, torchhdf5 6
+times as fast as h5py, and torchvisibility 7.4 times as fast as casacore.
 
 No machine with a GPU has run `Goal`. Its way to CUDA is the one of `into_torch_on`, which has. For JAX, several devices
 of the CPU stood for others.
@@ -71,9 +74,13 @@ of the CPU stood for others.
    of 10 or 12 bits as a whole, and a helper that takes a grid of chunks and a box. For the last one, torchzarr,
    torchhdf5 and torchvisibility each have their own.
 4. Decoding on the GPU is an experiment, in `lab/gpu` of torchfits. It takes a machine with a GPU to go on.
+5. On Windows, no file stays open for the next request, because nobody could replace it. An oplock that also has
+   `OPLOCK_LEVEL_CACHE_HANDLE` tells when somebody wants to do that, and lets them wait until the file is closed here.
+   That takes a thread that listens, and nobody has tried it.
 
 ## Tried, and not worth another try
 
 Thread homes on NUMA nodes, `RWF_NOWAIT`, copy-on-write mappings, streaming stores in decoders, leases and inotify to
-notice changes of files, a cache of mappings in the main process, page-aligned blocks for all columns, a thread for
-`posix_fadvise`, and holding Python's import lock over a fork.
+notice changes of files on Linux, 22 questions to macOS that could have waited for a write, a cache of mappings in the
+main process, page-aligned blocks for all columns, a thread for `posix_fadvise`, and holding Python's import lock over a
+fork.
