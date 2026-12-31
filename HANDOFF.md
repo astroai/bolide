@@ -47,8 +47,11 @@ Nothing that was there has another name, other arguments or another result.
   `size_with_edition` and `wait_with_edition`, and one that does not works as before.
 - Web servers that say of a `.gz` file that its content is packed, or that pack any file on the way, gave wrong bytes
   for a part, or no file at all. Now the bytes are those of the file.
-- Numbers whose bytes are in the other order come about 2 to 5 times as quickly from memory on processors with AVX2 if 20
-  or more bytes of them lie side by side, and `swap` is up to 8 times as quick. `bolide-gather` now stands on
+- **Files of servers can stay on a disk of the machine** (`Cache` and `Cached` in `bolide-far`, `BOLIDE_CACHE` for
+  users). A file that is read again takes a question about its tag and no bytes: 0.7 s instead of 8.6 s for 5 MB from
+  Zenodo, and 0.4 s instead of 2.7 s from LIneA. It holds for S3 and for web servers.
+- Numbers whose bytes are in the other order come about 2 to 5 times as quickly from memory on processors with AVX2 if
+  20 or more bytes of them lie side by side, and `swap` is up to 8 times as quick. `bolide-gather` now stands on
   `bolide-pack` as well, which has the loops for that.
 - A server that is busy and says for how long is asked again after that time, if it is no more than 90 seconds.
 
@@ -81,6 +84,11 @@ of the CPU stood for others.
 5. On Windows, no file stays open for the next request, because nobody could replace it. An oplock that also has
    `OPLOCK_LEVEL_CACHE_HANDLE` tells when somebody wants to do that, and lets them wait until the file is closed here.
    That takes a thread that listens, and nobody has tried it.
+6. Files on servers. Google's and Azure's own file systems say the version of a file in ways that `far.py` does not know
+   yet, so there nobody notices that a file is replaced, and nothing stays on a disk. A server that knows no parts or
+   names no length could give all of a file to the cache first. Two processes that want the same file for the first time
+   both ask for it. And the cache asks about each file each time: somebody who knows that nothing changes, or who has no
+   server for a while, may want to say that it need not.
 
 ## Tried, and not worth another try
 

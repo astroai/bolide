@@ -50,6 +50,11 @@ impl Pinned {
         }
     }
 
+    /// What is known about it.
+    pub fn edition(&self) -> Edition {
+        self.edition.lock().clone()
+    }
+
     /// Whether an answer is from this version. What nobody knew about it before is what this answer says.
     pub fn check(&self, answer: &Edition) -> Result<()> {
         let mut edition = self.edition.lock();

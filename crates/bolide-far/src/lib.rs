@@ -53,6 +53,7 @@
 //! # Ok::<_, bolide_base::Error>(())
 //! ```
 
+mod cache;
 mod coming;
 mod edition;
 mod file;
@@ -66,6 +67,7 @@ use std::sync::{Arc, Weak};
 use bolide_base::array::Shared;
 use bolide_base::lock::Lock;
 use bolide_base::{Error, Result};
+pub use cache::{Cache, Cached};
 use coming::Coming;
 pub use edition::Edition;
 use edition::Pinned;
@@ -82,6 +84,17 @@ const LONG: u64 = 1 << 23;
 pub trait Store: Send + Sync {
     /// Ask for all of these at the same time, and do not wait for any. There is one answer for each.
     fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>>;
+
+    /// The same, but say which edition of each file is here already, if there is one. If the server has no other one,
+    /// the [news](Answer::news) can be just that, without the bytes.
+    fn ask_if_new(&self, wanted: &[Wanted], _known: &[Option<Edition>]) -> Result<Vec<Box<dyn Answer>>> {
+        self.ask(wanted)
+    }
+
+    /// The same for somebody who has a file open, and can only use parts of this edition. Bytes of another one say so.
+    fn ask_edition(&self, wanted: &[Wanted], _edition: &Edition) -> Result<Vec<Box<dyn Answer>>> {
+        self.ask(wanted)
+    }
 
     /// How many bytes there are, if this is a single file.
     fn size(&self) -> Result<u64>;
@@ -124,6 +137,22 @@ pub trait Answer: Send {
     fn wait_with_edition(self: Box<Self>) -> Result<Option<(Shared, Edition)>> {
         Ok(self.wait()?.map(|bytes| (bytes, Edition::default())))
     }
+
+    /// The same for an answer to [`Store::ask_if_new`].
+    fn news(self: Box<Self>) -> Result<News> {
+        let found = self.wait_with_edition()?;
+        Ok(found.map_or(News::Gone, |(bytes, edition)| News::Bytes(bytes, edition)))
+    }
+}
+
+/// What a server says to somebody who has a file already.
+pub enum News {
+    /// It has no other edition.
+    Same,
+    /// There is no such file any more.
+    Gone,
+    /// These bytes are from the edition that it has now.
+    Bytes(Shared, Edition),
 }
 
 /// What somebody wants from a [`Store`].
@@ -201,6 +230,19 @@ impl Far {
     /// also tells a server that sends its whole files, because the length of such an answer is wrong, unless the part
     /// begins behind the end of the file.
     pub fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Asked>> {
+        self.ask_with(wanted, |questions| self.store.ask(questions))
+    }
+
+    /// The same for parts that are of no use if they are from another edition of the file.
+    fn ask_edition(&self, wanted: &[Wanted], edition: &Edition) -> Result<Vec<Asked>> {
+        self.ask_with(wanted, |questions| self.store.ask_edition(questions, edition))
+    }
+
+    fn ask_with(
+        &self,
+        wanted: &[Wanted],
+        ask: impl FnOnce(&[Wanted]) -> Result<Vec<Box<dyn Answer>>>,
+    ) -> Result<Vec<Asked>> {
         let mut coming = self.coming.lock();
         let known = |wanted: &Wanted| {
             if wanted.part.is_nothing() {
@@ -247,7 +289,7 @@ impl Far {
         }
         // Everybody else who wants the same finds it now. To send a question can take a while.
         drop(coming);
-        open.get(self.store.ask(&whole))?;
+        open.get(ask(&whole))?;
         Ok(asked.into_iter().flatten().collect())
     }
 

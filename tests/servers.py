@@ -27,6 +27,8 @@ class Server(http.server.ThreadingHTTPServer):
         # What else to say with an answer, or None to say less: from the question, the path and the whole file.
         self.say = lambda command, path, body: {}
         self.listen = lambda headers: None
+        # The bytes of files that have gone out.
+        self.sent = 0
         # The questions that take as long as `delay`.
         self.late = {"HEAD", "GET", "PUT", "DELETE"}
         self.times, self.lock = collections.Counter(), threading.Lock()
@@ -59,15 +61,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         whole = path.read_bytes() if path.is_file() else b""
         status, body = server.find(path, part) or self.find(path, whole, part)
         status, body = server.change(name, times, body) or (status, body)
+        more = server.say(self.command, path, whole)
+        if status < 300 and "ETag" in more and self.headers.get("If-None-Match") == more["ETag"]:
+            status, body = 304, b""
         with server.lock:
             server.busy -= 1
+            server.sent += len(body) if self.command == "GET" else 0
         self.send_response(status)
         said = {"Content-Length": len(body)}
         if part and status == 206:
             start, end = part.removeprefix("bytes=").split("-")
             first = int(start) if start else len(whole) - int(end)
             said["Content-Range"] = f"bytes {first}-{first + len(body) - 1}/{len(whole)}"
-        for head, value in {**said, **server.say(self.command, path, whole)}.items():
+        for head, value in {**said, **more}.items():
             if value is not None:
                 self.send_header(head, str(value))
         self.end_headers()

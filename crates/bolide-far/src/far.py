@@ -165,9 +165,10 @@ class Store:
 
     def ask(self, wanted):
         """Ask for parts of files, from the first byte up to the last one. Without a first one, it is all of a file, but
-        no more than so many bytes. Each answer is bytes, or None without a file."""
+        no more than so many bytes. Each answer is bytes, or None without a file. With the tag of an edition, it can be
+        True: the server has no other one."""
         self.begin()
-        wanted = [(self.join(path), start, end) for path, start, end in wanted]
+        wanted = [(self.join(path), *part) for path, *part in wanted]
         if self.worker is None:
             loop = self.system.loop
             return [asyncio.run_coroutine_threadsafe(self.get(self.system, *part), loop) for part in wanted]
@@ -175,12 +176,12 @@ class Store:
         self.worker.submit(self.get_all, wanted, futures)
         return futures
 
-    async def get(self, system, path, start, end):
+    async def get(self, system, path, start, end, tag):
         if start is not None:
-            return await get(system, path, start, end)
+            return await get(system, path, start, end, tag)
         for way in range(self.way, len(WHOLE)):
             try:
-                found = await get(system, path, *WHOLE[way](end))
+                found = await get(system, path, *WHOLE[way](end), tag)
             except Exception as error:
                 if way + 1 == len(WHOLE) or not is_refused(error):
                     raise
@@ -220,7 +221,7 @@ class Store:
 
     def get_these(self, wanted):
         """An answer or an error for each, whatever happens, because somebody waits for all of them."""
-        paths, starts, ends = (list(some) for some in zip(*wanted))
+        paths, starts, ends, _ = (list(some) for some in zip(*wanted))
         starts = [start or 0 for start in starts]
         try:
             answers = self.system.cat_ranges(paths, starts, ends, on_error="return")
@@ -264,6 +265,20 @@ class Store:
             raise FileNotFoundError(f"there is no file {self.name}")
         return found
 
+    def cache(self):
+        """The folder on a disk where these files stay, how many bytes there may be, and an address that no other files
+        have. Or None, if nobody wants that, or if the server does not say which edition of a file it has."""
+        folder = os.environ.get("BOLIDE_CACHE")
+        if not folder:
+            return None
+        system, path = inside(self.system, self.path)
+        if is_known(system, "s3fs.core", "S3FileSystem"):
+            # Several servers can have the same address.
+            path = f"{system.client_kwargs.get('endpoint_url') or system.endpoint_url or 's3'}: {path}"
+        elif not is_known(system, "fsspec.implementations.http", "HTTPFileSystem"):
+            return None
+        return folder, int(float(os.environ.get("BOLIDE_CACHE_GB") or 50) * 1e9), path.rstrip("/")
+
     def folders(self, path):
         """The names of the folders in a folder."""
         self.begin()
@@ -282,23 +297,28 @@ def is_needed(future):
     return future.set_running_or_notify_cancel()
 
 
-async def get(system, path, start, end):
+async def get(system, path, start, end, tag):
     try:
-        return await tried(part_of, system, path, start, end)
+        return await tried(part_of, system, path, start, end, tag)
     except NOBODY:
         return None
 
 
-async def part_of(system, path, start, end):
-    """Bytes of a file. For S3 and for web servers, also which edition of it they are from."""
+async def part_of(system, path, start, end, tag):
+    """Bytes of a file. For S3 and for web servers, also which edition of it they are from. If that is the one with this
+    tag, it is just True."""
     system, path = inside(system, path)
     if start is not None and start == end:
         return b""
     if is_known(system, "s3fs.core", "S3FileSystem"):
-        return await part_of_object(system, path, start, end)
+        return await part_of_object(system, path, start, end, tag)
     if is_known(system, "fsspec.implementations.http", "HTTPFileSystem"):
-        limits = await limits_of(system, path, start, end)
-        async with await ask_page(system, "GET", path, limits) as answer:
+        headers = await limits_of(system, path, start, end)
+        if tag:
+            headers["If-None-Match"] = tag
+        async with await ask_page(system, "GET", path, headers) as answer:
+            if tag and answer.status == 304:
+                return True
             data = await answer.read()
             system._raise_not_found_for_status(answer, path)
             return data, edition_of_page(answer)
@@ -323,12 +343,20 @@ async def limits_of(system, path, start, end):
     return {} if start is None and end is None else {"Range": await system._process_limits(path, start, end)}
 
 
-async def part_of_object(system, path, start, end):
+async def part_of_object(system, path, start, end, tag):
     bucket, key, version = system.split_path(path)
     wanted = {"Bucket": bucket, "Key": key, **await limits_of(system, path, start, end)}
     if version:
         wanted["VersionId"] = version
-    answer = await system._call_s3("get_object", **wanted)
+    if tag:
+        wanted["IfNoneMatch"] = tag
+    try:
+        answer = await system._call_s3("get_object", **wanted)
+    except OSError as error:
+        about = getattr(error.__cause__, "response", None) or {}
+        if tag and about.get("ResponseMetadata", {}).get("HTTPStatusCode") == 304:
+            return True
+        raise
     async with answer["Body"] as body:
         data = await body.read()
     return data, (whole_size(answer.get("ContentRange")), answer.get("ETag"), None)
@@ -511,7 +539,7 @@ class Single:
 
     def ask(self, wanted):
         futures, needed, ranges = [Future() for _ in wanted], [], []
-        for future, (path, start, end) in zip(futures, wanted):
+        for future, (path, start, end, _) in zip(futures, wanted):
             if path:
                 # This is no folder, so there are no files in it.
                 future.set_result(None)
@@ -542,6 +570,9 @@ class Single:
         raise NotImplementedError("this is a file that is open for reading, and nobody can write to it here")
 
     delete = put
+
+    def cache(self):
+        return None
 
     def sizes(self, paths):
         return [None if path else self.size() for path in paths]
