@@ -94,12 +94,13 @@ mod tests {
         for way in [changing::open, changing::hold] {
             goes_away(&path, || assert!(way(&path, Duration::ZERO).is_err_and(is_missing)));
         }
-        for replaces in [false, true] {
-            goes_away(&path, || {
-                let (draft, file) = Draft::new(&path, replaces, ".tmp").unwrap();
-                draft.publish(file, false).unwrap();
-            });
-        }
+        // The folder still has the name.
+        let exists = |error: io::Error| error.kind() == io::ErrorKind::AlreadyExists;
+        goes_away(&path, || assert!(Draft::new(&path, false, ".tmp").is_err_and(exists)));
+        goes_away(&path, || {
+            let (draft, file) = Draft::new(&path, true, ".tmp").unwrap();
+            draft.publish(file, false).unwrap();
+        });
         goes_away(&path, || _ = Draft::with_its_name(&path).unwrap());
         assert!(!path.exists());
         // Whoever may never use a file hears of it in the end.
