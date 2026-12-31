@@ -180,7 +180,15 @@ impl FarFile {
         let with_bytes = answer
             .as_ref()
             .and_then(|(_, edition)| Some((edition.size?, edition.clone())));
-        let (size, edition) = with_bytes.map_or(about, Ok)?;
+        let (size, edition) = match (with_bytes, about) {
+            (None, about) => about?,
+            // Some servers say the tag only without bytes.
+            (Some((size, edition)), Ok((_, about))) if !edition.is_other(&about) => {
+                let (tag, time) = (edition.tag.or(about.tag), edition.time.or(about.time));
+                (size, Edition { tag, time, ..edition })
+            }
+            (Some(with_bytes), _) => with_bytes,
+        };
         let first = first.min(LONG).min(size);
         // A server that does not know parts has sent the whole file.
         let answer = answer.filter(|(bytes, of_bytes)| {
@@ -241,7 +249,7 @@ impl FarFile {
         if !wanted.is_empty() {
             self.pinned.check_whether_it_is_there()?;
         }
-        let asked = self.far.ask(&wanted)?.into_iter();
+        let asked = self.far.ask_edition(&wanted, &self.pinned.edition())?.into_iter();
         let mut asked = asked.map(|asked| Asked {
             pinned: Some(self.pinned.clone()),
             ..asked

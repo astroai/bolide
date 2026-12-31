@@ -46,6 +46,30 @@ you `put` the second one. `delete` takes a list of files, and it is no error if 
 
 There is nothing here for a file that is too long for the memory, or for a part of one.
 
+## Files that stay on a disk
+
+Whoever reads the same files again and again, such as a training with many epochs or eight processes of one, needs them
+from the server only once. With the environment variable `BOLIDE_CACHE`, every library that has this crate in it keeps
+what it reads from S3 and web servers in that folder:
+
+```sh
+export BOLIDE_CACHE=/scratch/me/bolide  # a disk of this machine
+export BOLIDE_CACHE_GB=200              # 50 if nobody says it
+```
+
+- Nobody gets old bytes. Whoever opens a file asks the server for its tag, and takes from the disk only what has the
+  same one. For whole small files, that takes one question for each, and the server sends the bytes only if they are
+  new. So this saves bytes and most round trips, but it does not work without the server.
+- All processes of a machine can use the folder at the same time, and none waits for another one. If two of them want
+  the same for the first time, both ask the server.
+- Whatever happens to the disk, a part with other bytes than somebody has written there is not used. Each 64 KB have a
+  checksum. If the disk is full, or the folder has more than it should, those files go that nobody has used for longest.
+- Only its owner can read a folder that this has made. Nothing in it says the address of a file.
+- A small read takes 20 to 50 µs, and a long one goes with 3 GB/s on one thread, if the system has the file in memory.
+
+Files without a tag do not stay: those of the other file systems of `fsspec`, and of web servers that have none. In
+Rust, `Cached` puts a `Cache` in front of any `Store` that says the edition of its files.
+
 ## From Python
 
 With the feature `python`, `Given::of` takes what somebody gives for a file:
@@ -96,5 +120,4 @@ says which version a part is from, for whoever finds one part of a file with ano
 A file from a server that knows no parts, or does not say how long the file is, gives an error here. Somebody has to
 get all of it first, and give its bytes or its path.
 
-`tests/test_far.py`, `tests/test_far_again.py` and `tests/test_far_editions.py` try all of this with a server that makes
-the mistakes that real ones make.
+The files `tests/test_far*.py` try all of this with a server that makes the mistakes that real ones make.

@@ -68,7 +68,7 @@ def test_a_file_that_is_replaced_while_it_is_opened(far, server, protocol):
 
         def say(command, path, body, replaced=replaced):
             if command == replaced:
-                path.write_bytes(OTHER)
+                server.replace("numbers", OTHER)
             return tagged(command, path, body)
 
         server.say = say

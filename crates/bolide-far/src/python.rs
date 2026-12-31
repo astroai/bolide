@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bolide_base::array::Shared;
-use bolide_base::lock::process;
+use bolide_base::lock::{Lock, process};
 use bolide_base::python::{View, known};
 use bolide_base::{Error, Result, intern};
 use pyo3::exceptions::{
@@ -41,9 +41,9 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyString};
 
-use crate::{Answer, Edition, Part, Store, Wanted};
+use crate::{Answer, Cache, Cached, Edition, News, Part, Store, Wanted};
 
 /// What somebody in Python gives for a file or a folder.
 pub enum Given {
@@ -77,8 +77,28 @@ impl Given {
             return Ok(Given::Path(path));
         }
         let name = found.getattr("name")?.extract()?;
-        Ok(Given::Store(Arc::new(PyStore(found.unbind())), name))
+        let cache: Option<(PathBuf, u64, String)> = found.call_method0("cache")?.extract()?;
+        let store = Arc::new(PyStore(found.unbind()));
+        Ok(match cache {
+            Some((folder, most, address)) => {
+                Given::Store(Arc::new(Cached::new(store, known_cache(folder, most)?, address)), name)
+            }
+            None => Given::Store(store, name),
+        })
     }
+}
+
+/// The cache that somebody has set up for this process.
+fn known_cache(folder: PathBuf, most: u64) -> Result<Arc<Cache>> {
+    static KNOWN: Lock<Option<Arc<Cache>>> = Lock::new(None);
+    let mut known = KNOWN.lock();
+    if let Some(cache) = known
+        .as_ref()
+        .filter(|cache| cache.folder() == folder && cache.most() == most)
+    {
+        return Ok(cache.clone());
+    }
+    Ok(known.insert(Arc::new(Cache::new(folder, most)?)).clone())
 }
 
 /// The bytes of an object of Python, for as long as it exists.
@@ -148,16 +168,21 @@ struct PyAnswer {
 
 impl Store for PyStore {
     fn ask(&self, wanted: &[Wanted]) -> Result<Vec<Box<dyn Answer>>> {
+        self.ask_if_new(wanted, &vec![None; wanted.len()])
+    }
+
+    fn ask_if_new(&self, wanted: &[Wanted], known: &[Option<Edition>]) -> Result<Vec<Box<dyn Answer>>> {
         go_on()?;
         let number = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-        let parts = wanted.iter().map(|wanted| {
+        let parts = wanted.iter().zip(known).map(|(wanted, known)| {
             let (start, end) = match wanted.part {
                 // One byte more than there may be shows whether there are more.
                 Part::Whole(most) => (None, Some(number(most.saturating_add(1)))),
                 Part::Last(count) => (Some(-number(count)), None),
                 Part::Between(start, end) => (Some(number(start)), Some(number(end))),
             };
-            (&*wanted.path, start, end)
+            let tag = known.as_ref().and_then(|known| known.tag.as_deref());
+            (&*wanted.path, start, end, tag)
         });
         let parts: Vec<_> = parts.collect();
         Python::attach(|py| {
@@ -247,7 +272,17 @@ impl Answer for PyAnswer {
         Ok(self.wait_with_edition()?.map(|(bytes, _)| bytes))
     }
 
-    fn wait_with_edition(mut self: Box<Self>) -> Result<Option<(Shared, Edition)>> {
+    fn wait_with_edition(self: Box<Self>) -> Result<Option<(Shared, Edition)>> {
+        match self.news()? {
+            News::Same => Err(Error::Internal(
+                "somebody wants bytes, and nobody has asked for them".into(),
+            )),
+            News::Gone => Ok(None),
+            News::Bytes(bytes, edition) => Ok(Some((bytes, edition))),
+        }
+    }
+
+    fn news(mut self: Box<Self>) -> Result<News> {
         go_on()?;
         let Some(future) = self.future.take() else {
             return Err(Error::Internal("nobody has asked for this".into()));
@@ -255,17 +290,20 @@ impl Answer for PyAnswer {
         Python::attach(|py| {
             let answer = result_of(future.bind(py)).map_err(|error| explained(py, error))?;
             if answer.is_none() {
-                return Ok(None);
+                return Ok(News::Gone);
+            }
+            if answer.is_instance_of::<PyBool>() {
+                return Ok(News::Same);
             }
             if let Ok((bytes, edition)) = answer.extract::<(PyBackedBytes, PyEdition)>() {
-                return Ok(Some((Arc::new(bytes) as Shared, edition_of(edition))));
+                return Ok(News::Bytes(Arc::new(bytes), edition_of(edition)));
             }
             if let Ok(bytes) = answer.extract::<PyBackedBytes>() {
-                return Ok(Some((Arc::new(bytes) as Shared, Edition::default())));
+                return Ok(News::Bytes(Arc::new(bytes), Edition::default()));
             }
             let view = View::of(&answer).map_err(|error| explained(py, error))?;
             view.bytes()?;
-            Ok(Some((Arc::new(Kept(view)) as Shared, Edition::default())))
+            Ok(News::Bytes(Arc::new(Kept(view)), Edition::default()))
         })
     }
 }
@@ -283,7 +321,13 @@ impl Drop for PyAnswer {
 }
 
 /// What Python says is wrong, with the name of the error, because the text alone may say little.
-fn explained(py: Python<'_>, error: PyErr) -> Error {
+fn explained(py: Python<'_>, mut error: PyErr) -> Error {
+    // If somebody presses Ctrl-C while Python takes a lock, it can fail to give the lock back, and says only that.
+    if let Ok(first) = error.value(py).getattr(intern!(py, "__context__"))
+        && first.is_instance_of::<PyKeyboardInterrupt>()
+    {
+        error = PyErr::from_value(first);
+    }
     let text = match error.get_type(py).name() {
         Ok(name) => format!("{name}: {}", error.value(py)),
         Err(_) => error.to_string(),

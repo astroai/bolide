@@ -5,7 +5,8 @@ are in their files writes that part, and gets the rest from here:
 
 - arrays that PyTorch, JAX and NumPy take over without a copy,
 - threads that all readers of a process share, and that work in the child processes of a `DataLoader`,
-- files on quick disks, on the shared storage of a cluster, and on servers such as S3,
+- files on quick disks, on the shared storage of a cluster, and on servers such as S3, whose files can stay on a disk
+  here,
 - codecs from DEFLATE to zstd, Blosc, szip and zfp,
 - many small pieces of a file with few reads, such as a box of an array or a column of a table,
 - answers that never mix two versions of a file that another program writes to (macOS does not tell while it writes over
@@ -37,7 +38,7 @@ numbers. Each of them says how that was measured.
 | [`bolide-pack`](crates/bolide-pack/README.md) | DEFLATE and BZIP2 for blocks of numbers, and loops for wide registers |
 | [`bolide-codecs`](crates/bolide-codecs/README.md) | the other codecs for chunks of arrays |
 | [`bolide-gather`](crates/bolide-gather/README.md) | many small pieces of a file with few and short reads |
-| [`bolide-far`](crates/bolide-far/README.md) | parts of files on servers, many at the same time, whole small files that are new, and files that only Python can read |
+| [`bolide-far`](crates/bolide-far/README.md) | parts of files on servers, many at the same time, whole small files that are new, a folder on a disk where files of servers stay, and files that only Python can read |
 
 None is on crates.io yet, so name a commit of this repository. Rust has to be 1.89 or later:
 

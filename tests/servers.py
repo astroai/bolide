@@ -27,6 +27,8 @@ class Server(http.server.ThreadingHTTPServer):
         # What else to say with an answer, or None to say less: from the question, the path and the whole file.
         self.say = lambda command, path, body: {}
         self.listen = lambda headers: None
+        # The bytes of files that have gone out.
+        self.sent = 0
         # The questions that take as long as `delay`.
         self.late = {"HEAD", "GET", "PUT", "DELETE"}
         self.times, self.lock = collections.Counter(), threading.Lock()
@@ -35,6 +37,14 @@ class Server(http.server.ThreadingHTTPServer):
 
     def __truediv__(self, name):
         return f"http://127.0.0.1:{self.server_port}/{name}"
+
+    def replace(self, name, data):
+        """Put another file in the place of one while others ask for it. Nobody gets less than one of both."""
+        new = self.folder / f"new {name}"
+        new.write_bytes(data)
+        # Windows replaces no file that somebody reads.
+        with self.lock:
+            new.replace(self.folder / name)
 
     def take(self):
         """The questions since the last time, without those that only ask for the size of a file."""
@@ -56,18 +66,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             server.most = max(server.most, server.busy)
         time.sleep(server.delay if self.command in server.late else 0)
         path = server.folder / name
-        whole = path.read_bytes() if path.is_file() else b""
+        with server.lock:
+            whole = path.read_bytes() if path.is_file() else b""
         status, body = server.find(path, part) or self.find(path, whole, part)
         status, body = server.change(name, times, body) or (status, body)
+        more = server.say(self.command, path, whole)
+        if status < 300 and "ETag" in more and self.headers.get("If-None-Match") == more["ETag"]:
+            status, body = 304, b""
         with server.lock:
             server.busy -= 1
+            server.sent += len(body) if self.command == "GET" else 0
         self.send_response(status)
         said = {"Content-Length": len(body)}
         if part and status == 206:
             start, end = part.removeprefix("bytes=").split("-")
             first = int(start) if start else len(whole) - int(end)
             said["Content-Range"] = f"bytes {first}-{first + len(body) - 1}/{len(whole)}"
-        for head, value in {**said, **server.say(self.command, path, whole)}.items():
+        for head, value in {**said, **more}.items():
             if value is not None:
                 self.send_header(head, str(value))
         self.end_headers()

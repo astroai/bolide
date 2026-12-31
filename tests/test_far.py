@@ -11,6 +11,7 @@ import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -418,6 +419,22 @@ def test_a_key_stops_it(far, server, key):
     assert time.perf_counter() - begin < 4
     server.delay = 0
     assert file.read(0, 10) == BYTES[:10]
+
+
+def test_a_key_at_the_wrong_moment(far):
+    """A lock of Python can be in disorder then. This is the error about that."""
+
+    class Source:
+        size = 10
+
+        def read_many(self, ranges):
+            try:
+                raise KeyboardInterrupt
+            finally:
+                threading.Lock().release()
+
+    with pytest.raises(KeyboardInterrupt):
+        far.File(Source()).read(0, 10)
 
 
 def test_nobody_waits_for_what_nobody_wants(far, server):

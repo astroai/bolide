@@ -53,6 +53,7 @@ use std::thread;
 use bolide_base::file::check;
 use bolide_base::slow::{Soon, Together, WINDOW, is_slow};
 use bolide_base::{Error, Result, Source, pool, stores};
+use bolide_pack::wide::{Work, with_wide_vectors};
 pub use disk::{Disk, Goal, Kept, Origin, Plan, in_order, past_the_cache};
 use smallvec::{SmallVec, smallvec};
 
@@ -673,11 +674,12 @@ fn copy(
         ($($word:literal: $($length:literal)*,)*) => {
             match (swapped.unwrap_or(1).max(1), length) {
                 $($(($word, $length) => copy_short::<$length, $word>(bytes, out, steps),)*)*
+                $(($word, _) if $word > 1 => with_wide_vectors(Pieces::<$word> { bytes, out, length, steps }),)*
                 _ => {
                     for i in 0..steps.0 {
                         let out = out.get_mut(i * steps.2..)?.get_mut(..length)?;
                         out.copy_from_slice(bytes.get(i * steps.1..)?.get(..length)?);
-                        swap(out, swapped);
+                        swap_words(out, swapped);
                     }
                     Some(())
                 }
@@ -701,7 +703,7 @@ fn copy_short<const N: usize, const WORD: usize>(
 ) -> Option<()> {
     let copy = |bytes: &[u8], out: &mut [u8]| {
         let mut piece: [u8; N] = *bytes.first_chunk()?;
-        swap(&mut piece, Some(WORD));
+        swap_words(&mut piece, Some(WORD));
         *out.first_chunk_mut()? = piece;
         Some(())
     };
@@ -716,6 +718,35 @@ fn copy_short<const N: usize, const WORD: usize>(
         copy(bytes, out)?;
     }
     copy(last_bytes, last_out)
+}
+
+/// The same for lengths that the compiler does not know, with the widest vectors that this processor has.
+struct Pieces<'a, const WORD: usize> {
+    bytes: &'a [u8],
+    out: &'a mut [u8],
+    length: usize,
+    steps: (usize, usize, usize),
+}
+
+impl<const WORD: usize> Work for Pieces<'_, WORD> {
+    type Result = Option<()>;
+
+    #[inline(always)]
+    fn run(self) -> Option<()> {
+        let (count, from, to) = self.steps;
+        for i in 0..count {
+            let bytes = self.bytes.get(i * from..)?.get(..self.length)?;
+            let out = self.out.get_mut(i * to..)?.get_mut(..self.length)?;
+            let ((words, rest), (words_out, rest_out)) = (bytes.as_chunks::<WORD>(), out.as_chunks_mut());
+            for (word, out) in words.iter().zip(words_out) {
+                let mut word = *word;
+                swap_words(&mut word, Some(WORD));
+                *out = word;
+            }
+            rest_out.copy_from_slice(rest);
+        }
+        Some(())
+    }
 }
 
 /// Write each piece of `size` bytes `n` times.
@@ -755,8 +786,24 @@ fn repeat_short<const N: usize>(from: &[u8], n: usize, out: &mut [u8]) {
 
 /// Turn the bytes of every word around. A word can have any number of bytes, and what is left behind the last whole one
 /// stays as it is.
-#[inline]
 pub fn swap(bytes: &mut [u8], word: Option<usize>) {
+    struct Swap<'a>(&'a mut [u8], Option<usize>);
+    impl Work for Swap<'_> {
+        type Result = ();
+
+        #[inline(always)]
+        fn run(self) {
+            swap_words(self.0, self.1);
+        }
+    }
+    if word.is_some_and(|word| word > 1) {
+        with_wide_vectors(Swap(bytes, word));
+    }
+}
+
+/// The same with the vectors that every processor has, for a few words, or as a part of a longer loop.
+#[inline(always)]
+fn swap_words(bytes: &mut [u8], word: Option<usize>) {
     macro_rules! turn {
         ($type:ty) => {
             for word in bytes.as_chunks_mut().0 {
@@ -1064,8 +1111,12 @@ mod tests {
     /// There is a loop of its own for the usual lengths, for few and for many of them, and for a short and a long axis.
     #[test]
     fn pieces_of_any_length_and_distance() {
-        let bytes: Vec<u8> = (0..100_000_usize).map(|i| ((i * i) >> 7) as u8).collect();
-        for (word, words) in [(1, 1..35), (2, 1..6), (3, 1..4), (4, 1..6), (8, 1..6), (16, 1..4)] {
+        let bytes: Vec<u8> = (0..200_000_usize).map(|i| ((i * i) >> 7) as u8).collect();
+        let short = [(1, 1..35), (2, 1..6), (3, 1..4), (4, 1..6), (8, 1..6), (16, 1..4)];
+        for (word, words) in short
+            .into_iter()
+            .chain([(2, 63..66), (4, 15..18), (8, 19..20), (16, 5..7)])
+        {
             for (run, count) in words.flat_map(|n| [1, 7, 8, 30].map(|count| (n * word, count))) {
                 for (gap, gap_in_memory, rows) in [(0, 2, 1), (1, 0, 5), (9, 3, 1), (9, 0, 9), (40, 5, 20)] {
                     let mut block = Block::run(1, 2, 3, run);
@@ -1093,6 +1144,24 @@ mod tests {
                     assert!(less.is_err(), "words of {word}, {block:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_piece_that_ends_within_a_word() {
+        let bytes: Vec<u8> = (0..100).collect();
+        let encoding = Encoding::Plain {
+            size: 1,
+            swapped: Some(4),
+        };
+        for run in [3, 7, 71] {
+            let mut block = Block::run(0, 5, 0, run);
+            block.repeat(2, 1, run);
+            let mut right = [&bytes[5..5 + run], &bytes[6..6 + run]].concat();
+            right.chunks_mut(run).for_each(|piece| swap(piece, Some(4)));
+            let mut out = vec![0; 2 * run];
+            scatter(&bytes, 0, &block, encoding, &mut out).unwrap();
+            assert_eq!(out, right);
         }
     }
 
