@@ -166,6 +166,20 @@ pub(crate) fn is_settled(version: &Version, now: Option<i64>, file: &File) -> bo
             .is_some_and(|least| age >= least)
 }
 
+/// Until when a file can stay open that somebody has opened at `now`, or None if already the next change could go
+/// unnoticed. Where the clock for the times of files is known, that is only so for one step of it. But whoever writes to
+/// the memory in which a program has mapped the file does not change its times with each write. So somebody has to open
+/// the file once more when it has [settled](is_settled).
+pub(crate) fn stays_until(version: &Version, now: Option<i64>, file: &File) -> Option<i64> {
+    if is_settled(version, now, file) {
+        return Some(i64::MAX);
+    }
+    let (now, last) = (now?, version.changed_ns);
+    let is_known = last % SECOND_NS != 0 && mounts::times(version.device) != Times::Unknown;
+    let until = last + SETTLED_NS;
+    (is_known && (last + 2 * STEP_NS..until).contains(&now)).then_some(until)
+}
+
 /// Whether the call that made the last change of a file could still be under way. A program can write much of a file
 /// with one call, and the file gets the time when that begins. `now` is from the moment before the file was opened, and
 /// this is about the clock of this machine.
