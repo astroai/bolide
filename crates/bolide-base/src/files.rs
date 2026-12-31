@@ -604,8 +604,10 @@ mod tests {
         [3, 5, 6, 8].into_iter().for_each(|i| drop(open(path(i)).unwrap()));
         keep(4, Some(1 << 20));
         [3, 5, 8].into_iter().for_each(|i| drop(open(path(i)).unwrap()));
-        let other_name = |i: usize| format!("{}{}2", folder.display(), "/".repeat(i));
-        (1..=SOME as usize).for_each(|i| drop(open(other_name(i)).unwrap()));
+        // Not every system takes a name with more than 1000 letters.
+        let slashes = |i: usize| "/".repeat(i + 1);
+        let other_name = |i: usize| format!("{}{}.{}2", folder.display(), slashes(i % 32), slashes(i / 32));
+        (0..SOME as usize).for_each(|i| drop(open(other_name(i)).unwrap()));
         assert_eq!((which().len(), count()), (3, 4));
         clear();
         assert_eq!(count(), 0);

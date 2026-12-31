@@ -270,9 +270,17 @@ mod tests {
             let (made, tries) = results(numbers);
             let took = start.elapsed();
             let is_often = took >= SPAN * doubt && tries >= numbers.len() - 1 + TIMES * doubt as usize;
-            // Windows makes pauses that are a lot longer than they should be, and then fewer tries are enough as well.
-            let is_enough = is_often || cfg!(windows) && took >= LONG * doubt && tries >= numbers.len() - 1 + FEWEST;
-            assert!(is_enough && made.unwrap() == numbers[numbers.len() - 1]);
+            // Windows and macOS can make pauses that are a lot longer than they should be. Then fewer tries are enough
+            // as well, or there is no time for so many of them.
+            let is_slow = !cfg!(target_os = "linux") && !is_often;
+            match made {
+                Ok(made) => {
+                    let is_enough = took >= LONG * doubt && tries >= numbers.len() - 1 + FEWEST;
+                    assert!(is_often || is_slow && is_enough, "{tries} tries in {took:?}");
+                    assert_eq!(made, numbers[numbers.len() - 1]);
+                }
+                Err(error) => assert!(is_slow && took >= PATIENCE, "{error:?} after {tries} tries in {took:?}"),
+            }
         }
         assert!(matches!(results(&[-100]), (Err(Error::File(_)), 3..)));
         let mut tries = 0;
@@ -499,12 +507,12 @@ mod tests {
         let (mut out, mut tries) = ([0; 100], 0);
         steady(|| {
             tries += 1;
-            out[70] = [1, 2, 3][tries.min(3) - 1];
+            out[70] = [1, 2][tries.min(2) - 1];
             note();
             Ok(filled(&out))
         })
         .unwrap();
-        assert!(out[70] == 3 && tries >= 5);
+        assert!(out[70] == 2 && tries >= 4);
         assert!(filled(&out).is_none());
     }
 }

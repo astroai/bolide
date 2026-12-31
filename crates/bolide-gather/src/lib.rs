@@ -762,6 +762,7 @@ pub fn unpack_bits(bytes: &[u8], first: u32, out: &mut [u8]) -> Option<()> {
 mod tests {
     use std::sync::Mutex;
 
+    use bolide_base::direct::seems_cached;
     use bolide_base::file::File;
     use bolide_base::slow::{expect_very_slow, timed};
 
@@ -1021,9 +1022,11 @@ mod tests {
         let path = std::env::temp_dir().join(format!("gather-{}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let disk: Arc<dyn Origin> = Arc::new(Disk::open(&path).unwrap());
-        let is_far = File::open(&path).unwrap().is_far();
+        let file = File::open(&path).unwrap();
+        // Not every system says what it has in memory.
+        let is_told = !file.is_far() && seems_cached(file.file(), &[0..file.size()]).is_some();
         assert!(
-            is_far || disk.look(0..disk.size()).is_some(),
+            !is_told || disk.look(0..disk.size()).is_some(),
             "it was written just now, so it is in memory"
         );
         let encodings = [
